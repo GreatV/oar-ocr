@@ -62,6 +62,8 @@ const PARSERS: &[AnyPageParserModel] = &[
     AnyPageParserModel::LightOnOcr3_1B,
     AnyPageParserModel::LightOnOcr3_4B,
     AnyPageParserModel::InfinityParser2Flash,
+    AnyPageParserModel::TyphoonOcr2_0_8B,
+    AnyPageParserModel::TyphoonOcr2_2B,
 ];
 
 // Match the largest default image batch while bounding rendered page memory.

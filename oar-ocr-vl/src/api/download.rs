@@ -170,7 +170,7 @@ pub struct AnyPageParserPretrainedOptions {
     pub glm: crate::GlmOcrLoadOptions,
     /// Jina OCR load options.
     pub jina: crate::jina_ocr::JinaOcrLoadOptions,
-    /// Checkpoint source. OpenThai Markdown, Nemotron Parse, OCRia-1, VenusOCR, LightOnOCR-3 and Infinity-Parser2-Flash default to Hugging Face, and other models default to ModelScope.
+    /// Checkpoint source. OpenThai Markdown, Nemotron Parse, OCRia-1, VenusOCR, LightOnOCR-3, Infinity-Parser2-Flash and Typhoon OCR V2 default to Hugging Face, and other models default to ModelScope.
     pub source: Option<DownloadSource>,
     /// Override the model revision. The Hugging Face defaults pin their release commits.
     pub revision: Option<String>,
