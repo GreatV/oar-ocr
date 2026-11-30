@@ -1259,6 +1259,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Pages whose long side is under 1,600 pixels are enlarged to it first, as the model card requires, and pages are read at up to 16.7 megapixels; block boxes are normalized to `[0, 1]`. The weights are Apache-2.0 and also subject to the [OpenTyphoon Terms and Conditions](https://opentyphoon.ai/tac). See the [crate guide](../oar-ocr-vl/README.md#typhoon-ocr-v2) for the decoding and post-processing details.
 
+## Chandra OCR 2
+
+[Chandra OCR 2](https://huggingface.co/datalab-to/chandra-ocr-2) writes whole pages as HTML layout blocks, each with a label and a box, holding paragraphs, tables, math, forms, image descriptions and chart data, and renders them to Markdown without page headers and footers. Select it with the explicit ID `datalab-to/chandra-ocr-2` through `AnyPageParser` and `oar parse --model`.
+
+Its weights are under a modified OpenRAIL-M license: free for research, personal use, and organizations under $2M in revenue or funding, not for competitors of Datalab, and its use restrictions, share-alike and attribution terms also cover the output. The license file is downloaded with the weights; broader licenses are offered at https://www.datalab.to/pricing.
+
+```rust
+use candle_core::Device;
+use oar_ocr_vl::chandra_ocr::ChandraOcr2ParseOptions;
+use oar_ocr_vl::utils::image::load_image;
+use oar_ocr_vl::{ChandraOcr2, PageParser};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = ChandraOcr2::from_dir("datalab-to/chandra-ocr-2", Device::new_cuda(0)?)?;
+    let page = model.parse_page(&load_image("page.png")?, &ChandraOcr2ParseOptions::default())?;
+    for block in &page.blocks {
+        println!("{} {:?}", block.block_type, block.bbox);
+    }
+    println!("{}", page.markdown.unwrap_or_default());
+    Ok(())
+}
+```
+
+Pages whose short side is under 1,536 pixels are enlarged to it first, as the package does for image files, and every page is fitted to at most 3072×2048 pixels; block boxes are normalized to `[0, 1]`. See the [crate guide](../oar-ocr-vl/README.md#chandra-ocr-2) for the decoding and post-processing details.
+
 ## VenusOCR 2.0
 
 [VenusOCR 2.0](https://huggingface.co/flow3rdown/VenusOCR) is a 1B region recognizer for text, LaTeX formulas and OTSL tables. The explicit ID `flow3rdown/VenusOCR` selects it through `AnyPageParser` and `oar parse --model flow3rdown/VenusOCR`, which pair it with PP-DocLayoutV3 like the VenusOCR SDK: text, formula and table regions are recognized, tables are converted to HTML, and charts and seals stay images.

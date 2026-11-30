@@ -1,0 +1,13 @@
+Chandra OCR 2
+
+The prompts are copied from, and the page sizing and output handling port, the Apache-2.0 chandra package (github.com/datalab-to/chandra: chandra/prompts.py, chandra/model/util.py, chandra/input.py and chandra/output.py).
+Copyright Datalab.
+Licensed under the Apache License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0
+
+The Markdown conversion ports python-markdownify 1.2.4 (github.com/matthewwithanm/python-markdownify), and the HTML parsing reproduces the behavior of Beautiful Soup 4 with Python's html.parser.
+python-markdownify: Copyright 2012-2018 Matthew Tretter. Beautiful Soup: Copyright Leonard Richardson.
+Both are licensed under the MIT License: https://opensource.org/licenses/MIT
+
+The HTML tokenizer ports the html.parser module of CPython 3.11, Copyright Python Software Foundation, licensed under the Python Software Foundation License Version 2: https://docs.python.org/3/license.html
+
+The Chandra OCR 2 model weights are not part of this crate. They are licensed under a modified AI Pubs OpenRAIL-M license, the LICENSE file of datalab-to/chandra-ocr-2, which the auto-download fetches with the weights. Free use is limited to research, personal use, and organizations under $2M in gross revenue and under $2M in total funding; use by anyone offering a product or service that competes with Datalab is not permitted. The use restrictions, share-alike and attribution terms of that license also apply to the model output. Broader licenses: https://www.datalab.to/pricing
