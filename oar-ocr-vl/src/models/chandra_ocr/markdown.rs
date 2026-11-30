@@ -217,7 +217,14 @@ impl Converter<'_> {
             .dom
             .has_ancestor(id, &["pre", "code", "kbd", "samp", "math"])
         {
-            text = escape(&text);
+            // Hardening over `markdownify`: backslashes, then brackets, so text cannot form a
+            // Markdown link (`[x](javascript:...)`, `[x][y]`, `[x]: url`).
+            text = escape(
+                &text
+                    .replace('\\', r"\\")
+                    .replace('[', r"\[")
+                    .replace(']', r"\]"),
+            );
         }
         if !self.dom.has_ancestor(id, &["pre", "code", "kbd", "samp"]) {
             text = escape_html_delimiters(&text);
@@ -352,6 +359,7 @@ impl Converter<'_> {
             "hr" => "\n\n---\n\n".to_string(),
             "img" => {
                 let alt = escape_html_delimiters(&self.dom.attr(node, "alt").unwrap_or_default())
+                    .replace('\\', r"\\")
                     .replace('[', r"\[")
                     .replace(']', r"\]");
                 let src = escape_link_destination(&self.dom.attr(node, "src").unwrap_or_default());
@@ -438,10 +446,11 @@ impl Converter<'_> {
     }
 
     fn convert_a(&self, node: NodeId, text: &str, noformat: bool) -> String {
-        static BRACKETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([\[\]()])").unwrap());
-        // Chandra escapes the link text again and escapes its brackets.
+        static PARENTHESES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([()])").unwrap());
+        // Chandra escapes the link text again and escapes its brackets and parentheses; the
+        // brackets of its text are already escaped (see `process_text`).
         let text = escape(text);
-        let text = BRACKETS.replace_all(&text, r"\$1").into_owned();
+        let text = PARENTHESES.replace_all(&text, r"\$1").into_owned();
         if noformat {
             return text;
         }
@@ -678,6 +687,31 @@ mod tests {
         assert_eq!(
             markdown("<div><pre>```\n&lt;img src=x onerror=alert(1)&gt;</pre></div>"),
             "````\n```\n<img src=x onerror=alert(1)>\n````"
+        );
+    }
+
+    #[test]
+    fn text_cannot_form_markdown_links() {
+        let markdown = |html: &str| strip(&convert(html)).to_string();
+        assert_eq!(
+            markdown("<div><p>[open](javascript:alert(1))</p></div>"),
+            r"\[open\](javascript:alert(1))"
+        );
+        assert_eq!(
+            markdown(r"<div><p>[open\](javascript:alert(1))</p></div>"),
+            r"\[open\\\](javascript:alert(1))"
+        );
+        assert_eq!(
+            markdown("<div><p>[open]: javascript:alert(1)</p></div>"),
+            r"\[open\]: javascript:alert(1)"
+        );
+        assert_eq!(
+            markdown(r#"<div><p><a href="https://x.org">[open](y)</a></p></div>"#),
+            r"[\[open\]\(y\)](https://x.org)"
+        );
+        assert_eq!(
+            markdown(r#"<div><img src="a.png" alt="a\](javascript:alert(1))"></div>"#),
+            r"![a\\\](javascript:alert(1))](a.png)"
         );
     }
 
