@@ -9,6 +9,7 @@ use crate::document::page::PageDocument;
 use crate::glmocr::GlmOcr;
 use crate::hpd_parsing::{HpdGenerationConfig, HpdParsing};
 use crate::hunyuanocr::{HunyuanOcr, HunyuanOcrParseOptions};
+use crate::infinity_parser2::{InfinityParser2, InfinityParser2ParseOptions};
 use crate::jina_ocr::{JinaOcr, JinaOcrParseOptions};
 use crate::layout::LayoutSource;
 use crate::lighton_ocr::{LightOnOcr3, LightOnOcr3ParseOptions, LightOnOcr3Variant};
@@ -157,6 +158,8 @@ pub enum AnyPageParserModel {
     LightOnOcr3_1B,
     /// lightonai/LightOnOCR-3-4B, in transcription mode.
     LightOnOcr3_4B,
+    /// infly/Infinity-Parser2-Flash, with the doc2json prompt.
+    InfinityParser2Flash,
 }
 
 /// The canonical ID table backing [`AnyPageParserModel`] string conversions.
@@ -233,6 +236,10 @@ const MODEL_IDS: &[(&str, AnyPageParserModel)] = &[
         "lightonai/LightOnOCR-3-4B",
         AnyPageParserModel::LightOnOcr3_4B,
     ),
+    (
+        "infly/Infinity-Parser2-Flash",
+        AnyPageParserModel::InfinityParser2Flash,
+    ),
 ];
 
 impl AnyPageParserModel {
@@ -278,6 +285,7 @@ impl AnyPageParserModel {
             Self::LightOnOcr3_0_8B => LightOnOcr3Variant::V0_8B.repo_id(),
             Self::LightOnOcr3_1B => LightOnOcr3Variant::V1B.repo_id(),
             Self::LightOnOcr3_4B => LightOnOcr3Variant::V4B.repo_id(),
+            Self::InfinityParser2Flash => crate::infinity_parser2::REPO_ID,
         }
     }
 }
@@ -417,6 +425,8 @@ pub enum AnyPageParser {
     VenusOcr(Box<LayoutPageParser<PpDocLayout, VenusOcr>>),
     /// LightOnOCR-3 end-to-end page transcription.
     LightOnOcr3(Box<LightOnOcr3>),
+    /// Infinity-Parser2-Flash end-to-end layout JSON page parsing.
+    InfinityParser2(Box<InfinityParser2>),
 }
 
 impl From<HpdParsing> for AnyPageParser {
@@ -542,6 +552,12 @@ impl From<LayoutPageParser<PpDocLayout, VenusOcr>> for AnyPageParser {
 impl From<LightOnOcr3> for AnyPageParser {
     fn from(model: LightOnOcr3) -> Self {
         Self::LightOnOcr3(Box::new(model))
+    }
+}
+
+impl From<InfinityParser2> for AnyPageParser {
+    fn from(model: InfinityParser2) -> Self {
+        Self::InfinityParser2(Box::new(model))
     }
 }
 
@@ -681,6 +697,9 @@ impl AnyPageParser {
             AnyPageParserModel::LightOnOcr3_4B => {
                 LightOnOcr3::from_dir(model_dir, LightOnOcr3Variant::V4B, device)?.into()
             }
+            AnyPageParserModel::InfinityParser2Flash => {
+                InfinityParser2::from_dir(model_dir, device)?.into()
+            }
         })
     }
 }
@@ -696,7 +715,7 @@ impl AnyPageParser {
     /// against the hashes the source API publishes, and the snapshot is
     /// published only once complete. The layout checkpoint uses its source's
     /// default revision.
-    /// OpenThai Markdown, Nemotron Parse, OCRia-1, VenusOCR and LightOnOCR-3 default to pinned Hugging Face releases. Other models default to ModelScope. The
+    /// OpenThai Markdown, Nemotron Parse, OCRia-1, VenusOCR, LightOnOCR-3 and Infinity-Parser2-Flash default to pinned Hugging Face releases. Other models default to ModelScope. The
     /// layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, VenusOCR) also download
     /// a PP-DocLayout checkpoint (DEFAULT_LAYOUT_REPO by default) unless the
     /// options point at a local layout directory. Loading then goes
@@ -756,6 +775,10 @@ impl AnyPageParser {
             AnyPageParserModel::LightOnOcr3_4B => Some((
                 "b71010f095dc3735de7ee6b9969bff8f8f50b39a",
                 crate::lighton_ocr::QWEN3_5_INFERENCE_FILES,
+            )),
+            AnyPageParserModel::InfinityParser2Flash => Some((
+                "fd86b0c3ef936b483184c8fb25b4aa75d0c3fdb3",
+                crate::infinity_parser2::INFERENCE_FILES,
             )),
             _ => None,
         };
@@ -869,6 +892,9 @@ impl PageParser for AnyPageParser {
             Self::TeleOcr(model) => model.parse_page(image, &layout_options(model, options)),
             Self::VenusOcr(model) => model.parse_page(image, &layout_options(model, options)),
             Self::LightOnOcr3(model) => model.parse_page(image, &lighton_ocr_options(options)),
+            Self::InfinityParser2(model) => {
+                model.parse_page(image, &infinity_parser2_options(options))
+            }
         }
     }
 }
@@ -950,6 +976,14 @@ fn ocria_options(options: &AnyPageParserOptions) -> OcriaParseOptions {
 
 fn lighton_ocr_options(options: &AnyPageParserOptions) -> LightOnOcr3ParseOptions {
     let mut model_options = LightOnOcr3ParseOptions::default();
+    if let Some(max_new_tokens) = options.max_new_tokens {
+        model_options.max_new_tokens = max_new_tokens;
+    }
+    model_options
+}
+
+fn infinity_parser2_options(options: &AnyPageParserOptions) -> InfinityParser2ParseOptions {
+    let mut model_options = InfinityParser2ParseOptions::default();
     if let Some(max_new_tokens) = options.max_new_tokens {
         model_options.max_new_tokens = max_new_tokens;
     }
@@ -1169,6 +1203,9 @@ mod tests {
         let produced = lighton_ocr_options(&unified);
         assert_eq!(produced.max_new_tokens, 777);
         assert_eq!(produced.mode, LightOnOcr3ParseOptions::default().mode);
+        let produced = infinity_parser2_options(&unified);
+        assert_eq!(produced.max_new_tokens, 777);
+        assert_eq!(produced.task, InfinityParser2ParseOptions::default().task);
 
         let produced = ocria_options(&unified);
         assert_eq!(produced.max_new_tokens, 777);

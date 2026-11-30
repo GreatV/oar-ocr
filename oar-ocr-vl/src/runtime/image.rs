@@ -415,8 +415,9 @@ pub fn qwen_vl_resize(
 }
 
 /// PIL-exact bicubic resize of an RGB image, reproducing Pillow's
-/// `Resample.c` 8-bit pipeline: horizontal pass first with the fixed-point
-/// coefficients and a rounded uint8 intermediate, then the vertical pass.
+/// `Resample.c` 8-bit pipeline: two passes with the fixed-point coefficients
+/// and a rounded uint8 intermediate, horizontal first unless the height
+/// shrinks by more than twice as many pixels as the width (Pillow 13).
 /// The `image` crate's `CatmullRom` is a close but different kernel
 /// discipline — it differs from PIL's output by up to ~24/255 at sharp
 /// edges, enough to shift vision-model logits — while this variant matches
@@ -650,75 +651,103 @@ fn pil_resize(
     if width == in_w && height == in_h {
         return Ok(image.clone());
     }
-    // Horizontal pass into a rounded uint8 intermediate, like PIL.
-    let mid = if width != in_w {
-        let axis = PilResampleAxis::new(in_w, width, filter);
-        let src = image.as_raw();
-        let src_stride = in_w as usize * 3;
-        let out_stride = width as usize * 3;
-        let mut buffer = vec![0u8; out_stride * in_h as usize];
-        buffer
-            .par_chunks_exact_mut(out_stride)
-            .enumerate()
-            .for_each(|(y, out_row)| {
-                let src_row = &src[y * src_stride..(y + 1) * src_stride];
-                for x in 0..width as usize {
-                    let base = axis.bases[x];
-                    let weights = &axis.weights[x];
-                    let mut acc = [0i64; 3];
-                    for (tap, weight) in weights.iter().enumerate() {
-                        let weight = *weight as i64;
-                        let pixel = &src_row[(base + tap) * 3..(base + tap) * 3 + 3];
-                        for channel in 0..3 {
-                            acc[channel] += weight * pixel[channel] as i64;
-                        }
-                    }
+    // Two passes with a rounded uint8 intermediate. Pillow (since 13.0) runs the vertical pass
+    // first when the height shrinks by more than twice as many pixels as the width; torch always
+    // starts with the horizontal pass.
+    let shrink_h = i64::from(in_h) - i64::from(height);
+    let shrink_w = i64::from(in_w) - i64::from(width);
+    if !filter.torch_precision && shrink_h > 0 && shrink_h > 2 * shrink_w {
+        let mid = pil_resample_vertical(image, height, filter)?;
+        return if width == in_w {
+            Ok(mid)
+        } else {
+            pil_resample_horizontal(&mid, width, filter)
+        };
+    }
+    if width == in_w {
+        return pil_resample_vertical(image, height, filter);
+    }
+    let mid = pil_resample_horizontal(image, width, filter)?;
+    if height == in_h {
+        Ok(mid)
+    } else {
+        pil_resample_vertical(&mid, height, filter)
+    }
+}
+
+/// One horizontal resampling pass of [`pil_resize`].
+fn pil_resample_horizontal(
+    image: &RgbImage,
+    width: u32,
+    filter: PilFilter,
+) -> Result<RgbImage, Error> {
+    let (in_w, in_h) = image.dimensions();
+    let axis = PilResampleAxis::new(in_w, width, filter);
+    let src = image.as_raw();
+    let src_stride = in_w as usize * 3;
+    let out_stride = width as usize * 3;
+    let mut buffer = vec![0u8; out_stride * in_h as usize];
+    buffer
+        .par_chunks_exact_mut(out_stride)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            let src_row = &src[y * src_stride..(y + 1) * src_stride];
+            for x in 0..width as usize {
+                let base = axis.bases[x];
+                let weights = &axis.weights[x];
+                let mut acc = [0i64; 3];
+                for (tap, weight) in weights.iter().enumerate() {
+                    let weight = *weight as i64;
+                    let pixel = &src_row[(base + tap) * 3..(base + tap) * 3 + 3];
                     for channel in 0..3 {
-                        out_row[x * 3 + channel] = pil_fixed_to_u8(acc[channel], axis.precision);
+                        acc[channel] += weight * pixel[channel] as i64;
                     }
                 }
-            });
-        std::borrow::Cow::Owned(RgbImage::from_raw(width, in_h, buffer).ok_or_else(|| {
-            Error::InvalidInput {
-                message: "pil_resize: intermediate buffer size mismatch".to_string(),
+                for channel in 0..3 {
+                    out_row[x * 3 + channel] = pil_fixed_to_u8(acc[channel], axis.precision);
+                }
             }
-        })?)
-    } else {
-        std::borrow::Cow::Borrowed(image)
-    };
-    // Vertical pass over the intermediate.
-    if height != in_h {
-        let axis = PilResampleAxis::new(in_h, height, filter);
-        let mid_raw = mid.as_raw();
-        let stride = width as usize * 3;
-        let mut buffer = vec![0u8; stride * height as usize];
-        buffer
-            .par_chunks_exact_mut(stride)
-            .enumerate()
-            .for_each_init(
-                || vec![0i64; stride],
-                |acc, (y, out_row)| {
-                    let base = axis.bases[y];
-                    let weights = &axis.weights[y];
-                    acc.fill(0);
-                    for (tap, weight) in weights.iter().enumerate() {
-                        let weight = *weight as i64;
-                        let src_row = &mid_raw[(base + tap) * stride..(base + tap + 1) * stride];
-                        for (accumulator, sample) in acc.iter_mut().zip(src_row) {
-                            *accumulator += weight * *sample as i64;
-                        }
+        });
+    RgbImage::from_raw(width, in_h, buffer).ok_or_else(|| Error::InvalidInput {
+        message: "pil_resize: horizontal pass buffer size mismatch".to_string(),
+    })
+}
+
+/// One vertical resampling pass of [`pil_resize`].
+fn pil_resample_vertical(
+    image: &RgbImage,
+    height: u32,
+    filter: PilFilter,
+) -> Result<RgbImage, Error> {
+    let (width, in_h) = image.dimensions();
+    let axis = PilResampleAxis::new(in_h, height, filter);
+    let src = image.as_raw();
+    let stride = width as usize * 3;
+    let mut buffer = vec![0u8; stride * height as usize];
+    buffer
+        .par_chunks_exact_mut(stride)
+        .enumerate()
+        .for_each_init(
+            || vec![0i64; stride],
+            |acc, (y, out_row)| {
+                let base = axis.bases[y];
+                let weights = &axis.weights[y];
+                acc.fill(0);
+                for (tap, weight) in weights.iter().enumerate() {
+                    let weight = *weight as i64;
+                    let src_row = &src[(base + tap) * stride..(base + tap + 1) * stride];
+                    for (accumulator, sample) in acc.iter_mut().zip(src_row) {
+                        *accumulator += weight * *sample as i64;
                     }
-                    for (sample, &accumulator) in out_row.iter_mut().zip(acc.iter()) {
-                        *sample = pil_fixed_to_u8(accumulator, axis.precision);
-                    }
-                },
-            );
-        RgbImage::from_raw(width, height, buffer).ok_or_else(|| Error::InvalidInput {
-            message: "pil_resize: output buffer size mismatch".to_string(),
-        })
-    } else {
-        Ok(mid.into_owned())
-    }
+                }
+                for (sample, &accumulator) in out_row.iter_mut().zip(acc.iter()) {
+                    *sample = pil_fixed_to_u8(accumulator, axis.precision);
+                }
+            },
+        );
+    RgbImage::from_raw(width, height, buffer).ok_or_else(|| Error::InvalidInput {
+        message: "pil_resize: vertical pass buffer size mismatch".to_string(),
+    })
 }
 
 /// Round up a value to the next multiple of a factor.
@@ -1080,6 +1109,37 @@ mod tests {
         );
         let identity = pil_bicubic_resize(&src, 12, 9).expect("identity");
         assert_eq!(identity.as_raw(), src.as_raw());
+    }
+
+    /// Pillow 13 runs the vertical pass first when the height shrinks by more than twice as many
+    /// pixels as the width (6x9 -> 7x3 here); the golden is Pillow 13.0.0
+    /// `Image.resize((7, 3), Image.BICUBIC)`, which a horizontal-first resize misses by one level
+    /// at several pixels.
+    #[test]
+    fn pil_resize_runs_a_dominant_vertical_shrink_first() {
+        let src: Vec<u8> = (0..9u32)
+            .flat_map(|y| {
+                (0..6u32).flat_map(move |x| {
+                    [
+                        (x * 37 + y * 11) % 256,
+                        (x * x * 13 + y * 29) % 256,
+                        ((x ^ y) * 41) % 256,
+                    ]
+                    .map(|v| v as u8)
+                })
+            })
+            .collect();
+        let src = RgbImage::from_raw(6, 9, src).expect("source buffer");
+        let expected = [
+            11, 31, 44, 40, 39, 49, 73, 65, 64, 105, 124, 61, 136, 162, 108, 169, 138, 191, 198,
+            98, 152, 43, 116, 171, 72, 124, 149, 105, 162, 121, 137, 169, 101, 168, 112, 73, 202,
+            80, 49, 236, 195, 88, 75, 201, 119, 104, 214, 139, 137, 202, 157, 169, 108, 188, 207,
+            77, 184, 203, 151, 117, 93, 104, 61,
+        ];
+        assert_eq!(
+            pil_bicubic_resize(&src, 7, 3).unwrap().as_raw(),
+            &expected[..]
+        );
     }
 
     /// torchvision 0.28 `resize(..., BICUBIC, antialias=True)` of a uint8 7x6 pattern: a downscale to 4x3 and a

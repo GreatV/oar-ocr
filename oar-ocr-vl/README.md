@@ -11,6 +11,7 @@ This crate provides native Rust inference for document VLMs using [Candle](https
 | [GLM-OCR](https://huggingface.co/zai-org/GLM-OCR) | 0.9B | External-layout page parsing, text, table, and formula recognition |
 | [HPD-Parsing](https://huggingface.co/PaddlePaddle/HPD-Parsing) | 1B | Model-native hierarchical full-page parsing with forked KV-prefix reuse and optional P-MTP |
 | [HunyuanOCR 1.5 / 1.0](https://huggingface.co/tencent/HunyuanOCR) | 1B | Model-native prompt-driven parsing with optional DFlash decoding for 1.5 |
+| [Infinity-Parser2-Flash](https://huggingface.co/infly/Infinity-Parser2-Flash) | 2B | Model-native page parsing to layout JSON (reading-ordered blocks with categories and boxes) rendered to Markdown, or direct page-to-Markdown (Qwen3.5) |
 | [jina-ocr-v1](https://huggingface.co/jinaai/jina-ocr-v1) | 3B (570M active) | End-to-end page-to-Markdown parsing (SAM+CLIP DeepEncoder over a DeepSeek-V2 MoE decoder) |
 | [LightOnOCR-3-0.8B](https://huggingface.co/lightonai/LightOnOCR-3-0.8B) / [1B](https://huggingface.co/lightonai/LightOnOCR-3-1B) / [4B](https://huggingface.co/lightonai/LightOnOCR-3-4B) | 0.8B / 1B / 4B | Model-native page transcription to Markdown, or grounded layout blocks with labels, boxes, image descriptions, and chart data tables (Qwen3.5; Pixtral + Qwen3 for the 1B) |
 | [MinerU-Diffusion-V1-0320](https://huggingface.co/opendatalab/MinerU-Diffusion-V1-0320-2.5B) | 2.5B | Block-diffusion OCR with two-step structured extraction or single-pass recognition |
@@ -46,7 +47,7 @@ See [`examples`](examples) for runnable examples.
 1. **Layout detection** to identify document regions and their reading order. `PpDocLayout` is a native Candle port of PP-DocLayoutV2/V3; any other detector can be plugged in through the `LayoutSource` trait.
 2. **VL-based recognition** to extract content from each region
 
-Use DocParser with PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, GLM-OCR, TeleOCR, MiniCPM-OCR, VenusOCR, jina-ocr-v1, MonkeyOCRv2, OvisOCR2, OvisOCR3, WeVisDoc, Xiaomi-OCR-0, HunyuanOCR, MinerU2.5/Pro, or MinerU-Diffusion for externally detected crops. HPD-Parsing and Youtu-Parsing-Omni support their model-native page protocols. For complete pages, prefer each model's native path where available: MonkeyOCRv2 `Layout`/`EndToEnd`, OvisOCR2, OvisOCR3, jina-ocr-v1, WeVisDoc, Xiaomi-OCR-0, LightOnOCR-3, HPD-Parsing, and Youtu-Parsing-Omni full-page parsing, HunyuanOCR full-page prompts, and the MinerU two-step extraction examples.
+Use DocParser with PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, GLM-OCR, TeleOCR, MiniCPM-OCR, VenusOCR, jina-ocr-v1, MonkeyOCRv2, OvisOCR2, OvisOCR3, WeVisDoc, Xiaomi-OCR-0, HunyuanOCR, MinerU2.5/Pro, or MinerU-Diffusion for externally detected crops. HPD-Parsing and Youtu-Parsing-Omni support their model-native page protocols. For complete pages, prefer each model's native path where available: MonkeyOCRv2 `Layout`/`EndToEnd`, OvisOCR2, OvisOCR3, jina-ocr-v1, WeVisDoc, Xiaomi-OCR-0, LightOnOCR-3, Infinity-Parser2-Flash, HPD-Parsing, and Youtu-Parsing-Omni full-page parsing, HunyuanOCR full-page prompts, and the MinerU two-step extraction examples.
 
 OXR also implements `RecognitionBackend` for text, formula, and table crops, composing with any `LayoutSource` through the shared `LayoutPageParser`/`DocParser` pipeline. Direct model inference additionally supports code and chemical-structure prompts.
 
@@ -98,7 +99,7 @@ let options = AnyPageParserOptions::default().with_max_new_tokens(8192);
 let page = parser.parse_page(&image, &options)?;
 ```
 
-Construct it from an already-loaded model with `From`: the model-native parsers (`HpdParsing`, `HunyuanOcr`, `JinaOcr`, `MinerU`, `MinerUDiffusion`, `LightOnOcr3`, `MonkeyOcrV2`, `Ocria`, `OvisOcr2`, `UnlimitedOcr`, `WeVisDoc`, `XiaomiOcr`, `YoutuParsingOmni`) and `LayoutPageParser` compositions over `PpDocLayout` (`PaddleOcrVl`, `GlmOcr`, `TeleOcr`, `MiniCpmOcr`, `Oxr`). `AnyPageParserOptions` carries the knobs every parser shares: `max_new_tokens` maps to each model's generation budget (including `MinerUDiffusion`'s `gen_length`), and `region_batch_size` applies to the region-batching parsers (`MinerU` and the layout-composed models); parsers without a matching concept ignore the knob. OXR handles regions one at a time and first predicts their reading order with its own page request; `Oxr::with_reading_order(false)` keeps the detector order instead. Code and chemical-structure regions use OXR's dedicated prompts. The layout detector is any `LayoutSource`; the built-in loader uses PP-DocLayout.
+Construct it from an already-loaded model with `From`: the model-native parsers (`HpdParsing`, `HunyuanOcr`, `JinaOcr`, `MinerU`, `MinerUDiffusion`, `LightOnOcr3`, `InfinityParser2`, `MonkeyOcrV2`, `Ocria`, `OvisOcr2`, `UnlimitedOcr`, `WeVisDoc`, `XiaomiOcr`, `YoutuParsingOmni`) and `LayoutPageParser` compositions over `PpDocLayout` (`PaddleOcrVl`, `GlmOcr`, `TeleOcr`, `MiniCpmOcr`, `Oxr`). `AnyPageParserOptions` carries the knobs every parser shares: `max_new_tokens` maps to each model's generation budget (including `MinerUDiffusion`'s `gen_length`), and `region_batch_size` applies to the region-batching parsers (`MinerU` and the layout-composed models); parsers without a matching concept ignore the knob. OXR handles regions one at a time and first predicts their reading order with its own page request; `Oxr::with_reading_order(false)` keeps the detector order instead. Code and chemical-structure regions use OXR's dedicated prompts. The layout detector is any `LayoutSource`; the built-in loader uses PP-DocLayout.
 
 `AnyPageParser::from_dir` loads a named parser from a model directory. The model is always named explicitly by its Hugging Face repo ID (`tencent/HunyuanOCR`, `PaddlePaddle/PaddleOCR-VL-1.5`, …) — most supported models are fine-tunes whose checkpoint configs match their public base models, so the directory cannot identify the model reliably on its own. Each model then loads through its own `from_dir` with its own defaults:
 
@@ -417,6 +418,26 @@ println!("{}", page.markdown.unwrap_or_default());
 `PageParser` follows the official client. It scales the page down to the variant's training size with Lanczos (a 2048-pixel longest edge for the 0.8B and 4B, 1540 for the 1B), decodes greedily up to 4,096 tokens, and repairs escaped math dollars (`\$x\$` becomes `$x$`) with a port of the client's `fix_escaped_dollars`. In grounding mode each marker becomes a page block with the label the model wrote and its box normalized to `[0, 1]` (`PageDocument::to_json` gives pixels). A `+` after a label marks a block that continues the previous one, such as a paragraph flowing into the next column; the page Markdown appends it to that paragraph, as the client's `to_markdown` does. `parse_grounding` and `grounding_markdown` apply the same parsing to raw output, and `raw_output` keeps the text as generated. `AnyPageParser` and `oar parse` use transcription mode.
 
 Images go through the processors Transformers uses by default. The Qwen3.5 checkpoints resize with torchvision's bicubic filter to a 32-pixel-aligned area within their advertised bounds. The 1B's Pixtral processor rounds each side up to whole 14-pixel patches. The model card samples at temperature 0.2; decoding here is greedy.
+
+### Infinity-Parser2-Flash
+
+Infinity-Parser2-Flash (`infly/Infinity-Parser2-Flash`) reads whole pages without an external layout detector. It is a `Qwen3_5ForConditionalGeneration` checkpoint and runs on the Qwen3.5 engine shared with Xiaomi-OCR-0, OCRia-1 and LightOnOCR-3. It answers the two prompts of the official `infinity_parser2` package, selected with `InfinityParser2Task`. doc2json, the default, lists the page's layout elements in reading order as JSON records with a box normalized to 0–1000, one of 13 categories (`header`, `title`, `text`, `figure`, `table`, `formula`, the caption and footnote kinds, `footer`), and the element text: Markdown for text, HTML for tables, LaTeX for formulas, and nothing for figures. doc2md writes the page as Markdown directly.
+
+```rust
+use oar_ocr_vl::infinity_parser2::InfinityParser2ParseOptions;
+use oar_ocr_vl::utils::image::load_image;
+use oar_ocr_vl::utils::parse_device;
+use oar_ocr_vl::{InfinityParser2, PageParser};
+
+let model = InfinityParser2::from_dir("infly/Infinity-Parser2-Flash", parse_device("cuda:0")?)?;
+let page = model.parse_page(&load_image("page.png")?, &InfinityParser2ParseOptions::default())?;
+for block in &page.blocks {
+    println!("{} {:?}", block.block_type, block.bbox);
+}
+println!("{}", page.markdown.unwrap_or_default());
+```
+
+`PageParser` follows the package's Transformers backend. The page is resized with Pillow's bicubic filter to 32-pixel multiples within 2,048 to 16,777,216 pixels, as `qwen_vl_utils` does, so pages keep about their own size; `with_max_pixels` lowers the cap for large scans. Decoding is greedy up to 32,768 tokens, like the package. A doc2json answer then goes through the package's post-processing: the `json` code fence is removed, an answer cut off mid-element keeps its complete elements, and every element becomes a page block with its category and its box normalized to `[0, 1]` (`PageDocument::to_json` gives pixels). The Markdown joins the element texts with blank lines and leaves out headers, footers and page footnotes. An answer that is not a JSON array becomes the Markdown as is, with a diagnostic, as in the package. doc2md answers lose their `markdown` code fence. `parse_output` applies the same post-processing to raw output, and `raw_output` keeps the text as generated.
 
 ### Youtu-Parsing-Omni
 
@@ -807,6 +828,17 @@ Pick the checkpoint with `--variant 0.8b`, `1b`, or `4b`. `--mode grounding` pri
 cargo run --release -p oar-ocr-vl --features cuda --example lighton_ocr -- \
     --variant 4b --model-dir lightonai/LightOnOCR-3-4B \
     --device cuda:0 --mode grounding \
+    page.png
+```
+
+### Infinity-Parser2-Flash Page Parsing
+
+The default doc2json prompt prints each layout element's category and pixel box before the page Markdown; `--task doc2md` asks for Markdown directly, and `--raw` prints the output as generated.
+
+```bash
+cargo run --release -p oar-ocr-vl --features cuda --example infinity_parser2 -- \
+    --model-dir infly/Infinity-Parser2-Flash \
+    --device cuda:0 \
     page.png
 ```
 

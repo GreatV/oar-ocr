@@ -7,7 +7,9 @@
 
 use super::text::Qwen35TextModel;
 use super::vlm_config::{Qwen35VlConfig, Qwen35VlProcessorConfig};
-use super::vlm_processing::{Qwen35VlImageInputs, Qwen35VlResize, preprocess_image};
+use super::vlm_processing::{
+    Qwen35VlImageInputs, Qwen35VlPipeline, Qwen35VlResize, preprocess_image,
+};
 use crate::backbones::qwen3_vl::Qwen3VlVisionModel;
 use crate::error::Error;
 #[cfg(feature = "cuda")]
@@ -58,13 +60,12 @@ impl Qwen35Vlm {
     }
 
     /// Load a Hugging Face model directory: `config.json`, `processor_config.json`, `tokenizer.json`
-    /// and the safetensors weights. `torchvision` selects the fast processor's resize and fused
-    /// normalization (with the constants read from `processor_config.json`), otherwise Pillow's.
+    /// and the safetensors weights. `pipeline` selects the Transformers image pipeline to reproduce.
     pub(crate) fn load(
         model_dir: impl AsRef<Path>,
         runtime: crate::RuntimeConfig,
         model_name: &'static str,
-        torchvision: bool,
+        pipeline: Qwen35VlPipeline,
     ) -> Result<Self, Error> {
         let (device, dtype) = runtime.resolve();
         let model_dir = model_dir.as_ref();
@@ -72,10 +73,16 @@ impl Qwen35Vlm {
         let processor_path = model_dir.join("processor_config.json");
         let processor_cfg = Qwen35VlProcessorConfig::load(&processor_path, model_name)?;
         processor_cfg.validate_vision_compatibility_for(&cfg.vision_config, model_name)?;
-        let resize = if torchvision {
-            torchvision_resize(&processor_path, model_name)?
-        } else {
-            Qwen35VlResize::Pillow
+        let resize = match pipeline {
+            Qwen35VlPipeline::Pillow => Qwen35VlResize::Pillow,
+            Qwen35VlPipeline::Torchvision => {
+                let (mean, std) = fused_normalization(&processor_path, model_name)?;
+                Qwen35VlResize::Torchvision { mean, std }
+            }
+            Qwen35VlPipeline::Prescaled => {
+                let (mean, std) = fused_normalization(&processor_path, model_name)?;
+                Qwen35VlResize::Prescaled { mean, std }
+            }
         };
         let tokenizer =
             Tokenizer::from_file(model_dir.join("tokenizer.json")).map_err(|e| Error::Config {
@@ -584,11 +591,10 @@ fn select_greedy_token(logits: &Tensor, model: &str) -> Result<u32, Error> {
 }
 
 /// The fast processor's fused normalization constants, from the `f64` values in `processor_config.json`.
-fn torchvision_resize(path: &Path, model: &str) -> Result<Qwen35VlResize, Error> {
+fn fused_normalization(path: &Path, model: &str) -> Result<([f32; 3], [f32; 3]), Error> {
     let raw: serde_json::Value =
         crate::runtime::checkpoint::load_json_config(path, model, "processor_config.json")?;
-    let (mean, std) = torchvision_normalization(&raw["image_processor"], model)?;
-    Ok(Qwen35VlResize::Torchvision { mean, std })
+    torchvision_normalization(&raw["image_processor"], model)
 }
 
 #[cfg(test)]

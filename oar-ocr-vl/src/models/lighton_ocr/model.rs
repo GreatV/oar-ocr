@@ -1,6 +1,7 @@
 use super::pixtral_qwen3::PixtralQwen3;
 use super::{MODEL_NAME, fix_escaped_dollars};
 use crate::backbones::qwen3_5::vlm::Qwen35Vlm;
+use crate::backbones::qwen3_5::vlm_processing::Qwen35VlPipeline;
 use crate::{BatchResult, Error, RuntimeConfig};
 use candle_core::Device;
 use image::RgbImage;
@@ -93,9 +94,14 @@ impl LightOnOcr3 {
         let model_dir = model_dir.as_ref();
         let engine = match variant {
             // The released checkpoints are compared against Transformers' default fast processor.
-            LightOnOcr3Variant::V0_8B | LightOnOcr3Variant::V4B => Engine::Qwen35(Box::new(
-                Qwen35Vlm::load(model_dir, runtime, MODEL_NAME, true)?,
-            )),
+            LightOnOcr3Variant::V0_8B | LightOnOcr3Variant::V4B => {
+                Engine::Qwen35(Box::new(Qwen35Vlm::load(
+                    model_dir,
+                    runtime,
+                    MODEL_NAME,
+                    Qwen35VlPipeline::Torchvision,
+                )?))
+            }
             LightOnOcr3Variant::V1B => {
                 Engine::Pixtral(Box::new(PixtralQwen3::load(model_dir, runtime)?))
             }

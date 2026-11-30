@@ -16,6 +16,7 @@
 //! - `minicpm_ocr` - MiniCPM-OCR 1.0 region recognition and PP-DocLayout
 //!   page parsing (SigLIP vision + Qwen3.5)
 //! - `monkeyocrv2` - MonkeyOCRv2-S/B-Parsing full-page and region parsing
+//! - `infinity_parser2` - Infinity-Parser2-Flash end-to-end layout JSON and Markdown page parsing (Qwen3.5)
 //! - `jina_ocr` - jina-ocr-v1 end-to-end page-to-Markdown parser (SAM+CLIP
 //!   DeepEncoder over a DeepSeek-V2 MoE decoder)
 //! - `lighton_ocr` - LightOnOCR-3 (0.8B, 1B, 4B) end-to-end page transcription and grounded layout blocks
@@ -87,6 +88,8 @@ pub mod glmocr;
 pub mod hpd_parsing;
 #[path = "models/hunyuanocr/mod.rs"]
 pub mod hunyuanocr;
+#[path = "models/infinity_parser2/mod.rs"]
+pub mod infinity_parser2;
 #[path = "models/jina_ocr/mod.rs"]
 pub mod jina_ocr;
 pub mod layout;
@@ -142,6 +145,7 @@ pub use hpd_parsing::{HpdGenerationConfig, HpdOutput, HpdParsing, HpdRuntimeStat
 pub use hunyuanocr::{
     DFlashConfig, DFlashTargetConfig, HunyuanOcr, HunyuanOcrParseOptions, HunyuanOcrVersion,
 };
+pub use infinity_parser2::{InfinityParser2, InfinityParser2ParseOptions, InfinityParser2Task};
 pub use jina_ocr::{JinaOcr, JinaOcrLoadOptions, JinaOcrParseOptions};
 pub use lighton_ocr::{LightOnOcr3, LightOnOcr3Mode, LightOnOcr3ParseOptions, LightOnOcr3Variant};
 pub use mineru::{MinerU, MinerUParseOptions};

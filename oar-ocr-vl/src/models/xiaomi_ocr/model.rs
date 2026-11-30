@@ -1,5 +1,6 @@
 use super::config::{XiaomiOcrConfig, XiaomiOcrProcessorConfig};
 use crate::backbones::qwen3_5::vlm::Qwen35Vlm;
+use crate::backbones::qwen3_5::vlm_processing::Qwen35VlPipeline;
 use crate::error::Error;
 use crate::render::table::convert_otsl_to_html;
 use crate::render::text::clean_truncated_repeats;
@@ -71,7 +72,7 @@ impl XiaomiOcr {
         runtime: crate::RuntimeConfig,
     ) -> Result<Self, Error> {
         Ok(Self {
-            engine: Qwen35Vlm::load(model_dir, runtime, MODEL_NAME, false)?,
+            engine: Qwen35Vlm::load(model_dir, runtime, MODEL_NAME, Qwen35VlPipeline::Pillow)?,
         })
     }
 

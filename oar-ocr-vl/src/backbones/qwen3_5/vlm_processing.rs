@@ -8,8 +8,9 @@
 //! lives here. Unlike the shared Qwen-VL preprocessor, sub-factor crops are
 //! upscaled rather than rejected, matching the OvisOCR2 path this mirrors.
 //!
-//! The resize and normalization follow either the slow (Pillow) or the default fast (torchvision)
-//! Transformers processor; see [`Qwen35VlResize`].
+//! The resize and normalization follow the slow (Pillow) or the default fast (torchvision)
+//! Transformers processor, or the fast processor's normalization alone on a page the caller already
+//! resized; see [`Qwen35VlResize`].
 
 use super::vlm_config::{Qwen35VlProcessorConfig, Qwen35VlVisionConfig};
 use crate::error::Error;
@@ -29,6 +30,21 @@ pub(crate) enum Qwen35VlResize {
     /// `(x - mean) / std` normalization in `f32` on the raw `0..=255` values, with the rescale factor
     /// folded into `mean` and `std` (see `runtime::image::torchvision_normalization`).
     Torchvision { mean: [f32; 3], std: [f32; 3] },
+    /// The caller has already resized the page to patch-aligned dimensions, as `qwen_vl_utils` does
+    /// before calling the fast processor with `do_resize=False`; only the fused normalization runs.
+    Prescaled { mean: [f32; 3], std: [f32; 3] },
+}
+
+/// Which Transformers image pipeline [`Qwen35Vlm::load`](super::vlm::Qwen35Vlm::load) reproduces;
+/// the fused normalization constants come from `processor_config.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Qwen35VlPipeline {
+    /// [`Qwen35VlResize::Pillow`].
+    Pillow,
+    /// [`Qwen35VlResize::Torchvision`].
+    Torchvision,
+    /// [`Qwen35VlResize::Prescaled`].
+    Prescaled,
 }
 
 #[derive(Debug, Clone)]
@@ -66,7 +82,8 @@ pub(crate) fn preprocess_image(
             message: format!("{model} input image must be non-empty, got {width}x{height}"),
         });
     }
-    let (resized_height, resized_width) = if image_processor.do_resize {
+    let prescaled = matches!(resize, Qwen35VlResize::Prescaled { .. });
+    let (resized_height, resized_width) = if image_processor.do_resize && !prescaled {
         smart_resize(height, width, factor, min_pixels, max_pixels)?
     } else {
         (height, width)
@@ -90,7 +107,8 @@ pub(crate) fn preprocess_image(
                 resized_height,
                 image_processor.resample,
             )?,
-            Qwen35VlResize::Torchvision { .. } => {
+            // Prescaled pages keep their size and never get here.
+            Qwen35VlResize::Torchvision { .. } | Qwen35VlResize::Prescaled { .. } => {
                 if !matches!(image_processor.resample, None | Some(3)) {
                     return Err(Error::Config {
                         message: format!(
@@ -117,7 +135,7 @@ pub(crate) fn preprocess_image(
         &default_std
     };
     let (mean, std, rescale_factor) = match &resize {
-        Qwen35VlResize::Torchvision { mean, std } => {
+        Qwen35VlResize::Torchvision { mean, std } | Qwen35VlResize::Prescaled { mean, std } => {
             if !(image_processor.do_rescale && image_processor.do_normalize) {
                 return Err(Error::Config {
                     message: format!(

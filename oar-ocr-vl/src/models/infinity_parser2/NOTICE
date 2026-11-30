@@ -1,0 +1,6 @@
+Infinity-Parser2
+
+The doc2json and doc2md prompts are copied from, and the output post-processing and page resizing port, the Apache-2.0 infinity_parser2 package (github.com/infly-ai/INF-MLLM: Infinity-Parser2/infinity_parser2/prompts.py, utils/utils.py and backends/transformers.py).
+Copyright INF Tech.
+
+Licensed under the Apache License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0

@@ -1210,6 +1210,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Pages are scaled down to the variant's training size (2048 pixels on the longest edge, 1540 for the 1B) before generation, and block boxes are normalized to `[0, 1]`. See the [crate guide](../oar-ocr-vl/README.md#lightonocr-3) for the decoding and post-processing details.
 
+## Infinity-Parser2-Flash
+
+[Infinity-Parser2-Flash](https://huggingface.co/infly/Infinity-Parser2-Flash) parses whole pages into layout elements in reading order, each with a category, a box and its text (Markdown, HTML tables, LaTeX formulas), and renders them to Markdown without headers and footers. Select it with the explicit ID `infly/Infinity-Parser2-Flash` through `AnyPageParser` and `oar parse --model`; the official doc2md prompt, which writes Markdown directly, is a parse option.
+
+```rust
+use candle_core::Device;
+use oar_ocr_vl::infinity_parser2::{InfinityParser2ParseOptions, InfinityParser2Task};
+use oar_ocr_vl::utils::image::load_image;
+use oar_ocr_vl::{InfinityParser2, PageParser};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = InfinityParser2::from_dir("infly/Infinity-Parser2-Flash", Device::new_cuda(0)?)?;
+    let page = model.parse_page(&load_image("page.png")?, &InfinityParser2ParseOptions::default())?;
+    for block in &page.blocks {
+        println!("{} {:?} {}", block.block_type, block.bbox, block.content.as_deref().unwrap_or(""));
+    }
+    let options = InfinityParser2ParseOptions::default().with_task(InfinityParser2Task::Doc2Md);
+    println!("{}", model.parse_page(&load_image("page.png")?, &options)?.markdown.unwrap_or_default());
+    Ok(())
+}
+```
+
+Pages keep about their own size (32-pixel multiples, at most 16.7 megapixels), and block boxes are normalized to `[0, 1]`. See the [crate guide](../oar-ocr-vl/README.md#infinity-parser2-flash) for the decoding and post-processing details.
+
 ## VenusOCR 2.0
 
 [VenusOCR 2.0](https://huggingface.co/flow3rdown/VenusOCR) is a 1B region recognizer for text, LaTeX formulas and OTSL tables. The explicit ID `flow3rdown/VenusOCR` selects it through `AnyPageParser` and `oar parse --model flow3rdown/VenusOCR`, which pair it with PP-DocLayoutV3 like the VenusOCR SDK: text, formula and table regions are recognized, tables are converted to HTML, and charts and seals stay images.
