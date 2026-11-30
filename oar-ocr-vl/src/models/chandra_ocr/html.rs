@@ -205,6 +205,29 @@ impl Dom {
         found
     }
 
+    /// The attribute names of an element.
+    pub(super) fn attr_names(&self, id: NodeId) -> Vec<String> {
+        match &self.nodes[id].kind {
+            Kind::Element { attrs, .. } => attrs.iter().map(|(name, _)| name.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Replace an element by its children (`unwrap`).
+    pub(super) fn unwrap(&mut self, id: NodeId) {
+        let Some(parent) = self.nodes[id].parent.take() else {
+            return;
+        };
+        let children = std::mem::take(&mut self.nodes[id].children);
+        for &child in &children {
+            self.nodes[child].parent = Some(parent);
+        }
+        let siblings = &mut self.nodes[parent].children;
+        if let Some(index) = siblings.iter().position(|&child| child == id) {
+            siblings.splice(index..=index, children);
+        }
+    }
+
     /// Detach a node from the tree (`decompose`).
     pub(super) fn detach(&mut self, id: NodeId) {
         if let Some(parent) = self.nodes[id].parent.take() {

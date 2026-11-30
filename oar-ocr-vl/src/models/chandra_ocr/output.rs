@@ -6,7 +6,7 @@ use super::html::{Dom, Kind, NodeId, ROOT};
 use super::markdown;
 use super::parser::ChandraOcr2ParseOptions;
 use crate::document::page::{DocumentBlock, PageDocument, ParseDiagnostic};
-use regex::{Captures, Regex};
+use regex::Regex;
 use std::sync::LazyLock;
 
 /// Post-process a raw answer (see [`ChandraOcr2::decode_tokens`](super::ChandraOcr2::decode_tokens))
@@ -29,7 +29,7 @@ pub fn parse_output(raw: &str, options: &ChandraOcr2ParseOptions) -> PageDocumen
         )),
         ..PageDocument::default()
     };
-    let dom = Dom::parse(&sanitize(raw));
+    let (dom, _, _) = parse_sanitized(raw);
     for div in top_level_divs(&dom) {
         let label = dom.attr(div, "data-label");
         if label.as_deref() == Some("Blank-Page") {
@@ -87,14 +87,15 @@ fn parse_markdown(raw: &str, include_headers_footers: bool, include_images: bool
 /// `parse_html`: one `<div>` per kept block, image blocks pointing at their crops.
 fn parse_html(raw: &str, include_headers_footers: bool, include_images: bool) -> String {
     static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<.+>").unwrap());
-    let sanitized = sanitize(raw);
-    let mut dom = Dom::parse(&sanitized);
+    let (mut dom, stripped, changed) = parse_sanitized(raw);
     let divs = top_level_divs(&dom);
     if divs.is_empty() {
         return if raw.trim().is_empty() {
             String::new()
+        } else if changed {
+            dom.serialize(ROOT)
         } else {
-            sanitized
+            stripped
         };
     }
     let mut blocks = String::new();
@@ -157,8 +158,79 @@ fn parse_bbox(raw: &str) -> Option<[f64; 4]> {
     numbers.try_into().ok()
 }
 
-/// `sanitize_html`: drop script-like elements and tags, event handlers and script URLs.
-fn sanitize(text: &str) -> String {
+/// Sanitize an answer and parse it: the package's `sanitize_html` removals of script-like elements
+/// and tags on the text, then the attribute checks on the parsed tree (see [`sanitize_dom`]).
+/// Returns the tree, the text after the removals, and whether the tree pass changed anything.
+fn parse_sanitized(raw: &str) -> (Dom, String, bool) {
+    let stripped = strip_dangerous_markup(raw);
+    let mut dom = Dom::parse(&stripped);
+    let changed = sanitize_dom(&mut dom);
+    (dom, stripped, changed)
+}
+
+/// Hardening over the package, whose `sanitize_html` also matches event handlers and script URLs
+/// with regexes on the raw text: there an entity-encoded scheme (`java&#115;cript:`) slips through
+/// and `on...=` in ordinary text is cut out. Here they are checked on the parsed tree: `on...`
+/// attributes are removed, `href` and `src` values that decode to a `javascript:`, `vbscript:` or
+/// `data:text/html` URL (whitespace and control characters ignored) become `#`, and script-like
+/// elements the text pass missed are dropped (`meta`, `link`, `base` and `form` keep their
+/// content). Returns whether anything changed.
+fn sanitize_dom(dom: &mut Dom) -> bool {
+    let mut changed = false;
+    for id in dom.elements(ROOT) {
+        let Some(name) = dom.name(id).map(str::to_string) else {
+            continue;
+        };
+        match name.as_str() {
+            "script" | "style" | "iframe" | "object" | "embed" | "applet" => {
+                dom.detach(id);
+                changed = true;
+                continue;
+            }
+            "meta" | "link" | "base" | "form" => {
+                dom.unwrap(id);
+                changed = true;
+                continue;
+            }
+            _ => {}
+        }
+        for key in dom.attr_names(id) {
+            let event = key.len() > 2
+                && key.as_bytes()[..2].eq_ignore_ascii_case(b"on")
+                && key[2..].chars().all(|ch| ch.is_ascii_alphabetic());
+            if event {
+                dom.remove_attr(id, &key);
+                changed = true;
+            } else if matches!(key.as_str(), "href" | "src")
+                && dom
+                    .attr(id, &key)
+                    .is_some_and(|value| is_script_url(&value))
+            {
+                dom.set_attr(id, &key, "#");
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// A decoded URL that runs script: `javascript:`, `vbscript:` or `data:text/html`.
+fn is_script_url(value: &str) -> bool {
+    let compact: String = value
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace() && !ch.is_ascii_control())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    compact.starts_with("javascript:")
+        || compact.starts_with("vbscript:")
+        || compact
+            .strip_prefix("data:text/html")
+            .is_some_and(|rest| !rest.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_'))
+}
+
+/// The removals of the package's `sanitize_html` that only delete markup: script-like elements
+/// with their content, then stray script-like, `meta`, `link`, `base` and `form` tags.
+fn strip_dangerous_markup(text: &str) -> String {
     static CONTAINERS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         ["script", "style", "iframe", "object", "embed", "applet"]
             .iter()
@@ -176,17 +248,6 @@ fn sanitize(text: &str) -> String {
         )
         .unwrap()
     });
-    static EVENTS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap()
-    });
-    // `(href|src)\s*=\s*(['"]?)\s*(?:...)[^'">\s]*\2`, one alternative per quote.
-    static SCRIPT_URLS: LazyLock<Regex> = LazyLock::new(|| {
-        let target = r#"(?:(?:javascript|vbscript)\s*:|data\s*:\s*text/html\b)[^'">\s]*"#;
-        Regex::new(&format!(
-            r#"(?i)(href|src)\s*=\s*"\s*{target}"|(href|src)\s*=\s*'\s*{target}'|(href|src)\s*=\s*\s*{target}"#
-        ))
-        .unwrap()
-    });
     if text.is_empty() {
         return String::new();
     }
@@ -202,18 +263,7 @@ fn sanitize(text: &str) -> String {
         pos = found.end();
     }
     cleaned.push_str(&text[pos..]);
-    let cleaned = TAGS.replace_all(&cleaned, "");
-    let cleaned = EVENTS.replace_all(&cleaned, "");
-    SCRIPT_URLS
-        .replace_all(&cleaned, |caps: &Captures| {
-            let attr = caps
-                .get(1)
-                .or_else(|| caps.get(2))
-                .or_else(|| caps.get(3))
-                .map_or("", |m| m.as_str());
-            format!("{attr}=\"#\"")
-        })
-        .into_owned()
+    TAGS.replace_all(&cleaned, "").into_owned()
 }
 
 fn diagnose(page: &mut PageDocument, block_index: Option<usize>, message: String) {
@@ -283,6 +333,34 @@ fn md5_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_urls_and_event_handlers_are_checked_on_the_parsed_tree() {
+        let options = ChandraOcr2ParseOptions::default();
+        // An entity-encoded scheme inside a table, which reaches the Markdown as HTML.
+        let page = parse_output(
+            r#"<div data-label="Table" data-bbox="0 0 500 500"><table><tr><td><a href="java&#115;cript:alert(1)">open</a></td></tr></table></div>"#,
+            &options,
+        );
+        let table = r##"<table><tr><td><a href="#">open</a></td></tr></table>"##;
+        assert_eq!(page.markdown.as_deref(), Some(table));
+        assert_eq!(page.blocks[0].content.as_deref(), Some(table));
+        // Control characters and case inside the scheme, and an event handler.
+        let page = parse_output(
+            r#"<div data-label="Text"><p onclick="x()"><a href=" DATA:text/html;base64,PHM+">x</a> <img src="vb&#x09;script:x" alt="y"></p></div>"#,
+            &options,
+        );
+        assert_eq!(page.markdown.as_deref(), Some("[x](#) ![y](#)"));
+        // `on...=` in text is text.
+        let page = parse_output(
+            r#"<div data-label="Text"><p>Set onchange=true in config</p></div>"#,
+            &options,
+        );
+        assert_eq!(
+            page.markdown.as_deref(),
+            Some("Set onchange=true in config")
+        );
+    }
 
     #[test]
     fn md5_matches_rfc_1321() {
