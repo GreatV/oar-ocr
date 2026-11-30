@@ -11,6 +11,7 @@ use crate::hpd_parsing::{HpdGenerationConfig, HpdParsing};
 use crate::hunyuanocr::{HunyuanOcr, HunyuanOcrParseOptions};
 use crate::jina_ocr::{JinaOcr, JinaOcrParseOptions};
 use crate::layout::LayoutSource;
+use crate::lighton_ocr::{LightOnOcr3, LightOnOcr3ParseOptions, LightOnOcr3Variant};
 use crate::mineru::{MinerU, MinerUParseOptions};
 use crate::mineru_diffusion::{MinerUDiffusion, MinerUDiffusionParseOptions};
 use crate::minicpm_ocr::MiniCpmOcr;
@@ -150,6 +151,12 @@ pub enum AnyPageParserModel {
     VenusOcr,
     /// iapp/OpenThai2.2-OCR-Markdown-20261127, with the OpenThai package's Markdown conventions.
     OpenThai22Markdown,
+    /// lightonai/LightOnOCR-3-0.8B, in transcription mode.
+    LightOnOcr3_0_8B,
+    /// lightonai/LightOnOCR-3-1B, in transcription mode.
+    LightOnOcr3_1B,
+    /// lightonai/LightOnOCR-3-4B, in transcription mode.
+    LightOnOcr3_4B,
 }
 
 /// The canonical ID table backing [`AnyPageParserModel`] string conversions.
@@ -214,6 +221,18 @@ const MODEL_IDS: &[(&str, AnyPageParserModel)] = &[
         AnyPageParserModel::YoutuParsingOmni,
     ),
     ("flow3rdown/VenusOCR", AnyPageParserModel::VenusOcr),
+    (
+        "lightonai/LightOnOCR-3-0.8B",
+        AnyPageParserModel::LightOnOcr3_0_8B,
+    ),
+    (
+        "lightonai/LightOnOCR-3-1B",
+        AnyPageParserModel::LightOnOcr3_1B,
+    ),
+    (
+        "lightonai/LightOnOCR-3-4B",
+        AnyPageParserModel::LightOnOcr3_4B,
+    ),
 ];
 
 impl AnyPageParserModel {
@@ -256,6 +275,9 @@ impl AnyPageParserModel {
             Self::TeleOcr => "XingChen-AGI/TeleOCR",
             Self::YoutuParsingOmni => "tencent/Youtu-Parsing-Omni",
             Self::VenusOcr => "flow3rdown/VenusOCR",
+            Self::LightOnOcr3_0_8B => LightOnOcr3Variant::V0_8B.repo_id(),
+            Self::LightOnOcr3_1B => LightOnOcr3Variant::V1B.repo_id(),
+            Self::LightOnOcr3_4B => LightOnOcr3Variant::V4B.repo_id(),
         }
     }
 }
@@ -393,6 +415,8 @@ pub enum AnyPageParser {
     /// Youtu-Parsing-Omni model-native JSON page parsing.
     YoutuParsingOmni(Box<YoutuParsingOmni>),
     VenusOcr(Box<LayoutPageParser<PpDocLayout, VenusOcr>>),
+    /// LightOnOCR-3 end-to-end page transcription.
+    LightOnOcr3(Box<LightOnOcr3>),
 }
 
 impl From<HpdParsing> for AnyPageParser {
@@ -512,6 +536,12 @@ impl From<LayoutPageParser<PpDocLayout, TeleOcr>> for AnyPageParser {
 impl From<LayoutPageParser<PpDocLayout, VenusOcr>> for AnyPageParser {
     fn from(model: LayoutPageParser<PpDocLayout, VenusOcr>) -> Self {
         Self::VenusOcr(Box::new(model))
+    }
+}
+
+impl From<LightOnOcr3> for AnyPageParser {
+    fn from(model: LightOnOcr3) -> Self {
+        Self::LightOnOcr3(Box::new(model))
     }
 }
 
@@ -642,6 +672,15 @@ impl AnyPageParser {
                 VenusOcr::from_dir(model_dir, device)?,
             )
             .into(),
+            AnyPageParserModel::LightOnOcr3_0_8B => {
+                LightOnOcr3::from_dir(model_dir, LightOnOcr3Variant::V0_8B, device)?.into()
+            }
+            AnyPageParserModel::LightOnOcr3_1B => {
+                LightOnOcr3::from_dir(model_dir, LightOnOcr3Variant::V1B, device)?.into()
+            }
+            AnyPageParserModel::LightOnOcr3_4B => {
+                LightOnOcr3::from_dir(model_dir, LightOnOcr3Variant::V4B, device)?.into()
+            }
         })
     }
 }
@@ -657,7 +696,7 @@ impl AnyPageParser {
     /// against the hashes the source API publishes, and the snapshot is
     /// published only once complete. The layout checkpoint uses its source's
     /// default revision.
-    /// OpenThai Markdown, Nemotron Parse, OCRia-1 and VenusOCR default to pinned Hugging Face releases. Other models default to ModelScope. The
+    /// OpenThai Markdown, Nemotron Parse, OCRia-1, VenusOCR and LightOnOCR-3 default to pinned Hugging Face releases. Other models default to ModelScope. The
     /// layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, VenusOCR) also download
     /// a PP-DocLayout checkpoint (DEFAULT_LAYOUT_REPO by default) unless the
     /// options point at a local layout directory. Loading then goes
@@ -705,6 +744,18 @@ impl AnyPageParser {
             AnyPageParserModel::VenusOcr => Some((
                 "bbbb04c4ef100513f3663a9553baf5045ee3a607",
                 crate::venusocr::INFERENCE_FILES,
+            )),
+            AnyPageParserModel::LightOnOcr3_0_8B => Some((
+                "36d8636925327c671bd8e479c517a004f7566bd9",
+                crate::lighton_ocr::QWEN3_5_INFERENCE_FILES,
+            )),
+            AnyPageParserModel::LightOnOcr3_1B => Some((
+                "23d544085c886bbdace647bcfab91203299417e2",
+                crate::lighton_ocr::PIXTRAL_INFERENCE_FILES,
+            )),
+            AnyPageParserModel::LightOnOcr3_4B => Some((
+                "b71010f095dc3735de7ee6b9969bff8f8f50b39a",
+                crate::lighton_ocr::QWEN3_5_INFERENCE_FILES,
             )),
             _ => None,
         };
@@ -817,6 +868,7 @@ impl PageParser for AnyPageParser {
             Self::GlmOcr(model) => model.parse_page(image, &layout_options(model, options)),
             Self::TeleOcr(model) => model.parse_page(image, &layout_options(model, options)),
             Self::VenusOcr(model) => model.parse_page(image, &layout_options(model, options)),
+            Self::LightOnOcr3(model) => model.parse_page(image, &lighton_ocr_options(options)),
         }
     }
 }
@@ -890,6 +942,14 @@ fn ovisocr3_options(options: &AnyPageParserOptions) -> OvisOcr3ParseOptions {
 
 fn ocria_options(options: &AnyPageParserOptions) -> OcriaParseOptions {
     let mut model_options = OcriaParseOptions::default();
+    if let Some(max_new_tokens) = options.max_new_tokens {
+        model_options.max_new_tokens = max_new_tokens;
+    }
+    model_options
+}
+
+fn lighton_ocr_options(options: &AnyPageParserOptions) -> LightOnOcr3ParseOptions {
+    let mut model_options = LightOnOcr3ParseOptions::default();
     if let Some(max_new_tokens) = options.max_new_tokens {
         model_options.max_new_tokens = max_new_tokens;
     }
@@ -1106,6 +1166,9 @@ mod tests {
 
         assert_eq!(wevisdoc_options(&unified).max_new_tokens, 777);
         assert_eq!(xiaomi_options(&unified).max_new_tokens, 777);
+        let produced = lighton_ocr_options(&unified);
+        assert_eq!(produced.max_new_tokens, 777);
+        assert_eq!(produced.mode, LightOnOcr3ParseOptions::default().mode);
 
         let produced = ocria_options(&unified);
         assert_eq!(produced.max_new_tokens, 777);

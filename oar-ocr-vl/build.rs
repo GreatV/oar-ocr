@@ -6,6 +6,7 @@ const MODEL_MODULES: &[&str] = &[
     "hpd_parsing",
     "hunyuanocr",
     "jina_ocr",
+    "lighton_ocr",
     "mineru",
     "mineru_diffusion",
     "minicpm_ocr",

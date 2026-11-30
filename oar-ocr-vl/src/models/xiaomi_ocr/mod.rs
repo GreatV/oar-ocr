@@ -10,7 +10,6 @@ mod adapter;
 mod config;
 mod model;
 mod parser;
-pub(crate) mod processing;
 
 pub use config::{
     Qwen35RopeParameters, Qwen35TextConfig, XiaomiOcrConfig, XiaomiOcrProcessorConfig,
