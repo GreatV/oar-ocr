@@ -150,7 +150,16 @@ impl Converter<'_> {
 
         // A table becomes its own HTML, so its children are never needed.
         if name == "table" {
-            return format!("\n\n{}\n\n", self.dom.serialize(node));
+            // Hardening over Chandra: a blank line would end the Markdown HTML block early and
+            // turn the rest of the table into Markdown.
+            static BLANK_LINES: LazyLock<Regex> =
+                LazyLock::new(|| Regex::new(r"\n(?:[ \t]*\n)+").unwrap());
+            let html = self
+                .dom
+                .serialize(node)
+                .replace("\r\n", "\n")
+                .replace('\r', "\n");
+            return format!("\n\n{}\n\n", BLANK_LINES.replace_all(&html, "\n"));
         }
 
         let mut child_context = context.with(&name);
@@ -217,11 +226,13 @@ impl Converter<'_> {
             .dom
             .has_ancestor(id, &["pre", "code", "kbd", "samp", "math"])
         {
-            // Hardening over `markdownify`: backslashes, then brackets, so text cannot form a
-            // Markdown link (`[x](javascript:...)`, `[x][y]`, `[x]: url`).
+            // Hardening over `markdownify`: backslashes, then backticks and brackets, so text
+            // cannot form a Markdown link (`[x](javascript:...)`, `[x][y]`, `[x]: url`) or pair
+            // with the backticks of a generated code span.
             text = escape(
                 &text
                     .replace('\\', r"\\")
+                    .replace('`', r"\`")
                     .replace('[', r"\[")
                     .replace(']', r"\]"),
             );
@@ -360,6 +371,7 @@ impl Converter<'_> {
             "img" => {
                 let alt = escape_html_delimiters(&self.dom.attr(node, "alt").unwrap_or_default())
                     .replace('\\', r"\\")
+                    .replace('`', r"\`")
                     .replace('[', r"\[")
                     .replace(']', r"\]");
                 let src = escape_link_destination(&self.dom.attr(node, "src").unwrap_or_default());
@@ -604,8 +616,8 @@ fn escape_html_delimiters(text: &str) -> String {
     text.replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// Percent-encode what could end a Markdown link destination or open HTML: `<`, `>`, `(`, `)`, quotes,
-/// backslashes, whitespace and control characters; `&` becomes `&amp;`, so the Markdown renderer
+/// Percent-encode what could end a Markdown link destination, open HTML or pair with a code span:
+/// `<`, `>`, `(`, `)`, quotes, backslashes, backticks, whitespace and control characters; `&` becomes `&amp;`, so the Markdown renderer
 /// does not decode an entity the HTML already decoded once. Hardening over `markdownify`, which
 /// writes the decoded URL as is; ordinary URLs and the crop names are unchanged.
 fn escape_link_destination(url: &str) -> String {
@@ -613,7 +625,7 @@ fn escape_link_destination(url: &str) -> String {
     for ch in url.chars() {
         if ch == '&' {
             out.push_str("&amp;");
-        } else if matches!(ch, '<' | '>' | '(' | ')' | '"' | '\'' | '\\')
+        } else if matches!(ch, '<' | '>' | '(' | ')' | '"' | '\'' | '\\' | '`')
             || ch <= ' '
             || ch == '\x7f'
         {
@@ -625,8 +637,8 @@ fn escape_link_destination(url: &str) -> String {
     out
 }
 
-/// A link title that cannot close its quotes, start a new block or decode an entity twice:
-/// ampersands and angle brackets as entities, backslashes and quotes escaped, line breaks as
+/// A link title that cannot close its quotes, start a new block, pair with a code span or decode an
+/// entity twice: ampersands, angle brackets and backticks as entities, backslashes and quotes escaped, line breaks as
 /// spaces. Hardening over `markdownify`.
 fn escape_link_title(title: &str) -> String {
     title
@@ -635,16 +647,21 @@ fn escape_link_title(title: &str) -> String {
         .replace('"', r#"\""#)
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('`', "&#96;")
         .replace(['\r', '\n'], " ")
 }
 
-/// A space after every `]` followed by `(`, `[` or `:`, so math read without a math extension
-/// cannot form a Markdown link or link definition. Hardening over `markdownify`; math mode ignores
+/// A space after every `]` followed by `(`, `[` or `:`, and backticks as `&#96;`, so math read
+/// without a math extension cannot form a Markdown link, a link definition or a code span. Hardening over `markdownify`; math mode ignores
 /// the space, and LaTeX optional arguments (`\sqrt[3]{x}`) are untouched.
 fn neutralize_math_markdown_links(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
+        if ch == '`' {
+            out.push_str("&#96;");
+            continue;
+        }
         out.push(ch);
         if ch == ']' && matches!(chars.peek(), Some('(' | '[' | ':')) {
             out.push(' ');
@@ -703,6 +720,34 @@ mod tests {
         assert_eq!(
             markdown("<div><pre>```\n&lt;img src=x onerror=alert(1)&gt;</pre></div>"),
             "````\n```\n<img src=x onerror=alert(1)>\n````"
+        );
+    }
+
+    #[test]
+    fn text_cannot_pair_with_generated_code_span_backticks() {
+        let markdown = |html: &str| strip(&convert(html)).to_string();
+        let tag = "&lt;img src=x onerror=alert(1)&gt;";
+        assert_eq!(
+            markdown(&format!("<div><p>` <code>{tag}</code> `</p></div>")),
+            r"\` `<img src=x onerror=alert(1)>` \`"
+        );
+        assert_eq!(
+            markdown(&format!(
+                r#"<div><p><a href="https://x.test/`">x</a> <code>{tag}</code> <a href="https://x.test/`">y</a></p></div>"#
+            )),
+            "[x](https://x.test/%60) `<img src=x onerror=alert(1)>` [y](https://x.test/%60)"
+        );
+        assert_eq!(
+            markdown(
+                r#"<div><p><a href="https://x.test" title="a`b">x</a> <math>a`b</math></p></div>"#
+            ),
+            r#"[x](https://x.test "a&#96;b")  $a&#96;b$"#
+        );
+        assert_eq!(
+            markdown(
+                "<div><table><tr><td>a\r\n \n\n[open](javascript:alert(1))</td></tr></table></div>"
+            ),
+            "<table><tr><td>a\n[open](javascript:alert(1))</td></tr></table>"
         );
     }
 

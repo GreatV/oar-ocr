@@ -228,6 +228,19 @@ impl Dom {
         }
     }
 
+    /// Every descendant comment, doctype, CDATA section, declaration and processing instruction.
+    pub(super) fn specials(&self, id: NodeId) -> Vec<NodeId> {
+        let mut found = Vec::new();
+        let mut stack: Vec<NodeId> = self.children(id).iter().rev().copied().collect();
+        while let Some(node) = stack.pop() {
+            if matches!(self.nodes[node].kind, Kind::Special { .. }) {
+                found.push(node);
+            }
+            stack.extend(self.children(node).iter().rev());
+        }
+        found
+    }
+
     /// Detach a node from the tree (`decompose`).
     pub(super) fn detach(&mut self, id: NodeId) {
         if let Some(parent) = self.nodes[id].parent.take() {

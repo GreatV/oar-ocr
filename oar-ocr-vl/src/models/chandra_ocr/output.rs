@@ -176,7 +176,13 @@ fn parse_sanitized(raw: &str) -> (Dom, String, bool) {
 /// elements the text pass missed are dropped (`meta`, `link`, `base` and `form` keep their
 /// content). Returns whether anything changed.
 fn sanitize_dom(dom: &mut Dom) -> bool {
-    let mut changed = false;
+    // Comments, CDATA sections, declarations and processing instructions: a browser reads
+    // `<![CDATA[...>` as a comment that ends at the first `>`, so their text could become markup.
+    let specials = dom.specials(ROOT);
+    let mut changed = !specials.is_empty();
+    for id in specials {
+        dom.detach(id);
+    }
     for id in dom.elements(ROOT) {
         let Some(name) = dom.name(id).map(str::to_string) else {
             continue;
@@ -185,7 +191,8 @@ fn sanitize_dom(dom: &mut Dom) -> bool {
             // Script-like and foreign containers; none is among the tags the model is asked for,
             // and SVG would carry `xlink:href`, `<use>` and animation into raw HTML tables.
             "script" | "style" | "iframe" | "object" | "embed" | "applet" | "svg" | "template"
-            | "noscript" | "noembed" | "noframes" | "frameset" | "frame" => {
+            | "noscript" | "noembed" | "noframes" | "frameset" | "frame" | "textarea" | "title"
+            | "xmp" | "plaintext" | "listing" | "marquee" | "basefont" | "bgsound" => {
                 dom.detach(id);
                 changed = true;
                 continue;
@@ -464,6 +471,28 @@ mod tests {
                 r#"<img src="a.png" srcset="b.png 1x, javascript:alert(1) 2x" style="color:\72 ed;background:url(\6a avascript:x)">"#
             ),
             wrap(r#"<img src="a.png"/>"#)
+        );
+    }
+
+    #[test]
+    fn special_nodes_and_raw_text_elements_leave_tables() {
+        let table = |cell: &str| {
+            let html =
+                format!(r#"<div data-label="Table"><table><tr><td>{cell}</td></tr></table></div>"#);
+            parse_output(&html, &ChandraOcr2ParseOptions::default())
+                .markdown
+                .unwrap_or_default()
+        };
+        let empty = "<table><tr><td></td></tr></table>";
+        assert_eq!(table("<![CDATA[><img src=x onerror=alert(1)>]]>"), empty);
+        assert_eq!(
+            table("<textarea><img src=x onerror=alert(1)></textarea>"),
+            empty
+        );
+        // `--!>` ends the comment, so the image is a real element and loses its handler.
+        assert_eq!(
+            table("<!-- --!><img src=x onerror=alert(1)> -->"),
+            r#"<table><tr><td><img src="x"/> --&gt;</td></tr></table>"#
         );
     }
 
