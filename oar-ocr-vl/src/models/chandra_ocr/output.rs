@@ -182,7 +182,10 @@ fn sanitize_dom(dom: &mut Dom) -> bool {
             continue;
         };
         match name.as_str() {
-            "script" | "style" | "iframe" | "object" | "embed" | "applet" => {
+            // Script-like and foreign containers; none is among the tags the model is asked for,
+            // and SVG would carry `xlink:href`, `<use>` and animation into raw HTML tables.
+            "script" | "style" | "iframe" | "object" | "embed" | "applet" | "svg" | "template"
+            | "noscript" | "noembed" | "noframes" | "frameset" | "frame" => {
                 dom.detach(id);
                 changed = true;
                 continue;
@@ -195,23 +198,90 @@ fn sanitize_dom(dom: &mut Dom) -> bool {
             _ => {}
         }
         for key in dom.attr_names(id) {
+            let value = dom.attr(id, &key).unwrap_or_default();
             let event = key.len() > 2
                 && key.as_bytes()[..2].eq_ignore_ascii_case(b"on")
                 && key[2..].chars().all(|ch| ch.is_ascii_alphabetic());
-            if event {
+            let url = matches!(
+                key.as_str(),
+                "href"
+                    | "src"
+                    | "action"
+                    | "formaction"
+                    | "poster"
+                    | "cite"
+                    | "data"
+                    | "background"
+                    | "longdesc"
+            ) || key.ends_with(":href");
+            let remove = event
+                || matches!(key.as_str(), "srcdoc" | "ping")
+                || (key == "srcset"
+                    && value
+                        .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
+                        .any(is_script_url))
+                || (key == "style" && is_script_style(&value));
+            if remove {
                 dom.remove_attr(id, &key);
                 changed = true;
-            } else if matches!(key.as_str(), "href" | "src")
-                && dom
-                    .attr(id, &key)
-                    .is_some_and(|value| is_script_url(&value))
-            {
+            } else if url && is_script_url(&value) {
                 dom.set_attr(id, &key, "#");
                 changed = true;
             }
         }
     }
     changed
+}
+
+/// A decoded `style` value that can run script: a script URL, `expression(`, `@import` or
+/// `behavior:`, after CSS comments and escapes (`\6a avascript:`) are resolved.
+fn is_script_style(value: &str) -> bool {
+    let mut decoded = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut previous = ' ';
+                for inner in chars.by_ref() {
+                    if previous == '*' && inner == '/' {
+                        break;
+                    }
+                    previous = inner;
+                }
+            }
+            '\\' => {
+                let mut hex = String::new();
+                while hex.len() < 6 && chars.peek().is_some_and(char::is_ascii_hexdigit) {
+                    hex.extend(chars.next());
+                }
+                if hex.is_empty() {
+                    decoded.extend(chars.next());
+                } else {
+                    if chars.peek().is_some_and(char::is_ascii_whitespace) {
+                        chars.next();
+                    }
+                    decoded.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
+                }
+            }
+            _ => decoded.push(ch),
+        }
+    }
+    let compact: String = decoded
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace() && !ch.is_ascii_control())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    [
+        "javascript:",
+        "vbscript:",
+        "data:text/html",
+        "expression(",
+        "@import",
+        "behavior:",
+    ]
+    .iter()
+    .any(|marker| compact.contains(marker))
 }
 
 /// A decoded URL that runs script: `javascript:`, `vbscript:` or `data:text/html`.
@@ -359,6 +429,41 @@ mod tests {
         assert_eq!(
             page.markdown.as_deref(),
             Some("Set onchange=true in config")
+        );
+    }
+
+    #[test]
+    fn foreign_elements_and_url_and_style_attributes_are_sanitized_in_tables() {
+        let table = |cell: &str| {
+            let html = format!(
+                r#"<div data-label="Table"><table><tr><td style="text-align: center">{cell}</td></tr></table></div>"#
+            );
+            parse_output(&html, &ChandraOcr2ParseOptions::default())
+                .markdown
+                .unwrap_or_default()
+        };
+        let wrap = |cell: &str| {
+            format!(r#"<table><tr><td style="text-align: center">{cell}</td></tr></table>"#)
+        };
+        assert_eq!(
+            table(r#"<svg><a xlink:href="javascript:alert(1)"><text>open</text></a></svg>"#),
+            wrap("")
+        );
+        assert_eq!(
+            table(r#"<math><a xlink:href="java&#115;cript:alert(1)">x</a></math>"#),
+            wrap(r##"<math><a xlink:href="#">x</a></math>"##)
+        );
+        assert_eq!(
+            table(
+                r#"<input formaction="javascript:alert(1)" srcdoc="x" style="background:url(javascript:alert(1))">"#
+            ),
+            wrap(r##"<input formaction="#"/>"##)
+        );
+        assert_eq!(
+            table(
+                r#"<img src="a.png" srcset="b.png 1x, javascript:alert(1) 2x" style="color:\72 ed;background:url(\6a avascript:x)">"#
+            ),
+            wrap(r#"<img src="a.png"/>"#)
         );
     }
 
