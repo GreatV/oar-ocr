@@ -5,6 +5,7 @@ const MODEL_MODULES: &[&str] = &[
     "glmocr",
     "hpd_parsing",
     "hunyuanocr",
+    "infinity_parser2",
     "jina_ocr",
     "lighton_ocr",
     "mineru",

@@ -202,6 +202,7 @@ The [`oar-ocr-vl`](oar-ocr-vl/README.md) crate provides native [Candle](https://
 | [GLM-OCR](https://huggingface.co/zai-org/GLM-OCR) | 0.9B | Page parsing, text, table, and formula recognition |
 | [HPD-Parsing](https://huggingface.co/PaddlePaddle/HPD-Parsing) | 1B | Hierarchical full-page parsing with continuously batched content branches, zero-copy shared-prefix KV, and per-branch P-MTP |
 | [HunyuanOCR 1.5 / 1.0](https://huggingface.co/tencent/HunyuanOCR) | 1B | Prompt-driven full-page parsing, text spotting, table, formula, and chart recognition, with optional DFlash decoding for 1.5 |
+| [Infinity-Parser2-Flash](https://huggingface.co/infly/Infinity-Parser2-Flash) | 2B | Model-native page parsing to layout JSON (reading-ordered blocks with categories and boxes) rendered to Markdown, or direct page-to-Markdown (Qwen3.5) |
 | [jina-ocr-v1](https://huggingface.co/jinaai/jina-ocr-v1) | 3B (570M active) | End-to-end page-to-Markdown parsing (SAM+CLIP DeepEncoder over a DeepSeek-V2 MoE decoder) |
 | [LightOnOCR-3-0.8B](https://huggingface.co/lightonai/LightOnOCR-3-0.8B) / [1B](https://huggingface.co/lightonai/LightOnOCR-3-1B) / [4B](https://huggingface.co/lightonai/LightOnOCR-3-4B) | 0.8B / 1B / 4B | Model-native page transcription to Markdown, or grounded layout blocks with labels, boxes, image descriptions, and chart data tables (Qwen3.5; Pixtral + Qwen3 for the 1B) |
 | [MinerU-Diffusion-V1-0320](https://huggingface.co/opendatalab/MinerU-Diffusion-V1-0320-2.5B) | 2.5B | Block-diffusion OCR with structured two-step extraction or single-pass text recognition |
@@ -227,7 +228,7 @@ The [`oar-ocr-vl`](oar-ocr-vl/README.md) crate provides native [Candle](https://
 | [Xiaomi-OCR-0](https://huggingface.co/SeerRay-Lab/Xiaomi-OCR-0) | 0.8B | Model-native full-page document-to-Markdown parsing (Qwen3.5; tables as OTSL converted to HTML) |
 | [Youtu-Parsing-Omni](https://huggingface.co/tencent/Youtu-Parsing-Omni) | 5B | Native image/document parsing to structured JSON, layout blocks, and Markdown (Youtu omni encoder and MLA decoder) |
 
-PaddleOCR-VL variants, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, VenusOCR, jina-ocr-v1, and WeVisDoc integrate with the external-layout [`DocParser`](oar-ocr-vl/README.md#document-parsing-pipeline). OvisOCR2, OvisOCR3, WeVisDoc, Xiaomi-OCR-0, OCRia-1, LightOnOCR-3, HPD-Parsing, Youtu-Parsing-Omni, and the MonkeyOCRv2 S/B parsing models also provide model-native full-page paths. Unlimited-OCR-2 parses whole pages, alone or several per request, through its model-native path only. HunyuanOCR and the MinerU models also use their model-native parsing pipelines.
+PaddleOCR-VL variants, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, VenusOCR, jina-ocr-v1, and WeVisDoc integrate with the external-layout [`DocParser`](oar-ocr-vl/README.md#document-parsing-pipeline). OvisOCR2, OvisOCR3, WeVisDoc, Xiaomi-OCR-0, OCRia-1, LightOnOCR-3, Infinity-Parser2-Flash, HPD-Parsing, Youtu-Parsing-Omni, and the MonkeyOCRv2 S/B parsing models also provide model-native full-page paths. Unlimited-OCR-2 parses whole pages, alone or several per request, through its model-native path only. HunyuanOCR and the MinerU models also use their model-native parsing pipelines.
 
 `PageParser::parse_document` returns a `DocumentOutput` with pages and document Markdown. Unlimited-OCR-2 uses one joint request with tiled views by default; HunyuanOCR 1.5 and OvisOCR3 offer explicit joint-generation methods. See the [page and document API guide](oar-ocr-vl/README.md#unified-page-parsing).
 
@@ -238,6 +239,8 @@ OXR uses the explicit repository ID `SoMarkAI/OXR-1.0` through `AnyPageParser`. 
 VenusOCR uses the explicit repository ID `flow3rdown/VenusOCR` through `AnyPageParser` and, like the VenusOCR SDK, reads the text, formula, and table regions PP-DocLayoutV3 detects while keeping charts and seals as images. `VenusOcr::from_dir_with_ptp2` adds the checkpoint's PTPv2 draft for lossless speculative decoding; see the [VenusOCR guide](oar-ocr-vl/README.md#venusocr-20).
 
 LightOnOCR-3 uses the explicit repository IDs `lightonai/LightOnOCR-3-0.8B`, `lightonai/LightOnOCR-3-1B`, and `lightonai/LightOnOCR-3-4B` through `AnyPageParser`, which transcribes pages to Markdown; `LightOnOcr3ParseOptions::with_mode(LightOnOcr3Mode::Grounding)` returns labeled blocks with boxes instead. See the [LightOnOCR-3 guide](oar-ocr-vl/README.md#lightonocr-3).
+
+Infinity-Parser2-Flash uses the explicit repository ID `infly/Infinity-Parser2-Flash` through `AnyPageParser` with the official doc2json prompt: page blocks in reading order with categories and boxes, and Markdown without headers and footers. `InfinityParser2ParseOptions::with_task(InfinityParser2Task::Doc2Md)` asks for Markdown directly. See the [Infinity-Parser2 guide](oar-ocr-vl/README.md#infinity-parser2-flash).
 
 OCRia-1 uses the explicit repository ID `llamaindex/OCRia-1` through `AnyPageParser` and runs on the Xiaomi-OCR-0 engine with the system prompt shipped in its model directory. See the [OCRia-1 guide](oar-ocr-vl/README.md#ocria-1) for the page budget and weight-license terms.
 
