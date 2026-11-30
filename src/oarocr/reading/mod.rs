@@ -362,7 +362,13 @@ impl OAROCR {
         page: &PageRead,
         frag: &[bool],
     ) -> Result<HashMap<usize, String>, OCRError> {
-        let Some(model) = &self.pipeline.thai_nine else {
+        // The script router may read a page turned without recording it per line.
+        let Some(model) = self
+            .pipeline
+            .thai_nine
+            .as_ref()
+            .filter(|_| self.pipeline.scripts.is_none())
+        else {
             return Ok(HashMap::new());
         };
         let (mut at, mut windows) = (Vec::new(), Vec::new());
@@ -377,8 +383,12 @@ impl OAROCR {
             {
                 continue;
             }
-            let line = geometry::crop(img, &page.boxes[i]);
-            // A vertical run is read turned, so its frames do not index this cut.
+            // The frames index the crop as it was recognized: cut by the crop strategy and turned by the line
+            // orientation classifier. A vertical run is read turned another way, so its frames do not index it.
+            let Some(line) = oriented(self.crop_line(img, &page.boxes[i])?, read.orientation)
+            else {
+                continue;
+            };
             if f64::from(line.height()) >= 1.5 * f64::from(line.width()) {
                 continue;
             }
@@ -401,6 +411,15 @@ impl OAROCR {
             .into_iter()
             .map(|(i, chars)| (i, chars.into_iter().collect()))
             .collect())
+    }
+}
+
+/// The line crop turned as the line orientation classifier recorded, or `None` for a turn it cannot reproduce.
+fn oriented(line: RgbImage, orientation: Option<f32>) -> Option<RgbImage> {
+    match orientation {
+        None | Some(0.) => Some(line),
+        Some(180.) => Some(imageops::rotate180(&line)),
+        Some(_) => None,
     }
 }
 
@@ -442,6 +461,21 @@ impl Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nine_windows_follow_the_recorded_line_turn() {
+        let line = RgbImage::from_fn(4, 1, |x, _| image::Rgb([x as u8; 3]));
+        let column = |img: &RgbImage| img[(0, 0)][0];
+        assert_eq!(oriented(line.clone(), None).map(|l| column(&l)), Some(0));
+        assert_eq!(
+            oriented(line.clone(), Some(0.)).map(|l| column(&l)),
+            Some(0)
+        );
+        assert_eq!(
+            oriented(line.clone(), Some(180.)).map(|l| column(&l)),
+            Some(3)
+        );
+        assert!(oriented(line, Some(90.)).is_none());
+    }
     #[test]
     fn detections_without_a_recognition_result_are_kept_without_text() {
         let bbox = BoundingBox::from_coords(0., 10., 10., 15.);
