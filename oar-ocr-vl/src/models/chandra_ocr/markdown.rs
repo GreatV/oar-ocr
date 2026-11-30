@@ -217,7 +217,7 @@ impl Converter<'_> {
             .dom
             .has_ancestor(id, &["pre", "code", "kbd", "samp", "math"])
         {
-            text = escape(&text);
+            text = escape_html_delimiters(&escape(&text));
         }
         let parent_is_li = self
             .dom
@@ -346,7 +346,7 @@ impl Converter<'_> {
             }
             "hr" => "\n\n---\n\n".to_string(),
             "img" => {
-                let alt = self.dom.attr(node, "alt").unwrap_or_default();
+                let alt = escape_html_delimiters(&self.dom.attr(node, "alt").unwrap_or_default());
                 let src = self.dom.attr(node, "src").unwrap_or_default();
                 let title = self.dom.attr(node, "title").unwrap_or_default();
                 if inline {
@@ -573,6 +573,14 @@ fn inline_markup(markup: &str, text: &str, noformat: bool) -> String {
     format!("{prefix}{markup}{text}{close}{suffix}")
 }
 
+/// Hardening over `markdownify`, which writes decoded text as is: `&lt;img onerror=...&gt;` in the
+/// HTML would otherwise become a live tag in the Markdown. Applied to text nodes outside code and
+/// math and to image descriptions, not in [`escape`], which `convert_a` also runs on rendered
+/// Markdown that may hold `<sub>` and `<sup>`.
+fn escape_html_delimiters(text: &str) -> String {
+    text.replace('<', "&lt;").replace('>', "&gt;")
+}
+
 /// Chandra's `escape`: `*`, `_` and `$` get a backslash.
 fn escape(text: &str) -> String {
     text.replace('*', r"\*")
@@ -583,6 +591,26 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_angle_brackets_stay_text() {
+        let markdown = |html: &str| strip(&convert(html)).to_string();
+        let tag = "&lt;img src=x onerror=alert(1)&gt;";
+        assert_eq!(markdown(&format!("<div><p>{tag}</p></div>")), tag);
+        assert_eq!(markdown(&format!("<div>{tag}</div>")), tag);
+        assert_eq!(
+            markdown(&format!("<div><p><code>{tag}</code></p></div>")),
+            "`<img src=x onerror=alert(1)>`"
+        );
+        assert_eq!(
+            markdown(r#"<div><p><a href="https://x.org">x<sup>2</sup></a></p></div>"#),
+            "[x<sup>2</sup>](https://x.org)"
+        );
+        assert_eq!(
+            markdown(&format!(r#"<div><img alt="{tag}" src="a.png"></div>"#)),
+            format!("![{tag}](a.png)")
+        );
+    }
 
     #[test]
     fn layout_html_converts_like_chandras_markdownify() {
