@@ -55,9 +55,10 @@ oar parse --model PaddlePaddle/PaddleOCR-VL-1.5 document.pdf --pages 2
 ```bash
 oar ocr --preset openthai page.png --device cpu
 oar ocr --preset openthai report.pdf --model-dir checkpoints/OpenThai2.0-OCR-Text --format json
+oar ocr --preset openthai22 page.png --device cpu
 ```
 
-The default output joins Thai and English text in page reading order. JSON contains ordinary OCR regions, recognition confidence and original-image line and word boxes. The default build resolves the pinned inference files through the model registry. Use `--model-dir` to read the four upstream files locally.
+The default output joins Thai and English text in page reading order. JSON contains ordinary OCR regions, recognition confidence and original-image line and word boxes. The `openthai` preset is v2.1; the default build resolves its pinned inference files through the model registry, and `--model-dir` reads the four upstream files locally. The `openthai22` preset is version 2.2.1: without `--model-dir` it downloads the pinned `iapp/OpenThai2.2-OCR-Text-20261127` snapshot from Hugging Face, which adds `judge9.onnx` to the same four files.
 
 ## OCRia-nano-1
 
@@ -86,4 +87,4 @@ Without `--model-dir`, Indra downloads `datalab-to/indra-ocr` at the pinned, par
 
 `--keep-furniture` retains headers and footers in Markdown. `--table-heads` enables the optional reading-order table heads. `--math` reads math lines as inline LaTeX and additionally requires `math_meta.json`, `mathcls.onnx`, `math_enc.onnx`, `math_dec_init.onnx`, and `math_dec_step.onnx`. PDFs use the shared rasterizer, page selection, and DPI options.
 
-Use `oar parse --model iapp/OpenThai2.0-OCR-Markdown page.png` for the Thai fine-tune or `oar parse --model nvidia/Nemotron-3.5-Parse page.png` for the base checkpoint. Both return page Markdown with HTML tables. Add `--model-dir DIR` to use local weights.
+Use `oar parse --model iapp/OpenThai2.2-OCR-Markdown-20261127 page.png` or `oar parse --model iapp/OpenThai2.0-OCR-Markdown page.png` for the Thai fine-tunes or `oar parse --model nvidia/Nemotron-3.5-Parse page.png` for the base checkpoint. They return page Markdown with HTML tables. Add `--model-dir DIR` to use local weights.

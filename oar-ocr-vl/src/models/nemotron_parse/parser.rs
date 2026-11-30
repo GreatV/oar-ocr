@@ -47,12 +47,57 @@ pub(crate) fn source_boxes(raw: &str) -> Option<impl Iterator<Item = (String, [f
     Some(boxes.into_iter())
 }
 
-pub(super) fn parse(raw: String, completion: &str) -> PageDocument {
+/// Sara am composed (U+0E4D U+0E32 to U+0E33) and unit row and column spans dropped from table cell tags.
+pub(super) fn standard_text(text: &str) -> String {
+    static CELL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<t[dh]\b[^>]*>").unwrap());
+    static UNIT_SPAN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\s+(?:col|row)span="1""#).unwrap());
+    let text = text.replace("\u{e4d}\u{e32}", "\u{e33}");
+    CELL.replace_all(&text, |m: &Captures<'_>| {
+        UNIT_SPAN.replace_all(&m[0], "").into_owned()
+    })
+    .into_owned()
+}
+
+/// A Formula block's `\(...\)` or `\[...\]` segments as one display formula, or `None` when the block holds
+/// anything else. Several segments become one `gathered` environment, a line per segment.
+fn display_formula(text: &str) -> Option<String> {
+    static SEGMENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)\\\((.*?)\\\)|\\\[(.*?)\\\]").unwrap());
+    static GAP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\A(?:\s|<br\s*/?>)*\z").unwrap());
+    let mut segments = Vec::new();
+    let mut pos = 0;
+    for m in SEGMENT.captures_iter(text) {
+        let whole = m.get(0).unwrap();
+        if !GAP.is_match(&text[pos..whole.start()]) {
+            return None;
+        }
+        segments.push(m.get(1).or_else(|| m.get(2)).unwrap().as_str().trim());
+        pos = whole.end();
+    }
+    if segments.is_empty() || !GAP.is_match(&text[pos..]) {
+        return None;
+    }
+    segments.retain(|s| !s.is_empty());
+    match segments.as_slice() {
+        [] => None,
+        [one] => Some(format!("$${one}$$")),
+        many => Some(format!(
+            r"$$\begin{{gathered}}{}\end{{gathered}}$$",
+            many.join(r" \\ ")
+        )),
+    }
+}
+
+/// Build the page document. With `openthai`, the OpenThai 2.1+ package defaults apply: page headers and footers are
+/// left out of the Markdown (they stay in the blocks), Formula blocks render as display formulas, and the Markdown
+/// and block contents get [`standard_text`].
+pub(super) fn parse(raw: String, completion: &str, openthai: bool) -> PageDocument {
     let completion = prepare_completion(completion);
+    let found: Vec<_> = elements(&completion).collect();
     let mut page = PageDocument::default();
-    let mut fragments = Vec::new();
-    let mut context = Vec::new();
-    for (coords, body, class) in elements(&completion) {
+    for &(coords, body, class) in &found {
         // The block export strips unknown-token markers before typography cleanup.
         let plain = body
             .replace("<tbc>", "")
@@ -72,9 +117,36 @@ pub(super) fn parse(raw: String, completion: &str) -> PageDocument {
                     .into(),
             });
         }
+        page.blocks.push(DocumentBlock {
+            block_type: class.to_owned(),
+            bbox: coords.map(|v| v as f32),
+            angle: None,
+            content: Some(if openthai {
+                standard_text(&content)
+            } else {
+                content
+            }),
+        });
+    }
+    let view: Vec<_> = found
+        .iter()
+        .filter(|(_, _, class)| !(openthai && matches!(*class, "Page-header" | "Page-footer")))
+        .map(|&(coords, body, class)| {
+            let body = match class {
+                "Formula" if openthai => {
+                    display_formula(body).map_or(Cow::Borrowed(body), Cow::Owned)
+                }
+                _ => Cow::Borrowed(body),
+            };
+            (coords, body, class)
+        })
+        .collect();
+    let mut fragments = Vec::new();
+    let mut context = Vec::new();
+    for (coords, body, class) in &view {
         let literal = normalize_printed_text(class, body).replace("<tbc>", "");
         let value = literal.trim();
-        let markdown = match class {
+        let markdown = match *class {
             "Title" if !value.is_empty() && !value.starts_with('#') => {
                 format!("# {}", latex::promote_html_headers(value))
             }
@@ -90,18 +162,12 @@ pub(super) fn parse(raw: String, completion: &str) -> PageDocument {
         fragments.push(markdown);
         context.push(native_chart::Region {
             class,
-            coords,
-            body,
-        });
-        page.blocks.push(DocumentBlock {
-            block_type: class.to_owned(),
-            bbox: coords.map(|v| v as f32),
-            angle: None,
-            content: Some(content),
+            coords: *coords,
+            body: body.as_ref(),
         });
     }
     native_chart::relocate(&context, &mut fragments);
-    let markdown = if page.blocks.is_empty() {
+    let markdown = if found.is_empty() {
         // Infer headers in the unstructured text while preserving fenced examples.
         latex::to_html(
             MARKERS
@@ -117,7 +183,11 @@ pub(super) fn parse(raw: String, completion: &str) -> PageDocument {
             .collect::<Vec<_>>()
             .join("\n\n")
     };
-    page.markdown = Some(markdown);
+    page.markdown = Some(if openthai {
+        standard_text(&markdown)
+    } else {
+        markdown
+    });
     page.raw_output = Some(raw);
     page
 }
@@ -142,13 +212,13 @@ mod tests {
             block(&prose, "Text"),
         ]
         .concat();
-        let page = parse(format!("{PROMPT}{completion}</s>"), &completion);
+        let page = parse(format!("{PROMPT}{completion}</s>"), &completion, false);
         assert_eq!(page.blocks[0].content.as_deref(), Some(fenced.as_str()));
         assert_eq!(
             page.markdown.unwrap(),
             format!("{fenced}\n\n{table}\n\n{fenced}\n{promoted}")
         );
-        let fallback = parse(format!("{PROMPT}{prose}</s>"), &prose);
+        let fallback = parse(format!("{PROMPT}{prose}</s>"), &prose, false);
         assert!(fallback.blocks.is_empty());
         assert_eq!(fallback.markdown.unwrap(), format!("{fenced}\n{promoted}"));
     }
@@ -179,7 +249,8 @@ mod tests {
             ),
         ] {
             let ids = [prompt.as_slice(), completion].concat();
-            let page = parse_generation(&tokenizer, &ids, prompt.len(), &generation).unwrap();
+            let page =
+                parse_generation(&tokenizer, &ids, prompt.len(), &generation, false).unwrap();
             assert_eq!(page.markdown.as_deref(), Some(markdown));
             assert!(page.blocks.is_empty());
             assert_eq!(
@@ -192,7 +263,7 @@ mod tests {
     #[test]
     fn pixel_export_uses_decimal_source_and_honors_edited_blocks() {
         let completion = "<x_0.9746><y_1.2>caption<x_0.0234><y_0.0123><class_Caption>";
-        let mut page = parse(format!("{PROMPT}{completion}</s>"), completion);
+        let mut page = parse(format!("{PROMPT}{completion}</s>"), completion, false);
         let bbox = |doc: &PageDocument| doc.to_json(1931, 1073)["blocks"][0]["bbox"].clone();
         assert_eq!(
             bbox(&page),
@@ -203,11 +274,36 @@ mod tests {
     }
 
     #[test]
+    fn openthai_view_shapes_markdown_but_keeps_blocks() {
+        let block = |body: &str, class: &str| format!("<x_0><y_0>{body}<x_1><y_1><class_{class}>");
+        let completion = [
+            block("หน้า 1", "Page-header"),
+            block("น\u{e4d}\u{e32}", "Text"),
+            block(r"\(a=b\) <br> \[c\]", "Formula"),
+            block(r"\(x\) and y", "Formula"),
+        ]
+        .concat();
+        let page = parse(format!("{PROMPT}{completion}</s>"), &completion, true);
+        assert_eq!(page.blocks.len(), 4);
+        assert_eq!(page.blocks[1].content.as_deref(), Some("น\u{e33}"));
+        assert_eq!(
+            page.markdown.as_deref(),
+            Some("น\u{e33}\n\n$$\\begin{gathered}a=b \\\\ c\\end{gathered}$$\n\n\\(x\\) and y")
+        );
+        assert_eq!(
+            standard_text(
+                r#"<td rowspan="1" colspan="2">a</td><th colspan="1">b</th> colspan="1""#
+            ),
+            r#"<td colspan="2">a</td><th>b</th> colspan="1""#
+        );
+    }
+
+    #[test]
     fn repair_empty_prefix_and_deduplicate_exact_elements() {
         let block = "<x_0.1><y_0.2>Hello<x_0.9><y_0.4><class_Title>";
         let completion = format!("<x_0><y_0><class_Title>{block}{block}");
         let raw = format!("{PROMPT}{completion}</s>");
-        let page = parse(raw.clone(), &completion);
+        let page = parse(raw.clone(), &completion, false);
         assert_eq!(page.blocks.len(), 1);
         assert_eq!(page.blocks[0].bbox, [0.1, 0.2, 0.9, 0.4]);
         assert_eq!(page.markdown.as_deref(), Some("# Hello"));

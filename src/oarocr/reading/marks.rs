@@ -1,6 +1,6 @@
 //! Reattach displaced Thai marks to the nearest eligible line before final filtering.
 use super::{
-    OAROCR, Reading,
+    OAROCR, Reading, TextPostprocessing,
     geometry::{Quad, line_height},
     text,
 };
@@ -66,6 +66,7 @@ impl OAROCR {
                     })
             })
             .collect();
+        let latin = self.stages.text_postprocessing == TextPostprocessing::ThaiPrinted2_2;
         let junk: Vec<_> = reads
             .iter()
             .enumerate()
@@ -76,6 +77,7 @@ impl OAROCR {
                         r.confidence,
                         self.rec_score_threshold,
                         Some(heights[i] / normal),
+                        latin,
                     )
                     .is_some()
             })
@@ -206,7 +208,8 @@ impl OAROCR {
                     .filter(|c| crate::indra::is_digit(*c))
                     .collect::<String>()
             };
-            if text::drop_reason(&new, r.confidence, self.rec_score_threshold, None).is_some()
+            if text::drop_reason(&new, r.confidence, self.rec_score_threshold, None, latin)
+                .is_some()
                 || (if floating {
                     number(&old) != number(&new)
                 } else {

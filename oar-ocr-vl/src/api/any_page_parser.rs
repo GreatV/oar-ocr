@@ -148,6 +148,8 @@ pub enum AnyPageParserModel {
     Ocria,
     /// flow3rdown/VenusOCR (VenusOCR 2.0).
     VenusOcr,
+    /// iapp/OpenThai2.2-OCR-Markdown-20261127, with the OpenThai package's Markdown conventions.
+    OpenThai22Markdown,
 }
 
 /// The canonical ID table backing [`AnyPageParserModel`] string conversions.
@@ -183,6 +185,10 @@ const MODEL_IDS: &[(&str, AnyPageParserModel)] = &[
     (
         "iapp/OpenThai2.0-OCR-Markdown",
         AnyPageParserModel::OpenThaiMarkdown,
+    ),
+    (
+        "iapp/OpenThai2.2-OCR-Markdown-20261127",
+        AnyPageParserModel::OpenThai22Markdown,
     ),
     ("llamaindex/OCRia-1", AnyPageParserModel::Ocria),
     ("ATH-MaaS/OvisOCR2", AnyPageParserModel::OvisOcr2),
@@ -234,6 +240,7 @@ impl AnyPageParserModel {
             Self::MonkeyOcrV2B => "zenosai/MonkeyOCRv2-B-Parsing",
             Self::Nemotron35Parse => "nvidia/Nemotron-3.5-Parse",
             Self::OpenThaiMarkdown => "iapp/OpenThai2.0-OCR-Markdown",
+            Self::OpenThai22Markdown => "iapp/OpenThai2.2-OCR-Markdown-20261127",
             Self::Ocria => "llamaindex/OCRia-1",
             Self::OvisOcr2 => "ATH-MaaS/OvisOCR2",
             Self::OvisOcr3 => "ATH-MaaS/OvisOCR3",
@@ -590,6 +597,9 @@ impl AnyPageParser {
             AnyPageParserModel::Nemotron35Parse | AnyPageParserModel::OpenThaiMarkdown => {
                 NemotronParse::from_dir(model_dir, device)?.into()
             }
+            AnyPageParserModel::OpenThai22Markdown => NemotronParse::from_dir(model_dir, device)?
+                .with_output(crate::nemotron_parse::NemotronParseOutput::OpenThai)
+                .into(),
             AnyPageParserModel::Ocria => Ocria::from_dir(model_dir, device)?.into(),
             AnyPageParserModel::OvisOcr2 => OvisOcr2::from_dir(model_dir, device)?.into(),
             AnyPageParserModel::OvisOcr3 => OvisOcr3::from_dir(model_dir, device)?.into(),
@@ -682,6 +692,10 @@ impl AnyPageParser {
             )),
             AnyPageParserModel::OpenThaiMarkdown => Some((
                 "b6d9c95c9542de44ab03744d56b841ed212035e3",
+                crate::nemotron_parse::INFERENCE_FILES,
+            )),
+            AnyPageParserModel::OpenThai22Markdown => Some((
+                "a9357989091e4d70310d6fb29de5527b9febe825",
                 crate::nemotron_parse::INFERENCE_FILES,
             )),
             AnyPageParserModel::Ocria => Some((

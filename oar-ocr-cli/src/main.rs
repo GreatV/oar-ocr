@@ -1,6 +1,7 @@
 mod args;
 mod indra;
 mod ocria;
+mod openthai;
 mod parallel;
 mod pdf;
 
@@ -41,6 +42,7 @@ const PARSERS: &[AnyPageParserModel] = &[
     AnyPageParserModel::MonkeyOcrV2B,
     AnyPageParserModel::Nemotron35Parse,
     AnyPageParserModel::OpenThaiMarkdown,
+    AnyPageParserModel::OpenThai22Markdown,
     AnyPageParserModel::Ocria,
     AnyPageParserModel::OvisOcr2,
     AnyPageParserModel::OvisOcr3,
@@ -180,6 +182,9 @@ fn run(cli: Cli) -> Result<()> {
                             OAROCRBuilder::openthai_from_dir(dir)
                         }
                         (Some(OcrPreset::Openthai), None) => OAROCRBuilder::openthai(),
+                        (Some(OcrPreset::Openthai22), dir) => OAROCRBuilder::openthai_2_2_from_dir(
+                            openthai::model_dir(dir.as_deref())?,
+                        ),
                         (Some(OcrPreset::OcriaNano), dir) => {
                             OAROCRBuilder::ocria_nano_from_dir(ocria::model_dir(dir.as_deref())?)
                         }

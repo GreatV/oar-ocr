@@ -82,7 +82,7 @@ pub(crate) enum PageFormat {
 
 #[derive(Args)]
 pub(crate) struct Ocr {
-    /// Select a recognition pipeline: OpenThai Text or OCRia-nano-1
+    /// Select a recognition pipeline: OpenThai Text (v2.1 or 2.2) or OCRia-nano-1
     #[arg(long,value_enum,conflicts_with_all=["size","det","rec","dict"])]
     pub(crate) preset: Option<OcrPreset>,
     /// Load the preset files using upstream names from this directory
@@ -103,6 +103,7 @@ pub(crate) struct Ocr {
 pub(crate) enum OcrPreset {
     Openthai,
     OcriaNano,
+    Openthai22,
 }
 
 #[derive(Clone, Copy, ValueEnum)]

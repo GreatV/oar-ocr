@@ -79,6 +79,7 @@ fn parse_generation(
     ids: &[u32],
     prompt_len: usize,
     generation: &Generation,
+    openthai: bool,
 ) -> Result<PageDocument, Error> {
     let completion: Vec<_> = ids[prompt_len..]
         .iter()
@@ -88,11 +89,25 @@ fn parse_generation(
     Ok(parser::parse(
         decode(tokenizer, ids)?,
         &decode(tokenizer, &completion)?,
+        openthai,
     ))
 }
 
 fn infer(error: candle_core::Error) -> Error {
     crate::runtime::errors::candle_to_ocr_inference("Nemotron Parse", "page inference", error)
+}
+
+/// The postprocessing conventions of a checkpoint's own package.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NemotronParseOutput {
+    /// NVIDIA's Parse postprocessing, used by Nemotron-3.5-Parse and OpenThai2.0-OCR-Markdown.
+    #[default]
+    Parse,
+    /// The OpenThai 2.1 and later package defaults. Blank pages are returned empty without running the model, page
+    /// headers and footers stay out of the Markdown (they remain blocks), Formula blocks are written as `$$...$$`,
+    /// sara am is composed into one character, and `rowspan="1"` and `colspan="1"` are dropped.
+    OpenThai,
 }
 
 /// A page encoder and prefix-causal decoder loaded from a Nemotron Parse family checkpoint.
@@ -106,6 +121,7 @@ pub struct NemotronParse {
     tokenizer: Tokenizer,
     prompt: Vec<u32>,
     generation: Generation,
+    output: NemotronParseOutput,
     draft: Option<dflash2::Draft>,
 }
 
@@ -152,8 +168,20 @@ impl NemotronParse {
             tokenizer,
             prompt,
             generation,
+            output: NemotronParseOutput::Parse,
             draft: None,
         })
+    }
+
+    /// Use the postprocessing conventions of another package for this checkpoint.
+    pub fn with_output(mut self, output: NemotronParseOutput) -> Self {
+        self.output = output;
+        self
+    }
+
+    /// The postprocessing conventions in use.
+    pub fn output(&self) -> NemotronParseOutput {
+        self.output
     }
 
     /// Load a checkpoint together with a DFlash2 draft from an explicit directory.
@@ -394,12 +422,22 @@ fn generation_limit() -> Error {
 impl PageParser for NemotronParse {
     type Options = AnyPageParserOptions;
     fn parse_page(&self, image: &RgbImage, options: &Self::Options) -> Result<PageDocument, Error> {
+        let openthai = self.output == NemotronParseOutput::OpenThai;
+        if openthai && processing::is_blank_page(image)? {
+            return Ok(parser::parse(String::new(), "", true));
+        }
         let ids = self.generate(
             image,
             options
                 .max_new_tokens
                 .unwrap_or(self.generation.max_new_tokens),
         )?;
-        parse_generation(&self.tokenizer, &ids, self.prompt.len(), &self.generation)
+        parse_generation(
+            &self.tokenizer,
+            &ids,
+            self.prompt.len(),
+            &self.generation,
+            openthai,
+        )
     }
 }

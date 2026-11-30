@@ -22,7 +22,7 @@ use oar_ocr_core::domain::adapters::{
     UVDocRectifierAdapterBuilder,
 };
 use oar_ocr_core::domain::tasks::{TextDetectionConfig, TextRecognitionConfig};
-use oar_ocr_core::models::classification::LineRouterModel;
+use oar_ocr_core::models::classification::{LineRouterModel, ThaiNineModel};
 use oar_ocr_core::processors::BoundingBox;
 use reading::options::PageStages;
 pub use reading::options::{
@@ -45,6 +45,7 @@ pub(super) struct OCRPipeline {
     pub(super) text_recognition_adapter: TextRecognitionAdapter,
     pub(super) secondary_recognizer: Option<(TextRecognitionAdapter, SecondaryRouting)>,
     pub(super) scripts: Option<reading::scripts::ScriptModels>,
+    pub(super) thai_nine: Option<ThaiNineModel>,
 }
 
 /// Recognizer for one script group of [`OAROCRBuilder::script_router`].
@@ -131,6 +132,7 @@ pub struct OAROCRBuilder {
     stages: PageStages,
     secondary_recognizer: Option<(ModelSource, SecondaryRouting)>,
     script_router: Option<(ModelSource, [ScriptRecognizer; 3])>,
+    thai_nine_classifier: Option<ModelSource>,
     // Required fields
     text_detection_model: ModelSource,
     text_recognition_model: ModelSource,
@@ -246,6 +248,7 @@ impl OAROCRBuilder {
             stages: PageStages::default(),
             secondary_recognizer: None,
             script_router: None,
+            thai_nine_classifier: None,
             document_orientation_model: None,
             text_line_orientation_model: None,
             document_rectification_model: None,
@@ -312,6 +315,28 @@ impl OAROCRBuilder {
             dir.join("rec_dict.txt"),
         )
         .with_openthai_defaults(dir.join("rec2.onnx"))
+    }
+    /// Load the OpenThai 2.2 preset from the upstream file names in a local directory.
+    ///
+    /// The directory is a snapshot of `iapp/OpenThai2.2-OCR-Text-20261127`. On top of the v2.1 preset it keeps a lone
+    /// Latin letter at line height, writes decimal points in amounts with a decimal comma, and checks every ๕ with
+    /// `judge9.onnx`, which tells the ๙ of typewriters and old letterpress from ๕. The optional phone-photo dewarping
+    /// is not included.
+    ///
+    /// ```no_run
+    /// use oar_ocr::oarocr::OAROCRBuilder;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let ocr = OAROCRBuilder::openthai_2_2_from_dir("OpenThai2.2-OCR-Text-20261127").build()?;
+    /// # let _ = ocr;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn openthai_2_2_from_dir(dir: impl AsRef<std::path::Path>) -> Self {
+        let dir = dir.as_ref();
+        Self::openthai_from_dir(dir)
+            .text_postprocessing(TextPostprocessing::ThaiPrinted2_2)
+            .thai_nine_classifier(dir.join("judge9.onnx"))
     }
     fn with_openthai_defaults(self, secondary: impl Into<ModelSource>) -> Self {
         let mut detection = pp_ocrv6_detection_config(PpOcrV6Size::Tiny);
@@ -417,6 +442,15 @@ impl OAROCRBuilder {
         routing: SecondaryRouting,
     ) -> Self {
         self.secondary_recognizer = Some((model.into(), routing));
+        self
+    }
+    /// Check every ๕ in kept Thai lines with a ๕/๙ classifier such as OpenThai's `judge9.onnx`, and read it as ๙ when
+    /// the classifier gives ๙ a probability of at least 0.95.
+    ///
+    /// It applies with [`TextPostprocessing::ThaiPrinted`] or [`TextPostprocessing::ThaiPrinted2_2`] and frame-span
+    /// CTC decoding, which records where each character was read.
+    pub fn thai_nine_classifier(mut self, model: impl Into<ModelSource>) -> Self {
+        self.thai_nine_classifier = Some(model.into());
         self
     }
     /// Disable secondary recognition for all lines.
@@ -830,6 +864,16 @@ impl OAROCRBuilder {
             None
         };
         let text_recognition_adapter = build_recognizer(text_recognition_model, char_dict_vec)?;
+        let thai_nine = self
+            .thai_nine_classifier
+            .as_ref()
+            .map(|model| {
+                ThaiNineModel::new(
+                    resolve_model_source(model)?,
+                    self.ort_session_config.clone(),
+                )
+            })
+            .transpose()?;
         let pipeline = OCRPipeline {
             rectification_adapter,
             document_orientation_adapter,
@@ -838,6 +882,7 @@ impl OAROCRBuilder {
             text_recognition_adapter,
             secondary_recognizer,
             scripts,
+            thai_nine,
         };
 
         Ok(OAROCR {
