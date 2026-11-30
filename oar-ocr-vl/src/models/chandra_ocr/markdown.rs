@@ -206,7 +206,7 @@ impl Converter<'_> {
     }
 
     /// Chandra's `process_text`: collapse spaces and tabs, escape outside code and math, and trim
-    /// the end of the last text in a list item.
+    /// the end of the last text in a list item; angle brackets are also escaped inside math.
     fn process_text(&self, id: NodeId) -> String {
         static WHITESPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\t ]+").unwrap());
         let mut text = self.string(id).to_string();
@@ -217,7 +217,10 @@ impl Converter<'_> {
             .dom
             .has_ancestor(id, &["pre", "code", "kbd", "samp", "math"])
         {
-            text = escape_html_delimiters(&escape(&text));
+            text = escape(&text);
+        }
+        if !self.dom.has_ancestor(id, &["pre", "code", "kbd", "samp"]) {
+            text = escape_html_delimiters(&text);
         }
         let parent_is_li = self
             .dom
@@ -278,6 +281,8 @@ impl Converter<'_> {
                 if noformat {
                     return text;
                 }
+                // Line breaks become spaces, as in a code span, so a blank line cannot end it.
+                let text = text.replace(['\r', '\n'], " ");
                 let (prefix, suffix, text) = chomp(&text);
                 if text.is_empty() {
                     return String::new();
@@ -580,8 +585,8 @@ fn inline_markup(markup: &str, text: &str, noformat: bool) -> String {
 }
 
 /// Hardening over `markdownify`, which writes decoded text as is: `&lt;img onerror=...&gt;` in the
-/// HTML would otherwise become a live tag in the Markdown. Applied to text nodes outside code and
-/// math and to image descriptions, not in [`escape`], which `convert_a` also runs on rendered
+/// HTML would otherwise become a live tag in the Markdown. Applied to text nodes outside code (math
+/// included) and to image descriptions, not in [`escape`], which `convert_a` also runs on rendered
 /// Markdown that may hold `<sub>` and `<sup>`.
 fn escape_html_delimiters(text: &str) -> String {
     text.replace('<', "&lt;").replace('>', "&gt;")
@@ -660,6 +665,14 @@ mod tests {
         assert_eq!(
             markdown(&format!("<div><p><code>{tag}</code></p></div>")),
             "`<img src=x onerror=alert(1)>`"
+        );
+        assert_eq!(
+            markdown(&format!("<div><p><math>{tag}</math></p></div>")),
+            format!("${tag}$")
+        );
+        assert_eq!(
+            markdown(&format!("<div><p><code>a\n\n{tag}</code></p></div>")),
+            "`a  <img src=x onerror=alert(1)>`"
         );
         assert_eq!(
             markdown(r#"<div><p><a href="https://x.org">x<sup>2</sup></a></p></div>"#),
