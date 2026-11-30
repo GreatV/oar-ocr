@@ -15,9 +15,7 @@ mod config;
 mod ernie;
 mod model;
 mod processing;
-mod projector;
 mod spotting;
-mod vision;
 
 pub use config::{
     PaddleOcrVlConfig, PaddleOcrVlImageProcessorConfig, PaddleOcrVlRopeScaling,

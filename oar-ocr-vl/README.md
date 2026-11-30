@@ -28,6 +28,7 @@ This crate provides native Rust inference for document VLMs using [Candle](https
 | [PaddleOCR-VL-1.5](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5) | 0.9B | PaddleOCR-VL tasks plus text spotting and seal recognition |
 | [PaddleOCR-VL-1.6](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6) | 0.9B | Region-aware refinement, drop-in compatible with the 1.5 loader |
 | [TeleOCR](https://huggingface.co/XingChen-AGI/TeleOCR) | 1.2B | Qwen2.5-VL document parser with text, table (OTSL), formula, code, and layout tasks (formerly NaviDC-OCR) |
+| [VenusOCR 2.0](https://huggingface.co/flow3rdown/VenusOCR) | 1B | PP-DocLayoutV3 page parsing and text, formula, and OTSL table recognition (SigLIP NaViT + Qwen3), with optional PTPv2 speculative decoding |
 | [Unlimited-OCR-2](https://huggingface.co/baidu/Unlimited-OCR-2) | 3B (570M active) | Single- and multi-page document-to-Markdown parsing (DeepEncoder over a DeepSeek-V2 MoE decoder with DASH block-sparse attention) |
 | [WeVisDoc-2B](https://huggingface.co/tencent/WeVisDoc-2B) / [4B](https://huggingface.co/tencent/WeVisDoc-4B) | 2B / 4B | Model-native full-page document-to-Markdown parsing (Qwen3-VL with DeepStack) |
 | [Xiaomi-OCR-0](https://huggingface.co/SeerRay-Lab/Xiaomi-OCR-0) | 0.8B | Model-native full-page document-to-Markdown parsing and text/table/formula/KIE region prompts (Qwen3.5) |
@@ -43,7 +44,7 @@ See [`examples`](examples) for runnable examples.
 1. **Layout detection** to identify document regions and their reading order. `PpDocLayout` is a native Candle port of PP-DocLayoutV2/V3; any other detector can be plugged in through the `LayoutSource` trait.
 2. **VL-based recognition** to extract content from each region
 
-Use DocParser with PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, GLM-OCR, TeleOCR, MiniCPM-OCR, jina-ocr-v1, MonkeyOCRv2, OvisOCR2, OvisOCR3, WeVisDoc, Xiaomi-OCR-0, HunyuanOCR, MinerU2.5/Pro, or MinerU-Diffusion for externally detected crops. HPD-Parsing and Youtu-Parsing-Omni support their model-native page protocols. For complete pages, prefer each model's native path where available: MonkeyOCRv2 `Layout`/`EndToEnd`, OvisOCR2, OvisOCR3, jina-ocr-v1, WeVisDoc, Xiaomi-OCR-0, HPD-Parsing, and Youtu-Parsing-Omni full-page parsing, HunyuanOCR full-page prompts, and the MinerU two-step extraction examples.
+Use DocParser with PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, GLM-OCR, TeleOCR, MiniCPM-OCR, VenusOCR, jina-ocr-v1, MonkeyOCRv2, OvisOCR2, OvisOCR3, WeVisDoc, Xiaomi-OCR-0, HunyuanOCR, MinerU2.5/Pro, or MinerU-Diffusion for externally detected crops. HPD-Parsing and Youtu-Parsing-Omni support their model-native page protocols. For complete pages, prefer each model's native path where available: MonkeyOCRv2 `Layout`/`EndToEnd`, OvisOCR2, OvisOCR3, jina-ocr-v1, WeVisDoc, Xiaomi-OCR-0, HPD-Parsing, and Youtu-Parsing-Omni full-page parsing, HunyuanOCR full-page prompts, and the MinerU two-step extraction examples.
 
 OXR also implements `RecognitionBackend` for text, formula, and table crops, composing with any `LayoutSource` through the shared `LayoutPageParser`/`DocParser` pipeline. Direct model inference additionally supports code and chemical-structure prompts.
 
@@ -119,7 +120,7 @@ let parser = AnyPageParser::from_dir(AnyPageParserModel::HunyuanOcr, "tencent/Hu
 let model: AnyPageParserModel = "tencent/hunyuanocr".parse()?;
 ```
 
-The layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR) require a PP-DocLayout directory in the load options; loading fails with a clear error when it is missing.
+The layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, VenusOCR) require a PP-DocLayout directory in the load options; loading fails with a clear error when it is missing.
 
 With the `auto-download` feature, `AnyPageParser::from_pretrained` downloads the checkpoint named by the model ID when it is not cached, then loads it through the same path:
 
@@ -580,6 +581,27 @@ TeleOCR's region adapter uses the pipeline's newline-prefixed prompts, including
 
 Formula output uses the model-card unwrap/rewrap helper, while the official pipeline applies its seven-step LaTeX repair chain. `AnyPageParser` uses PP-DocLayout for regions, while the official pipeline asks TeleOCR for its own layout pass.
 
+### VenusOCR 2.0
+
+VenusOCR 2.0 pairs a SigLIP NaViT vision tower, shared with PaddleOCR-VL, with a Qwen3 decoder. It reads one cropped region per prompt (`Text Recognition:`, `Formula Recognition:` or `Table Recognition:`) and decodes greedily, as the checkpoint's Transformers script does. Images are resized with the checkpoint processor's torchvision bicubic filter.
+
+```rust
+use oar_ocr_vl::utils::convert_otsl_to_html;
+use oar_ocr_vl::utils::image::load_image;
+use oar_ocr_vl::utils::parse_device;
+use oar_ocr_vl::{VenusOcr, VenusOcrTask};
+
+let model = VenusOcr::from_dir_with_ptp2("flow3rdown/VenusOCR", parse_device("cuda:0")?)?;
+let otsl = model
+    .generate(&[load_image("table.png")?], &[VenusOcrTask::Table], 2048)?
+    .remove(0)?;
+println!("{}", convert_otsl_to_html(&otsl));
+```
+
+`from_dir_with_ptp2` loads the checkpoint's PTPv2 draft from `ptp2/` (`from_dirs` takes it from elsewhere). Each step, the draft reads four target layers' hidden states and proposes five tokens from the last verified token and four mask tokens. The target verifies them in one pass and keeps the longest greedy-matching prefix, so the output is token-for-token the plain greedy output. Images then decode one at a time; without the draft, prompts of equal length decode as a batch.
+
+`AnyPageParser` and `oar parse` pair VenusOCR with PP-DocLayoutV3 and follow the VenusOCR SDK, which keeps the PaddleX 3.6 PaddleOCR-VL pipeline: regions are resized within 112,896 to 1,003,520 pixels, tables convert from OTSL to HTML, and charts and seals are kept as images rather than recognized. Markdown follows the SDK's defaults: plain HTML tables, with page numbers, headers and footers kept. Three things differ from the SDK. Layout post-processing follows PaddleX, the SDK's `paddlex` layout backend, so region polygons can differ by a pixel from its default Transformers backend. The SDK sends crops to its vLLM server as JPEG, while regions here are passed as decoded pixels. Image regions are not written out as files and linked from the Markdown.
+
 ### jina-ocr-v1
 
 jina-ocr-v1 performs end-to-end page-to-Markdown parsing on a DeepSeek-OCR backbone: a SAM ViT-B + CLIP-L DeepEncoder produces visual tokens for a padded 1024px global view plus up to nine 640px dynamic tiles, and a 12-layer DeepSeek-V2 MoE decoder (64 routed + 2 shared experts, top-6, ~570M active parameters) generates greedily under the official sliding-window no-repeat-ngram guard.
@@ -630,7 +652,7 @@ The `oar-ocr-vl` crate includes several examples demonstrating its capabilities.
 
 ### DocParser
 
-This example combines layout detection with a VLM for recognition. It supports PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, GLM-OCR, TeleOCR, and jina-ocr-v1.
+This example combines layout detection with a VLM for recognition. It supports PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, GLM-OCR, TeleOCR, jina-ocr-v1, WeVisDoc, and VenusOCR.
 
 ```bash
 cargo run --release -p oar-ocr-vl --features cuda --example doc_parser -- \
@@ -813,6 +835,18 @@ cargo run --release -p oar-ocr-vl --features cuda --example mineru_diffusion -- 
     --model-dir opendatalab/MinerU-Diffusion-V1-0320-2.5B \
     --device cuda:0 \
     document.jpg
+```
+
+### VenusOCR Direct Inference
+
+Recognize cropped regions with `--task text`, `formula`, or `table`; `--ptp2` enables speculative decoding and `--raw` prints table OTSL as generated. `--layout-dir` parses full pages to Markdown with PP-DocLayoutV3 regions instead.
+
+```bash
+cargo run --release -p oar-ocr-vl --features cuda --example venusocr -- \
+    --model-dir flow3rdown/VenusOCR \
+    --device cuda:0 \
+    --task table --ptp2 \
+    table.png
 ```
 
 ### TeleOCR Direct Inference

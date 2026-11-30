@@ -170,9 +170,9 @@ pub struct AnyPageParserPretrainedOptions {
     pub glm: crate::GlmOcrLoadOptions,
     /// Jina OCR load options.
     pub jina: crate::jina_ocr::JinaOcrLoadOptions,
-    /// Checkpoint source. OpenThai Markdown and Nemotron Parse default to Hugging Face, and other models default to ModelScope.
+    /// Checkpoint source. OpenThai Markdown, Nemotron Parse, OCRia-1 and VenusOCR default to Hugging Face, and other models default to ModelScope.
     pub source: Option<DownloadSource>,
-    /// Override the model revision. The two Nemotron Parse family checkpoints pin their Hugging Face release commits by default.
+    /// Override the model revision. The Hugging Face defaults pin their release commits.
     pub revision: Option<String>,
     /// Layout checkpoint repo downloaded for layout-composed models. `None`
     /// means [`DEFAULT_LAYOUT_REPO`].

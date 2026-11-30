@@ -444,6 +444,13 @@ impl Qwen2VlAttention {
         self.kv_cache.borrow_mut().reset();
     }
 
+    fn trim_kv_cache(&self, len: usize) -> Result<(), Error> {
+        self.kv_cache
+            .borrow_mut()
+            .trim_to(len)
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "trim KV cache", e))
+    }
+
     #[cfg(feature = "cuda")]
     fn kv_cache_len(&self) -> usize {
         self.kv_cache.borrow().current_seq_len()
@@ -690,6 +697,58 @@ impl Qwen2VlTextModel {
         self.norm
             .forward(&hidden_states)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "norm forward", e))
+    }
+
+    /// [`forward`](Self::forward) that also returns the residual stream after the first `n` layers for each `n`
+    /// in `capture` (0 is the input embeddings), the auxiliary hidden states vLLM hands EAGLE-3 and DFlash drafters.
+    pub(crate) fn forward_capturing(
+        &self,
+        inputs_embeds: &Tensor,
+        position_ids: &Tensor,
+        attention_mask: Option<&Tensor>,
+        capture: &[usize],
+    ) -> Result<(Tensor, Vec<Tensor>), Error> {
+        if let Some(&layer) = capture.iter().find(|&&layer| layer > self.layers.len()) {
+            return Err(Error::Config {
+                message: format!(
+                    "{}: cannot capture the hidden state after layer {layer} of {}",
+                    self.model_name,
+                    self.layers.len()
+                ),
+            });
+        }
+        let (cos, sin) = self
+            .rotary_emb
+            .forward_multi_axis(position_ids, inputs_embeds.dtype())?;
+        let cos = select_rope_sections(&cos, &self.mrope_section, 3)?;
+        let sin = select_rope_sections(&sin, &self.mrope_section, 3)?;
+        let mut captured = vec![None; capture.len()];
+        let mut hidden_states = inputs_embeds.clone();
+        for index in 0..=self.layers.len() {
+            for (slot, _) in captured
+                .iter_mut()
+                .zip(capture)
+                .filter(|(_, layer)| **layer == index)
+            {
+                *slot = Some(hidden_states.clone());
+            }
+            if let Some(layer) = self.layers.get(index) {
+                hidden_states = layer.forward(&hidden_states, &cos, &sin, attention_mask)?;
+            }
+        }
+        let hidden = self
+            .norm
+            .forward(&hidden_states)
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "norm forward", e))?;
+        Ok((hidden, captured.into_iter().flatten().collect()))
+    }
+
+    /// Roll every layer's KV cache back to its first `len` positions.
+    pub(crate) fn trim_kv_cache(&self, len: usize) -> Result<(), Error> {
+        for layer in &self.layers {
+            layer.self_attn.trim_kv_cache(len)?;
+        }
+        Ok(())
     }
 
     fn project_logits(&self, hidden_states: &Tensor, lm_head: &Linear) -> Result<Tensor, Error> {
