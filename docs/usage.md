@@ -1234,6 +1234,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Pages keep about their own size (32-pixel multiples, at most 16.7 megapixels), and block boxes are normalized to `[0, 1]`. See the [crate guide](../oar-ocr-vl/README.md#infinity-parser2-flash) for the decoding and post-processing details.
 
+## Typhoon OCR V2
+
+[Typhoon OCR V2](https://huggingface.co/typhoon-ai/typhoon-ocr2-2b) parses Thai and English pages into layout elements in reading order, each with a category, a box and its text, and renders them to Markdown without headers and footers. Select `typhoon-ai/typhoon-ocr2-0.8b` or `typhoon-ai/typhoon-ocr2-2b` with its explicit ID through `AnyPageParser` and `oar parse --model`. The 2B model also extracts key information as JSON and answers questions about a page.
+
+```rust
+use candle_core::Device;
+use oar_ocr_vl::typhoon_ocr::{TyphoonOcr2ParseOptions, TyphoonOcr2Task};
+use oar_ocr_vl::utils::image::load_image;
+use oar_ocr_vl::{PageParser, TyphoonOcr2};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = TyphoonOcr2::from_dir("typhoon-ai/typhoon-ocr2-2b", Device::new_cuda(0)?)?;
+    let image = load_image("receipt.png")?;
+    let page = model.parse_page(&image, &TyphoonOcr2ParseOptions::default())?;
+    for block in &page.blocks {
+        println!("{} {:?} {}", block.block_type, block.bbox, block.content.as_deref().unwrap_or(""));
+    }
+    let options = TyphoonOcr2ParseOptions::default().with_task(TyphoonOcr2Task::ExtractAll);
+    println!("{}", model.parse_page(&image, &options)?.markdown.unwrap_or_default());
+    Ok(())
+}
+```
+
+Pages whose long side is under 1,600 pixels are enlarged to it first, as the model card requires, and pages are read at up to 16.7 megapixels; block boxes are normalized to `[0, 1]`. The weights are Apache-2.0 and also subject to the [OpenTyphoon Terms and Conditions](https://opentyphoon.ai/tac). See the [crate guide](../oar-ocr-vl/README.md#typhoon-ocr-v2) for the decoding and post-processing details.
+
 ## VenusOCR 2.0
 
 [VenusOCR 2.0](https://huggingface.co/flow3rdown/VenusOCR) is a 1B region recognizer for text, LaTeX formulas and OTSL tables. The explicit ID `flow3rdown/VenusOCR` selects it through `AnyPageParser` and `oar parse --model flow3rdown/VenusOCR`, which pair it with PP-DocLayoutV3 like the VenusOCR SDK: text, formula and table regions are recognized, tables are converted to HTML, and charts and seals stay images.

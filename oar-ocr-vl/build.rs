@@ -19,6 +19,7 @@ const MODEL_MODULES: &[&str] = &[
     "paddleocr_vl",
     "pp_doclayout",
     "teleocr",
+    "typhoon_ocr",
     "unlimited_ocr",
     "venusocr",
     "wevisdoc",

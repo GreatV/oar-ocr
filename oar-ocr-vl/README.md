@@ -31,6 +31,7 @@ This crate provides native Rust inference for document VLMs using [Candle](https
 | [PaddleOCR-VL-1.5](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5) | 0.9B | PaddleOCR-VL tasks plus text spotting and seal recognition |
 | [PaddleOCR-VL-1.6](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6) | 0.9B | Region-aware refinement, drop-in compatible with the 1.5 loader |
 | [TeleOCR](https://huggingface.co/XingChen-AGI/TeleOCR) | 1.2B | Qwen2.5-VL document parser with text, table (OTSL), formula, code, and layout tasks (formerly NaviDC-OCR) |
+| [Typhoon OCR V2 0.8B](https://huggingface.co/typhoon-ai/typhoon-ocr2-0.8b) / [2B](https://huggingface.co/typhoon-ai/typhoon-ocr2-2b) | 0.8B / 2B | Thai and English page parsing to layout JSON (reading-ordered blocks with categories and boxes) rendered to Markdown; key-information extraction and questions on the 2B (Qwen3.5; OpenTyphoon Terms and Conditions) |
 | [VenusOCR 2.0](https://huggingface.co/flow3rdown/VenusOCR) | 1B | PP-DocLayoutV3 page parsing and text, formula, and OTSL table recognition (SigLIP NaViT + Qwen3), with optional PTPv2 speculative decoding |
 | [Unlimited-OCR-2](https://huggingface.co/baidu/Unlimited-OCR-2) | 3B (570M active) | Single- and multi-page document-to-Markdown parsing (DeepEncoder over a DeepSeek-V2 MoE decoder with DASH block-sparse attention) |
 | [WeVisDoc-2B](https://huggingface.co/tencent/WeVisDoc-2B) / [4B](https://huggingface.co/tencent/WeVisDoc-4B) | 2B / 4B | Model-native full-page document-to-Markdown parsing (Qwen3-VL with DeepStack) |
@@ -47,7 +48,7 @@ See [`examples`](examples) for runnable examples.
 1. **Layout detection** to identify document regions and their reading order. `PpDocLayout` is a native Candle port of PP-DocLayoutV2/V3; any other detector can be plugged in through the `LayoutSource` trait.
 2. **VL-based recognition** to extract content from each region
 
-Use DocParser with PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, GLM-OCR, TeleOCR, MiniCPM-OCR, VenusOCR, jina-ocr-v1, MonkeyOCRv2, OvisOCR2, OvisOCR3, WeVisDoc, Xiaomi-OCR-0, HunyuanOCR, MinerU2.5/Pro, or MinerU-Diffusion for externally detected crops. HPD-Parsing and Youtu-Parsing-Omni support their model-native page protocols. For complete pages, prefer each model's native path where available: MonkeyOCRv2 `Layout`/`EndToEnd`, OvisOCR2, OvisOCR3, jina-ocr-v1, WeVisDoc, Xiaomi-OCR-0, LightOnOCR-3, Infinity-Parser2-Flash, HPD-Parsing, and Youtu-Parsing-Omni full-page parsing, HunyuanOCR full-page prompts, and the MinerU two-step extraction examples.
+Use DocParser with PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, GLM-OCR, TeleOCR, MiniCPM-OCR, VenusOCR, jina-ocr-v1, MonkeyOCRv2, OvisOCR2, OvisOCR3, WeVisDoc, Xiaomi-OCR-0, HunyuanOCR, MinerU2.5/Pro, or MinerU-Diffusion for externally detected crops. HPD-Parsing and Youtu-Parsing-Omni support their model-native page protocols. For complete pages, prefer each model's native path where available: MonkeyOCRv2 `Layout`/`EndToEnd`, OvisOCR2, OvisOCR3, jina-ocr-v1, WeVisDoc, Xiaomi-OCR-0, LightOnOCR-3, Infinity-Parser2-Flash, Typhoon OCR V2, HPD-Parsing, and Youtu-Parsing-Omni full-page parsing, HunyuanOCR full-page prompts, and the MinerU two-step extraction examples.
 
 OXR also implements `RecognitionBackend` for text, formula, and table crops, composing with any `LayoutSource` through the shared `LayoutPageParser`/`DocParser` pipeline. Direct model inference additionally supports code and chemical-structure prompts.
 
@@ -99,7 +100,7 @@ let options = AnyPageParserOptions::default().with_max_new_tokens(8192);
 let page = parser.parse_page(&image, &options)?;
 ```
 
-Construct it from an already-loaded model with `From`: the model-native parsers (`HpdParsing`, `HunyuanOcr`, `JinaOcr`, `MinerU`, `MinerUDiffusion`, `LightOnOcr3`, `InfinityParser2`, `MonkeyOcrV2`, `Ocria`, `OvisOcr2`, `UnlimitedOcr`, `WeVisDoc`, `XiaomiOcr`, `YoutuParsingOmni`) and `LayoutPageParser` compositions over `PpDocLayout` (`PaddleOcrVl`, `GlmOcr`, `TeleOcr`, `MiniCpmOcr`, `Oxr`). `AnyPageParserOptions` carries the knobs every parser shares: `max_new_tokens` maps to each model's generation budget (including `MinerUDiffusion`'s `gen_length`), and `region_batch_size` applies to the region-batching parsers (`MinerU` and the layout-composed models); parsers without a matching concept ignore the knob. OXR handles regions one at a time and first predicts their reading order with its own page request; `Oxr::with_reading_order(false)` keeps the detector order instead. Code and chemical-structure regions use OXR's dedicated prompts. The layout detector is any `LayoutSource`; the built-in loader uses PP-DocLayout.
+Construct it from an already-loaded model with `From`: the model-native parsers (`HpdParsing`, `HunyuanOcr`, `JinaOcr`, `MinerU`, `MinerUDiffusion`, `LightOnOcr3`, `InfinityParser2`, `TyphoonOcr2`, `MonkeyOcrV2`, `Ocria`, `OvisOcr2`, `UnlimitedOcr`, `WeVisDoc`, `XiaomiOcr`, `YoutuParsingOmni`) and `LayoutPageParser` compositions over `PpDocLayout` (`PaddleOcrVl`, `GlmOcr`, `TeleOcr`, `MiniCpmOcr`, `Oxr`). `AnyPageParserOptions` carries the knobs every parser shares: `max_new_tokens` maps to each model's generation budget (including `MinerUDiffusion`'s `gen_length`), and `region_batch_size` applies to the region-batching parsers (`MinerU` and the layout-composed models); parsers without a matching concept ignore the knob. OXR handles regions one at a time and first predicts their reading order with its own page request; `Oxr::with_reading_order(false)` keeps the detector order instead. Code and chemical-structure regions use OXR's dedicated prompts. The layout detector is any `LayoutSource`; the built-in loader uses PP-DocLayout.
 
 `AnyPageParser::from_dir` loads a named parser from a model directory. The model is always named explicitly by its Hugging Face repo ID (`tencent/HunyuanOCR`, `PaddlePaddle/PaddleOCR-VL-1.5`, …) — most supported models are fine-tunes whose checkpoint configs match their public base models, so the directory cannot identify the model reliably on its own. Each model then loads through its own `from_dir` with its own defaults:
 
@@ -438,6 +439,28 @@ println!("{}", page.markdown.unwrap_or_default());
 ```
 
 `PageParser` follows the package's Transformers backend. The page is resized with Pillow's bicubic filter to 32-pixel multiples within 2,048 to 16,777,216 pixels, as `qwen_vl_utils` does, so pages keep about their own size; `with_max_pixels` lowers the cap for large scans. Decoding is greedy up to 32,768 tokens, like the package. A doc2json answer then goes through the package's post-processing: the `json` code fence is removed, an answer cut off mid-element keeps its complete elements, and every element becomes a page block with its category and its box normalized to `[0, 1]` (`PageDocument::to_json` gives pixels). The Markdown joins the element texts with blank lines and leaves out headers, footers and page footnotes. An answer that is not a JSON array becomes the Markdown as is, with a diagnostic, as in the package. doc2md answers lose their `markdown` code fence. `parse_output` applies the same post-processing to raw output, and `raw_output` keeps the text as generated.
+
+### Typhoon OCR V2
+
+Typhoon OCR V2 reads Thai and English pages without an external layout detector. `typhoon-ai/typhoon-ocr2-0.8b` is a fine-tune of OvisOCR2 and `typhoon-ai/typhoon-ocr2-2b` a fine-tune of Infinity-Parser2-Flash; both are `Qwen3_5ForConditionalGeneration` checkpoints on the shared Qwen3.5 engine, and `TyphoonOcr2::from_dir` loads either. Full-page parsing, the default `TyphoonOcr2Task::Parse`, uses Infinity-Parser2's doc2json prompt and lists the page's layout elements in reading order with a category, a box and the text (Markdown, HTML tables, LaTeX formulas). The 2B model also extracts key information as JSON (`ExtractAll`, or `ExtractFields` with named fields) and answers questions about a page (`Ask`), with the official package's prompts.
+
+```rust
+use oar_ocr_vl::typhoon_ocr::TyphoonOcr2ParseOptions;
+use oar_ocr_vl::utils::image::load_image;
+use oar_ocr_vl::utils::parse_device;
+use oar_ocr_vl::{PageParser, TyphoonOcr2};
+
+let model = TyphoonOcr2::from_dir("typhoon-ai/typhoon-ocr2-2b", parse_device("cuda:0")?)?;
+let page = model.parse_page(&load_image("page.png")?, &TyphoonOcr2ParseOptions::default())?;
+for block in &page.blocks {
+    println!("{} {:?}", block.block_type, block.bbox);
+}
+println!("{}", page.markdown.unwrap_or_default());
+```
+
+`PageParser` follows the official `typhoon-ocr2` package and the model card's Transformers recipe. A page whose long side is under 1,600 pixels is first enlarged to it with Pillow's Lanczos filter, which the model card calls required (`with_upscale_min_long(None)` turns it off). The Transformers processor then resizes the page with torchvision's bicubic filter to 32-pixel multiples within 2,048 to 16,777,216 pixels; the model was trained up to 4 megapixels, and the card reports more accurate text at the larger cap. Decoding is greedy up to 16,384 tokens. The answer goes through a port of the package's `output.py`: text after the JSON is ignored, an answer cut off mid-element keeps its complete elements, and every element becomes a page block with its category and its box normalized to `[0, 1]` (`PageDocument::to_json` gives pixels). The Markdown joins the element texts with blank lines and leaves out headers, footers and page footnotes unless `with_keep_header_footer(true)`. When no element can be recovered, the Markdown is empty and a diagnostic says why, as in the package. Extraction answers become the Markdown as JSON text, and question answers as plain text. `parse_output` applies the same post-processing to raw output, and `raw_output` keeps the text as generated.
+
+The weights are Apache-2.0 and also subject to the [OpenTyphoon Terms and Conditions](https://opentyphoon.ai/tac), which among other things forbid using the output to train or fine-tune models.
 
 ### Youtu-Parsing-Omni
 
@@ -838,6 +861,17 @@ The default doc2json prompt prints each layout element's category and pixel box 
 ```bash
 cargo run --release -p oar-ocr-vl --features cuda --example infinity_parser2 -- \
     --model-dir infly/Infinity-Parser2-Flash \
+    --device cuda:0 \
+    page.png
+```
+
+### Typhoon OCR V2 Page Parsing
+
+The default prints each layout element's category and pixel box before the page Markdown. `--extract` asks for key information as JSON (`--fields` names the fields), `--question` asks about the page, and `--raw` prints the output as generated.
+
+```bash
+cargo run --release -p oar-ocr-vl --features cuda --example typhoon_ocr -- \
+    --model-dir typhoon-ai/typhoon-ocr2-2b \
     --device cuda:0 \
     page.png
 ```

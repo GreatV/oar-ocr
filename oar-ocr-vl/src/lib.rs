@@ -23,6 +23,8 @@
 //!   (Qwen3.5, or Pixtral vision + Qwen3 for the 1B)
 //! - `teleocr` - TeleOCR document parsing VLM (Qwen2.5-VL backbone
 //!   with a windowed vision tower)
+//! - `typhoon_ocr` - Typhoon OCR V2 (0.8B, 2B) Thai and English layout JSON page parsing, key-information
+//!   extraction and questions (Qwen3.5)
 //! - `ocria` - OCRia-1 end-to-end page-to-Markdown parser (Qwen3.5-4B, on the Xiaomi-OCR-0 engine)
 //! - `ovisocr2` - OvisOCR2 end-to-end page-to-Markdown parser (Qwen3.5)
 //! - `ovisocr3` - OvisOCR3 Markdown, structured-page, and region recognition (Qwen3.5)
@@ -120,6 +122,8 @@ pub mod pp_doclayout;
 pub mod structure;
 #[path = "models/teleocr/mod.rs"]
 pub mod teleocr;
+#[path = "models/typhoon_ocr/mod.rs"]
+pub mod typhoon_ocr;
 #[path = "models/unlimited_ocr/mod.rs"]
 pub mod unlimited_ocr;
 pub mod utils;
@@ -159,6 +163,7 @@ pub use ovisocr2::{OvisOcr2, OvisOcr2ParseOptions};
 pub use ovisocr3::{OvisOcr3, OvisOcr3ParseMode, OvisOcr3ParseOptions};
 pub use oxr::{Oxr, OxrGenerationOptions, OxrTask};
 pub use teleocr::{TeleOcr, TeleOcrTask};
+pub use typhoon_ocr::{TyphoonOcr2, TyphoonOcr2ParseOptions, TyphoonOcr2Task};
 pub use unlimited_ocr::{
     UnlimitedOcr, UnlimitedOcrGenerationOptions, UnlimitedOcrParseOptions, UnlimitedOcrViewMode,
 };

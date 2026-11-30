@@ -1,0 +1,9 @@
+Typhoon OCR V2
+
+The prompts are copied from, and the output handling and page enlargement port, the Apache-2.0 typhoon-ocr2 package (github.com/srn-source/typhoon-ocr2: src/typhoon_ocr2/prompts.py, output.py and images.py).
+Copyright 2026 Typhoon Team, SCB 10X Co., Ltd.
+The package is derived from typhoon-ocr (github.com/scb-10x/typhoon-ocr), Copyright the Typhoon OCR Contributors, SCB 10X, licensed under the Apache License 2.0.
+
+Licensed under the Apache License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0
+
+The Typhoon OCR V2 model weights are not part of this crate. They are licensed under the Apache License 2.0 and are also subject to the OpenTyphoon Terms and Conditions: https://opentyphoon.ai/tac
