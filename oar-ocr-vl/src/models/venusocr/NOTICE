@@ -1,0 +1,9 @@
+VenusOCR 2.0
+
+The native model, image preprocessing and PTPv2 draft adapt the Apache-2.0 code published with the flow3rdown/VenusOCR checkpoint (configuration_venusocr.py, modeling_venusocr.py, image_processing_venusocr.py and the vLLM PTPv2 patch under scripts/patches).
+Copyright 2025 The VenusOCR Authors and the HuggingFace Inc. team.
+
+The document-parsing defaults follow the Apache-2.0 VenusOCR SDK (github.com/flow3rdown/VenusOCR), which derives from PaddleX 3.6.0.
+Copyright (c) 2026 VenusOCR. Portions Copyright (c) PaddlePaddle Authors.
+
+Licensed under the Apache License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0

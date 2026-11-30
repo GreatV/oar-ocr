@@ -24,6 +24,8 @@
 //! - `ovisocr2` - OvisOCR2 end-to-end page-to-Markdown parser (Qwen3.5)
 //! - `ovisocr3` - OvisOCR3 Markdown, structured-page, and region recognition (Qwen3.5)
 //! - `oxr` - SoMark OXR-1.0 region recognition and PP-DocLayout page parsing
+//! - `venusocr` - VenusOCR 2.0 region recognition with optional PTPv2 speculative decoding, and PP-DocLayoutV3 page
+//!   parsing (SigLIP NaViT vision + Qwen3)
 //! - `unlimited_ocr` - Unlimited-OCR-2 single- and multi-page parsing
 //!   (DeepEncoder + DeepSeek-V2 MoE with DASH block-sparse attention)
 //! - `wevisdoc` - WeVisDoc end-to-end page-to-Markdown parser (Qwen3-VL
@@ -114,6 +116,8 @@ pub mod teleocr;
 #[path = "models/unlimited_ocr/mod.rs"]
 pub mod unlimited_ocr;
 pub mod utils;
+#[path = "models/venusocr/mod.rs"]
+pub mod venusocr;
 #[path = "models/wevisdoc/mod.rs"]
 pub mod wevisdoc;
 #[path = "models/xiaomi_ocr/mod.rs"]
@@ -149,6 +153,7 @@ pub use teleocr::{TeleOcr, TeleOcrTask};
 pub use unlimited_ocr::{
     UnlimitedOcr, UnlimitedOcrGenerationOptions, UnlimitedOcrParseOptions, UnlimitedOcrViewMode,
 };
+pub use venusocr::{VenusOcr, VenusOcrTask};
 pub use wevisdoc::{WeVisDoc, WeVisDocParseOptions};
 pub use xiaomi_ocr::{XiaomiOcr, XiaomiOcrParseOptions};
 pub use youtu_parsing_omni::{YoutuParsingOmni, YoutuParsingOmniParseOptions};

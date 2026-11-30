@@ -1181,6 +1181,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Pages above 4.1 megapixels are downscaled to that budget, and `OcriaParseOptions::with_max_pixels` changes it. The weights are under the OCRia-1 Model and Code License, which restricts commercial use. See the [crate guide](../oar-ocr-vl/README.md#ocria-1) for the protocol and the license terms.
 
+## VenusOCR 2.0
+
+[VenusOCR 2.0](https://huggingface.co/flow3rdown/VenusOCR) is a 1B region recognizer for text, LaTeX formulas and OTSL tables. The explicit ID `flow3rdown/VenusOCR` selects it through `AnyPageParser` and `oar parse --model flow3rdown/VenusOCR`, which pair it with PP-DocLayoutV3 like the VenusOCR SDK: text, formula and table regions are recognized, tables are converted to HTML, and charts and seals stay images.
+
+```rust
+use candle_core::Device;
+use oar_ocr_vl::utils::image::load_image;
+use oar_ocr_vl::{VenusOcr, VenusOcrTask};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // `from_dir_with_ptp2` also loads the `ptp2/` draft for lossless speculative decoding.
+    let model = VenusOcr::from_dir_with_ptp2("flow3rdown/VenusOCR", Device::new_cuda(0)?)?;
+    let latex = model
+        .generate(&[load_image("formula.png")?], &[VenusOcrTask::Formula], 2048)?
+        .remove(0)?;
+    println!("{latex}");
+    Ok(())
+}
+```
+
+`AnyPageParser` loads the model without the draft, and auto-download fetches only the files it reads. See the [crate guide](../oar-ocr-vl/README.md#venusocr-20) for the decoding details.
+
 ## OpenThai Markdown and Nemotron Parse
 
 Run single-pass document parsing with the checkpoint's repository ID. Each result contains the generated token stream, ordered blocks with content-normalized boxes, rendered Markdown and table conversion diagnostics. Native tables render as HTML so merged cells retain their row and column spans.

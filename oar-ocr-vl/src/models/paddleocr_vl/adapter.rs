@@ -5,14 +5,6 @@ use crate::api::error::{BatchResult, Error};
 use crate::api::recognition::{BackendCapabilities, RecognitionBackend, RecognitionTask};
 use image::RgbImage;
 
-pub(super) fn table_options() -> crate::render::table::OtslOptions {
-    crate::render::table::OtslOptions {
-        cell_markup: crate::render::table::CellMarkup::EscapeAll,
-        emit_unowned_cells: true,
-        ..Default::default()
-    }
-}
-
 fn task(task: RecognitionTask) -> PaddleOcrVlTask {
     match task {
         RecognitionTask::Ocr => PaddleOcrVlTask::Ocr,
@@ -52,7 +44,7 @@ impl RecognitionBackend for PaddleOcrVl {
             render_style: crate::render::markdown::RenderStyle::default()
                 .with_skip_empty_chunks(true)
                 .with_normalize_vision_footnotes(true),
-            table: table_options(),
+            table: crate::render::paddlex::table_options(),
             ..Default::default()
         }
     }
@@ -115,39 +107,12 @@ impl RecognitionBackend for PaddleOcrVl {
 }
 
 fn format_region(label: &str, task: RecognitionTask, raw: &str) -> String {
-    // PaddleX paddleocr_vl/pipeline.py (Apache-2.0), before Markdown rendering.
-    let text = crate::render::text::clean_repetition(
-        raw,
-        task == RecognitionTask::Table,
-        &crate::render::text::RepetitionOptions {
-            minimum_chars: 50,
-            table_minimum_chars: Some(5000),
-            ..Default::default()
-        },
-    );
-    let paired_math = crate::render::text::has_bracket_math(&text);
-    let mut text = crate::render::text::normalize_math_delimiters(
-        &text,
-        &crate::render::text::DelimiterOptions {
-            matching: crate::render::text::BracketMatching::AnyPair,
-            inline: (" $ ", " $"),
-            remove_dollars: true,
-            collapse_brackets: true,
-            ..Default::default()
-        },
-    );
-    if paired_math && label == "formula_number" {
-        text = text.replace('$', "");
+    let text = crate::render::paddlex::region_output(label, task, raw);
+    if task == RecognitionTask::Chart {
+        format_chart(&text)
+    } else {
+        text
     }
-    if task == RecognitionTask::Table && crate::render::table::looks_like_table_tokens(&text) {
-        let html = crate::render::table::convert_otsl_to_html_with_options(&text, &table_options());
-        if !html.is_empty() {
-            text = html;
-        }
-    } else if task == RecognitionTask::Chart {
-        text = format_chart(&text);
-    }
-    text
 }
 
 fn format_chart(text: &str) -> String {

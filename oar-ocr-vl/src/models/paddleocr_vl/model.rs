@@ -3,11 +3,10 @@
 use super::config::{PaddleOcrVlConfig, PaddleOcrVlImageProcessorConfig};
 use super::ernie::Ernie4_5Model;
 use super::processing;
-use super::projector::Projector;
-use super::vision::VisionModel;
 use crate::attention::{
     GenerationMask, combine_masks, create_causal_mask, create_left_padding_mask,
 };
+use crate::backbones::siglip_navit::{SiglipNavitProjector, SiglipNavitVision};
 use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::CudaGraphDrainGuard;
@@ -76,8 +75,8 @@ pub struct PaddleOcrVl {
     tokenizer: Tokenizer,
     llm: Ernie4_5Model,
     lm_head: candle_nn::Linear,
-    vision: VisionModel,
-    projector: Projector,
+    vision: SiglipNavitVision,
+    projector: SiglipNavitProjector,
     eos_token_id: u32,
     sep_token_id: Option<u32>,
     /// Cached tokenized image placeholder (single token)
@@ -152,8 +151,9 @@ impl PaddleOcrVl {
         let lm_head = candle_nn::linear_no_bias(cfg.hidden_size, cfg.vocab_size, vb.pp("lm_head"))
             .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load lm_head", e))?;
 
-        let vision = VisionModel::load(&cfg.vision_config, vb.pp("visual").pp("vision_model"))?;
-        let projector = Projector::load(&cfg, &cfg.vision_config, vb.pp("mlp_AR"))?;
+        let vision_cfg = cfg.vision_config.siglip_navit();
+        let vision = SiglipNavitVision::load(&vision_cfg, vb.pp("visual").pp("vision_model"))?;
+        let projector = SiglipNavitProjector::load(cfg.hidden_size, &vision_cfg, vb.pp("mlp_AR"))?;
 
         #[cfg(feature = "cuda")]
         let _drain_guard = CudaGraphDrainGuard::new(&device);

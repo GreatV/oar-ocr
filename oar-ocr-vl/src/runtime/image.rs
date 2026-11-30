@@ -223,27 +223,54 @@ pub fn pil_resample_to_filter_type(resample: u32) -> Option<FilterType> {
 const PIL_RESAMPLE_PRECISION_BITS: u32 = 22;
 
 /// A Pillow resampling filter: kernel support (in source pixels at unit
-/// scale) and the kernel itself.
+/// scale), the kernel itself, and how its weights are quantized.
 #[derive(Clone, Copy)]
 struct PilFilter {
     support: f64,
     kernel: fn(f64) -> f64,
+    /// Pick the weight precision per axis the way torch's uint8 antialiased
+    /// resize does, instead of Pillow's fixed precision.
+    torch_precision: bool,
 }
 
 const PIL_BICUBIC: PilFilter = PilFilter {
     support: 2.0,
     kernel: pil_bicubic_kernel,
+    torch_precision: false,
 };
 
 const PIL_BILINEAR: PilFilter = PilFilter {
     support: 1.0,
     kernel: |t| (1.0 - t.abs()).max(0.0),
+    torch_precision: false,
 };
 
 const PIL_LANCZOS: PilFilter = PilFilter {
     support: 3.0,
     kernel: pil_lanczos_kernel,
+    torch_precision: false,
 };
+
+/// torch's uint8 antialiased bicubic (`_upsample_bicubic2d_aa`), which torchvision's `resize` runs for uint8 CPU
+/// tensors: Pillow's separable passes with int16 weights whose precision each axis derives from its largest weight.
+const TORCH_BICUBIC_AA: PilFilter = PilFilter {
+    support: 2.0,
+    kernel: torch_bicubic_aa_kernel,
+    torch_precision: true,
+};
+
+/// torch's `aa_filter` for bicubic: Keys a = -0.5 in `cubic_convolution1/2` form.
+fn torch_bicubic_aa_kernel(t: f64) -> f64 {
+    const A: f64 = -0.5;
+    let t = t.abs();
+    if t < 1.0 {
+        ((A + 2.0) * t - (A + 3.0)) * t * t + 1.0
+    } else if t < 2.0 {
+        ((A * t - 5.0 * A) * t + 8.0 * A) * t - 4.0 * A
+    } else {
+        0.0
+    }
+}
 
 /// PIL's `bicubic` filter kernel: Keys a = -0.5 with support 2.
 fn pil_bicubic_kernel(t: f64) -> f64 {
@@ -282,6 +309,8 @@ struct PilResampleAxis {
     bases: Vec<usize>,
     /// Quantized weights for output sample `i` (PIL's clamped window).
     weights: Vec<Vec<i32>>,
+    /// Fractional bits of `weights`.
+    precision: u32,
 }
 
 impl PilResampleAxis {
@@ -296,18 +325,8 @@ impl PilResampleAxis {
         let support = filter.support * filterscale;
         let ksize = (support.ceil() as usize) * 2 + 1;
         let ss = 1.0 / filterscale;
-        let quantize = |weight: f64| -> i32 {
-            let scaled = weight * (1u64 << PIL_RESAMPLE_PRECISION_BITS) as f64;
-            // C `(int)(value ± 0.5)` truncates toward zero.
-            let rounded = if scaled >= 0.0 {
-                scaled + 0.5
-            } else {
-                scaled - 0.5
-            };
-            rounded as i64 as i32
-        };
         let mut bases = Vec::with_capacity(out_dim as usize);
-        let mut weights = Vec::with_capacity(out_dim as usize);
+        let mut rows = Vec::with_capacity(out_dim as usize);
         for index in 0..out_dim as i64 {
             let center = (index as f64 + 0.5) * scale;
             let xmin = ((center - support + 0.5).trunc() as i64).max(0) as usize;
@@ -325,18 +344,48 @@ impl PilResampleAxis {
                 }
             }
             bases.push(xmin);
-            weights.push(row.iter().map(|w| quantize(*w)).collect());
+            rows.push(row);
         }
-        Self { bases, weights }
+        let precision = if filter.torch_precision {
+            // `compute_index_ranges_int16_weights`: the most bits keeping the largest weight within int16.
+            let max = rows.iter().flatten().fold(0f64, |max, &w| max.max(w));
+            (0..22)
+                .find(|bits| (0.5 + max * f64::from(1u32 << (bits + 1))) as i64 >= 1 << 15)
+                .unwrap_or(22)
+        } else {
+            PIL_RESAMPLE_PRECISION_BITS
+        };
+        let quantize = |weight: f64| -> i32 {
+            let scaled = weight * (1u64 << precision) as f64;
+            // C `(int)(value ± 0.5)` truncates toward zero.
+            let rounded = if scaled >= 0.0 {
+                scaled + 0.5
+            } else {
+                scaled - 0.5
+            };
+            rounded as i64 as i32
+        };
+        let weights = rows
+            .iter()
+            .map(|row| row.iter().map(|&w| quantize(w)).collect())
+            .collect();
+        Self {
+            bases,
+            weights,
+            precision,
+        }
     }
 }
 
-/// Shift a fixed-point accumulator back to 8 bits with PIL's rounding bias
-/// and clamp, mirroring `clip8`.
-fn pil_fixed_to_u8(value: i64) -> u8 {
-    let rounded =
-        (value + (1i64 << (PIL_RESAMPLE_PRECISION_BITS - 1))) >> PIL_RESAMPLE_PRECISION_BITS;
-    rounded.clamp(0, 255) as u8
+/// Shift a fixed-point accumulator with `precision` fractional bits back to 8
+/// bits with PIL's rounding bias and clamp, mirroring `clip8`.
+fn pil_fixed_to_u8(value: i64, precision: u32) -> u8 {
+    let bias = if precision == 0 {
+        0
+    } else {
+        1i64 << (precision - 1)
+    };
+    ((value + bias) >> precision).clamp(0, 255) as u8
 }
 
 /// Resize using the Pillow implementation of the Qwen-VL resampling filter.
@@ -455,6 +504,16 @@ fn cv2_cubic_taps(input: u32, output: u32) -> Vec<Cv2CubicTap> {
         .collect()
 }
 
+/// Bicubic resize matching torchvision's `resize(..., BICUBIC, antialias=True)` on a uint8 CPU tensor, which
+/// Transformers' torchvision image processors run. It differs from [`pil_bicubic_resize`] by at most a few levels.
+pub(crate) fn torch_bicubic_aa_resize(
+    image: &RgbImage,
+    width: u32,
+    height: u32,
+) -> Result<RgbImage, Error> {
+    pil_resize(image, width, height, TORCH_BICUBIC_AA)
+}
+
 /// Pillow-exact bilinear RGB resize, including the rounded uint8 intermediate.
 pub(crate) fn pil_bilinear_resize(
     image: &RgbImage,
@@ -552,7 +611,7 @@ fn pil_resize(
                         }
                     }
                     for channel in 0..3 {
-                        out_row[x * 3 + channel] = pil_fixed_to_u8(acc[channel]);
+                        out_row[x * 3 + channel] = pil_fixed_to_u8(acc[channel], axis.precision);
                     }
                 }
             });
@@ -587,7 +646,7 @@ fn pil_resize(
                         }
                     }
                     for (sample, &accumulator) in out_row.iter_mut().zip(acc.iter()) {
-                        *sample = pil_fixed_to_u8(accumulator);
+                        *sample = pil_fixed_to_u8(accumulator, axis.precision);
                     }
                 },
             );
@@ -932,6 +991,38 @@ mod tests {
         );
         let identity = pil_bicubic_resize(&src, 12, 9).expect("identity");
         assert_eq!(identity.as_raw(), src.as_raw());
+    }
+
+    /// torchvision 0.28 `resize(..., BICUBIC, antialias=True)` of a uint8 7x6 pattern: a downscale to 4x3 and a
+    /// mixed resize to 5x9, where Pillow's fixed-precision weights round differently.
+    #[test]
+    fn torch_bicubic_aa_resize_matches_torchvision() {
+        let src: Vec<u8> = (0..42u32)
+            .flat_map(|i| (0..3u32).map(move |c| ((i * 37 + c * 91) % 256) as u8))
+            .collect();
+        let src = RgbImage::from_raw(7, 6, src).expect("source buffer");
+        let down = [
+            17, 108, 201, 79, 176, 48, 147, 195, 67, 209, 42, 135, 23, 114, 207, 85, 182, 54, 153,
+            201, 73, 215, 48, 141, 28, 119, 212, 90, 187, 59, 158, 206, 78, 220, 53, 146,
+        ];
+        assert_eq!(
+            torch_bicubic_aa_resize(&src, 4, 3).unwrap().as_raw(),
+            &down[..]
+        );
+        let mixed = [
+            9, 100, 205, 58, 149, 94, 111, 215, 24, 164, 145, 90, 213, 34, 139, 10, 101, 206, 59,
+            150, 95, 112, 216, 25, 165, 146, 91, 214, 35, 140, 12, 103, 208, 61, 152, 97, 114, 218,
+            27, 167, 148, 93, 216, 37, 142, 15, 106, 211, 64, 155, 100, 117, 221, 30, 170, 151, 96,
+            219, 40, 145, 17, 108, 213, 66, 157, 102, 119, 223, 32, 172, 153, 98, 221, 42, 147, 18,
+            109, 214, 67, 158, 103, 120, 224, 33, 173, 154, 99, 222, 43, 148, 21, 112, 217, 70,
+            161, 106, 123, 227, 36, 176, 157, 102, 225, 46, 151, 23, 114, 219, 72, 163, 108, 125,
+            229, 38, 178, 159, 104, 227, 48, 153, 24, 115, 220, 73, 164, 109, 126, 230, 39, 179,
+            160, 105, 228, 49, 154,
+        ];
+        assert_eq!(
+            torch_bicubic_aa_resize(&src, 5, 9).unwrap().as_raw(),
+            &mixed[..]
+        );
     }
 
     /// PaddleOCR-VL's spotting upscale: Pillow 12.1.0

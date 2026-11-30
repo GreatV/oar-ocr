@@ -57,6 +57,24 @@ pub struct PaddleOcrVlVisionConfig {
     pub hidden_act: String,
 }
 
+impl PaddleOcrVlVisionConfig {
+    pub(crate) fn siglip_navit(&self) -> crate::backbones::siglip_navit::SiglipNavitConfig {
+        crate::backbones::siglip_navit::SiglipNavitConfig {
+            model_name: "PaddleOCR-VL",
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            num_attention_heads: self.num_attention_heads,
+            num_hidden_layers: self.num_hidden_layers,
+            num_channels: self.num_channels,
+            image_size: self.image_size,
+            patch_size: self.patch_size,
+            spatial_merge_size: self.spatial_merge_size,
+            layer_norm_eps: self.layer_norm_eps,
+            hidden_act: self.hidden_act.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PaddleOcrVlConfig {
     pub hidden_size: usize,
