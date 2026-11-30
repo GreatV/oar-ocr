@@ -1130,6 +1130,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Use `predict` for ordinary `OAROCRResult` pages. Use `predict_with_rows` to get the row IDs needed to join neighboring cells with spaces and distinct rows with newlines. With automatic model downloads enabled, use `OAROCRBuilder::openthai()` to resolve the registered filenames. [Model files](models.md#openthai-text)
 
+`OAROCRBuilder::openthai_2_2_from_dir` loads a snapshot of OpenThai2.2-OCR-Text-20261127 and follows runtime 2.2.1. It keeps a lone Latin letter at line height, such as a timetable day code, writes a decimal point in an amount whose last comma has exactly two digits after it, and checks every ๕ in a kept line with `judge9.onnx`. That classifier reads the long-tailed ๙ of typewriters and old letterpress as ๙. The same steps are available on any builder as `text_postprocessing(TextPostprocessing::ThaiPrinted2_2)` and `thai_nine_classifier(model)`. The runtime's optional phone-photo dewarping is not included. On the command line, `oar ocr --preset openthai22` downloads the pinned snapshot from Hugging Face unless `--model-dir` is given.
+
 ## OCRia-nano-1
 
 The OCRia-nano-1 preset reads pages in Latin, CJK, right-to-left and about 17 other scripts on CPU. It detects lines, turns sideways and upside-down pages, cuts boxes at column gutters, and routes each line to one of four recognizers. Lines come back in the detector's order, top to bottom in 8-pixel bands. Download the [model files](models.md#ocria-nano-1) first; their license restricts commercial use.
@@ -1186,8 +1188,11 @@ Pages above 4.1 megapixels are downscaled to that budget, and `OcriaParseOptions
 Run single-pass document parsing with the checkpoint's repository ID. Each result contains the generated token stream, ordered blocks with content-normalized boxes, rendered Markdown and table conversion diagnostics. Native tables render as HTML so merged cells retain their row and column spans.
 
 ```bash
+oar parse --model iapp/OpenThai2.2-OCR-Markdown-20261127 page.png
 oar parse --model iapp/OpenThai2.0-OCR-Markdown --model-dir checkpoints/openthai page.png
 oar parse --model nvidia/Nemotron-3.5-Parse --model-dir checkpoints/nemotron page.png
 ```
 
-Use `--source huggingface` with a model ID to resolve a snapshot. Both checkpoints use f32 on every device, including CUDA, and produce layout and content in a single decoding pass.
+Use `--source huggingface` with a model ID to resolve a snapshot. The checkpoints use f32 on every device, including CUDA, and produce layout and content in a single decoding pass.
+
+OpenThai2.2-OCR-Markdown-20261127 has new weights; its prompt, tokenizer and image processing match 2.0. Its ID also applies the Markdown conventions of the OpenThai 2.2 package, which library callers select with `NemotronParse::with_output(NemotronParseOutput::OpenThai)`. A blank page returns empty without running the model. Page headers and footers stay out of the Markdown but remain blocks, and a Formula block becomes one `$$...$$` display formula. Sara am is written as one character, and `rowspan="1"` and `colspan="1"` are dropped. The package's optional turning and dewarping of phone photos are not included.

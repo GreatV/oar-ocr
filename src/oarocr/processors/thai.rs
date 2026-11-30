@@ -1,7 +1,8 @@
-//! Thai canonicalization and line filtering from OpenThai2.0-OCR-Text 2.1.3.
+//! Thai canonicalization and line filtering from OpenThai2.0-OCR-Text 2.1.3, with the 2.2 rules opt-in.
 use regex::Regex;
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 const VOWELS: &str = "ัิีึืฺุู็";
 const TONES: &str = "่้๊๋์๎";
@@ -90,6 +91,64 @@ pub(crate) fn canonical(text: &str) -> String {
     out
 }
 
+/// Python's `\d` (a Unicode decimal digit).
+fn decimal(c: char) -> bool {
+    c.is_ascii_digit() || (!c.is_ascii() && c.general_category() == GeneralCategory::DecimalNumber)
+}
+
+/// OpenThai 2.2's `decimal_comma`: an amount whose last comma has exactly two digits after it gets a decimal point
+/// ("88,226,21" to "88,226.21", "280,00" to "280.00"). Matches `(?<![\d.,])(\d{1,3}(?:,\d{3})*),(\d{2})(?![\d.,])` the
+/// way Python's backtracking engine does.
+pub(crate) fn decimal_commas(text: &str) -> String {
+    let cs: Vec<char> = text.chars().collect();
+    let stop = |i: usize| {
+        cs.get(i)
+            .is_some_and(|&c| decimal(c) || c == '.' || c == ',')
+    };
+    let digits_at =
+        |i: usize, n: usize| i + n <= cs.len() && cs[i..i + n].iter().all(|&c| decimal(c));
+    // The comma position of the match starting at `i`, preferring the most digits and groups.
+    let matched = |i: usize| {
+        (1..=3).rev().filter(|&n| digits_at(i, n)).find_map(|n| {
+            let mut ends = vec![i + n];
+            while let Some(&end) = ends.last() {
+                if cs.get(end) != Some(&',') || !digits_at(end + 1, 3) {
+                    break;
+                }
+                ends.push(end + 4);
+            }
+            ends.into_iter()
+                .rev()
+                .find(|&q| cs.get(q) == Some(&',') && digits_at(q + 1, 2) && !stop(q + 3))
+        })
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < cs.len() {
+        if (i == 0 || !stop(i - 1))
+            && let Some(q) = matched(i)
+        {
+            out.extend(&cs[i..q]);
+            out.push('.');
+            out.extend(&cs[q + 1..q + 3]);
+            i = q + 3;
+            continue;
+        }
+        out.push(cs[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Whether `new` differs from `old` only by ๕ read again as ๙.
+pub(crate) fn only_nines(old: &str, new: &str) -> bool {
+    old.chars().count() == new.chars().count()
+        && old
+            .chars()
+            .zip(new.chars())
+            .all(|(a, b)| a == b || (a, b) == ('๕', '๙'))
+}
+
 pub(crate) fn digits(c: char) -> bool {
     c.is_ascii_digit() || matches!(c, '๐'..='๙')
 }
@@ -100,11 +159,14 @@ pub(crate) fn mixed(s: &str) -> usize {
         .sum()
 }
 
+/// Why a line is dropped. A line of one character survives at line height when it is a digit or, with `latin`
+/// (OpenThai 2.2), a Latin letter.
 pub(crate) fn drop_reason(
     text: &str,
     conf: f64,
     threshold: f32,
     height: Option<f32>,
+    latin: bool,
 ) -> Option<&'static str> {
     if text.is_empty() {
         return Some("empty");
@@ -114,7 +176,8 @@ pub(crate) fn drop_reason(
     }
     let mut bare = text.chars().filter(|&c| c != ' ');
     let count = bare.clone().count();
-    if count < 2 && !(count == 1 && bare.all(digits) && height.is_some_and(|h| h as f64 >= 0.62)) {
+    let lone = |c: char| digits(c) || (latin && c.is_ascii_alphabetic());
+    if count < 2 && !(count == 1 && bare.all(lone) && height.is_some_and(|h| h as f64 >= 0.62)) {
         return Some("too_short");
     }
     if conf < 0.9 {
@@ -154,9 +217,36 @@ mod tests {
 
     #[test]
     fn single_digits_survive_only_at_line_height() {
-        assert_eq!(drop_reason("๗", 0.95, 0.8, Some(0.63)), None);
-        assert_eq!(drop_reason("7", 0.95, 0.8, Some(0.61)), Some("too_short"));
-        assert_eq!(drop_reason("ก", 0.99, 0.8, Some(1.)), Some("too_short"));
+        assert_eq!(drop_reason("๗", 0.95, 0.8, Some(0.63), false), None);
+        assert_eq!(
+            drop_reason("7", 0.95, 0.8, Some(0.61), false),
+            Some("too_short")
+        );
+        assert_eq!(
+            drop_reason("ก", 0.99, 0.8, Some(1.), true),
+            Some("too_short")
+        );
+        assert_eq!(
+            drop_reason("M", 0.99, 0.8, Some(1.), false),
+            Some("too_short")
+        );
+        assert_eq!(drop_reason("M", 0.99, 0.8, Some(1.), true), None);
+    }
+
+    #[test]
+    fn decimal_commas_follow_the_lookaround_pattern() {
+        for (text, expected) in [
+            ("88,226,21 บาท", "88,226.21 บาท"),
+            ("280,00", "280.00"),
+            ("๑,๒๓๔,๕๖", "๑,๒๓๔.๕๖"),
+            ("1,234,567", "1,234,567"),
+            ("12,345,678", "12,345,678"),
+            ("1,23.4", "1,23.4"),
+            ("x1,234,56,7", "x1,234,56,7"),
+            ("a 9,99, b 10,5", "a 9,99, b 10,5"),
+        ] {
+            assert_eq!(decimal_commas(text), expected, "{text}");
+        }
     }
 
     #[test]

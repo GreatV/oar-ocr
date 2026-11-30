@@ -240,6 +240,11 @@ const PIL_BILINEAR: PilFilter = PilFilter {
     kernel: |t| (1.0 - t.abs()).max(0.0),
 };
 
+const PIL_BOX: PilFilter = PilFilter {
+    support: 0.5,
+    kernel: |t| if t > -0.5 && t <= 0.5 { 1.0 } else { 0.0 },
+};
+
 const PIL_LANCZOS: PilFilter = PilFilter {
     support: 3.0,
     kernel: pil_lanczos_kernel,
@@ -462,6 +467,11 @@ pub(crate) fn pil_bilinear_resize(
     height: u32,
 ) -> Result<RgbImage, Error> {
     pil_resize(image, width, height, PIL_BILINEAR)
+}
+
+/// Pillow-exact `Image.BOX` RGB resize.
+pub(crate) fn pil_box_resize(image: &RgbImage, width: u32, height: u32) -> Result<RgbImage, Error> {
+    pil_resize(image, width, height, PIL_BOX)
 }
 
 /// PIL-exact `Image.LANCZOS` resize of an RGB image; see

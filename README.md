@@ -25,7 +25,7 @@ Install the standalone tool with `cargo install oar-ocr-cli` (or add `--features
 
 ```bash
 oar ocr page.png
-oar ocr --preset openthai thai-page.png --device cpu
+oar ocr --preset openthai22 thai-page.png --device cpu
 oar ocr --preset ocria-nano page.png --device cpu
 oar indra page.png --device cpu
 oar structure page.png -o documents
@@ -171,7 +171,7 @@ Both pipelines export the same [page JSON](docs/page-format.md): `page.to_json(w
 
 ## Supported Models
 
-OpenThai2.0-OCR-Text reads printed Thai and English into ordered lines and word boxes. Its second recognizer handles Latin look-alikes in loopless Thai fonts. [OpenThai usage guide](docs/usage.md#openthai-text)
+OpenThai Text reads printed Thai and English into ordered lines and word boxes. Its second recognizer handles Latin look-alikes in loopless Thai fonts, and the 2.2 preset adds a classifier that tells the ๙ of typewriters and old letterpress from ๕. [OpenThai usage guide](docs/usage.md#openthai-text)
 
 OCRia-nano-1 reads Latin, CJK, right-to-left and about 17 other scripts on CPU with a line detector, a script router and four recognizers. Its LayoutNet model turns the recognized lines into layout blocks and tables for the structure pipeline. The weights are under the OCRia-nano-1 Model License. The CLI downloads them from LlamaIndex's Hugging Face repository, and the library reads a directory you provide. [OCRia-nano-1 usage guide](docs/usage.md#ocria-nano-1)
 
@@ -212,6 +212,7 @@ The [`oar-ocr-vl`](oar-ocr-vl/README.md) crate provides native [Candle](https://
 | [Nemotron-3.5-Parse](https://huggingface.co/nvidia/Nemotron-3.5-Parse) | 0.63B | Visual-prefix document parsing with content-normalized boxes |
 | [OCRia-1](https://huggingface.co/llamaindex/OCRia-1) | 4B | Model-native full-page document-to-Markdown parsing: HTML tables, charts as data tables, LaTeX formulas, Mermaid diagrams (Qwen3.5-4B; restricted license) |
 | [OpenThai2.0-OCR-Markdown](https://huggingface.co/iapp/OpenThai2.0-OCR-Markdown) | 0.63B | Printed Thai and English pages with ordered blocks, Markdown and HTML tables |
+| [OpenThai2.2-OCR-Markdown](https://huggingface.co/iapp/OpenThai2.2-OCR-Markdown-20261127) | 0.63B | The 2.2 weights with the OpenThai package's Markdown conventions |
 | [OvisOCR2](https://huggingface.co/ATH-MaaS/OvisOCR2) | 0.8B | Model-native full-page document-to-Markdown parsing |
 | [OvisOCR3](https://huggingface.co/ATH-MaaS/OvisOCR3) | 0.8B | Model-native Markdown or structured page parsing, text, formula, HTML table, and chart recognition |
 | [OXR-1.0](https://huggingface.co/SoMarkAI/OXR-1.0) | 1.4B | PP-DocLayout page parsing and text, formula, HTML table, code, and chemical-structure recognition |

@@ -14,11 +14,12 @@ use super::{
 use crate::oarocr::{TextRegion, processors::scripts::is_junk, processors::thai as text};
 use geometry::{Quad, Transform};
 use image::{RgbImage, imageops};
+use oar_ocr_core::models::classification::ThaiNineModel;
 use oar_ocr_core::{
     core::OCRError,
     processors::{BoundingBox, CtcFrame, Point as BoxPoint},
 };
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 /// Label of a region read from a faint short-token candidate.
 pub(in crate::oarocr) const FAINT_LABEL: &str = "faint";
 
@@ -242,11 +243,29 @@ impl OAROCR {
         mut page: PageRead,
         back: &Transform,
     ) -> Result<(Vec<TextRegion>, Vec<usize>), OCRError> {
-        let thai = self.stages.text_postprocessing == TextPostprocessing::ThaiPrinted;
+        let rules = self.stages.text_postprocessing;
+        let thai = matches!(
+            rules,
+            TextPostprocessing::ThaiPrinted | TextPostprocessing::ThaiPrinted2_2
+        );
+        let v2_2 = rules == TextPostprocessing::ThaiPrinted2_2;
         let frag = if self.stages.reattach_marks || thai {
             self.attach_marks(img, &mut page.boxes, &mut page.reads)?
         } else {
             vec![false; page.boxes.len()]
+        };
+        let nines = if thai {
+            self.nine_pass(img, &page, &frag)?
+        } else {
+            HashMap::new()
+        };
+        let clean = |raw: &str| {
+            let value = text::canonical(raw);
+            if v2_2 {
+                text::decimal_commas(&value)
+            } else {
+                value
+            }
         };
         let normal = geometry::line_height(&page.boxes);
         // Script-routed pages drop detector false positives instead of returning them empty.
@@ -259,8 +278,8 @@ impl OAROCR {
                     continue;
                 }
                 let (r, q) = (&page.reads[i], &page.boxes[i]);
-                let value = if thai {
-                    text::canonical(&r.text)
+                let mut value = if thai {
+                    clean(&r.text)
                 } else if r.confidence < f64::from(self.rec_score_threshold) {
                     String::new()
                 } else {
@@ -272,10 +291,17 @@ impl OAROCR {
                         r.confidence,
                         self.rec_score_threshold,
                         Some((q[0] - q[3]).norm() / normal),
+                        v2_2,
                     )
                     .is_some()
                 {
                     continue;
+                }
+                if let Some(raw) = nines.get(&i) {
+                    let read_again = clean(raw);
+                    if text::only_nines(&value, &read_again) {
+                        value = read_again;
+                    }
                 }
                 if drop_junk && (value.trim().is_empty() || is_junk(&value, r.confidence as f32)) {
                     continue;
@@ -324,6 +350,62 @@ impl OAROCR {
         Ok((regions, row_ids))
     }
 }
+
+impl OAROCR {
+    /// The raw readings of lines in which the ๕/๙ classifier takes some ๕ for ๙, with those characters changed.
+    ///
+    /// Only kept horizontal lines whose frames spell their text are checked, each ๕ in a window of the line cut as
+    /// it was read.
+    fn nine_pass(
+        &self,
+        img: &RgbImage,
+        page: &PageRead,
+        frag: &[bool],
+    ) -> Result<HashMap<usize, String>, OCRError> {
+        let Some(model) = &self.pipeline.thai_nine else {
+            return Ok(HashMap::new());
+        };
+        let (mut at, mut windows) = (Vec::new(), Vec::new());
+        for (i, read) in page.reads.iter().enumerate() {
+            let Some(frames) = read.frames.as_deref() else {
+                continue;
+            };
+            if frag[i]
+                || !read.text.contains('๕')
+                || frames.is_empty()
+                || frames.iter().map(|f| f.ch).ne(read.text.chars())
+            {
+                continue;
+            }
+            let line = geometry::crop(img, &page.boxes[i]);
+            // A vertical run is read turned, so its frames do not index this cut.
+            if f64::from(line.height()) >= 1.5 * f64::from(line.width()) {
+                continue;
+            }
+            for (k, frame) in frames.iter().enumerate().filter(|(_, f)| f.ch == '๕') {
+                if let Some(window) = ThaiNineModel::window(&line, frame.left, frame.right) {
+                    at.push((i, k));
+                    windows.push(window);
+                }
+            }
+        }
+        let mut lines: HashMap<usize, Vec<char>> = HashMap::new();
+        for ((i, k), p) in at.into_iter().zip(model.probabilities(&windows)?) {
+            if f64::from(p) >= NINE_THRESHOLD {
+                lines
+                    .entry(i)
+                    .or_insert_with(|| page.reads[i].text.chars().collect())[k] = '๙';
+            }
+        }
+        Ok(lines
+            .into_iter()
+            .map(|(i, chars)| (i, chars.into_iter().collect()))
+            .collect())
+    }
+}
+
+/// OpenThai 2.2's `judge9.threshold`.
+const NINE_THRESHOLD: f64 = 0.95;
 
 fn map_polygon(bbox: &BoundingBox, back: &Transform) -> BoundingBox {
     if *back == Transform::identity() {

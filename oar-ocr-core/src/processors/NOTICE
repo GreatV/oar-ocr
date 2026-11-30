@@ -17,3 +17,17 @@ models/classification/line_router.rs, models/layout_net/.
 
 The OCRia-nano-1 model files that this code runs are not part of this crate.
 LlamaIndex distributes them under the OCRia-nano-1 Model License.
+
+OpenThai2.2-OCR-Text (iApp Technology)
+
+The ๕/๙ classifier window is adapted from iApp Technology's
+OpenThai2.2-OCR-Text-20261127 v2.2.1 runtime (runtime/line_engine.py):
+
+  https://huggingface.co/iapp/OpenThai2.2-OCR-Text-20261127
+  Copyright (c) iApp Technology
+  Licensed under the Apache License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0
+
+Files: models/classification/thai_nine.rs.
+
+The judge9.onnx classifier that this code runs is not part of this crate.
+iApp distributes it under the Apache License, Version 2.0.

@@ -23,6 +23,9 @@ pub enum TextPostprocessing {
     Standard,
     /// Normalize printed Thai and filter low-confidence and detached mark readings.
     ThaiPrinted,
+    /// [`ThaiPrinted`](Self::ThaiPrinted) with the OpenThai 2.2 rules: a lone Latin letter at line height is kept like
+    /// a lone digit, and an amount whose last comma has exactly two digits after it gets a decimal point.
+    ThaiPrinted2_2,
 }
 /// Selects the document orientation policy.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

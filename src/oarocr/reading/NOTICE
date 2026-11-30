@@ -24,7 +24,9 @@ This model includes or is derived from the following Apache-2.0 licensed work:
 det.onnx is PP-OCRv6_tiny_det as distributed. rec.onnx is a fine-tune of
 PP-OCRv6_tiny_rec with a replaced Thai classifier, trained by iApp.
 
-The Rust implementation adapts the image processing, reading order and Thai text normalization from iApp Technology's OpenThai2.0-OCR-Text v2.1.3 runtime under Apache-2.0. The second recognizer is the iApp loopless-font fine-tune.
+The Rust implementation adapts the image processing, reading order and Thai text normalization from iApp Technology's OpenThai2.0-OCR-Text v2.1.3 runtime under Apache-2.0, and the decimal-comma and single-letter rules and the ๕/๙ check from the OpenThai2.2-OCR-Text-20261127 v2.2.1 runtime. The second recognizer is the iApp loopless-font fine-tune.
+
+judge9.onnx (OpenThai2.2-OCR-Text 2.2.1) was trained from scratch by iApp and is Apache-2.0.
 
 OpenCV 4.12.0, rotcalipers.cpp
 
