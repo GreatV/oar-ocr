@@ -3,9 +3,14 @@
 //! The text decoder alternates three Gated DeltaNet linear-attention layers
 //! with one full-attention layer ([`text`], zero-centred decoder RMSNorm,
 //! gated attention output, interleaved MRoPE) and recurs through the Gated
-//! Delta Rule kernel ([`gated_delta`]). Model crates own tokenization, prompt
-//! assembly, preprocessing, and generation; the backbone only maps tensors to
-//! tensors.
+//! Delta Rule kernel ([`gated_delta`]). [`vlm`] runs whole
+//! `Qwen3_5ForConditionalGeneration` checkpoints (configuration in
+//! [`vlm_config`], image preprocessing in [`vlm_processing`]): the checkpoint
+//! layout, chat framing and greedy decoding they all share. Model modules own
+//! their prompts, page sizes and post-processing.
 
 pub(crate) mod gated_delta;
 pub(crate) mod text;
+pub(crate) mod vlm;
+pub(crate) mod vlm_config;
+pub(crate) mod vlm_processing;

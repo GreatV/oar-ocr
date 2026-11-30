@@ -1,0 +1,9 @@
+LightOnOCR-3
+
+The escaped-dollar repair and the grounding-output parsing port the Apache-2.0 LightOnOCR client (github.com/lightonai/LightOnOCR: lightonocr/postprocess/fix_escaped_dollars.py and lightonocr/grounding.py), and page fitting follows its lightonocr/render.py.
+Copyright LightOn.
+
+The 1B model and its image preprocessing adapt the Apache-2.0 Transformers implementations of LightOnOCR and Pixtral (modeling_lighton_ocr.py, modeling_pixtral.py, image_processing_pixtral.py).
+Copyright 2026 The LightOn Team and The HuggingFace Inc. team.
+
+Licensed under the Apache License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0

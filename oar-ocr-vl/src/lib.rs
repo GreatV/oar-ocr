@@ -18,6 +18,8 @@
 //! - `monkeyocrv2` - MonkeyOCRv2-S/B-Parsing full-page and region parsing
 //! - `jina_ocr` - jina-ocr-v1 end-to-end page-to-Markdown parser (SAM+CLIP
 //!   DeepEncoder over a DeepSeek-V2 MoE decoder)
+//! - `lighton_ocr` - LightOnOCR-3 (0.8B, 1B, 4B) end-to-end page transcription and grounded layout blocks
+//!   (Qwen3.5, or Pixtral vision + Qwen3 for the 1B)
 //! - `teleocr` - TeleOCR document parsing VLM (Qwen2.5-VL backbone
 //!   with a windowed vision tower)
 //! - `ocria` - OCRia-1 end-to-end page-to-Markdown parser (Qwen3.5-4B, on the Xiaomi-OCR-0 engine)
@@ -88,6 +90,8 @@ pub mod hunyuanocr;
 #[path = "models/jina_ocr/mod.rs"]
 pub mod jina_ocr;
 pub mod layout;
+#[path = "models/lighton_ocr/mod.rs"]
+pub mod lighton_ocr;
 #[path = "models/mineru/mod.rs"]
 pub mod mineru;
 #[path = "models/mineru_diffusion/mod.rs"]
@@ -139,6 +143,7 @@ pub use hunyuanocr::{
     DFlashConfig, DFlashTargetConfig, HunyuanOcr, HunyuanOcrParseOptions, HunyuanOcrVersion,
 };
 pub use jina_ocr::{JinaOcr, JinaOcrLoadOptions, JinaOcrParseOptions};
+pub use lighton_ocr::{LightOnOcr3, LightOnOcr3Mode, LightOnOcr3ParseOptions, LightOnOcr3Variant};
 pub use mineru::{MinerU, MinerUParseOptions};
 pub use mineru_diffusion::{
     DiffusionGenerationConfig, MinerUDiffusion, MinerUDiffusionParseOptions,

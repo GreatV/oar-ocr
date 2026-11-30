@@ -1,4 +1,4 @@
-//! Xiaomi-OCR-0 image preprocessing.
+//! Image preprocessing of `Qwen3_5ForConditionalGeneration` checkpoints.
 //!
 //! Follows the official Qwen3-VL image processor: smart-resize the page to
 //! patch-aligned dimensions inside the pixel-area bounds advertised by
@@ -7,34 +7,49 @@
 //! normalization) come from [`crate::runtime::image`]; only the model glue
 //! lives here. Unlike the shared Qwen-VL preprocessor, sub-factor crops are
 //! upscaled rather than rejected, matching the OvisOCR2 path this mirrors.
+//!
+//! The resize and normalization follow either the slow (Pillow) or the default fast (torchvision)
+//! Transformers processor; see [`Qwen35VlResize`].
 
-use super::config::{XiaomiOcrProcessorConfig, XiaomiOcrVisionConfig};
+use super::vlm_config::{Qwen35VlProcessorConfig, Qwen35VlVisionConfig};
 use crate::error::Error;
-use crate::runtime::image::image_to_merge_grouped_patches;
-use crate::utils::{
-    candle_to_ocr_processing,
-    image::{qwen_vl_resize, smart_resize},
+use crate::runtime::errors::candle_to_ocr_processing;
+use crate::runtime::image::{
+    image_to_merge_grouped_patches, qwen_vl_resize, smart_resize, torch_bicubic_aa_resize,
 };
 use candle_core::{DType, Device, Tensor};
 use image::RgbImage;
 
-#[derive(Debug, Clone)]
-pub struct XiaomiOcrImageInputs {
-    pub pixel_values: Tensor,
-    pub grid_thw: (usize, usize, usize),
-    pub num_image_tokens: usize,
+/// Which Transformers image processor a checkpoint's reference output comes from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Qwen35VlResize {
+    /// The slow processor: Pillow resampling, then rescale and normalize as separate steps.
+    Pillow,
+    /// The default fast processor: torchvision's antialiased uint8 bicubic resize, then one fused
+    /// `(x - mean) / std` normalization in `f32` on the raw `0..=255` values, with the rescale factor
+    /// folded into `mean` and `std` (see `runtime::image::torchvision_normalization`).
+    Torchvision { mean: [f32; 3], std: [f32; 3] },
 }
 
-pub fn preprocess_image(
+#[derive(Debug, Clone)]
+pub(crate) struct Qwen35VlImageInputs {
+    pub(crate) pixel_values: Tensor,
+    pub(crate) grid_thw: (usize, usize, usize),
+    pub(crate) num_image_tokens: usize,
+}
+
+pub(crate) fn preprocess_image(
     image: &RgbImage,
-    processor_cfg: &XiaomiOcrProcessorConfig,
-    vision_cfg: &XiaomiOcrVisionConfig,
+    processor_cfg: &Qwen35VlProcessorConfig,
+    vision_cfg: &Qwen35VlVisionConfig,
+    resize: Qwen35VlResize,
+    model: &str,
     device: &Device,
     dtype: DType,
-) -> Result<XiaomiOcrImageInputs, Error> {
+) -> Result<Qwen35VlImageInputs, Error> {
     processor_cfg.validate()?;
-    vision_cfg.validate()?;
-    processor_cfg.validate_vision_compatibility(vision_cfg)?;
+    vision_cfg.validate_for(model)?;
+    processor_cfg.validate_vision_compatibility_for(vision_cfg, model)?;
 
     let image_processor = &processor_cfg.image_processor;
     let factor = image_processor
@@ -42,13 +57,13 @@ pub fn preprocess_image(
         .checked_mul(image_processor.merge_size)
         .and_then(|factor| u32::try_from(factor).ok())
         .ok_or_else(|| Error::Config {
-            message: "Xiaomi-OCR-0 patch/merge factor overflow".to_string(),
+            message: format!("{model} patch/merge factor overflow"),
         })?;
     let (min_pixels, max_pixels) = processor_cfg.pixel_bounds()?;
     let (height, width) = (image.height(), image.width());
     if height == 0 || width == 0 {
         return Err(Error::InvalidInput {
-            message: format!("Xiaomi-OCR-0 input image must be non-empty, got {width}x{height}"),
+            message: format!("{model} input image must be non-empty, got {width}x{height}"),
         });
     }
     let (resized_height, resized_width) = if image_processor.do_resize {
@@ -60,22 +75,33 @@ pub fn preprocess_image(
     if resized_height % factor != 0 || resized_width % factor != 0 {
         return Err(Error::InvalidInput {
             message: format!(
-                "Xiaomi-OCR-0 preprocessed dimensions {resized_height}x{resized_width} must be divisible by {factor}"
+                "{model} preprocessed dimensions {resized_height}x{resized_width} must be divisible by {factor}"
             ),
         });
     }
 
-    // The reference fast processor uses torchvision antialiased bicubic;
-    // our Pillow implementation can differ in uint8 rounding.
-    let resized = if resized_height != height || resized_width != width {
-        qwen_vl_resize(
-            image,
-            resized_width,
-            resized_height,
-            image_processor.resample,
-        )?
-    } else {
+    let resized = if resized_height == height && resized_width == width {
         image.clone()
+    } else {
+        match resize {
+            Qwen35VlResize::Pillow => qwen_vl_resize(
+                image,
+                resized_width,
+                resized_height,
+                image_processor.resample,
+            )?,
+            Qwen35VlResize::Torchvision { .. } => {
+                if !matches!(image_processor.resample, None | Some(3)) {
+                    return Err(Error::Config {
+                        message: format!(
+                            "{model} supports bicubic resampling only, got {:?}",
+                            image_processor.resample
+                        ),
+                    });
+                }
+                torch_bicubic_aa_resize(image, resized_width, resized_height)?
+            }
+        }
     };
 
     let default_mean = [0.0_f32; 3];
@@ -90,9 +116,25 @@ pub fn preprocess_image(
     } else {
         &default_std
     };
-    let rescale_factor = image_processor
-        .do_rescale
-        .then_some(image_processor.rescale_factor);
+    let (mean, std, rescale_factor) = match &resize {
+        Qwen35VlResize::Torchvision { mean, std } => {
+            if !(image_processor.do_rescale && image_processor.do_normalize) {
+                return Err(Error::Config {
+                    message: format!(
+                        "{model} fused normalization needs do_rescale and do_normalize"
+                    ),
+                });
+            }
+            (mean.as_slice(), std.as_slice(), None)
+        }
+        Qwen35VlResize::Pillow => (
+            mean,
+            std,
+            image_processor
+                .do_rescale
+                .then_some(image_processor.rescale_factor),
+        ),
+    };
     // A still image is one temporal grid cell whose frame is repeated to fill
     // the Conv3D temporal kernel.
     let grid_t = 1usize;
@@ -103,7 +145,7 @@ pub fn preprocess_image(
     {
         return Err(Error::Config {
             message: format!(
-                "Xiaomi-OCR-0 patch grid {grid_h}x{grid_w} must be divisible by merge_size {}",
+                "{model} patch grid {grid_h}x{grid_w} must be divisible by merge_size {}",
                 image_processor.merge_size
             ),
         });
@@ -126,7 +168,7 @@ pub fn preprocess_image(
     if flat.len() != num_patches * patch_dim {
         return Err(Error::InvalidInput {
             message: format!(
-                "Xiaomi-OCR-0 patch extraction produced {} values, expected {}",
+                "{model} patch extraction produced {} values, expected {}",
                 flat.len(),
                 num_patches * patch_dim
             ),
@@ -137,7 +179,7 @@ pub fn preprocess_image(
         .map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "Xiaomi-OCR-0: create pixel_values",
+                "{model}: create pixel_values",
                 e,
             )
         })?
@@ -145,13 +187,13 @@ pub fn preprocess_image(
         .map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "Xiaomi-OCR-0: cast pixel_values",
+                "{model}: cast pixel_values",
                 e,
             )
         })?;
     let num_image_tokens = num_patches / (image_processor.merge_size * image_processor.merge_size);
 
-    Ok(XiaomiOcrImageInputs {
+    Ok(Qwen35VlImageInputs {
         pixel_values,
         grid_thw: (grid_t, grid_h, grid_w),
         num_image_tokens,
@@ -163,7 +205,7 @@ mod tests {
     use super::*;
     use image::Rgb;
 
-    fn processor_config() -> XiaomiOcrProcessorConfig {
+    fn processor_config() -> Qwen35VlProcessorConfig {
         serde_json::from_str(
             r#"{
               "image_processor": {
@@ -185,8 +227,8 @@ mod tests {
         .unwrap()
     }
 
-    fn vision_config() -> XiaomiOcrVisionConfig {
-        XiaomiOcrVisionConfig {
+    fn vision_config() -> Qwen35VlVisionConfig {
+        Qwen35VlVisionConfig {
             model_type: "qwen3_5_vision".to_string(),
             depth: 12,
             hidden_size: 768,
@@ -212,6 +254,8 @@ mod tests {
             &image,
             &processor_config(),
             &vision_config(),
+            Qwen35VlResize::Pillow,
+            "test",
             &Device::Cpu,
             DType::F32,
         )?;
@@ -240,6 +284,8 @@ mod tests {
             &image,
             &processor_config(),
             &vision,
+            Qwen35VlResize::Pillow,
+            "test",
             &Device::Cpu,
             DType::F32,
         )
@@ -253,6 +299,8 @@ mod tests {
             &RgbImage::new(0, 0),
             &processor_config(),
             &vision_config(),
+            Qwen35VlResize::Pillow,
+            "test",
             &Device::Cpu,
             DType::F32,
         )

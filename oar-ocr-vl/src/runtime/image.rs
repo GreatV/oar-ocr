@@ -510,6 +510,58 @@ fn cv2_cubic_taps(input: u32, output: u32) -> Vec<Cv2CubicTap> {
         .collect()
 }
 
+/// Normalization constants of Transformers' fast (torchvision) image processors, read from an
+/// `image_processor` JSON object: `image_mean` and `image_std` divided by `rescale_factor` the way
+/// `torch.tensor(values) * (1.0 / rescale_factor)` computes them, an `f32` product of the `f32`
+/// values and the `f64` quotient rounded to `f32`. The processor then normalizes the raw
+/// `0..=255` values as `(x - mean) / std` in `f32`. The values are read as `f64` from the JSON
+/// because an `f32` rescale factor no longer divides 1 into exactly 255.
+pub(crate) fn torchvision_normalization(
+    processor: &serde_json::Value,
+    model: &str,
+) -> Result<([f32; 3], [f32; 3]), Error> {
+    let triple = |key: &str| -> Result<[f64; 3], Error> {
+        processor[key]
+            .as_array()
+            .and_then(|values| {
+                let values: Option<Vec<f64>> = values.iter().map(|v| v.as_f64()).collect();
+                <[f64; 3]>::try_from(values?).ok()
+            })
+            .filter(|values| values.iter().all(|v| v.is_finite()))
+            .ok_or_else(|| {
+                Error::config(format!(
+                    "{model}: the image processor needs three finite {key} values"
+                ))
+            })
+    };
+    let (mean, std) = (triple("image_mean")?, triple("image_std")?);
+    if std.contains(&0.0) {
+        return Err(Error::config(format!(
+            "{model}: image_std must be non-zero, got {std:?}"
+        )));
+    }
+    let rescale_factor = match &processor["rescale_factor"] {
+        serde_json::Value::Null => 1.0 / 255.0,
+        value => value
+            .as_f64()
+            .filter(|factor| factor.is_finite() && *factor > 0.0)
+            .ok_or_else(|| {
+                Error::config(format!(
+                    "{model}: rescale_factor must be a positive number, got {value}"
+                ))
+            })?,
+    };
+    Ok(fused_normalization(mean, std, rescale_factor))
+}
+
+fn fused_normalization(mean: [f64; 3], std: [f64; 3], rescale_factor: f64) -> ([f32; 3], [f32; 3]) {
+    let inverse = (1.0 / rescale_factor) as f32;
+    (
+        mean.map(|value| value as f32 * inverse),
+        std.map(|value| value as f32 * inverse),
+    )
+}
+
 /// Bicubic resize matching torchvision's `resize(..., BICUBIC, antialias=True)` on a uint8 CPU tensor, which
 /// Transformers' torchvision image processors run. It differs from [`pil_bicubic_resize`] by at most a few levels.
 pub(crate) fn torch_bicubic_aa_resize(
@@ -903,6 +955,32 @@ pub fn load_image_from_memory(bytes: &[u8]) -> Result<RgbImage, crate::Error> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn torchvision_normalization_matches_torch_rounding() {
+        // `torch.tensor(mean) * (1.0 / 0.00392156862745098)` in Transformers 5.5.4: the CLIP constants
+        // differ from the `f64` products in the last bit, the 0.5 ones are exact.
+        let clip = serde_json::json!({
+            "image_mean": [0.48145466, 0.4578275, 0.40821073],
+            "image_std": [0.26862954, 0.26130258, 0.27577711],
+            "rescale_factor": 0.00392156862745098,
+        });
+        let (mean, std) = torchvision_normalization(&clip, "test").unwrap();
+        assert_eq!(mean, [122.770_94, 116.746_02, 104.093_735]);
+        assert_eq!(std, [68.500_534, 66.632_164, 70.323_16]);
+        let half = serde_json::json!({"image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]});
+        assert_eq!(
+            torchvision_normalization(&half, "test").unwrap(),
+            ([127.5; 3], [127.5; 3])
+        );
+        for bad in [
+            serde_json::json!({"image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.0, 0.5]}),
+            serde_json::json!({"image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "rescale_factor": 0}),
+            serde_json::json!({"image_mean": [0.5, 0.5], "image_std": [0.5, 0.5, 0.5]}),
+        ] {
+            assert!(torchvision_normalization(&bad, "test").is_err(), "{bad}");
+        }
+    }
     use super::*;
 
     #[test]

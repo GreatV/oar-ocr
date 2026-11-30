@@ -1183,6 +1183,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Pages above 4.1 megapixels are downscaled to that budget, and `OcriaParseOptions::with_max_pixels` changes it. The weights are under the OCRia-1 Model and Code License, which restricts commercial use. See the [crate guide](../oar-ocr-vl/README.md#ocria-1) for the protocol and the license terms.
 
+## LightOnOCR-3
+
+[LightOnOCR-3](https://huggingface.co/lightonai/LightOnOCR-3-4B) transcribes whole pages to Markdown, or with the `grounding` prompt labels every block with a box, describes images and extracts chart data as HTML tables. Select a checkpoint with its explicit ID, `lightonai/LightOnOCR-3-0.8B`, `lightonai/LightOnOCR-3-1B` or `lightonai/LightOnOCR-3-4B`, through `AnyPageParser` and `oar parse --model`, which transcribe; grounding is a parse option.
+
+```rust
+use candle_core::Device;
+use oar_ocr_vl::lighton_ocr::{LightOnOcr3Mode, LightOnOcr3ParseOptions, LightOnOcr3Variant};
+use oar_ocr_vl::utils::image::load_image;
+use oar_ocr_vl::{LightOnOcr3, PageParser};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = LightOnOcr3::from_dir(
+        "lightonai/LightOnOCR-3-4B",
+        LightOnOcr3Variant::V4B,
+        Device::new_cuda(0)?,
+    )?;
+    let options = LightOnOcr3ParseOptions::default().with_mode(LightOnOcr3Mode::Grounding);
+    let page = model.parse_page(&load_image("page.png")?, &options)?;
+    for block in &page.blocks {
+        println!("{} {:?} {}", block.block_type, block.bbox, block.content.as_deref().unwrap_or(""));
+    }
+    Ok(())
+}
+```
+
+Pages are scaled down to the variant's training size (2048 pixels on the longest edge, 1540 for the 1B) before generation, and block boxes are normalized to `[0, 1]`. See the [crate guide](../oar-ocr-vl/README.md#lightonocr-3) for the decoding and post-processing details.
+
 ## VenusOCR 2.0
 
 [VenusOCR 2.0](https://huggingface.co/flow3rdown/VenusOCR) is a 1B region recognizer for text, LaTeX formulas and OTSL tables. The explicit ID `flow3rdown/VenusOCR` selects it through `AnyPageParser` and `oar parse --model flow3rdown/VenusOCR`, which pair it with PP-DocLayoutV3 like the VenusOCR SDK: text, formula and table regions are recognized, tables are converted to HTML, and charts and seals stay images.
