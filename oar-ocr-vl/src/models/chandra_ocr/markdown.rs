@@ -454,11 +454,13 @@ impl Converter<'_> {
             .dom
             .attr(node, "title")
             .filter(|title| !title.is_empty());
+        // An autolink decodes no entities, so it is used only for URLs that need no escaping.
         if let Some(href) = &href
             && text.replace(r"\_", "_") == *href
             && title.is_none()
+            && escape_link_destination(href) == *href
         {
-            return format!("<{}>", escape_link_destination(href));
+            return format!("<{href}>");
         }
         match href.filter(|href| !href.is_empty()) {
             Some(href) => {
@@ -593,12 +595,18 @@ fn escape_html_delimiters(text: &str) -> String {
 }
 
 /// Percent-encode what could end a Markdown link destination or open HTML: `<`, `>`, `(`, `)`, quotes,
-/// backslashes, whitespace and control characters. Hardening over `markdownify`, which writes the
-/// decoded URL as is; ordinary URLs and the crop names are unchanged.
+/// backslashes, whitespace and control characters; `&` becomes `&amp;`, so the Markdown renderer
+/// does not decode an entity the HTML already decoded once. Hardening over `markdownify`, which
+/// writes the decoded URL as is; ordinary URLs and the crop names are unchanged.
 fn escape_link_destination(url: &str) -> String {
     let mut out = String::with_capacity(url.len());
     for ch in url.chars() {
-        if matches!(ch, '<' | '>' | '(' | ')' | '"' | '\'' | '\\') || ch <= ' ' || ch == '\x7f' {
+        if ch == '&' {
+            out.push_str("&amp;");
+        } else if matches!(ch, '<' | '>' | '(' | ')' | '"' | '\'' | '\\')
+            || ch <= ' '
+            || ch == '\x7f'
+        {
             out.push_str(&format!("%{:02X}", ch as u32));
         } else {
             out.push(ch);
@@ -607,10 +615,12 @@ fn escape_link_destination(url: &str) -> String {
     out
 }
 
-/// A link title that cannot close its quotes or start a new block: backslashes and quotes escaped,
-/// angle brackets as entities, line breaks as spaces. Hardening over `markdownify`.
+/// A link title that cannot close its quotes, start a new block or decode an entity twice:
+/// ampersands and angle brackets as entities, backslashes and quotes escaped, line breaks as
+/// spaces. Hardening over `markdownify`.
 fn escape_link_title(title: &str) -> String {
     title
+        .replace('&', "&amp;")
         .replace('\\', r"\\")
         .replace('"', r#"\""#)
         .replace('<', "&lt;")
@@ -649,6 +659,21 @@ mod tests {
                 r#"<div><p><a href="https://x.test" title="t&#10;&#10;&lt;img src=x onerror=1&gt;">x</a></p></div>"#
             ),
             r#"[x](https://x.test "t  &lt;img src=x onerror=1&gt;")"#
+        );
+        // Entities the HTML encoded twice are not decoded a second time.
+        assert_eq!(
+            markdown(r#"<div><p><a href="java&amp;#115;cript:alert(1)">open</a></p></div>"#),
+            "[open](java&amp;#115;cript:alert%281%29)"
+        );
+        assert_eq!(
+            markdown(r#"<div><img src="java&amp;#115;cript:alert(1)" alt="x"></div>"#),
+            "![x](java&amp;#115;cript:alert%281%29)"
+        );
+        assert_eq!(
+            markdown(
+                r#"<div><p><a href="https://x.test/?a=1&amp;b=2">https://x.test/?a=1&amp;b=2</a></p></div>"#
+            ),
+            "[https://x.test/?a=1&b=2](https://x.test/?a=1&amp;b=2)"
         );
         assert_eq!(
             markdown("<div><pre>```\n&lt;img src=x onerror=alert(1)&gt;</pre></div>"),
