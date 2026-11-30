@@ -18,7 +18,7 @@ This crate provides native Rust inference for document VLMs using [Candle](https
 | [MiniCPM-OCR 1.0](https://huggingface.co/openbmb/MiniCPM-OCR-1.0) | 1.3B | PP-DocLayout page parsing and text, formula, OTSL table, chart, and seal recognition (SigLIP + Qwen3.5) |
 | [MonkeyOCRv2-B-Parsing](https://huggingface.co/zenosai/MonkeyOCRv2-B-Parsing) | 0.7B | Higher-capacity ViT-B variant with the same parsing and recognition tasks |
 | [MonkeyOCRv2-S-Parsing](https://huggingface.co/zenosai/MonkeyOCRv2-S-Parsing) | 0.6B | Model-native layout, end-to-end parsing, text, formula, and OTSL-table recognition |
-| [Nemotron-3.5-Parse](https://huggingface.co/nvidia/Nemotron-3.5-Parse) | 0.63B | Visual-prefix document parsing with content-normalized boxes |
+| [Nemotron-3.5-Parse](https://huggingface.co/nvidia/Nemotron-3.5-Parse) | 0.63B | Visual-prefix document parsing with content-normalized boxes, with optional DFlash2 decoding |
 | [OCRia-1](https://huggingface.co/llamaindex/OCRia-1) | 4B | Model-native full-page document-to-Markdown parsing: HTML tables, charts as data tables, LaTeX formulas, Mermaid diagrams (Qwen3.5-4B; restricted license) |
 | [OpenThai2.0-OCR-Markdown](https://huggingface.co/iapp/OpenThai2.0-OCR-Markdown) | 0.63B | Printed Thai and English pages with ordered blocks, Markdown and HTML tables |
 | [OvisOCR2](https://huggingface.co/ATH-MaaS/OvisOCR2) | 0.8B | Model-native full-page document-to-Markdown parsing |
@@ -693,6 +693,18 @@ The model repository root contains HunyuanOCR 1.5, which the loader detects auto
 Page parsing uses the loaded version's official document prompt when `HunyuanOcrParseOptions::prompt` is empty. Version 1.5 uses the official Chinese task prompts and the benchmark's empty system turn. Region OCR asks for plain text without coordinates. Both versions use area-based smart resizing and the +0.1 positional interpolation from training and vLLM. Repeated suffixes are cleaned once output passes 2000 characters (1.5) or 8000 (1.0). The default output limit is 16,384 tokens.
 
 Page Markdown keeps the model's task formatting after repetition cleanup, while the official document benchmark also applies `normalize_doc_parse_markdown` for OmniDocBench. Generation stops at EOS or the token budget and then cleans repeated suffixes, while the official streaming clients also stop repeated tails during decoding.
+
+### Nemotron Parse with DFlash2
+
+```bash
+cargo run --release -p oar-ocr-vl --features cuda --example nemotron_parse -- \
+    --model-dir nvidia/Nemotron-3.5-Parse \
+    --dflash-dir nvidia/Nemotron-3.5-Parse/dflash2 \
+    --device cuda \
+    document.jpg
+```
+
+Nemotron-3.5-Parse ships an 89M-parameter DFlash2 draft in its `dflash2/` subdirectory, and checkpoints derived from it, such as OpenThai2.2-OCR-Markdown, carry their own. Each step the draft proposes 32 tokens from three intermediate target layers, and the target checks them in one pass with the same repetition penalty as ordinary decoding. Only proposals that match the target's own greedy choice are kept, so the output is the same as without the draft. Omit `--dflash-dir` for ordinary autoregressive decoding. Library callers use `NemotronParse::from_dirs(model_dir, dflash_dir, device)`, or `NemotronParse::from_dir_with_dflash(model_dir, device)` when the draft is in `dflash2/`.
 
 ### GLM-OCR Direct Inference
 
