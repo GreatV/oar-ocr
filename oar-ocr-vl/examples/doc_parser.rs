@@ -97,13 +97,16 @@ enum ModelName {
     /// WeVisDoc: document parsing VLM (Qwen3-VL backbone)
     #[value(name = "wevisdoc")]
     WeVisDoc,
+    /// VenusOCR 2.0: region recognizer (SigLIP NaViT + Qwen3)
+    #[value(name = "venusocr")]
+    VenusOcr,
 }
 
 /// Command-line arguments
 #[derive(Parser)]
 #[command(name = "doc_parser")]
 #[command(
-    about = "Unified external-layout DocParser - supports PaddleOCR-VL, PaddleOCR-VL-1.5/1.6, GLM-OCR, TeleOCR, jina-ocr-v1, and WeVisDoc"
+    about = "Unified external-layout DocParser - supports PaddleOCR-VL, PaddleOCR-VL-1.5/1.6, GLM-OCR, TeleOCR, jina-ocr-v1, WeVisDoc, and VenusOCR"
 )]
 struct Args {
     /// Recognition model to use
@@ -146,7 +149,7 @@ struct Args {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use oar_ocr_vl::{GlmOcr, JinaOcr, PaddleOcrVl, TeleOcr, WeVisDoc};
+    use oar_ocr_vl::{GlmOcr, JinaOcr, PaddleOcrVl, TeleOcr, VenusOcr, WeVisDoc};
 
     utils::init_tracing();
     let args = Args::parse();
@@ -257,6 +260,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let model = WeVisDoc::from_dir(&args.model_dir, device)?;
             info!(
                 "WeVisDoc loaded in {:.2}ms",
+                load_start.elapsed().as_secs_f64() * 1000.0
+            );
+
+            let parser = LayoutPageParser::new(layout, model)
+                .with_options(options)
+                .with_region_batch_size(args.region_batch_size);
+            process_images(&parser, &existing_images, &args)?;
+        }
+        ModelName::VenusOcr => {
+            info!("Loading VenusOCR model...");
+            let load_start = Instant::now();
+            let model = VenusOcr::from_dir(&args.model_dir, device)?;
+            info!(
+                "VenusOCR loaded in {:.2}ms",
                 load_start.elapsed().as_secs_f64() * 1000.0
             );
 

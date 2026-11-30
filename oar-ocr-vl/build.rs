@@ -18,6 +18,7 @@ const MODEL_MODULES: &[&str] = &[
     "pp_doclayout",
     "teleocr",
     "unlimited_ocr",
+    "venusocr",
     "wevisdoc",
     "xiaomi_ocr",
     "youtu_parsing_omni",

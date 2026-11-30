@@ -1,7 +1,7 @@
-use super::config::PaddleOcrVlVisionConfig;
+use super::SiglipNavitConfig;
 use crate::error::Error;
+use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
 use crate::runtime::tensor::apply_rotary_f32;
-use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::Module;
 use rayon::prelude::*;
@@ -35,7 +35,7 @@ fn eager_attn_fits(device: &Device, scratch_bytes: Option<usize>) -> bool {
     let Some(scratch_bytes) = scratch_bytes else {
         return false;
     };
-    match crate::utils::free_device_memory(device) {
+    match crate::runtime::device::free_device_memory(device) {
         Some(free) => match scratch_bytes.checked_add(ATTN_FREE_MEM_HEADROOM) {
             Some(needed) if needed <= free => true,
             _ => {
@@ -56,12 +56,21 @@ fn eager_attn_fits(device: &Device, scratch_bytes: Option<usize>) -> bool {
 #[derive(Debug, Clone)]
 struct SigLIPRotaryEmbedding {
     inv_freq: Tensor,
+    model_name: &'static str,
 }
 
 impl SigLIPRotaryEmbedding {
-    fn new(dim: usize, theta: f64, device: &Device) -> Result<Self, Error> {
-        let inv_freq = crate::utils::vision_inv_freq(dim, theta, "PaddleOCR-VL", device)?;
-        Ok(Self { inv_freq })
+    fn new(
+        dim: usize,
+        theta: f64,
+        model_name: &'static str,
+        device: &Device,
+    ) -> Result<Self, Error> {
+        let inv_freq = crate::runtime::tensor::vision_inv_freq(dim, theta, model_name, device)?;
+        Ok(Self {
+            inv_freq,
+            model_name,
+        })
     }
 
     /// Compute freqs for positions 0..seqlen
@@ -70,7 +79,7 @@ impl SigLIPRotaryEmbedding {
         let seq = Tensor::from_vec(seq, (seqlen,), device).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "PaddleOCR-VL: vision rope seq tensor failed",
+                format!("{}: vision rope seq tensor failed", self.model_name),
                 e,
             )
         })?;
@@ -78,7 +87,7 @@ impl SigLIPRotaryEmbedding {
         let inv_freq = self.inv_freq.to_dtype(DType::F32).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "PaddleOCR-VL: vision inv_freq cast failed",
+                format!("{}: vision inv_freq cast failed", self.model_name),
                 e,
             )
         })?;
@@ -88,21 +97,21 @@ impl SigLIPRotaryEmbedding {
             .map_err(|e| {
                 candle_to_ocr_processing(
                     crate::error::ProcessingStage::TensorOperation,
-                    "PaddleOCR-VL: vision seq unsqueeze failed",
+                    format!("{}: vision seq unsqueeze failed", self.model_name),
                     e,
                 )
             })?
             .broadcast_mul(&inv_freq.unsqueeze(0).map_err(|e| {
                 candle_to_ocr_processing(
                     crate::error::ProcessingStage::TensorOperation,
-                    "PaddleOCR-VL: vision inv_freq unsqueeze failed",
+                    format!("{}: vision inv_freq unsqueeze failed", self.model_name),
                     e,
                 )
             })?)
             .map_err(|e| {
                 candle_to_ocr_processing(
                     crate::error::ProcessingStage::TensorOperation,
-                    "PaddleOCR-VL: vision rope outer product failed",
+                    format!("{}: vision rope outer product failed", self.model_name),
                     e,
                 )
             })?;
@@ -119,23 +128,24 @@ struct VisionAttention {
     num_heads: usize,
     head_dim: usize,
     scale: f64,
+    model_name: &'static str,
 }
 
 impl VisionAttention {
-    fn load(cfg: &PaddleOcrVlVisionConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
+    fn load(cfg: &SiglipNavitConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
         let q_proj = candle_nn::linear(cfg.hidden_size, cfg.hidden_size, vb.pp("q_proj"))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load vision q_proj", e))?;
+            .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load vision q_proj", e))?;
         let k_proj = candle_nn::linear(cfg.hidden_size, cfg.hidden_size, vb.pp("k_proj"))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load vision k_proj", e))?;
+            .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load vision k_proj", e))?;
         let v_proj = candle_nn::linear(cfg.hidden_size, cfg.hidden_size, vb.pp("v_proj"))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load vision v_proj", e))?;
+            .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load vision v_proj", e))?;
         let out_proj = candle_nn::linear(cfg.hidden_size, cfg.hidden_size, vb.pp("out_proj"))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load vision out_proj", e))?;
+            .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load vision out_proj", e))?;
         if !cfg.hidden_size.is_multiple_of(cfg.num_attention_heads) {
             return Err(Error::Config {
                 message: format!(
-                    "PaddleOCR-VL vision: hidden_size ({}) must be divisible by num_attention_heads ({})",
-                    cfg.hidden_size, cfg.num_attention_heads
+                    "{} vision: hidden_size ({}) must be divisible by num_attention_heads ({})",
+                    cfg.model_name, cfg.hidden_size, cfg.num_attention_heads
                 ),
             });
         }
@@ -148,6 +158,7 @@ impl VisionAttention {
             num_heads: cfg.num_attention_heads,
             head_dim,
             scale: (head_dim as f64).powf(-0.5),
+            model_name: cfg.model_name,
         })
     }
 
@@ -158,32 +169,32 @@ impl VisionAttention {
     ) -> Result<Tensor, Error> {
         let (b, seq, embed_dim) = hidden_states
             .dims3()
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision attn dims3", e))?;
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision attn dims3", e))?;
 
         let q = self
             .q_proj
             .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision q_proj", e))?
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision q_proj", e))?
             .reshape((b, seq, self.num_heads, self.head_dim))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision q reshape", e))?;
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision q reshape", e))?;
 
         let k = self
             .k_proj
             .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision k_proj", e))?
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision k_proj", e))?
             .reshape((b, seq, self.num_heads, self.head_dim))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision k reshape", e))?;
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision k reshape", e))?;
 
         let v = self
             .v_proj
             .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision v_proj", e))?
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision v_proj", e))?
             .reshape((b, seq, self.num_heads, self.head_dim))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision v reshape", e))?
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision v reshape", e))?
             .transpose(1, 2)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision v transpose", e))?
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision v transpose", e))?
             .contiguous()
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision v contiguous", e))?;
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision v contiguous", e))?;
 
         // Apply rotary embeddings if provided
         let (q, k) = if let Some((cos, sin)) = rope_emb {
@@ -192,43 +203,43 @@ impl VisionAttention {
                 table
                     .unsqueeze(0)
                     .and_then(|table| table.unsqueeze(2))
-                    .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision rope layout", e))
+                    .map_err(|e| candle_to_ocr_inference(self.model_name, "vision rope layout", e))
             };
             let (q_rot, k_rot) =
-                apply_rotary_f32(&q, &k, &layout(cos)?, &layout(sin)?, "PaddleOCR-VL")?;
+                apply_rotary_f32(&q, &k, &layout(cos)?, &layout(sin)?, self.model_name)?;
             (
                 q_rot
                     .transpose(1, 2)
                     .map_err(|e| {
-                        candle_to_ocr_inference("PaddleOCR-VL", "vision q_rot transpose", e)
+                        candle_to_ocr_inference(self.model_name, "vision q_rot transpose", e)
                     })?
                     .contiguous()
                     .map_err(|e| {
-                        candle_to_ocr_inference("PaddleOCR-VL", "vision q_rot contiguous", e)
+                        candle_to_ocr_inference(self.model_name, "vision q_rot contiguous", e)
                     })?,
                 k_rot
                     .transpose(1, 2)
                     .map_err(|e| {
-                        candle_to_ocr_inference("PaddleOCR-VL", "vision k_rot transpose", e)
+                        candle_to_ocr_inference(self.model_name, "vision k_rot transpose", e)
                     })?
                     .contiguous()
                     .map_err(|e| {
-                        candle_to_ocr_inference("PaddleOCR-VL", "vision k_rot contiguous", e)
+                        candle_to_ocr_inference(self.model_name, "vision k_rot contiguous", e)
                     })?,
             )
         } else {
             (
                 q.transpose(1, 2)
-                    .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision q transpose", e))?
+                    .map_err(|e| candle_to_ocr_inference(self.model_name, "vision q transpose", e))?
                     .contiguous()
                     .map_err(|e| {
-                        candle_to_ocr_inference("PaddleOCR-VL", "vision q contiguous", e)
+                        candle_to_ocr_inference(self.model_name, "vision q contiguous", e)
                     })?,
                 k.transpose(1, 2)
-                    .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision k transpose", e))?
+                    .map_err(|e| candle_to_ocr_inference(self.model_name, "vision k transpose", e))?
                     .contiguous()
                     .map_err(|e| {
-                        candle_to_ocr_inference("PaddleOCR-VL", "vision k contiguous", e)
+                        candle_to_ocr_inference(self.model_name, "vision k contiguous", e)
                     })?,
             )
         };
@@ -239,25 +250,25 @@ impl VisionAttention {
         if hidden_states.device().is_metal()
             && seq <= ATTN_FULL_SEQ_THRESHOLD
             && let Some(fused) =
-                crate::attention::try_fused_sdpa(&q, &k, &v, None, self.scale, false)
-                    .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision fused sdpa", e))?
+                crate::runtime::attention::try_fused_sdpa(&q, &k, &v, None, self.scale, false)
+                    .map_err(|e| candle_to_ocr_inference(self.model_name, "vision fused sdpa", e))?
         {
             let attn_output = fused
                 .transpose(1, 2)
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision out transpose", e))?
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out transpose", e))?
                 .reshape((b, seq, embed_dim))
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision out reshape", e))?;
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out reshape", e))?;
             return self
                 .out_proj
                 .forward(&attn_output)
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision out_proj", e));
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out_proj", e));
         }
 
         let kt = k
             .transpose(2, 3)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision k t23", e))?
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision k t23", e))?
             .contiguous()
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision k t23 contiguous", e))?;
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision k t23 contiguous", e))?;
 
         // Full-matrix path only when seq is below the threshold AND its softmax
         // scratch fits in free device memory — large images otherwise OOM on
@@ -274,23 +285,23 @@ impl VisionAttention {
             // shifts low-confidence argmax tokens.
             let scores = q
                 .matmul(&kt)
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision qk matmul", e))?
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision qk matmul", e))?
                 .affine(self.scale, 0.0)
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision scaling", e))?;
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision scaling", e))?;
             let probs =
                 candle_nn::ops::softmax_last_dim(&scores.to_dtype(DType::F32).map_err(|e| {
-                    candle_to_ocr_inference("PaddleOCR-VL", "vision attn cast f32", e)
+                    candle_to_ocr_inference(self.model_name, "vision attn cast f32", e)
                 })?)
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision attn softmax", e))?
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision attn softmax", e))?
                 .to_dtype(v.dtype())
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision attn cast back", e))?
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision attn cast back", e))?
                 .contiguous()
                 .map_err(|e| {
-                    candle_to_ocr_inference("PaddleOCR-VL", "vision attn contiguous", e)
+                    candle_to_ocr_inference(self.model_name, "vision attn contiguous", e)
                 })?;
             probs
                 .matmul(&v)
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision av matmul", e))?
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision av matmul", e))?
         } else {
             let mut chunks: Vec<Tensor> = Vec::with_capacity(seq.div_ceil(ATTN_CHUNK_SIZE));
             let mut start = 0;
@@ -298,47 +309,47 @@ impl VisionAttention {
                 let len = ATTN_CHUNK_SIZE.min(seq - start);
                 let q_chunk = q
                     .narrow(2, start, len)
-                    .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision q narrow", e))?;
+                    .map_err(|e| candle_to_ocr_inference(self.model_name, "vision q narrow", e))?;
                 let scores = q_chunk
                     .matmul(&kt)
                     .map_err(|e| {
-                        candle_to_ocr_inference("PaddleOCR-VL", "vision qk matmul (chunk)", e)
+                        candle_to_ocr_inference(self.model_name, "vision qk matmul (chunk)", e)
                     })?
                     .affine(self.scale, 0.0)
                     .map_err(|e| {
-                        candle_to_ocr_inference("PaddleOCR-VL", "vision scaling (chunk)", e)
+                        candle_to_ocr_inference(self.model_name, "vision scaling (chunk)", e)
                     })?;
                 let probs = candle_nn::ops::softmax_last_dim(
                     &scores.to_dtype(DType::F32).map_err(|e| {
-                        candle_to_ocr_inference("PaddleOCR-VL", "vision attn cast f32 (chunk)", e)
+                        candle_to_ocr_inference(self.model_name, "vision attn cast f32 (chunk)", e)
                     })?,
                 )
                 .map_err(|e| {
-                    candle_to_ocr_inference("PaddleOCR-VL", "vision attn softmax (chunk)", e)
+                    candle_to_ocr_inference(self.model_name, "vision attn softmax (chunk)", e)
                 })?
                 .to_dtype(v.dtype())
                 .map_err(|e| {
-                    candle_to_ocr_inference("PaddleOCR-VL", "vision attn cast back (chunk)", e)
+                    candle_to_ocr_inference(self.model_name, "vision attn cast back (chunk)", e)
                 })?;
                 let out_chunk = probs.matmul(&v).map_err(|e| {
-                    candle_to_ocr_inference("PaddleOCR-VL", "vision av matmul (chunk)", e)
+                    candle_to_ocr_inference(self.model_name, "vision av matmul (chunk)", e)
                 })?;
                 chunks.push(out_chunk);
                 start += len;
             }
             Tensor::cat(&chunks, 2)
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision av concat", e))?
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision av concat", e))?
         };
 
         let attn_output = attn_output
             .transpose(1, 2)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision out transpose", e))?
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out transpose", e))?
             .reshape((b, seq, embed_dim))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision out reshape", e))?;
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out reshape", e))?;
 
         self.out_proj
             .forward(&attn_output)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision out_proj", e))
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out_proj", e))
     }
 }
 
@@ -347,31 +358,37 @@ struct VisionMlp {
     fc1: candle_nn::Linear,
     fc2: candle_nn::Linear,
     act: candle_nn::Activation,
+    model_name: &'static str,
 }
 
 impl VisionMlp {
-    fn load(cfg: &PaddleOcrVlVisionConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
+    fn load(cfg: &SiglipNavitConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
         let fc1 = candle_nn::linear(cfg.hidden_size, cfg.intermediate_size, vb.pp("fc1"))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load vision fc1", e))?;
+            .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load vision fc1", e))?;
         let fc2 = candle_nn::linear(cfg.intermediate_size, cfg.hidden_size, vb.pp("fc2"))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load vision fc2", e))?;
+            .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load vision fc2", e))?;
         let act = serde_json::from_str::<candle_nn::Activation>(&format!("\"{}\"", cfg.hidden_act))
             .unwrap_or(candle_nn::Activation::GeluPytorchTanh);
-        Ok(Self { fc1, fc2, act })
+        Ok(Self {
+            fc1,
+            fc2,
+            act,
+            model_name: cfg.model_name,
+        })
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
         let xs = self
             .fc1
             .forward(xs)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision mlp fc1", e))?;
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision mlp fc1", e))?;
         let xs = self
             .act
             .forward(&xs)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision mlp act", e))?;
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision mlp act", e))?;
         self.fc2
             .forward(&xs)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision mlp fc2", e))
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision mlp fc2", e))
     }
 }
 
@@ -381,26 +398,28 @@ struct VisionEncoderLayer {
     self_attn: VisionAttention,
     layer_norm2: candle_nn::LayerNorm,
     mlp: VisionMlp,
+    model_name: &'static str,
 }
 
 impl VisionEncoderLayer {
-    fn load(cfg: &PaddleOcrVlVisionConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
+    fn load(cfg: &SiglipNavitConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
         let ln_cfg = candle_nn::LayerNormConfig {
             eps: cfg.layer_norm_eps,
             remove_mean: true,
             affine: true,
         };
         let layer_norm1 = candle_nn::layer_norm(cfg.hidden_size, ln_cfg, vb.pp("layer_norm1"))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load vision layer_norm1", e))?;
+            .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load vision layer_norm1", e))?;
         let self_attn = VisionAttention::load(cfg, vb.pp("self_attn"))?;
         let layer_norm2 = candle_nn::layer_norm(cfg.hidden_size, ln_cfg, vb.pp("layer_norm2"))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load vision layer_norm2", e))?;
+            .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load vision layer_norm2", e))?;
         let mlp = VisionMlp::load(cfg, vb.pp("mlp"))?;
         Ok(Self {
             layer_norm1,
             self_attn,
             layer_norm2,
             mlp,
+            model_name: cfg.model_name,
         })
     }
 
@@ -413,19 +432,19 @@ impl VisionEncoderLayer {
         let hidden_states = self
             .layer_norm1
             .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision ln1", e))?;
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision ln1", e))?;
         let attn = self.self_attn.forward(&hidden_states, rope_emb)?;
         let hidden_states = (&residual + &attn)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision attn residual add", e))?;
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision attn residual add", e))?;
 
         let residual = hidden_states.clone();
         let hidden_states = self
             .layer_norm2
             .forward(&hidden_states)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision ln2", e))?;
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision ln2", e))?;
         let mlp = self.mlp.forward(&hidden_states)?;
         (&residual + &mlp)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "vision mlp residual add", e))
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision mlp residual add", e))
     }
 }
 
@@ -433,10 +452,11 @@ impl VisionEncoderLayer {
 struct VisionEmbeddings {
     patch_embedding: candle_nn::Conv2d,
     position_embedding: candle_nn::Embedding,
+    model_name: &'static str,
 }
 
 impl VisionEmbeddings {
-    fn load(cfg: &PaddleOcrVlVisionConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
+    fn load(cfg: &SiglipNavitConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
         let conv_cfg = candle_nn::Conv2dConfig {
             padding: 0,
             stride: cfg.patch_size,
@@ -451,17 +471,18 @@ impl VisionEmbeddings {
             conv_cfg,
             vb.pp("patch_embedding"),
         )
-        .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load vision patch_embedding", e))?;
+        .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load vision patch_embedding", e))?;
         let grid = cfg.image_size / cfg.patch_size;
         let num_positions = grid * grid;
         let position_embedding =
             candle_nn::embedding(num_positions, cfg.hidden_size, vb.pp("position_embedding"))
                 .map_err(|e| {
-                    candle_to_ocr_inference("PaddleOCR-VL", "load vision position_embedding", e)
+                    candle_to_ocr_inference(cfg.model_name, "load vision position_embedding", e)
                 })?;
         Ok(Self {
             patch_embedding,
             position_embedding,
+            model_name: cfg.model_name,
         })
     }
 
@@ -475,7 +496,8 @@ impl VisionEmbeddings {
         if height == 0 || width == 0 {
             return Err(Error::InvalidInput {
                 message: format!(
-                    "PaddleOCR-VL: vision interpolate_pos_encoding requires height/width > 0, got {height}x{width}"
+                    "{}: vision interpolate_pos_encoding requires height/width > 0, got {height}x{width}",
+                    self.model_name
                 ),
             });
         }
@@ -484,7 +506,10 @@ impl VisionEmbeddings {
         let (num_positions, dim) = pos_w.dims2().map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "PaddleOCR-VL: vision position_embedding dims2 failed",
+                format!(
+                    "{}: vision position_embedding dims2 failed",
+                    self.model_name
+                ),
                 e,
             )
         })?;
@@ -493,8 +518,9 @@ impl VisionEmbeddings {
         if grid * grid != num_positions {
             return Err(Error::Config {
                 message: format!(
-                    "PaddleOCR-VL: vision position_embedding weight is not a square grid, \
+                    "{}: vision position_embedding weight is not a square grid, \
                      got num_positions={num_positions} (nearest square is {grid}×{grid}={})",
+                    self.model_name,
                     grid * grid
                 ),
             });
@@ -511,7 +537,10 @@ impl VisionEmbeddings {
             .map_err(|e| {
                 candle_to_ocr_processing(
                     crate::error::ProcessingStage::TensorOperation,
-                    "PaddleOCR-VL: vision position_embedding cast to f32 failed",
+                    format!(
+                        "{}: vision position_embedding cast to f32 failed",
+                        self.model_name
+                    ),
                     e,
                 )
             })?
@@ -519,7 +548,10 @@ impl VisionEmbeddings {
             .map_err(|e| {
                 candle_to_ocr_processing(
                     crate::error::ProcessingStage::TensorOperation,
-                    "PaddleOCR-VL: vision position_embedding flatten failed",
+                    format!(
+                        "{}: vision position_embedding flatten failed",
+                        self.model_name
+                    ),
                     e,
                 )
             })?
@@ -527,7 +559,10 @@ impl VisionEmbeddings {
             .map_err(|e| {
                 candle_to_ocr_processing(
                     crate::error::ProcessingStage::TensorOperation,
-                    "PaddleOCR-VL: vision position_embedding to_vec failed",
+                    format!(
+                        "{}: vision position_embedding to_vec failed",
+                        self.model_name
+                    ),
                     e,
                 )
             })?;
@@ -537,7 +572,10 @@ impl VisionEmbeddings {
             .map_err(|e| {
                 candle_to_ocr_processing(
                     crate::error::ProcessingStage::TensorOperation,
-                    "PaddleOCR-VL: vision interpolated pos embedding tensor failed",
+                    format!(
+                        "{}: vision interpolated pos embedding tensor failed",
+                        self.model_name
+                    ),
                     e,
                 )
             })?
@@ -545,7 +583,10 @@ impl VisionEmbeddings {
             .map_err(|e| {
                 candle_to_ocr_processing(
                     crate::error::ProcessingStage::TensorOperation,
-                    "PaddleOCR-VL: vision interpolated pos embedding cast failed",
+                    format!(
+                        "{}: vision interpolated pos embedding cast failed",
+                        self.model_name
+                    ),
                     e,
                 )
             })
@@ -553,15 +594,16 @@ impl VisionEmbeddings {
 }
 
 #[derive(Debug, Clone)]
-pub struct VisionModel {
+pub(crate) struct SiglipNavitVision {
     embeddings: VisionEmbeddings,
     layers: Vec<VisionEncoderLayer>,
     post_layernorm: candle_nn::LayerNorm,
     rotary_pos_emb: SigLIPRotaryEmbedding,
+    model_name: &'static str,
 }
 
-impl VisionModel {
-    pub fn load(cfg: &PaddleOcrVlVisionConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
+impl SiglipNavitVision {
+    pub(crate) fn load(cfg: &SiglipNavitConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
         let embeddings = VisionEmbeddings::load(cfg, vb.pp("embeddings"))?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
@@ -577,23 +619,25 @@ impl VisionModel {
         };
         let post_layernorm =
             candle_nn::layer_norm(cfg.hidden_size, ln_cfg, vb.pp("post_layernorm")).map_err(
-                |e| candle_to_ocr_inference("PaddleOCR-VL", "load vision post_layernorm", e),
+                |e| candle_to_ocr_inference(cfg.model_name, "load vision post_layernorm", e),
             )?;
 
         // Create rotary embedding for vision
         // Python: SigLIPRotaryEmbedding(head_dim // 2)
         let head_dim = cfg.hidden_size / cfg.num_attention_heads;
-        let rotary_pos_emb = SigLIPRotaryEmbedding::new(head_dim / 2, 10000.0, vb.device())?;
+        let rotary_pos_emb =
+            SigLIPRotaryEmbedding::new(head_dim / 2, 10000.0, cfg.model_name, vb.device())?;
 
         Ok(Self {
             embeddings,
             layers,
             post_layernorm,
             rotary_pos_emb,
+            model_name: cfg.model_name,
         })
     }
 
-    pub fn forward(
+    pub(crate) fn forward(
         &self,
         pixel_values: &Tensor,
         image_grid_thw: &[(usize, usize, usize)],
@@ -612,7 +656,10 @@ impl VisionModel {
                 let patches = pixel_values.narrow(0, start, len).map_err(|e| {
                     candle_to_ocr_processing(
                         crate::error::ProcessingStage::TensorOperation,
-                        "PaddleOCR-VL: vision slice pixel_values per image failed",
+                        format!(
+                            "{}: vision slice pixel_values per image failed",
+                            self.model_name
+                        ),
                         e,
                     )
                 })?;
@@ -654,7 +701,7 @@ impl VisionModel {
             &freqs,
             &height_position_ids,
             &width_position_ids,
-            "PaddleOCR-VL",
+            self.model_name,
             device,
         )?;
 
@@ -663,7 +710,7 @@ impl VisionModel {
             .patch_embedding
             .forward(pixel_values)
             .map_err(|e| {
-                candle_to_ocr_inference("PaddleOCR-VL", "vision patch_embedding forward", e)
+                candle_to_ocr_inference(self.model_name, "vision patch_embedding forward", e)
             })?;
 
         let patch = patch
@@ -671,7 +718,7 @@ impl VisionModel {
             .map_err(|e| {
                 candle_to_ocr_processing(
                     crate::error::ProcessingStage::TensorOperation,
-                    "PaddleOCR-VL: vision patch flatten failed",
+                    format!("{}: vision patch flatten failed", self.model_name),
                     e,
                 )
             })?
@@ -679,7 +726,7 @@ impl VisionModel {
             .map_err(|e| {
                 candle_to_ocr_processing(
                     crate::error::ProcessingStage::TensorOperation,
-                    "PaddleOCR-VL: vision patch squeeze failed",
+                    format!("{}: vision patch squeeze failed", self.model_name),
                     e,
                 )
             })?;
@@ -691,8 +738,10 @@ impl VisionModel {
         for &(t, h, w) in image_grid_thw {
             if t != 1 {
                 return Err(Error::InvalidInput {
-                    message: "PaddleOCR-VL: vision temporal inputs are not supported (t != 1)"
-                        .to_string(),
+                    message: format!(
+                        "{}: vision temporal inputs are not supported (t != 1)",
+                        self.model_name
+                    ),
                 });
             }
             let len = t * h * w;
@@ -700,7 +749,7 @@ impl VisionModel {
             let seg = patch.i((start..end, ..)).map_err(|e| {
                 candle_to_ocr_processing(
                     crate::error::ProcessingStage::TensorOperation,
-                    "PaddleOCR-VL: vision slice patch embeddings failed",
+                    format!("{}: vision slice patch embeddings failed", self.model_name),
                     e,
                 )
             })?;
@@ -708,7 +757,7 @@ impl VisionModel {
                 .embeddings
                 .interpolate_pos_encoding(h, w, device, seg.dtype())?;
             let seg = seg.broadcast_add(&pos).map_err(|e| {
-                candle_to_ocr_inference("PaddleOCR-VL", "vision add interpolated pos", e)
+                candle_to_ocr_inference(self.model_name, "vision add interpolated pos", e)
             })?;
             segments.push(seg);
             start = end;
@@ -718,7 +767,10 @@ impl VisionModel {
         let patch = Tensor::cat(&refs, 0).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "PaddleOCR-VL: vision concat pos-added patches failed",
+                format!(
+                    "{}: vision concat pos-added patches failed",
+                    self.model_name
+                ),
                 e,
             )
         })?;
@@ -726,7 +778,7 @@ impl VisionModel {
         let mut hidden = patch.unsqueeze(0).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "PaddleOCR-VL: vision add batch dim failed",
+                format!("{}: vision add batch dim failed", self.model_name),
                 e,
             )
         })?;
@@ -738,13 +790,13 @@ impl VisionModel {
         }
 
         hidden = self.post_layernorm.forward(&hidden).map_err(|e| {
-            candle_to_ocr_inference("PaddleOCR-VL", "vision post_layernorm forward", e)
+            candle_to_ocr_inference(self.model_name, "vision post_layernorm forward", e)
         })?;
 
         let hidden = hidden.squeeze(0).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "PaddleOCR-VL: vision squeeze batch failed",
+                format!("{}: vision squeeze batch failed", self.model_name),
                 e,
             )
         })?;
@@ -757,7 +809,7 @@ impl VisionModel {
             let slice = hidden.i((start..end, ..)).map_err(|e| {
                 candle_to_ocr_processing(
                     crate::error::ProcessingStage::TensorOperation,
-                    "PaddleOCR-VL: vision slice failed",
+                    format!("{}: vision slice failed", self.model_name),
                     e,
                 )
             })?;

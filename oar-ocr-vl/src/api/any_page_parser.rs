@@ -25,6 +25,7 @@ use crate::pipeline::page_parser::{LayoutPageParser, LayoutPageParserOptions};
 use crate::pp_doclayout::PpDocLayout;
 use crate::teleocr::TeleOcr;
 use crate::unlimited_ocr::{UnlimitedOcr, UnlimitedOcrParseOptions};
+use crate::venusocr::VenusOcr;
 use crate::wevisdoc::{WeVisDoc, WeVisDocParseOptions};
 use crate::xiaomi_ocr::{XiaomiOcr, XiaomiOcrParseOptions};
 use crate::youtu_parsing_omni::{YoutuParsingOmni, YoutuParsingOmniParseOptions};
@@ -145,6 +146,8 @@ pub enum AnyPageParserModel {
     YoutuParsingOmni,
     /// llamaindex/OCRia-1. Weights and system prompt are subject to the OCRia-1 Model and Code License.
     Ocria,
+    /// flow3rdown/VenusOCR (VenusOCR 2.0).
+    VenusOcr,
     /// iapp/OpenThai2.2-OCR-Markdown-20261127, with the OpenThai package's Markdown conventions.
     OpenThai22Markdown,
 }
@@ -210,6 +213,7 @@ const MODEL_IDS: &[(&str, AnyPageParserModel)] = &[
         "tencent/Youtu-Parsing-Omni",
         AnyPageParserModel::YoutuParsingOmni,
     ),
+    ("flow3rdown/VenusOCR", AnyPageParserModel::VenusOcr),
 ];
 
 impl AnyPageParserModel {
@@ -251,6 +255,7 @@ impl AnyPageParserModel {
             Self::GlmOcr => "zai-org/GLM-OCR",
             Self::TeleOcr => "XingChen-AGI/TeleOCR",
             Self::YoutuParsingOmni => "tencent/Youtu-Parsing-Omni",
+            Self::VenusOcr => "flow3rdown/VenusOCR",
         }
     }
 }
@@ -387,6 +392,7 @@ pub enum AnyPageParser {
     TeleOcr(Box<LayoutPageParser<PpDocLayout, TeleOcr>>),
     /// Youtu-Parsing-Omni model-native JSON page parsing.
     YoutuParsingOmni(Box<YoutuParsingOmni>),
+    VenusOcr(Box<LayoutPageParser<PpDocLayout, VenusOcr>>),
 }
 
 impl From<HpdParsing> for AnyPageParser {
@@ -500,6 +506,12 @@ impl From<LayoutPageParser<PpDocLayout, GlmOcr>> for AnyPageParser {
 impl From<LayoutPageParser<PpDocLayout, TeleOcr>> for AnyPageParser {
     fn from(model: LayoutPageParser<PpDocLayout, TeleOcr>) -> Self {
         Self::TeleOcr(Box::new(model))
+    }
+}
+
+impl From<LayoutPageParser<PpDocLayout, VenusOcr>> for AnyPageParser {
+    fn from(model: LayoutPageParser<PpDocLayout, VenusOcr>) -> Self {
+        Self::VenusOcr(Box::new(model))
     }
 }
 
@@ -625,6 +637,11 @@ impl AnyPageParser {
                 TeleOcr::from_dir(model_dir, device)?,
             )
             .into(),
+            AnyPageParserModel::VenusOcr => LayoutPageParser::new(
+                PpDocLayout::from_dir(required_layout_dir(options, model)?, device.clone())?,
+                VenusOcr::from_dir(model_dir, device)?,
+            )
+            .into(),
         })
     }
 }
@@ -640,8 +657,8 @@ impl AnyPageParser {
     /// against the hashes the source API publishes, and the snapshot is
     /// published only once complete. The layout checkpoint uses its source's
     /// default revision.
-    /// OpenThai Markdown, Nemotron Parse and OCRia-1 default to pinned Hugging Face releases. Other models default to ModelScope. The
-    /// layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR) also download
+    /// OpenThai Markdown, Nemotron Parse, OCRia-1 and VenusOCR default to pinned Hugging Face releases. Other models default to ModelScope. The
+    /// layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, VenusOCR) also download
     /// a PP-DocLayout checkpoint (DEFAULT_LAYOUT_REPO by default) unless the
     /// options point at a local layout directory. Loading then goes
     /// through [`from_dir`](Self::from_dir) with each model's own defaults.
@@ -684,6 +701,10 @@ impl AnyPageParser {
             AnyPageParserModel::Ocria => Some((
                 "489f5fa8f63858545368b9aff44256bbea6e46bc",
                 crate::ocria::INFERENCE_FILES,
+            )),
+            AnyPageParserModel::VenusOcr => Some((
+                "bbbb04c4ef100513f3663a9553baf5045ee3a607",
+                crate::venusocr::INFERENCE_FILES,
             )),
             _ => None,
         };
@@ -729,6 +750,7 @@ impl AnyPageParser {
                 | AnyPageParserModel::TeleOcr
                 | AnyPageParserModel::MiniCpmOcr
                 | AnyPageParserModel::Oxr
+                | AnyPageParserModel::VenusOcr
         )
     }
 }
@@ -794,6 +816,7 @@ impl PageParser for AnyPageParser {
             Self::PaddleOcrVl(model) => model.parse_page(image, &layout_options(model, options)),
             Self::GlmOcr(model) => model.parse_page(image, &layout_options(model, options)),
             Self::TeleOcr(model) => model.parse_page(image, &layout_options(model, options)),
+            Self::VenusOcr(model) => model.parse_page(image, &layout_options(model, options)),
         }
     }
 }

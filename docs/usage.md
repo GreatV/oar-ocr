@@ -1183,6 +1183,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Pages above 4.1 megapixels are downscaled to that budget, and `OcriaParseOptions::with_max_pixels` changes it. The weights are under the OCRia-1 Model and Code License, which restricts commercial use. See the [crate guide](../oar-ocr-vl/README.md#ocria-1) for the protocol and the license terms.
 
+## VenusOCR 2.0
+
+[VenusOCR 2.0](https://huggingface.co/flow3rdown/VenusOCR) is a 1B region recognizer for text, LaTeX formulas and OTSL tables. The explicit ID `flow3rdown/VenusOCR` selects it through `AnyPageParser` and `oar parse --model flow3rdown/VenusOCR`, which pair it with PP-DocLayoutV3 like the VenusOCR SDK: text, formula and table regions are recognized, tables are converted to HTML, and charts and seals stay images.
+
+```rust
+use candle_core::Device;
+use oar_ocr_vl::utils::image::load_image;
+use oar_ocr_vl::{VenusOcr, VenusOcrTask};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // `from_dir_with_ptp2` also loads the `ptp2/` draft for lossless speculative decoding.
+    let model = VenusOcr::from_dir_with_ptp2("flow3rdown/VenusOCR", Device::new_cuda(0)?)?;
+    let latex = model
+        .generate(&[load_image("formula.png")?], &[VenusOcrTask::Formula], 2048)?
+        .remove(0)?;
+    println!("{latex}");
+    Ok(())
+}
+```
+
+`AnyPageParser` loads the model without the draft, and auto-download fetches only the files it reads. See the [crate guide](../oar-ocr-vl/README.md#venusocr-20) for the decoding details.
+
 ## OpenThai Markdown and Nemotron Parse
 
 Run single-pass document parsing with the checkpoint's repository ID. Each result contains the generated token stream, ordered blocks with content-normalized boxes, rendered Markdown and table conversion diagnostics. Native tables render as HTML so merged cells retain their row and column spans.
@@ -1196,3 +1218,21 @@ oar parse --model nvidia/Nemotron-3.5-Parse --model-dir checkpoints/nemotron pag
 Use `--source huggingface` with a model ID to resolve a snapshot. The checkpoints use f32 on every device, including CUDA, and produce layout and content in a single decoding pass.
 
 OpenThai2.2-OCR-Markdown-20261127 has new weights; its prompt, tokenizer and image processing match 2.0. Its ID also applies the Markdown conventions of the OpenThai 2.2 package, which library callers select with `NemotronParse::with_output(NemotronParseOutput::OpenThai)`. A blank page returns empty without running the model. Page headers and footers stay out of the Markdown but remain blocks, and a Formula block becomes one `$$...$$` display formula. Sara am is written as one character, and `rowspan="1"` and `colspan="1"` are dropped. The package's optional turning and dewarping of phone photos are not included.
+
+Nemotron-3.5-Parse can load its DFlash2 draft from the `dflash2/` subdirectory for speculative decoding. The target verifies every proposal, so the output matches ordinary greedy decoding:
+
+```rust,no_run
+use oar_ocr_vl::nemotron_parse::NemotronParse;
+use oar_ocr_vl::utils::parse_device;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = NemotronParse::from_dir_with_dflash(
+        "nvidia/Nemotron-3.5-Parse",
+        parse_device("cuda:0")?,
+    )?;
+    assert!(model.dflash_enabled());
+    Ok(())
+}
+```
+
+`NemotronParse::from_dirs(model_dir, dflash_dir, device)` takes the draft from another directory. Snapshots resolved with `--source huggingface` contain only the files ordinary decoding needs, so download `dflash2/` separately to use the draft.
