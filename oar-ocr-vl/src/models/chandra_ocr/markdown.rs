@@ -346,8 +346,10 @@ impl Converter<'_> {
             }
             "hr" => "\n\n---\n\n".to_string(),
             "img" => {
-                let alt = escape_html_delimiters(&self.dom.attr(node, "alt").unwrap_or_default());
-                let src = self.dom.attr(node, "src").unwrap_or_default();
+                let alt = escape_html_delimiters(&self.dom.attr(node, "alt").unwrap_or_default())
+                    .replace('[', r"\[")
+                    .replace(']', r"\]");
+                let src = escape_link_destination(&self.dom.attr(node, "src").unwrap_or_default());
                 let title = self.dom.attr(node, "title").unwrap_or_default();
                 if inline {
                     return alt;
@@ -355,7 +357,7 @@ impl Converter<'_> {
                 let title_part = if title.is_empty() {
                     String::new()
                 } else {
-                    format!(" \"{}\"", title.replace('"', "\\\""))
+                    format!(" \"{}\"", escape_link_title(&title))
                 };
                 format!("![{alt}]({src}{title_part})")
             }
@@ -388,7 +390,10 @@ impl Converter<'_> {
                     LazyLock::new(|| Regex::new(r"^[ \n]*\n").unwrap());
                 let text = LEADING.replace(&text, "");
                 let text = text.trim_end_matches([' ', '\n']);
-                format!("\n\n```\n{text}\n```\n\n")
+                // A fence longer than any backtick run inside, so the block cannot be closed early.
+                let longest = text.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+                let fence = "`".repeat(longest.max(2) + 1);
+                format!("\n\n{fence}\n{text}\n{fence}\n\n")
             }
             "q" => format!("\"{text}\""),
             "script" | "style" => String::new(),
@@ -448,13 +453,14 @@ impl Converter<'_> {
             && text.replace(r"\_", "_") == *href
             && title.is_none()
         {
-            return format!("<{href}>");
+            return format!("<{}>", escape_link_destination(href));
         }
         match href.filter(|href| !href.is_empty()) {
             Some(href) => {
                 let title_part = title
-                    .map(|title| format!(" \"{}\"", title.replace('"', "\\\"")))
+                    .map(|title| format!(" \"{}\"", escape_link_title(&title)))
                     .unwrap_or_default();
+                let href = escape_link_destination(&href);
                 format!("{prefix}[{text}]({href}{title_part}){suffix}")
             }
             None => text.to_string(),
@@ -581,6 +587,32 @@ fn escape_html_delimiters(text: &str) -> String {
     text.replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// Percent-encode what could end a Markdown link destination or open HTML: `<`, `>`, `(`, `)`, quotes,
+/// backslashes, whitespace and control characters. Hardening over `markdownify`, which writes the
+/// decoded URL as is; ordinary URLs and the crop names are unchanged.
+fn escape_link_destination(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    for ch in url.chars() {
+        if matches!(ch, '<' | '>' | '(' | ')' | '"' | '\'' | '\\') || ch <= ' ' || ch == '\x7f' {
+            out.push_str(&format!("%{:02X}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// A link title that cannot close its quotes or start a new block: backslashes and quotes escaped,
+/// angle brackets as entities, line breaks as spaces. Hardening over `markdownify`.
+fn escape_link_title(title: &str) -> String {
+    title
+        .replace('\\', r"\\")
+        .replace('"', r#"\""#)
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace(['\r', '\n'], " ")
+}
+
 /// Chandra's `escape`: `*`, `_` and `$` get a backslash.
 fn escape(text: &str) -> String {
     text.replace('*', r"\*")
@@ -591,6 +623,33 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_destinations_titles_alt_text_and_fences_cannot_open_html() {
+        let markdown = |html: &str| strip(&convert(html)).to_string();
+        let url = "https://x.test/&lt;img src=x onerror=alert(1)&gt;";
+        let encoded = "https://x.test/%3Cimg%20src=x%20onerror=alert%281%29%3E";
+        assert_eq!(
+            markdown(&format!(r#"<div><p><a href="{url}">open</a></p></div>"#)),
+            format!("[open]({encoded})")
+        );
+        assert_eq!(
+            markdown(&format!(
+                r#"<div><img src="{url}" alt="a](javascript:alert(1))"></div>"#
+            )),
+            format!(r"![a\](javascript:alert(1))]({encoded})")
+        );
+        assert_eq!(
+            markdown(
+                r#"<div><p><a href="https://x.test" title="t&#10;&#10;&lt;img src=x onerror=1&gt;">x</a></p></div>"#
+            ),
+            r#"[x](https://x.test "t  &lt;img src=x onerror=1&gt;")"#
+        );
+        assert_eq!(
+            markdown("<div><pre>```\n&lt;img src=x onerror=alert(1)&gt;</pre></div>"),
+            "````\n```\n<img src=x onerror=alert(1)>\n````"
+        );
+    }
 
     #[test]
     fn decoded_angle_brackets_stay_text() {
