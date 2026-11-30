@@ -423,10 +423,11 @@ impl Converter<'_> {
             "tr" => self.convert_tr(node, &text),
             "math" => {
                 let block = self.dom.attr(node, "display").as_deref() == Some("block");
+                let text = neutralize_math_markdown_links(strip(&text));
                 if block {
-                    format!("\n$${}$$\n", strip(&text))
+                    format!("\n$${text}$$\n")
                 } else {
-                    format!(" ${}$ ", strip(&text))
+                    format!(" ${text}$ ")
                 }
             }
             _ => match is_heading(name) {
@@ -637,6 +638,21 @@ fn escape_link_title(title: &str) -> String {
         .replace(['\r', '\n'], " ")
 }
 
+/// A space after every `]` followed by `(`, `[` or `:`, so math read without a math extension
+/// cannot form a Markdown link or link definition. Hardening over `markdownify`; math mode ignores
+/// the space, and LaTeX optional arguments (`\sqrt[3]{x}`) are untouched.
+fn neutralize_math_markdown_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        out.push(ch);
+        if ch == ']' && matches!(chars.peek(), Some('(' | '[' | ':')) {
+            out.push(' ');
+        }
+    }
+    out
+}
+
 /// Chandra's `escape`: `*`, `_` and `$` get a backslash.
 fn escape(text: &str) -> String {
     text.replace('*', r"\*")
@@ -712,6 +728,29 @@ mod tests {
         assert_eq!(
             markdown(r#"<div><img src="a.png" alt="a\](javascript:alert(1))"></div>"#),
             r"![a\\\](javascript:alert(1))](a.png)"
+        );
+        // Math keeps its brackets but cannot join them into a link.
+        assert_eq!(
+            markdown("<div><p><math>[open](javascript:alert(1))</math></p></div>"),
+            "$[open] (javascript:alert(1))$"
+        );
+        assert_eq!(
+            markdown("<div><p><math><span>[open]</span>(javascript:alert(1))</math></p></div>"),
+            "$[open] (javascript:alert(1))$"
+        );
+        assert_eq!(
+            markdown(
+                r#"<div><p><math display="block">[open]: javascript:alert(1)</math></p></div>"#
+            ),
+            "$$[open] : javascript:alert(1)$$"
+        );
+        assert_eq!(
+            markdown("<div><p><math>[open][ref]</math></p></div>"),
+            "$[open] [ref]$"
+        );
+        assert_eq!(
+            markdown(r"<div><p><math>\sqrt[3]{x_1^2}</math></p></div>"),
+            r"$\sqrt[3]{x_1^2}$"
         );
     }
 
