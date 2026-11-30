@@ -204,6 +204,18 @@ impl Converter<'_> {
                     let previous = parts.pop().unwrap_or_default();
                     leading_nl = "\n".repeat(previous.len().max(leading).min(2));
                 }
+                // Keep adjacent backtick runs apart so consecutive code spans cannot merge their
+                // delimiters into a longer run and break out of the span.
+                if leading_nl.is_empty()
+                    && content.starts_with('`')
+                    && parts
+                        .iter()
+                        .rev()
+                        .find(|part| !part.is_empty())
+                        .is_some_and(|previous| previous.ends_with('`'))
+                {
+                    parts.push(" ".to_string());
+                }
                 parts.push(leading_nl);
                 parts.push(content);
                 parts.push("\n".repeat(trailing));
@@ -742,6 +754,26 @@ mod tests {
                 r#"<div><p><a href="https://x.test" title="a`b">x</a> <math>a`b</math></p></div>"#
             ),
             r#"[x](https://x.test "a&#96;b")  $a&#96;b$"#
+        );
+        assert_eq!(
+            markdown(&format!(
+                "<div><p><code>a</code><code>&#96;{tag}</code></p></div>"
+            )),
+            "`a` `` `<img src=x onerror=alert(1)> ``"
+        );
+        assert_eq!(
+            markdown(&format!(
+                "<div><p><code>a</code><span><code>&#96;{tag}</code></span></p></div>"
+            )),
+            "`a` `` `<img src=x onerror=alert(1)> ``"
+        );
+        assert_eq!(
+            markdown("<div><p><code>a</code><code>b</code><kbd>c</kbd></p></div>"),
+            "`a` `b` `c`"
+        );
+        assert_eq!(
+            markdown(&format!("<div><p>`<code>&#96;{tag}</code></p></div>")),
+            r"\` `` `<img src=x onerror=alert(1)> ``"
         );
         assert_eq!(
             markdown(
