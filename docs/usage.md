@@ -1191,3 +1191,21 @@ oar parse --model nvidia/Nemotron-3.5-Parse --model-dir checkpoints/nemotron pag
 ```
 
 Use `--source huggingface` with a model ID to resolve a snapshot. Both checkpoints use f32 on every device, including CUDA, and produce layout and content in a single decoding pass.
+
+Nemotron-3.5-Parse can load its DFlash2 draft from the `dflash2/` subdirectory for speculative decoding. The target verifies every proposal, so the output matches ordinary greedy decoding:
+
+```rust,no_run
+use oar_ocr_vl::nemotron_parse::NemotronParse;
+use oar_ocr_vl::utils::parse_device;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = NemotronParse::from_dir_with_dflash(
+        "nvidia/Nemotron-3.5-Parse",
+        parse_device("cuda:0")?,
+    )?;
+    assert!(model.dflash_enabled());
+    Ok(())
+}
+```
+
+`NemotronParse::from_dirs(model_dir, dflash_dir, device)` takes the draft from another directory. Snapshots resolved with `--source huggingface` contain only the files ordinary decoding needs, so download `dflash2/` separately to use the draft.

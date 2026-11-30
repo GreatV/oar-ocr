@@ -93,13 +93,31 @@ impl Decoder {
             .map(|_| TrimmableKvCache::new(2, capacity))
             .collect()
     }
-    pub fn forward(
+    /// Token embeddings scaled as the decoder consumes them; the DFlash2 draft shares them.
+    pub fn embed(&self, ids: &Tensor) -> Result<Tensor> {
+        self.tokens.forward(ids)? * 32.
+    }
+
+    /// The tied output projection, `(vocab, hidden)`.
+    pub fn lm_head_weight(&self) -> &Tensor {
+        self.tokens.embeddings()
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Run the decoder over new rows. Returns the residual stream before the final norm and,
+    /// when `capture` (strictly increasing, zero-based) is non-empty, those layers' outputs
+    /// concatenated on the feature axis.
+    fn run(
         &self,
         ids: &Tensor,
         prefix: Option<&Tensor>,
         cache: &mut [TrimmableKvCache],
-    ) -> Result<Tensor> {
-        let text = (self.tokens.forward(ids)? * 32.)?;
+        capture: &[usize],
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let text = self.embed(ids)?;
         let embeddings = match prefix {
             Some(vision) => Tensor::cat(&[vision, &text], 1)?,
             None => text,
@@ -119,14 +137,63 @@ impl Decoder {
             None
         };
         let mut hidden = embeddings.apply(&self.norm_in)?;
-        for (layer, kv) in self.layers.iter().zip(cache.iter_mut()) {
+        let mut captured = Vec::with_capacity(capture.len());
+        for (index, (layer, kv)) in self.layers.iter().zip(cache.iter_mut()).enumerate() {
             hidden = layer.forward(&hidden, kv, mask.as_ref())?;
+            if capture.contains(&index) {
+                captured.push(hidden.clone());
+            }
         }
-        hidden
+        // `capture` is strictly increasing, so layer order is the configured order.
+        let aux = if captured.is_empty() {
+            None
+        } else {
+            Some(Tensor::cat(&captured, 2)?)
+        };
+        Ok((hidden, aux))
+    }
+
+    /// Logits of the last row.
+    pub fn forward(
+        &self,
+        ids: &Tensor,
+        prefix: Option<&Tensor>,
+        cache: &mut [TrimmableKvCache],
+    ) -> Result<Tensor> {
+        Ok(self.forward_with_aux(ids, prefix, cache, &[])?.0)
+    }
+
+    /// Logits of the last row plus the captured layer outputs of every row.
+    pub fn forward_with_aux(
+        &self,
+        ids: &Tensor,
+        prefix: Option<&Tensor>,
+        cache: &mut [TrimmableKvCache],
+        capture: &[usize],
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let (hidden, aux) = self.run(ids, prefix, cache, capture)?;
+        let n = hidden.dim(1)?;
+        let logits = hidden
             .narrow(1, n - 1, 1)?
             .squeeze(1)?
             .apply(&self.norm_out)?
             .apply(&self.lm_head)?
-            .squeeze(0)
+            .squeeze(0)?;
+        Ok((logits, aux))
+    }
+
+    /// Logits of every new row, `(rows, vocab)`, plus the captured layer outputs.
+    pub fn forward_rows(
+        &self,
+        ids: &Tensor,
+        cache: &mut [TrimmableKvCache],
+        capture: &[usize],
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let (hidden, aux) = self.run(ids, None, cache, capture)?;
+        let logits = hidden
+            .squeeze(0)?
+            .apply(&self.norm_out)?
+            .apply(&self.lm_head)?;
+        Ok((logits, aux))
     }
 }
