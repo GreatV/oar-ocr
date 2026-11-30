@@ -16,6 +16,8 @@
 //! - `minicpm_ocr` - MiniCPM-OCR 1.0 region recognition and PP-DocLayout
 //!   page parsing (SigLIP vision + Qwen3.5)
 //! - `monkeyocrv2` - MonkeyOCRv2-S/B-Parsing full-page and region parsing
+//! - `chandra_ocr` - Chandra OCR 2 page OCR to HTML layout blocks and Markdown (Qwen3.5; modified OpenRAIL-M
+//!   weights license)
 //! - `infinity_parser2` - Infinity-Parser2-Flash end-to-end layout JSON and Markdown page parsing (Qwen3.5)
 //! - `jina_ocr` - jina-ocr-v1 end-to-end page-to-Markdown parser (SAM+CLIP
 //!   DeepEncoder over a DeepSeek-V2 MoE decoder)
@@ -80,6 +82,8 @@ pub mod render;
 pub(crate) mod runtime;
 
 // Core model modules
+#[path = "models/chandra_ocr/mod.rs"]
+pub mod chandra_ocr;
 pub mod crop;
 pub mod doc_parser;
 pub mod error;
@@ -144,6 +148,7 @@ pub use paddleocr_vl::{
     PaddleOcrVl, PaddleOcrVlConfig, PaddleOcrVlImageProcessorConfig, PaddleOcrVlTask,
 };
 
+pub use chandra_ocr::{ChandraOcr2, ChandraOcr2ParseOptions, ChandraOcr2Task};
 pub use glmocr::{GlmOcr, GlmOcrLoadOptions};
 pub use hpd_parsing::{HpdGenerationConfig, HpdOutput, HpdParsing, HpdRuntimeStats};
 pub use hunyuanocr::{

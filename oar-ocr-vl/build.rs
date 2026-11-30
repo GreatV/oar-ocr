@@ -2,6 +2,7 @@ use std::{fs, path::Path, process::Command};
 
 const MIN_CUDA_COMPUTE_CAP: u32 = 80;
 const MODEL_MODULES: &[&str] = &[
+    "chandra_ocr",
     "glmocr",
     "hpd_parsing",
     "hunyuanocr",

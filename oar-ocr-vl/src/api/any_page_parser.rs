@@ -5,6 +5,7 @@ use crate::api::download::AnyPageParserPretrainedOptions;
 use crate::api::error::Error;
 use crate::api::page_parser::PageParser;
 use crate::api::recognition::{DocParserOptions, RecognitionBackend};
+use crate::chandra_ocr::{ChandraOcr2, ChandraOcr2ParseOptions};
 use crate::document::page::PageDocument;
 use crate::glmocr::GlmOcr;
 use crate::hpd_parsing::{HpdGenerationConfig, HpdParsing};
@@ -167,6 +168,10 @@ pub enum AnyPageParserModel {
     /// typhoon-ai/typhoon-ocr2-2b, full-page parsing. The weights are also subject to the OpenTyphoon
     /// Terms and Conditions (<https://opentyphoon.ai/tac>).
     TyphoonOcr2_2B,
+    /// datalab-to/chandra-ocr-2, with the layout prompt. The weights are under a modified OpenRAIL-M license
+    /// (research, personal use, and organizations under $2M in revenue or funding; no competitors of Datalab),
+    /// whose terms also apply to the output; see [`ChandraOcr2`].
+    ChandraOcr2,
 }
 
 /// The canonical ID table backing [`AnyPageParserModel`] string conversions.
@@ -255,6 +260,7 @@ const MODEL_IDS: &[(&str, AnyPageParserModel)] = &[
         "typhoon-ai/typhoon-ocr2-2b",
         AnyPageParserModel::TyphoonOcr2_2B,
     ),
+    ("datalab-to/chandra-ocr-2", AnyPageParserModel::ChandraOcr2),
 ];
 
 impl AnyPageParserModel {
@@ -303,6 +309,7 @@ impl AnyPageParserModel {
             Self::InfinityParser2Flash => crate::infinity_parser2::REPO_ID,
             Self::TyphoonOcr2_0_8B => "typhoon-ai/typhoon-ocr2-0.8b",
             Self::TyphoonOcr2_2B => "typhoon-ai/typhoon-ocr2-2b",
+            Self::ChandraOcr2 => crate::chandra_ocr::REPO_ID,
         }
     }
 }
@@ -446,6 +453,8 @@ pub enum AnyPageParser {
     InfinityParser2(Box<InfinityParser2>),
     /// Typhoon OCR V2 end-to-end layout JSON page parsing.
     TyphoonOcr2(Box<TyphoonOcr2>),
+    /// Chandra OCR 2 end-to-end HTML layout page parsing.
+    ChandraOcr2(Box<ChandraOcr2>),
 }
 
 impl From<HpdParsing> for AnyPageParser {
@@ -583,6 +592,12 @@ impl From<InfinityParser2> for AnyPageParser {
 impl From<TyphoonOcr2> for AnyPageParser {
     fn from(model: TyphoonOcr2) -> Self {
         Self::TyphoonOcr2(Box::new(model))
+    }
+}
+
+impl From<ChandraOcr2> for AnyPageParser {
+    fn from(model: ChandraOcr2) -> Self {
+        Self::ChandraOcr2(Box::new(model))
     }
 }
 
@@ -728,6 +743,7 @@ impl AnyPageParser {
             AnyPageParserModel::TyphoonOcr2_0_8B | AnyPageParserModel::TyphoonOcr2_2B => {
                 TyphoonOcr2::from_dir(model_dir, device)?.into()
             }
+            AnyPageParserModel::ChandraOcr2 => ChandraOcr2::from_dir(model_dir, device)?.into(),
         })
     }
 }
@@ -743,7 +759,7 @@ impl AnyPageParser {
     /// against the hashes the source API publishes, and the snapshot is
     /// published only once complete. The layout checkpoint uses its source's
     /// default revision.
-    /// OpenThai Markdown, Nemotron Parse, OCRia-1, VenusOCR, LightOnOCR-3, Infinity-Parser2-Flash and Typhoon OCR V2 default to pinned Hugging Face releases. Other models default to ModelScope. The
+    /// OpenThai Markdown, Nemotron Parse, OCRia-1, VenusOCR, LightOnOCR-3, Infinity-Parser2-Flash, Typhoon OCR V2 and Chandra OCR 2 default to pinned Hugging Face releases. Other models default to ModelScope. The
     /// layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, VenusOCR) also download
     /// a PP-DocLayout checkpoint (DEFAULT_LAYOUT_REPO by default) unless the
     /// options point at a local layout directory. Loading then goes
@@ -815,6 +831,10 @@ impl AnyPageParser {
             AnyPageParserModel::TyphoonOcr2_2B => Some((
                 "ed9f6e3e85c4737e6b6c67f932522afda6b927aa",
                 crate::typhoon_ocr::INFERENCE_FILES,
+            )),
+            AnyPageParserModel::ChandraOcr2 => Some((
+                "af93b47dba1b47b6640c86ccf487ed2260ab9a09",
+                crate::chandra_ocr::INFERENCE_FILES,
             )),
             _ => None,
         };
@@ -932,6 +952,7 @@ impl PageParser for AnyPageParser {
                 model.parse_page(image, &infinity_parser2_options(options))
             }
             Self::TyphoonOcr2(model) => model.parse_page(image, &typhoon_ocr2_options(options)),
+            Self::ChandraOcr2(model) => model.parse_page(image, &chandra_ocr2_options(options)),
         }
     }
 }
@@ -1029,6 +1050,14 @@ fn infinity_parser2_options(options: &AnyPageParserOptions) -> InfinityParser2Pa
 
 fn typhoon_ocr2_options(options: &AnyPageParserOptions) -> TyphoonOcr2ParseOptions {
     let mut model_options = TyphoonOcr2ParseOptions::default();
+    if let Some(max_new_tokens) = options.max_new_tokens {
+        model_options.max_new_tokens = max_new_tokens;
+    }
+    model_options
+}
+
+fn chandra_ocr2_options(options: &AnyPageParserOptions) -> ChandraOcr2ParseOptions {
+    let mut model_options = ChandraOcr2ParseOptions::default();
     if let Some(max_new_tokens) = options.max_new_tokens {
         model_options.max_new_tokens = max_new_tokens;
     }
@@ -1254,6 +1283,9 @@ mod tests {
         let produced = typhoon_ocr2_options(&unified);
         assert_eq!(produced.max_new_tokens, 777);
         assert_eq!(produced.task, TyphoonOcr2ParseOptions::default().task);
+        let produced = chandra_ocr2_options(&unified);
+        assert_eq!(produced.max_new_tokens, 777);
+        assert_eq!(produced.task, ChandraOcr2ParseOptions::default().task);
 
         let produced = ocria_options(&unified);
         assert_eq!(produced.max_new_tokens, 777);
