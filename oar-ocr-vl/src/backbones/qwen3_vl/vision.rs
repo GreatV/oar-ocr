@@ -12,7 +12,8 @@ use crate::backbones::patch_merger::{MergerKeys, SpatialPatchMerger};
 use crate::error::Error;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
 use crate::runtime::tensor::{
-    VisionRotaryEmbedding, apply_rotary_f32, merge_grouped_positions, vision_rotary_cos_sin,
+    VisionRotaryEmbedding, apply_rotary_f32, gelu_tanh, merge_grouped_positions,
+    vision_rotary_cos_sin,
 };
 use candle_core::{IndexOp, Tensor};
 use candle_nn::{
@@ -309,6 +310,14 @@ impl VisionMlp {
         })
     }
 
+    /// The tanh GELU runs with F32 intermediates, as in PyTorch.
+    fn activate(&self, xs: &Tensor) -> candle_core::Result<Tensor> {
+        match self.activation {
+            Activation::GeluPytorchTanh => gelu_tanh(xs),
+            activation => activation.forward(xs),
+        }
+    }
+
     fn forward(&self, hidden_states: &Tensor) -> Result<Tensor, Error> {
         // The tower layout is (seq, hidden). The intermediate is
         // (seq, intermediate): at 65536 patches in F32 that is 1 GiB, so
@@ -333,7 +342,7 @@ impl VisionMlp {
             let hidden_states = self
                 .linear_fc1
                 .forward(hidden_states)
-                .and_then(|value| self.activation.forward(&value))
+                .and_then(|value| self.activate(&value))
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision MLP fc1", e))?;
             return self
                 .linear_fc2
@@ -349,7 +358,7 @@ impl VisionMlp {
             let activated = self
                 .linear_fc1
                 .forward(&chunk)
-                .and_then(|value| self.activation.forward(&value))
+                .and_then(|value| self.activate(&value))
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision MLP fc1", e))?;
             chunks.push(
                 self.linear_fc2

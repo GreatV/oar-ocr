@@ -19,6 +19,10 @@ pub(crate) struct ArgmaxFirstBf16;
 /// greedy selection. The same list is applied to every logits row.
 pub(crate) struct MaskTokenIds;
 
+/// `gelu_pytorch_tanh` for contiguous BF16 input with F32 intermediates and a
+/// single rounding, like PyTorch; Candle's BF16 GELU rounds every step.
+pub(crate) struct GeluTanhBf16;
+
 /// GPU row-wise multinomial/greedy selection with the selected token's
 /// softmax probability. The result is F32 `[rows, 2]`: token id, confidence.
 pub(crate) struct SampleWithConfidence {
@@ -148,6 +152,50 @@ impl CustomOp1 for ArgmaxFirstBf16 {
         Ok((
             candle_core::CudaStorage::wrap_cuda_slice(output, device),
             Shape::from_dims(&[rows]),
+        ))
+    }
+}
+
+impl CustomOp1 for GeluTanhBf16 {
+    fn name(&self) -> &'static str {
+        "gelu-tanh-bf16"
+    }
+
+    fn cpu_fwd(&self, _storage: &CpuStorage, _layout: &Layout) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("the F32-math BF16 GELU kernel is CUDA-only")
+    }
+
+    fn cuda_fwd(
+        &self,
+        storage: &candle_core::CudaStorage,
+        layout: &Layout,
+    ) -> Result<(candle_core::CudaStorage, Shape)> {
+        use candle_core::cuda_backend::WrapErr;
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+
+        if !layout.is_contiguous() || storage.dtype() != candle_core::DType::BF16 {
+            candle_core::bail!("the F32-math GELU kernel requires contiguous BF16 input")
+        }
+        let count = layout.shape().elem_count();
+        let Ok(count_u32) = u32::try_from(count) else {
+            candle_core::bail!("the F32-math GELU kernel supports at most u32::MAX elements")
+        };
+        if count == 0 {
+            candle_core::bail!("the F32-math GELU kernel does not support empty tensors")
+        }
+        let device = storage.device().clone();
+        let input = storage.as_cuda_slice::<half::bf16>()?;
+        let input = input.slice(layout.start_offset()..);
+        let output = unsafe { device.alloc::<half::bf16>(count) }?;
+        let function = device.get_or_load_custom_func("gelu_tanh_bf16", CUDA_KERNEL_MODULE, PTX)?;
+        let mut builder = function.builder();
+        builder.arg(&input);
+        builder.arg(&output);
+        candle_core::builder_arg!(builder, count_u32);
+        unsafe { builder.launch(LaunchConfig::for_num_elems(count_u32)) }.w()?;
+        Ok((
+            candle_core::CudaStorage::wrap_cuda_slice(output, device),
+            layout.shape().clone(),
         ))
     }
 }
@@ -385,6 +433,27 @@ mod tests {
             .apply_op1_no_bwd(&ArgmaxFirstBf16)?
             .to_vec1::<u32>()?;
         assert_eq!(token, vec![3]);
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn gelu_tanh_bf16_rounds_once_from_f32() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        // A dense sweep of [-8, 8), where GELU's curvature is, plus signed
+        // zeros and values whose cube overflows F32.
+        let mut values: Vec<f32> = (0..4096).map(|i| (i as f32 - 2048.0) / 256.0).collect();
+        values.extend([0.0, -0.0, 1e20, -1e20]);
+        let count = values.len();
+        let xs = Tensor::from_vec(values, count, &device)?.to_dtype(DType::BF16)?;
+        let actual = xs.apply_op1_no_bwd(&GeluTanhBf16)?;
+        let expected = xs.to_dtype(DType::F32)?.gelu()?.to_dtype(DType::BF16)?;
+        assert_eq!(
+            actual.to_vec1::<half::bf16>()?,
+            expected.to_vec1::<half::bf16>()?
+        );
         Ok(())
     }
 
