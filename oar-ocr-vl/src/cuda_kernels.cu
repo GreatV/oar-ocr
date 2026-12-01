@@ -5,3 +5,5 @@
 #include "runtime/cuda/dynamic_kv.cu"
 
 #include "backbones/qwen3_5/gated_delta.cu"
+
+#include "runtime/cuda/activation.cu"

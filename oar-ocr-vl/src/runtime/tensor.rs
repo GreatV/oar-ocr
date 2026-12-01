@@ -23,6 +23,25 @@ pub fn vision_inv_freq(
     })
 }
 
+/// `gelu_pytorch_tanh` with F32 intermediates and one rounding for half-precision input, as
+/// PyTorch computes it. Candle's BF16/F16 GELU rounds every intermediate step, which compounds
+/// through deep vision towers.
+pub(crate) fn gelu_tanh(xs: &Tensor) -> candle_core::Result<Tensor> {
+    if !matches!(xs.dtype(), DType::BF16 | DType::F16) {
+        return xs.gelu();
+    }
+    #[cfg(feature = "cuda")]
+    if xs.device().is_cuda()
+        && xs.dtype() == DType::BF16
+        && xs.is_contiguous()
+        && xs.elem_count() > 0
+        && u32::try_from(xs.elem_count()).is_ok()
+    {
+        return xs.apply_op1_no_bwd(&crate::runtime::cuda::GeluTanhBf16);
+    }
+    xs.to_dtype(DType::F32)?.gelu()?.to_dtype(xs.dtype())
+}
+
 pub fn rotate_half(tensor: &Tensor) -> Result<Tensor, Error> {
     let dimension = tensor.dim(D::Minus1).map_err(|error| {
         candle_to_ocr_processing(ProcessingStage::TensorOperation, "rotate_half dim", error)
@@ -253,6 +272,32 @@ pub(crate) fn rope_partial(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Empty and strided BF16 input skips the CUDA kernel and still rounds once from F32.
+    #[test]
+    fn gelu_tanh_falls_back_for_empty_and_strided_bf16() -> candle_core::Result<()> {
+        // Candle's CUDA backend cannot allocate empty tensors, so the empty case is CPU-only.
+        let empty = Tensor::zeros((0, 4), DType::BF16, &Device::Cpu)?;
+        assert_eq!(gelu_tanh(&empty)?.dims(), &[0, 4]);
+        #[cfg(feature = "cuda")]
+        let device = Device::new_cuda(0).unwrap_or(Device::Cpu);
+        #[cfg(not(feature = "cuda"))]
+        let device = Device::Cpu;
+        let values: Vec<f32> = (0..12).map(|i| i as f32 - 6.0).collect();
+        let strided = Tensor::from_vec(values, (3, 4), &device)?
+            .to_dtype(DType::BF16)?
+            .t()?;
+        assert!(!strided.is_contiguous());
+        let expected = strided
+            .to_dtype(DType::F32)?
+            .gelu()?
+            .to_dtype(DType::BF16)?;
+        assert_eq!(
+            gelu_tanh(&strided)?.to_vec2::<half::bf16>()?,
+            expected.to_vec2::<half::bf16>()?
+        );
+        Ok(())
+    }
 
     #[test]
     fn merge_grouped_positions_match_patchifier_order() {
