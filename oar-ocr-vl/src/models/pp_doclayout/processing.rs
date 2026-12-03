@@ -6,7 +6,9 @@
 
 use super::err::proc_err;
 use crate::error::Error;
+#[cfg(test)]
 use crate::runtime::image::cv2_cubic_resize;
+use crate::runtime::image::cv2_cubic_resize_to_chw_f32;
 use candle_core::{DType, Device, Tensor};
 use image::RgbImage;
 
@@ -34,15 +36,9 @@ pub(super) fn preprocess(
         });
     }
 
-    let resized = cv2_cubic_resize(image, INPUT_SIZE, INPUT_SIZE)?;
-
-    let pixels = INPUT_SIZE as usize * INPUT_SIZE as usize;
-    let mut data = vec![0f32; 3 * pixels];
-    for (index, pixel) in resized.pixels().enumerate() {
-        data[index] = pixel[0] as f32 / 255.0;
-        data[pixels + index] = pixel[1] as f32 / 255.0;
-        data[2 * pixels + index] = pixel[2] as f32 / 255.0;
-    }
+    // Resize and `1/255` rescale fused into one pass over planar output.
+    let lut: [f32; 256] = std::array::from_fn(|value| value as f32 / 255.0);
+    let data = cv2_cubic_resize_to_chw_f32(image, INPUT_SIZE, INPUT_SIZE, &lut)?;
 
     let pixel_values = Tensor::from_vec(
         data,
@@ -82,6 +78,28 @@ mod tests {
             .unwrap();
         assert!(values.iter().all(|v| (0.0..=1.0).contains(v)));
         assert!((values[0] - 1.0).abs() < 1e-6);
+
+        // The fused planar path equals resize-then-rescale.
+        let source = RgbImage::from_fn(37, 11, |x, y| {
+            image::Rgb([(x * 7) as u8, (y * 23) as u8, 90])
+        });
+        let prepared = preprocess(&source, &Device::Cpu, DType::F32).unwrap();
+        let resized = cv2_cubic_resize(&source, INPUT_SIZE, INPUT_SIZE).unwrap();
+        let fused = prepared
+            .pixel_values
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let plane = (INPUT_SIZE * INPUT_SIZE) as usize;
+        for (index, pixel) in resized.pixels().enumerate().step_by(997) {
+            for channel in 0..3 {
+                assert_eq!(
+                    fused[channel * plane + index],
+                    pixel[channel] as f32 / 255.0
+                );
+            }
+        }
 
         // cv2 4.13.0 INTER_CUBIC, setUseOptimized(False): borders, clipping,
         // coefficient quantization and downsampling without an antialias pass.

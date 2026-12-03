@@ -9,6 +9,7 @@ pub mod builder_config;
 
 // Detection task adapters
 pub mod layout_detection_adapter;
+mod pp_doclayout_v4;
 pub mod seal_text_detection_adapter;
 pub mod table_cell_detection_adapter;
 pub mod text_detection_adapter;

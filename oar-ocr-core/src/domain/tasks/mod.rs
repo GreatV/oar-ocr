@@ -25,8 +25,8 @@ pub use formula_recognition::{
     FormulaRecognitionConfig, FormulaRecognitionOutput, FormulaRecognitionTask,
 };
 pub use layout_detection::{
-    LayoutDetectionConfig, LayoutDetectionElement, LayoutDetectionOutput, LayoutDetectionTask,
-    MergeBboxMode, UnclipRatio,
+    LayoutDetectionConfig, LayoutDetectionDetailedOutput, LayoutDetectionElement,
+    LayoutDetectionOutput, LayoutDetectionTask, MergeBboxMode, PageDeformation, UnclipRatio,
 };
 pub use seal_text_detection::{
     SealTextDetectionConfig, SealTextDetectionOutput, SealTextDetectionTask,

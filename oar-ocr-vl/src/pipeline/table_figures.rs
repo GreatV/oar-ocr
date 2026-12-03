@@ -114,6 +114,46 @@ impl TableFigures {
         }
     }
 
+    /// Paints the tokens into a corrected crop: each figure box goes through
+    /// the page-to-crop `matrix`, and its clipped bounding box in the crop is
+    /// painted (PaddleX 3.8 `_box_through`).
+    pub(super) fn paint_projected(
+        &self,
+        index: usize,
+        image: &mut RgbImage,
+        matrix: &super::page_rectify::Matrix,
+    ) {
+        let (width, height) = (f64::from(image.width()), f64::from(image.height()));
+        for &figure in &self.tables[index] {
+            let figure = &self.figures[figure];
+            let b = figure.bounds.map(f64::from);
+            if (b[2] - b[0]).min(b[3] - b[1]) < 25. {
+                continue;
+            }
+            let corners = [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]
+                .map(|p| super::page_rectify::project(matrix, p));
+            let min = |axis: usize| {
+                corners
+                    .iter()
+                    .map(|p| p[axis])
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let max = |axis: usize| {
+                corners
+                    .iter()
+                    .map(|p| p[axis])
+                    .fold(f64::NEG_INFINITY, f64::max)
+            };
+            let (x1, y1) = (min(0).clamp(0., width), min(1).clamp(0., height));
+            let (x2, y2) = (max(0).clamp(0., width), max(1).clamp(0., height));
+            if x2 - x1 < 1. || y2 - y1 < 1. {
+                continue;
+            }
+            let draw = [x1, y1, x2, y2].map(f64::round_ties_even);
+            super::figure_text::paint(image, draw, &figure.token);
+        }
+    }
+
     pub(super) fn restore(
         &self,
         index: usize,

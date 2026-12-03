@@ -457,6 +457,349 @@ impl PpDocLayoutConfig {
     }
 }
 
+/// PP-DocLayoutV4 configuration, mirroring `config.json` of
+/// `PaddlePaddle/PP-DocLayoutV4_safetensors`.
+///
+/// Defaults follow `configuration_pp_doclayout_v4.py` in `transformers` and
+/// PaddleX 3.8, so fields a checkpoint omits resolve to the upstream values.
+/// V4 keeps the V2/V3 backbone, encoder and deformable decoder, regresses
+/// quadrilaterals instead of boxes, orders regions with successor and
+/// relative-order heads, and optionally predicts page deformation.
+#[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
+pub struct PpDocLayoutV4Config {
+    /// Must be `pp_doclayout_v4`.
+    pub model_type: String,
+    /// HGNetV2 backbone selection.
+    #[serde(default)]
+    pub backbone_config: Option<BackboneConfig>,
+    /// Decoder width; upstream also reads it as `d_model`.
+    #[serde(default = "default_d_model", alias = "d_model")]
+    pub hidden_size: usize,
+    /// Hybrid encoder width.
+    #[serde(default = "default_encoder_hidden_dim")]
+    pub encoder_hidden_dim: usize,
+    /// Backbone channels feeding the encoder, fine to coarse.
+    #[serde(default = "default_encoder_in_channels")]
+    pub encoder_in_channels: Vec<usize>,
+    /// Feature-map strides.
+    #[serde(default = "default_strides", alias = "feature_strides")]
+    pub feat_strides: Vec<usize>,
+    /// AIFI layers per projected level.
+    #[serde(default = "default_encoder_layers")]
+    pub encoder_layers: usize,
+    /// AIFI feed-forward width.
+    #[serde(default = "default_ffn_dim")]
+    pub encoder_ffn_dim: usize,
+    /// AIFI attention heads.
+    #[serde(default = "default_attention_heads")]
+    pub encoder_attention_heads: usize,
+    /// Levels the AIFI layers run on.
+    #[serde(default = "default_encode_proj_layers")]
+    pub encode_proj_layers: Vec<usize>,
+    /// Sine position-embedding temperature.
+    #[serde(default = "default_positional_encoding_temperature")]
+    pub positional_encoding_temperature: f64,
+    /// AIFI activation.
+    #[serde(default = "default_encoder_activation")]
+    pub encoder_activation_function: String,
+    /// FPN/PAN activation.
+    #[serde(default = "default_activation")]
+    pub activation_function: String,
+    /// Pre-LN encoder layers; only `false` is implemented.
+    #[serde(default)]
+    pub normalize_before: bool,
+    /// CSPRep expansion ratio.
+    #[serde(default = "default_hidden_expansion")]
+    pub hidden_expansion: f64,
+    /// Decoder queries.
+    #[serde(default = "default_num_queries")]
+    pub num_queries: usize,
+    /// Channels of each decoder input level.
+    #[serde(default = "default_decoder_in_channels")]
+    pub decoder_in_channels: Vec<usize>,
+    /// Decoder feed-forward width.
+    #[serde(default = "default_ffn_dim")]
+    pub decoder_ffn_dim: usize,
+    /// Decoder feature levels.
+    #[serde(default = "default_num_feature_levels")]
+    pub num_feature_levels: usize,
+    /// Deformable sampling points per level and head.
+    #[serde(default = "default_decoder_n_points")]
+    pub decoder_n_points: usize,
+    /// Decoder layers.
+    #[serde(default = "default_decoder_layers")]
+    pub decoder_layers: usize,
+    /// Decoder attention heads.
+    #[serde(default = "default_attention_heads")]
+    pub decoder_attention_heads: usize,
+    /// Decoder feed-forward activation.
+    #[serde(default = "default_decoder_activation")]
+    pub decoder_activation_function: String,
+    /// Layer-norm epsilon.
+    #[serde(default = "default_layer_norm_eps")]
+    pub layer_norm_eps: f64,
+    /// Batch-norm epsilon.
+    #[serde(default = "default_batch_norm_eps")]
+    pub batch_norm_eps: f64,
+    /// Class id to label name.
+    #[serde(default = "default_v4_labels")]
+    pub id2label: HashMap<String, String>,
+    /// Width of the reading-order global pointers.
+    #[serde(default = "default_global_pointer_head_size")]
+    pub global_pointer_head_size: usize,
+    /// Box parameterization size; only the 10-value quad is supported.
+    #[serde(default = "default_num_coords")]
+    pub num_coords: usize,
+    /// Whether the checkpoint has a page-deformation head.
+    #[serde(default)]
+    pub deform_pred: bool,
+    /// Whether the deformation head's prediction is emitted (PaddleX).
+    #[serde(default = "crate::utils::default_true")]
+    pub deform_out: bool,
+    /// Encoder level read by the deformation head.
+    #[serde(default = "default_deform_level")]
+    pub deform_level: usize,
+    /// Channels of the deformation head's dilated convolutions.
+    #[serde(default = "default_deform_conv_width")]
+    pub deform_conv_width: usize,
+    /// Bins of each perspective distribution.
+    #[serde(default = "default_deform_kbins")]
+    pub deform_kbins: usize,
+    /// Symmetric range of the perspective bin centres.
+    #[serde(default = "default_deform_krange")]
+    pub deform_krange: f64,
+    /// Whether the successor closure is fused into the relative order.
+    #[serde(default = "crate::utils::default_true")]
+    pub use_s2r: bool,
+    /// Propagation steps of the soft transitive closure.
+    #[serde(default = "default_s2r_steps")]
+    pub s2r_steps: usize,
+    /// Damping of each additional closure step.
+    #[serde(default = "default_s2r_damping")]
+    pub s2r_damping: f64,
+    /// Closure weight used when the checkpoint carries no `s2r_fusion.a`.
+    #[serde(default)]
+    pub s2r_a_init: f64,
+    /// Relative-order weight (fixed unless `s2r_learnable_b`).
+    #[serde(default = "default_s2r_b_init")]
+    pub s2r_b_init: f64,
+    /// Whether the checkpoint carries a learned `s2r_fusion.b`.
+    #[serde(default)]
+    pub s2r_learnable_b: bool,
+}
+
+fn default_strides() -> Vec<usize> {
+    vec![8, 16, 32]
+}
+fn default_num_coords() -> usize {
+    10
+}
+fn default_deform_level() -> usize {
+    1
+}
+fn default_deform_conv_width() -> usize {
+    128
+}
+fn default_deform_kbins() -> usize {
+    41
+}
+fn default_deform_krange() -> f64 {
+    1.5
+}
+fn default_s2r_steps() -> usize {
+    3
+}
+fn default_s2r_damping() -> f64 {
+    0.5
+}
+fn default_s2r_b_init() -> f64 {
+    1.0
+}
+fn default_v4_labels() -> HashMap<String, String> {
+    super::model::NATIVE_LABELS
+        .iter()
+        .enumerate()
+        .map(|(id, label)| (id.to_string(), label.to_string()))
+        .collect()
+}
+
+impl Default for PpDocLayoutV4Config {
+    /// The published `PP-DocLayoutV4_safetensors` architecture, without the
+    /// deformation head (`deform_pred` is off upstream by default).
+    fn default() -> Self {
+        serde_json::from_str(r#"{"model_type": "pp_doclayout_v4"}"#)
+            .expect("the default V4 configuration deserializes")
+    }
+}
+
+impl PpDocLayoutV4Config {
+    /// Loads and validates `config.json`.
+    pub fn from_path(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let cfg: Self = crate::utils::load_json_config(path, "PP-DocLayoutV4", "config.json")?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Set the number of decoder queries.
+    pub fn with_num_queries(mut self, value: usize) -> Self {
+        self.num_queries = value;
+        self
+    }
+
+    /// Set whether the checkpoint has a page-deformation head.
+    pub fn with_deform_pred(mut self, value: bool) -> Self {
+        self.deform_pred = value;
+        self
+    }
+
+    /// Set whether the successor closure is fused into the relative order.
+    pub fn with_use_s2r(mut self, value: bool) -> Self {
+        self.use_s2r = value;
+        self
+    }
+
+    /// Set the class id to label map.
+    pub fn with_id2label(mut self, value: HashMap<String, String>) -> Self {
+        self.id2label = value;
+        self
+    }
+
+    /// Number of detection classes.
+    pub fn num_labels(&self) -> usize {
+        self.id2label.len()
+    }
+
+    /// Label for a class id, or `unknown` when the id is not in `id2label`.
+    pub fn label(&self, class_id: usize) -> &str {
+        self.id2label
+            .get(&class_id.to_string())
+            .map(String::as_str)
+            .unwrap_or("unknown")
+    }
+
+    /// Whether the loaded model emits a page-deformation prediction.
+    pub fn predicts_deformation(&self) -> bool {
+        self.deform_pred && self.deform_out
+    }
+
+    /// Checks the invariants the Candle port relies on.
+    pub fn validate(&self) -> Result<(), Error> {
+        let fail = |message: String| Err(Error::Config { message });
+        if self.model_type != "pp_doclayout_v4" {
+            return fail(format!(
+                "PP-DocLayoutV4: unsupported model_type '{}', expected 'pp_doclayout_v4'",
+                self.model_type
+            ));
+        }
+        if self.num_coords != 10 {
+            return fail(format!(
+                "PP-DocLayoutV4: only num_coords=10 is supported, got {}",
+                self.num_coords
+            ));
+        }
+        if self.normalize_before {
+            return fail(
+                "PP-DocLayoutV4: normalize_before=true (pre-LN encoder) is not implemented".into(),
+            );
+        }
+        if let Some(backbone) = &self.backbone_config {
+            if backbone.arch != "L" {
+                return fail(format!(
+                    "PP-DocLayoutV4: unsupported backbone arch '{}', only 'L' is implemented",
+                    backbone.arch
+                ));
+            }
+            if backbone.return_idx.len() != self.encoder_in_channels.len() {
+                return fail(format!(
+                    "PP-DocLayoutV4: backbone returns {} stages but the encoder takes {}",
+                    backbone.return_idx.len(),
+                    self.encoder_in_channels.len()
+                ));
+            }
+        }
+        if self.id2label.is_empty() {
+            return fail("PP-DocLayoutV4: config.json has an empty id2label map".into());
+        }
+        if self.encoder_in_channels.len() != self.num_feature_levels {
+            return fail(format!(
+                "PP-DocLayoutV4: encoder_in_channels has {} entries but num_feature_levels is {}",
+                self.encoder_in_channels.len(),
+                self.num_feature_levels
+            ));
+        }
+        if self.decoder_layers == 0 {
+            return fail("PP-DocLayoutV4: decoder_layers must be at least 1".into());
+        }
+        if self.deform_pred {
+            if self.deform_level >= self.encoder_in_channels.len() {
+                return fail(format!(
+                    "PP-DocLayoutV4: deform_level {} does not select an encoder output",
+                    self.deform_level
+                ));
+            }
+            if self.deform_conv_width == 0
+                || self.deform_kbins < 2
+                || !self.deform_krange.is_finite()
+                || self.deform_krange <= 0.0
+            {
+                return fail(
+                    "PP-DocLayoutV4: deform_conv_width must be positive, deform_kbins at least 2 \
+                     and deform_krange positive"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The shared-trunk configuration the V2/V3 modules are built from.
+    pub(super) fn detector_config(&self) -> PpDocLayoutConfig {
+        PpDocLayoutConfig {
+            model_type: self.model_type.clone(),
+            backbone_config: Some(BackboneConfig {
+                arch: "L".to_string(),
+                return_idx: self
+                    .backbone_config
+                    .as_ref()
+                    .map_or_else(default_return_idx, |b| b.return_idx.clone()),
+            }),
+            d_model: self.hidden_size,
+            encoder_hidden_dim: self.encoder_hidden_dim,
+            encoder_in_channels: self.encoder_in_channels.clone(),
+            feat_strides: Some(self.feat_strides.clone()),
+            encoder_layers: self.encoder_layers,
+            encoder_ffn_dim: self.encoder_ffn_dim,
+            encoder_attention_heads: self.encoder_attention_heads,
+            encode_proj_layers: self.encode_proj_layers.clone(),
+            positional_encoding_temperature: self.positional_encoding_temperature,
+            encoder_activation_function: self.encoder_activation_function.clone(),
+            activation_function: self.activation_function.clone(),
+            normalize_before: self.normalize_before,
+            hidden_expansion: self.hidden_expansion,
+            num_queries: self.num_queries,
+            decoder_in_channels: self.decoder_in_channels.clone(),
+            decoder_ffn_dim: self.decoder_ffn_dim,
+            num_feature_levels: self.num_feature_levels,
+            decoder_n_points: self.decoder_n_points,
+            decoder_layers: self.decoder_layers,
+            decoder_attention_heads: self.decoder_attention_heads,
+            decoder_activation_function: self.decoder_activation_function.clone(),
+            layer_norm_eps: self.layer_norm_eps,
+            batch_norm_eps: self.batch_norm_eps,
+            id2label: self.id2label.clone(),
+            class_thresholds: None,
+            class_order: None,
+            reading_order_config: None,
+            global_pointer_head_size: self.global_pointer_head_size,
+            mask_feature_channels: default_mask_feature_channels(),
+            x4_feat_dim: default_x4_feat_dim(),
+            num_prototypes: default_num_prototypes(),
+            mask_enhanced: false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,5 +904,43 @@ mod tests {
         }"#;
         let cfg: PpDocLayoutConfig = serde_json::from_str(json).unwrap();
         assert!(cfg.validate().is_err());
+    }
+
+    /// The published V4 config spells the width `hidden_size`, has no
+    /// backbone `arch`, and enables the deformation head.
+    #[test]
+    fn parses_and_validates_a_v4_configuration() {
+        let json = r#"{
+            "model_type": "pp_doclayout_v4",
+            "backbone_config": {"return_idx": [1, 2, 3], "model_type": "hgnet_v2"},
+            "hidden_size": 256,
+            "num_coords": 10,
+            "deform_pred": true,
+            "deform_kbins": 41,
+            "s2r_a_init": 0.0,
+            "s2r_closure_weight_init": 0.0,
+            "id2label": {"0": "abstract", "1": "table"}
+        }"#;
+        let cfg: PpDocLayoutV4Config = serde_json::from_str(json).unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.predicts_deformation());
+        assert_eq!(cfg.label(1), "table");
+        let trunk = cfg.detector_config();
+        assert_eq!(trunk.d_model, 256);
+        assert_eq!(trunk.backbone_return_idx(), vec![1, 2, 3]);
+        assert!(!trunk.mask_enhanced);
+        assert_eq!(PpDocLayoutV4Config::default().num_labels(), 25);
+
+        let invalid = |edit: fn(&mut PpDocLayoutV4Config)| {
+            let mut cfg = cfg.clone();
+            edit(&mut cfg);
+            cfg.validate().is_err()
+        };
+        assert!(invalid(|c| c.num_coords = 4));
+        assert!(invalid(|c| c.model_type = "pp_doclayout_v3".into()));
+        assert!(invalid(|c| c.normalize_before = true));
+        assert!(invalid(|c| c.deform_level = 3));
+        assert!(invalid(|c| c.deform_kbins = 1));
+        assert!(invalid(|c| c.deform_krange = 0.0));
     }
 }

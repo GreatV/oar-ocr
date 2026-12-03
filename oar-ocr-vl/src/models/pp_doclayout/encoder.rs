@@ -6,12 +6,13 @@
 //! under `model.encoder.encoder.*`, which is the name used here.
 
 use super::config::PpDocLayoutConfig;
+use super::dw_conv2d::FastConv2d;
 use super::err::infer_err;
 use super::layers::{Activation, ConvNormLayer};
 use super::mask_head::MaskFeatureHead;
 use crate::error::Error;
 use candle_core::{DType, Device, Tensor};
-use candle_nn::{LayerNorm, Linear, Module, VarBuilder, layer_norm, linear};
+use candle_nn::{Conv2d, LayerNorm, Linear, Module, VarBuilder, layer_norm, linear};
 
 /// Multi-head self-attention where the position embedding is added to the
 /// query and key inputs but not to the values.
@@ -171,19 +172,31 @@ struct AifiLayer {
     layers: Vec<EncoderLayer>,
     embed_dim: usize,
     temperature: f64,
+    /// Position embedding for the map size of the fixed 800x800 input.
+    cached_position: Option<((usize, usize), Tensor)>,
 }
 
 impl AifiLayer {
-    fn load(cfg: &PpDocLayoutConfig, vb: VarBuilder) -> Result<Self, Error> {
+    /// `side` is the expected square map size, `800 / stride`.
+    fn load(cfg: &PpDocLayoutConfig, side: usize, vb: VarBuilder) -> Result<Self, Error> {
         let layers_vb = vb.pp("layers");
         let mut layers = Vec::with_capacity(cfg.encoder_layers);
         for i in 0..cfg.encoder_layers {
             layers.push(EncoderLayer::load(cfg, layers_vb.pp(i))?);
         }
+        let cached = sine_position_embedding(
+            side,
+            side,
+            cfg.encoder_hidden_dim,
+            cfg.positional_encoding_temperature,
+            vb.device(),
+            vb.dtype(),
+        )?;
         Ok(Self {
             layers,
             embed_dim: cfg.encoder_hidden_dim,
             temperature: cfg.positional_encoding_temperature,
+            cached_position: Some(((side, side), cached)),
         })
     }
 
@@ -197,14 +210,23 @@ impl AifiLayer {
             .and_then(|t| t.contiguous())
             .map_err(|e| infer_err("aifi flatten", e))?;
 
-        let position = sine_position_embedding(
-            height,
-            width,
-            self.embed_dim,
-            self.temperature,
-            feature_map.device(),
-            feature_map.dtype(),
-        )?;
+        let position = match &self.cached_position {
+            Some((size, position))
+                if *size == (height, width)
+                    && position.dtype() == feature_map.dtype()
+                    && position.device().same_device(feature_map.device()) =>
+            {
+                position.clone()
+            }
+            _ => sine_position_embedding(
+                height,
+                width,
+                self.embed_dim,
+                self.temperature,
+                feature_map.device(),
+                feature_map.dtype(),
+            )?,
+        };
 
         for layer in &self.layers {
             hidden = layer.forward(&hidden, Some(&position))?;
@@ -265,44 +287,71 @@ fn sine_position_embedding(
 }
 
 /// RepVGG block: a 3x3 and a 1x1 branch summed, then activated.
+///
+/// Both branches are linear once their batch norms are folded, so they are
+/// re-parameterized at load time into one 3x3 convolution: the 1x1 kernel is
+/// added to the centre tap and the biases are summed.
 #[derive(Debug)]
 struct RepVggBlock {
-    conv1: ConvNormLayer,
-    conv2: ConvNormLayer,
+    conv: FastConv2d,
     activation: Activation,
 }
 
 impl RepVggBlock {
     fn load(cfg: &PpDocLayoutConfig, vb: VarBuilder) -> Result<Self, Error> {
         let hidden = (cfg.encoder_hidden_dim as f64 * cfg.hidden_expansion) as usize;
+        let conv1 = ConvNormLayer::load(
+            hidden,
+            hidden,
+            3,
+            1,
+            Some(1),
+            Activation::Identity,
+            cfg.batch_norm_eps,
+            vb.pp("conv1"),
+        )?;
+        let conv2 = ConvNormLayer::load(
+            hidden,
+            hidden,
+            1,
+            1,
+            Some(0),
+            Activation::Identity,
+            cfg.batch_norm_eps,
+            vb.pp("conv2"),
+        )?;
+        Self::reparameterize(&conv1, &conv2, Activation::parse(&cfg.activation_function)?)
+    }
+
+    /// Merges the 3x3 and 1x1 branches into one 3x3 convolution.
+    fn reparameterize(
+        conv3x3: &ConvNormLayer,
+        conv1x1: &ConvNormLayer,
+        activation: Activation,
+    ) -> Result<Self, Error> {
+        let err = |e| infer_err("repvgg re-parameterization", e);
+        let (a, b) = (conv3x3.conv(), conv1x1.conv());
+        let centred = b
+            .weight()
+            .pad_with_zeros(2, 1, 1)
+            .and_then(|t| t.pad_with_zeros(3, 1, 1))
+            .map_err(err)?;
+        let weight = (a.weight() + centred).map_err(err)?;
+        let bias = match (a.bias(), b.bias()) {
+            (Some(x), Some(y)) => Some((x + y).map_err(err)?),
+            (x, y) => x.or(y).cloned(),
+        };
         Ok(Self {
-            conv1: ConvNormLayer::load(
-                hidden,
-                hidden,
-                3,
-                1,
-                Some(1),
-                Activation::Identity,
-                cfg.batch_norm_eps,
-                vb.pp("conv1"),
-            )?,
-            conv2: ConvNormLayer::load(
-                hidden,
-                hidden,
-                1,
-                1,
-                Some(0),
-                Activation::Identity,
-                cfg.batch_norm_eps,
-                vb.pp("conv2"),
-            )?,
-            activation: Activation::parse(&cfg.activation_function)?,
+            conv: FastConv2d::new(Conv2d::new(weight, bias, *a.config()))?,
+            activation,
         })
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
-        let y = (self.conv1.forward(x)? + self.conv2.forward(x)?)
-            .map_err(|e| infer_err("repvgg branch sum", e))?;
+        let y = self
+            .conv
+            .forward(x)
+            .map_err(|e| infer_err("repvgg convolution", e))?;
         self.activation.apply(&y)
     }
 }
@@ -395,8 +444,11 @@ impl HybridEncoder {
         // `encoder`, which is the name we have to load from.
         let aifi_vb = vb.pp("encoder");
         let mut aifi = Vec::with_capacity(cfg.encode_proj_layers.len());
-        for i in 0..cfg.encode_proj_layers.len() {
-            aifi.push(AifiLayer::load(cfg, aifi_vb.pp(i))?);
+        let strides = cfg.strides();
+        for (i, &level) in cfg.encode_proj_layers.iter().enumerate() {
+            let stride = strides.get(level).copied().unwrap_or(32);
+            let side = super::processing::INPUT_SIZE as usize / stride;
+            aifi.push(AifiLayer::load(cfg, side, aifi_vb.pp(i))?);
         }
 
         let lateral_vb = vb.pp("lateral_convs");
@@ -516,5 +568,62 @@ impl HybridEncoder {
         }
 
         Ok(pan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// The re-parameterized block equals the activated sum of its two
+    /// folded branches.
+    #[test]
+    fn repvgg_reparameterization_matches_the_two_branches() -> candle_core::Result<()> {
+        let device = Device::Cpu;
+        let channels = 6;
+        let mut tensors = HashMap::new();
+        for (branch, kernel) in [("conv1", 3), ("conv2", 1)] {
+            tensors.insert(
+                format!("{branch}.conv.weight"),
+                Tensor::randn(0f32, 1., (channels, channels, kernel, kernel), &device)?,
+            );
+            for (name, low, high) in [
+                ("weight", 0.5f32, 1.5f32),
+                ("bias", -1., 1.),
+                ("running_mean", -1., 1.),
+                ("running_var", 0.5, 2.),
+            ] {
+                tensors.insert(
+                    format!("{branch}.norm.{name}"),
+                    Tensor::rand(low, high, channels, &device)?,
+                );
+            }
+        }
+        let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
+        let load = |name: &str, kernel: usize, padding: usize| {
+            ConvNormLayer::load(
+                channels,
+                channels,
+                kernel,
+                1,
+                Some(padding),
+                Activation::Identity,
+                1e-5,
+                vb.pp(name),
+            )
+            .unwrap()
+        };
+        let (conv1, conv2) = (load("conv1", 3, 1), load("conv2", 1, 0));
+        let block = RepVggBlock::reparameterize(&conv1, &conv2, Activation::Silu).unwrap();
+        let x = Tensor::randn(0f32, 1., (1, channels, 8, 5), &device)?;
+        let reference = (conv1.forward(&x).unwrap() + conv2.forward(&x).unwrap())?.silu()?;
+        let max_abs = |t: &Tensor| -> candle_core::Result<f32> {
+            t.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()
+        };
+        let diff =
+            max_abs(&(block.forward(&x).unwrap() - &reference)?)? / max_abs(&reference)?.max(1.);
+        assert!(diff < 1e-5, "re-parameterized block off by {diff}");
+        Ok(())
     }
 }

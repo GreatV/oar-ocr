@@ -24,12 +24,14 @@ use oar_ocr_core::domain::adapters::{
     UniMERNetAdapterBuilder,
 };
 use oar_ocr_core::domain::structure::{StructureResult, TableResult, TableType};
+pub use oar_ocr_core::domain::tasks::PageDeformation;
 use oar_ocr_core::domain::tasks::{
     FormulaRecognitionConfig, LayoutDetectionConfig, TableCellDetectionConfig,
     TableClassificationConfig, TableStructureRecognitionConfig, TextDetectionConfig,
     TextRecognitionConfig,
 };
 use oar_ocr_core::predictors::FormulaModelKind;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -208,6 +210,7 @@ fn default_layout_detection_config(model_name: &str) -> LayoutDetectionConfig {
     match model_name {
         "pp-doclayoutv2" => LayoutDetectionConfig::with_pp_doclayoutv2_defaults(),
         "pp-doclayoutv3" => LayoutDetectionConfig::with_pp_doclayoutv3_defaults(),
+        "pp-doclayoutv4" => LayoutDetectionConfig::with_pp_doclayoutv4_defaults(),
         _ => LayoutDetectionConfig::with_pp_structurev3_defaults(),
     }
 }
@@ -235,6 +238,7 @@ fn layout_model_config_for(name: &str) -> oar_ocr_core::domain::adapters::Layout
         "pp_doclayout_plus_l" => LayoutModelConfig::pp_doclayout_plus_l(),
         "pp_doclayoutv2" | "pp_doclayout_v2" => LayoutModelConfig::pp_doclayoutv2(),
         "pp_doclayoutv3" | "pp_doclayout_v3" => LayoutModelConfig::pp_doclayoutv3(),
+        "pp_doclayoutv4" | "pp_doclayout_v4" => LayoutModelConfig::pp_doclayoutv4(),
         _ => {
             tracing::warn!(
                 requested = %name,
@@ -418,7 +422,7 @@ impl OARStructureBuilder {
     /// `pp_doclayout_plus_l` are equivalent. Supported presets:
     /// - `PP-DocLayout_plus-L` (default)
     /// - `PP-DocLayout-S`, `PP-DocLayout-M`, `PP-DocLayout-L`
-    /// - `PP-DocLayoutV2`, `PP-DocLayoutV3`
+    /// - `PP-DocLayoutV2`, `PP-DocLayoutV3`, `PP-DocLayoutV4`
     /// - `PP-DocBlockLayout`
     /// - `PicoDet_layout_1x`, `PicoDet_layout_1x_table`
     /// - `PicoDet-S_layout_3cls`, `PicoDet-L_layout_3cls`
@@ -1560,6 +1564,19 @@ enum StructureKind {
     TextLayout(Box<super::text_layout::TextLayoutStructure>),
 }
 
+/// A [`StructureResult`] with the page geometry of layout models that
+/// predict it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct StructureDetailedResult {
+    /// The analyzed page.
+    pub structure: StructureResult,
+    /// The page deformation predicted by the layout model (PP-DocLayoutV4's
+    /// `warp_params`); `None` for layout models without a deformation head and
+    /// for text-first layout.
+    pub page_deformation: Option<PageDeformation>,
+}
+
 impl OARStructure {
     /// Analyzes the structure of a document image from a path.
     ///
@@ -1571,6 +1588,15 @@ impl OARStructure {
     ///
     /// A `StructureResult` containing detected layout elements, tables, formulas, and text.
     pub fn predict(&self, image_path: impl Into<PathBuf>) -> Result<StructureResult, OCRError> {
+        self.predict_detailed(image_path)
+            .map(|result| result.structure)
+    }
+
+    /// [`predict`](Self::predict), also returning the predicted page deformation.
+    pub fn predict_detailed(
+        &self,
+        image_path: impl Into<PathBuf>,
+    ) -> Result<StructureDetailedResult, OCRError> {
         let image_path = image_path.into();
         let image = image::open(&image_path).map_err(|e| OCRError::InvalidInput {
             message: format!(
@@ -1579,16 +1605,33 @@ impl OARStructure {
                 e
             ),
         })?;
-        let mut result = self.predict_image(image.to_rgb8())?;
-        result.input_path = std::sync::Arc::from(image_path.to_string_lossy().as_ref());
+        let mut result = self.predict_image_detailed(image.to_rgb8())?;
+        result.structure.input_path = std::sync::Arc::from(image_path.to_string_lossy().as_ref());
         Ok(result)
     }
 
     /// Analyzes the structure of a single document image.
     pub fn predict_image(&self, image: image::RgbImage) -> Result<StructureResult, OCRError> {
+        self.predict_image_detailed(image)
+            .map(|result| result.structure)
+    }
+
+    /// [`predict_image`](Self::predict_image), also returning the predicted
+    /// page deformation.
+    pub fn predict_image_detailed(
+        &self,
+        image: image::RgbImage,
+    ) -> Result<StructureDetailedResult, OCRError> {
         match &self.inner {
             StructureKind::Detection(structure) => structure.predict_image(image),
-            StructureKind::TextLayout(structure) => structure.predict_image(image),
+            StructureKind::TextLayout(structure) => {
+                structure
+                    .predict_image(image)
+                    .map(|structure| StructureDetailedResult {
+                        structure,
+                        page_deformation: None,
+                    })
+            }
         }
     }
 
@@ -1606,20 +1649,42 @@ impl OARStructure {
         &self,
         images: Vec<image::RgbImage>,
     ) -> Vec<Result<StructureResult, OCRError>> {
+        self.predict_images_detailed(images)
+            .into_iter()
+            .map(|result| result.map(|result| result.structure))
+            .collect()
+    }
+
+    /// [`predict_images`](Self::predict_images), also returning each page's
+    /// predicted deformation.
+    pub fn predict_images_detailed(
+        &self,
+        images: Vec<image::RgbImage>,
+    ) -> Vec<Result<StructureDetailedResult, OCRError>> {
         match &self.inner {
             StructureKind::Detection(structure) => structure.predict_images(images),
             StructureKind::TextLayout(structure) => images
                 .into_iter()
                 .enumerate()
                 .map(|(index, image)| {
-                    let mut result = structure.predict_image(image)?;
-                    result.index = index;
-                    Ok(result)
+                    let mut structure = structure.predict_image(image)?;
+                    structure.index = index;
+                    Ok(StructureDetailedResult {
+                        structure,
+                        page_deformation: None,
+                    })
                 })
                 .collect(),
         }
     }
 }
+
+/// Layout elements, region blocks and page deformation of one page.
+type DetectedLayout = (
+    Vec<crate::domain::structure::LayoutElement>,
+    Option<Vec<crate::domain::structure::RegionBlock>>,
+    Option<PageDeformation>,
+);
 
 /// The detection-first structure pipeline.
 #[derive(Debug)]
@@ -1637,6 +1702,7 @@ struct PreparedPage {
     layout_elements: Vec<crate::domain::structure::LayoutElement>,
     detected_region_blocks: Option<Vec<crate::domain::structure::RegionBlock>>,
     precomputed_text_regions: Option<Vec<crate::oarocr::TextRegion>>,
+    page_deformation: Option<PageDeformation>,
 }
 
 impl DetectionStructure {
@@ -2141,13 +2207,7 @@ impl DetectionStructure {
     fn detect_layout_and_regions(
         &self,
         page_image: &image::RgbImage,
-    ) -> Result<
-        (
-            Vec<crate::domain::structure::LayoutElement>,
-            Option<Vec<crate::domain::structure::RegionBlock>>,
-        ),
-        OCRError,
-    > {
+    ) -> Result<DetectedLayout, OCRError> {
         use oar_ocr_core::core::traits::task::ImageTaskInput;
         use oar_ocr_core::domain::structure::RegionBlock;
 
@@ -2156,8 +2216,9 @@ impl DetectionStructure {
         let layout_result = self
             .pipeline
             .layout_detection_adapter
-            .execute(input, None)?;
+            .execute_detailed(input, None)?;
         let layout_dur = t_layout.elapsed();
+        let page_deformation = layout_result.page_deformations.first().copied().flatten();
 
         let mut layout_elements = layout_result
             .elements
@@ -2198,7 +2259,7 @@ impl DetectionStructure {
             layout_elements.len()
         );
 
-        Ok((layout_elements, detected_region_blocks))
+        Ok((layout_elements, detected_region_blocks, page_deformation))
     }
 
     fn recognize_formulas(
@@ -2813,6 +2874,7 @@ impl DetectionStructure {
             layout_elements: Vec::new(),
             detected_region_blocks: None,
             precomputed_text_regions: None,
+            page_deformation: None,
         })
     }
 
@@ -2820,10 +2882,11 @@ impl DetectionStructure {
     /// results ready for formula recognition and downstream processing.
     fn prepare_page(&self, image: image::RgbImage) -> Result<PreparedPage, OCRError> {
         let mut prepared = self.preprocess_page(image)?;
-        let (layout_elements, detected_region_blocks) =
+        let (layout_elements, detected_region_blocks, page_deformation) =
             self.detect_layout_and_regions(&prepared.current_image)?;
         prepared.layout_elements = layout_elements;
         prepared.detected_region_blocks = detected_region_blocks;
+        prepared.page_deformation = page_deformation;
         Ok(prepared)
     }
 
@@ -2844,6 +2907,7 @@ impl DetectionStructure {
             mut layout_elements,
             mut detected_region_blocks,
             precomputed_text_regions,
+            page_deformation: _,
         } = prepared;
 
         let mut tables = Vec::new();
@@ -3068,17 +3132,21 @@ impl DetectionStructure {
         Ok(result)
     }
 
-    fn predict_image(&self, image: image::RgbImage) -> Result<StructureResult, OCRError> {
+    fn predict_image(&self, image: image::RgbImage) -> Result<StructureDetailedResult, OCRError> {
         let t_total = Instant::now();
         let prepared = self.prepare_page(image)?;
         let formulas =
             self.recognize_formulas(&prepared.current_image, &prepared.layout_elements)?;
-        let result = self.complete_page(prepared, formulas)?;
+        let page_deformation = prepared.page_deformation;
+        let structure = self.complete_page(prepared, formulas)?;
         tracing::debug!(
             "structure stage: total predict_image {:.1} ms",
             t_total.elapsed().as_secs_f64() * 1000.0
         );
-        Ok(result)
+        Ok(StructureDetailedResult {
+            structure,
+            page_deformation,
+        })
     }
 
     fn precompute_overall_ocr_across_pages(
@@ -3503,7 +3571,7 @@ impl DetectionStructure {
     fn predict_images(
         &self,
         images: Vec<image::RgbImage>,
-    ) -> Vec<Result<StructureResult, OCRError>> {
+    ) -> Vec<Result<StructureDetailedResult, OCRError>> {
         use oar_ocr_core::core::traits::task::ImageTaskInput;
         use oar_ocr_core::domain::structure::FormulaResult;
         use oar_ocr_core::utils::BBoxCrop;
@@ -3558,7 +3626,7 @@ impl DetectionStructure {
                 match self
                     .pipeline
                     .layout_detection_adapter
-                    .execute(layout_input, None)
+                    .execute_detailed(layout_input, None)
                 {
                     Ok(layout_result) => {
                         for (batch_idx, (page_idx, _)) in page_chunk.iter().enumerate() {
@@ -3570,6 +3638,11 @@ impl DetectionStructure {
                                     .unwrap_or_default();
                                 Self::finish_layout_elements(&mut layout_elements);
                                 prepared.layout_elements = layout_elements;
+                                prepared.page_deformation = layout_result
+                                    .page_deformations
+                                    .get(batch_idx)
+                                    .copied()
+                                    .flatten();
                             }
                         }
 
@@ -3623,9 +3696,10 @@ impl DetectionStructure {
                         for (page_idx, _) in page_chunk {
                             if let Ok(prepared) = &mut prepared_pages[*page_idx] {
                                 match self.detect_layout_and_regions(&prepared.current_image) {
-                                    Ok((layout_elements, region_blocks)) => {
+                                    Ok((layout_elements, region_blocks, page_deformation)) => {
                                         prepared.layout_elements = layout_elements;
                                         prepared.detected_region_blocks = region_blocks;
+                                        prepared.page_deformation = page_deformation;
                                     }
                                     Err(err) => {
                                         prepared_pages[*page_idx] = Err(err);
@@ -3726,9 +3800,14 @@ impl DetectionStructure {
             .zip(per_page_formulas)
             .enumerate()
             .map(|(index, (prepared, formulas))| {
-                let mut result = self.complete_page(prepared?, formulas)?;
-                result.index = index;
-                Ok(result)
+                let prepared = prepared?;
+                let page_deformation = prepared.page_deformation;
+                let mut structure = self.complete_page(prepared, formulas)?;
+                structure.index = index;
+                Ok(StructureDetailedResult {
+                    structure,
+                    page_deformation,
+                })
             })
             .collect();
         tracing::debug!(
@@ -3810,12 +3889,14 @@ mod tests {
     }
 
     #[test]
-    fn layout_presets_include_doclayout_v2_and_v3() {
+    fn layout_presets_include_doclayout_v2_to_v4() {
         for (name, expected) in [
             ("PP-DocLayoutV2", "pp-doclayoutv2"),
             ("pp_doclayout_v2", "pp-doclayoutv2"),
             ("PP-DocLayoutV3", "pp-doclayoutv3"),
             ("PP-DocLayout-V3", "pp-doclayoutv3"),
+            ("PP-DocLayoutV4", "pp-doclayoutv4"),
+            ("PP-DocLayout-V4", "pp-doclayoutv4"),
         ] {
             let config = layout_model_config_for(name);
             assert_eq!(config.model_name, expected, "{name}");
@@ -3838,6 +3919,10 @@ mod tests {
             (
                 "PP-DocLayoutV3",
                 LayoutDetectionConfig::with_pp_doclayoutv3_defaults(),
+            ),
+            (
+                "PP-DocLayoutV4",
+                LayoutDetectionConfig::with_pp_doclayoutv4_defaults(),
             ),
             (
                 "PP-DocLayout_plus-L",

@@ -142,6 +142,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+PP-DocLayoutV4 also runs in this pipeline: pass the `inference.onnx` from [`PaddlePaddle/PP-DocLayoutV4_onnx`](https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_onnx) with `.layout_model_name("PP-DocLayoutV4")`. Its regions are filtered by their predicted quadrilaterals and returned in the reading order the model decodes, as axis-aligned boxes. `OARStructure::predict_detailed()` and `LayoutDetectionPredictor::predict_detailed()` also return the page deformation the model estimates (`PageDeformation`, PaddleX's `warp_params`). The file is not in the auto-download registry.
+
 ### Vision-Language Page Parsing
 
 With `cargo add oar-ocr-vl --features auto-download` (plus `cargo add image` for decoding), any supported VLM loads by its Hugging Face model ID; the checkpoint downloads from ModelScope (or Hugging Face) on first use and is cached under `~/.oar`.
@@ -184,7 +186,7 @@ The classic pipeline runs ONNX models through ONNX Runtime and supports the foll
 | Text detection | PP-OCRv4, PP-OCRv5, and PP-OCRv6 DB detectors |
 | Text recognition | PP-OCRv3, PP-OCRv4, PP-OCRv5, PP-OCRv6, SVTRv2, and RepSVTR CTC recognizers |
 | Document preprocessing | PP-LCNet document orientation, PP-LCNet text-line orientation, and UVDoc rectification |
-| Layout detection | PicoDet, RT-DETR-H, PP-DocLayout S/M/L, PP-DocLayout Plus-L, PP-DocLayoutV2/V3, and PP-DocBlockLayout |
+| Layout detection | PicoDet, RT-DETR-H, PP-DocLayout S/M/L, PP-DocLayout Plus-L, PP-DocLayoutV2/V3/V4, and PP-DocBlockLayout |
 | Table analysis | PP-LCNet table classification, RT-DETR-L cell detection, and SLANet, SLANet+, and SLANeXt structure recognition |
 | Formula recognition | PP-FormulaNet, PP-FormulaNet Plus, and UniMERNet |
 | Seal text detection | PP-OCRv4 mobile and server seal detectors |
@@ -222,6 +224,7 @@ The [`oar-ocr-vl`](oar-ocr-vl/README.md) crate provides native [Candle](https://
 | [PaddleOCR-VL](https://huggingface.co/PaddlePaddle/PaddleOCR-VL) | 0.9B | Page parsing, text, table, formula, and chart recognition |
 | [PaddleOCR-VL-1.5](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5) | 0.9B | PaddleOCR-VL tasks plus text spotting and seal recognition |
 | [PaddleOCR-VL-1.6](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6) | 0.9B | Region-aware page parsing and task-specific recognition |
+| [PaddleOCR-VL-1.8](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8) | 0.9B | Page parsing with PP-DocLayoutV4 quadrilaterals, D²RO reading order and optional crop rectification |
 | [TeleOCR](https://huggingface.co/XingChen-AGI/TeleOCR) | 1.2B | Text, table (OTSL), formula, code, and layout recognition for digital and camera-captured documents (formerly NaviDC-OCR) |
 | [Typhoon OCR V2 0.8B](https://huggingface.co/typhoon-ai/typhoon-ocr2-0.8b) / [2B](https://huggingface.co/typhoon-ai/typhoon-ocr2-2b) | 0.8B / 2B | Thai and English page parsing to layout JSON (reading-ordered blocks with categories and boxes) rendered to Markdown; key-information extraction and questions on the 2B (Qwen3.5; OpenTyphoon Terms and Conditions) |
 | [VenusOCR 2.0](https://huggingface.co/flow3rdown/VenusOCR) | 1B | PP-DocLayoutV3 page parsing and text, formula, and OTSL table recognition (SigLIP NaViT + Qwen3), with optional PTPv2 decoding |

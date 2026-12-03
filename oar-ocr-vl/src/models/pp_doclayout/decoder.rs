@@ -19,7 +19,7 @@ pub(super) struct LevelShape {
 }
 
 impl LevelShape {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.height * self.width
     }
 }
@@ -165,7 +165,6 @@ struct DeformableAttention {
     attention_weights: Linear,
     value_proj: Linear,
     output_proj: Linear,
-    d_model: usize,
     num_heads: usize,
     num_levels: usize,
     num_points: usize,
@@ -201,7 +200,6 @@ impl DeformableAttention {
                 .map_err(|e| infer_err("load value_proj", e))?,
             output_proj: linear(cfg.d_model, cfg.d_model, vb.pp("output_proj"))
                 .map_err(|e| infer_err("load output_proj", e))?,
-            d_model: cfg.d_model,
             num_heads,
             num_levels,
             num_points,
@@ -221,8 +219,6 @@ impl DeformableAttention {
         let (batch, num_queries, _) = hidden
             .dims3()
             .map_err(|e| infer_err("deformable query shape", e))?;
-        let head_dim = self.d_model / self.num_heads;
-
         let value = self
             .value_proj
             .forward(encoder_hidden)
@@ -287,184 +283,209 @@ impl DeformableAttention {
             .broadcast_add(&centers)
             .map_err(|e| infer_err("deformable sampling locations", e))?;
 
-        let sampled = self.sample(&value, &locations, shapes, batch, num_queries, head_dim)?;
-
-        let weights = weights
-            .permute((0, 2, 1, 3, 4))
-            .and_then(|t| t.contiguous())
-            .and_then(|t| {
-                t.reshape((
-                    batch,
-                    self.num_heads,
-                    num_queries,
-                    self.num_levels,
-                    self.num_points,
-                    1,
-                ))
-            })
-            .map_err(|e| infer_err("deformable weight permute", e))?;
-        // Fold (levels, points) into one axis and reduce a rank-3 view. The
-        // natural `sum(4).sum(3)` over the rank-6 product is wrong on Metal:
-        // candle's strided reduce mis-indexes any non-final axis of a rank>=5
-        // tensor (issue #177).
-        let blended = sampled
-            .broadcast_mul(&weights)
-            .and_then(|t| t.contiguous())
-            .and_then(|t| {
-                t.reshape((
-                    batch * self.num_heads * num_queries,
-                    self.num_levels * self.num_points,
-                    head_dim,
-                ))
-            })
-            .and_then(|t| t.sum(1))
-            .and_then(|t| t.reshape((batch, self.num_heads, num_queries, head_dim)))
-            .map_err(|e| infer_err("deformable blend", e))?;
-
-        let output = blended
-            .permute((0, 2, 1, 3))
-            .and_then(|t| t.contiguous())
-            .and_then(|t| t.reshape((batch, num_queries, self.d_model)))
-            .map_err(|e| infer_err("deformable output reshape", e))?;
+        let output = if super::deformable_attn::supports(&value, shapes) {
+            super::deformable_attn::multi_scale_deformable_attention(
+                &value,
+                &locations,
+                &weights,
+                shapes,
+                self.num_heads,
+            )?
+        } else {
+            reference_attention(&value, &locations, &weights, shapes, self.num_heads)?
+        };
         self.output_proj
             .forward(&output)
             .map_err(|e| infer_err("deformable output projection", e))
     }
+}
 
-    /// Bilinear sampling equivalent to `grid_sample(..., align_corners=False,
-    /// padding_mode="zeros")`, returning `(batch, heads, queries, levels,
-    /// points, head_dim)`.
-    fn sample(
-        &self,
-        value: &Tensor,
-        locations: &Tensor,
-        shapes: &[LevelShape],
-        batch: usize,
-        num_queries: usize,
-        head_dim: usize,
-    ) -> Result<Tensor, Error> {
-        let device = value.device();
-        let value = value
-            .reshape((batch, (), self.num_heads, head_dim))
-            .and_then(|t| t.permute((0, 2, 1, 3)))
+/// Multi-scale deformable attention with Candle tensor ops: bilinear
+/// sampling as `grid_sample(align_corners=False, padding_mode="zeros")`,
+/// weighted over levels and points.
+///
+/// `value` is `(batch, sum(h*w), d_model)`, `locations`
+/// `(batch, queries, heads, levels, points, 2)` and `weights`
+/// `(batch, queries, heads, levels, points)`; returns
+/// `(batch, queries, d_model)`.
+pub(super) fn reference_attention(
+    value: &Tensor,
+    locations: &Tensor,
+    weights: &Tensor,
+    shapes: &[LevelShape],
+    num_heads: usize,
+) -> Result<Tensor, Error> {
+    let &[batch, num_queries, _, num_levels, num_points, 2] = locations.dims() else {
+        return Err(Error::Config {
+            message: format!(
+                "PP-DocLayout: expected 6-d sampling locations, got {:?}",
+                locations.shape()
+            ),
+        });
+    };
+    let d_model = value
+        .dim(2)
+        .map_err(|e| infer_err("deformable value shape", e))?;
+    let head_dim = d_model / num_heads;
+    let sampled = sample(
+        value,
+        locations,
+        shapes,
+        [batch, num_heads, num_queries, num_points, head_dim],
+    )?;
+
+    let weights = weights
+        .permute((0, 2, 1, 3, 4))
+        .and_then(|t| t.contiguous())
+        .and_then(|t| t.reshape((batch, num_heads, num_queries, num_levels, num_points, 1)))
+        .map_err(|e| infer_err("deformable weight permute", e))?;
+    // Fold (levels, points) into one axis and reduce a rank-3 view. The
+    // natural `sum(4).sum(3)` over the rank-6 product is wrong on Metal:
+    // candle's strided reduce mis-indexes any non-final axis of a rank>=5
+    // tensor (issue #177).
+    let blended = sampled
+        .broadcast_mul(&weights)
+        .and_then(|t| t.contiguous())
+        .and_then(|t| {
+            t.reshape((
+                batch * num_heads * num_queries,
+                num_levels * num_points,
+                head_dim,
+            ))
+        })
+        .and_then(|t| t.sum(1))
+        .and_then(|t| t.reshape((batch, num_heads, num_queries, head_dim)))
+        .map_err(|e| infer_err("deformable blend", e))?;
+
+    blended
+        .permute((0, 2, 1, 3))
+        .and_then(|t| t.contiguous())
+        .and_then(|t| t.reshape((batch, num_queries, d_model)))
+        .map_err(|e| infer_err("deformable output reshape", e))
+}
+
+/// Bilinear sampling equivalent to `grid_sample(..., align_corners=False,
+/// padding_mode="zeros")`, returning `(batch, heads, queries, levels,
+/// points, head_dim)`.
+fn sample(
+    value: &Tensor,
+    locations: &Tensor,
+    shapes: &[LevelShape],
+    [batch, num_heads, num_queries, num_points, head_dim]: [usize; 5],
+) -> Result<Tensor, Error> {
+    let device = value.device();
+    let value = value
+        .reshape((batch, (), num_heads, head_dim))
+        .and_then(|t| t.permute((0, 2, 1, 3)))
+        .and_then(|t| t.contiguous())
+        .map_err(|e| infer_err("deformable value reshape", e))?;
+
+    let mut level_outputs = Vec::with_capacity(shapes.len());
+    let mut offset = 0usize;
+    for (level, shape) in shapes.iter().enumerate() {
+        let (height, width) = (shape.height, shape.width);
+        let level_value = value
+            .narrow(2, offset, shape.len())
             .and_then(|t| t.contiguous())
-            .map_err(|e| infer_err("deformable value reshape", e))?;
+            .and_then(|t| t.reshape((batch * num_heads * shape.len(), head_dim)))
+            .map_err(|e| infer_err("deformable level value", e))?;
+        offset += shape.len();
 
-        let mut level_outputs = Vec::with_capacity(self.num_levels);
-        let mut offset = 0usize;
-        for (level, shape) in shapes.iter().enumerate() {
-            let (height, width) = (shape.height, shape.width);
-            let level_value = value
-                .narrow(2, offset, shape.len())
-                .and_then(|t| t.contiguous())
-                .and_then(|t| t.reshape((batch * self.num_heads * shape.len(), head_dim)))
-                .map_err(|e| infer_err("deformable level value", e))?;
-            offset += shape.len();
+        let level_loc = locations
+            .narrow(3, level, 1)
+            .and_then(|t| t.squeeze(3))
+            .and_then(|t| t.permute((0, 2, 1, 3, 4)))
+            .and_then(|t| t.contiguous())
+            .map_err(|e| infer_err("deformable level locations", e))?;
+        let x = level_loc
+            .narrow(4, 0, 1)
+            .and_then(|t| t.squeeze(4))
+            .map_err(|e| infer_err("deformable level x", e))?;
+        let y = level_loc
+            .narrow(4, 1, 1)
+            .and_then(|t| t.squeeze(4))
+            .map_err(|e| infer_err("deformable level y", e))?;
 
-            let level_loc = locations
-                .narrow(3, level, 1)
-                .and_then(|t| t.squeeze(3))
-                .and_then(|t| t.permute((0, 2, 1, 3, 4)))
-                .and_then(|t| t.contiguous())
-                .map_err(|e| infer_err("deformable level locations", e))?;
-            let x = level_loc
-                .narrow(4, 0, 1)
-                .and_then(|t| t.squeeze(4))
-                .map_err(|e| infer_err("deformable level x", e))?;
-            let y = level_loc
-                .narrow(4, 1, 1)
-                .and_then(|t| t.squeeze(4))
-                .map_err(|e| infer_err("deformable level y", e))?;
+        // align_corners=False maps a normalized coordinate to
+        // `coord * size - 0.5` in pixel space.
+        let gx = ((x * width as f64).map_err(|e| infer_err("deformable x scale", e))? - 0.5)
+            .map_err(|e| infer_err("deformable x shift", e))?;
+        let gy = ((y * height as f64).map_err(|e| infer_err("deformable y scale", e))? - 0.5)
+            .map_err(|e| infer_err("deformable y shift", e))?;
+        let x0 = gx.floor().map_err(|e| infer_err("deformable x floor", e))?;
+        let y0 = gy.floor().map_err(|e| infer_err("deformable y floor", e))?;
+        let wx = (&gx - &x0).map_err(|e| infer_err("deformable x frac", e))?;
+        let wy = (&gy - &y0).map_err(|e| infer_err("deformable y frac", e))?;
 
-            // align_corners=False maps a normalized coordinate to
-            // `coord * size - 0.5` in pixel space.
-            let gx = ((x * width as f64).map_err(|e| infer_err("deformable x scale", e))? - 0.5)
-                .map_err(|e| infer_err("deformable x shift", e))?;
-            let gy = ((y * height as f64).map_err(|e| infer_err("deformable y scale", e))? - 0.5)
-                .map_err(|e| infer_err("deformable y shift", e))?;
-            let x0 = gx.floor().map_err(|e| infer_err("deformable x floor", e))?;
-            let y0 = gy.floor().map_err(|e| infer_err("deformable y floor", e))?;
-            let wx = (&gx - &x0).map_err(|e| infer_err("deformable x frac", e))?;
-            let wy = (&gy - &y0).map_err(|e| infer_err("deformable y frac", e))?;
+        let plane = plane_offsets(
+            batch,
+            num_heads,
+            shape.len(),
+            num_queries,
+            num_points,
+            device,
+        )?;
 
-            let plane = plane_offsets(
-                batch,
-                self.num_heads,
-                shape.len(),
-                num_queries,
-                self.num_points,
-                device,
-            )?;
+        let mut accumulated: Option<Tensor> = None;
+        for (dx, dy) in [(0f64, 0f64), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let xi = (&x0 + dx).map_err(|e| infer_err("deformable corner x", e))?;
+            let yi = (&y0 + dy).map_err(|e| infer_err("deformable corner y", e))?;
 
-            let mut accumulated: Option<Tensor> = None;
-            for (dx, dy) in [(0f64, 0f64), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-                let xi = (&x0 + dx).map_err(|e| infer_err("deformable corner x", e))?;
-                let yi = (&y0 + dy).map_err(|e| infer_err("deformable corner y", e))?;
+            let valid = in_range(&xi, width)?
+                .mul(&in_range(&yi, height)?)
+                .map_err(|e| infer_err("deformable corner validity", e))?;
 
-                let valid = in_range(&xi, width)?
-                    .mul(&in_range(&yi, height)?)
-                    .map_err(|e| infer_err("deformable corner validity", e))?;
+            let xc = clamp_index(&xi, width)?;
+            let yc = clamp_index(&yi, height)?;
+            let flat = ((yc * width as f64).map_err(|e| infer_err("deformable row offset", e))?
+                + xc)
+                .and_then(|t| t + &plane)
+                .map_err(|e| infer_err("deformable flat index", e))?;
+            let flat = flat
+                .flatten_all()
+                .and_then(|t| t.to_dtype(DType::U32))
+                .map_err(|e| infer_err("deformable index cast", e))?;
 
-                let xc = clamp_index(&xi, width)?;
-                let yc = clamp_index(&yi, height)?;
-                let flat =
-                    ((yc * width as f64).map_err(|e| infer_err("deformable row offset", e))? + xc)
-                        .and_then(|t| t + &plane)
-                        .map_err(|e| infer_err("deformable flat index", e))?;
-                let flat = flat
-                    .flatten_all()
-                    .and_then(|t| t.to_dtype(DType::U32))
-                    .map_err(|e| infer_err("deformable index cast", e))?;
+            let gathered = level_value
+                .index_select(&flat, 0)
+                .and_then(|t| t.reshape((batch, num_heads, num_queries, num_points, head_dim)))
+                .map_err(|e| infer_err("deformable gather", e))?;
 
-                let gathered = level_value
-                    .index_select(&flat, 0)
-                    .and_then(|t| {
-                        t.reshape((
-                            batch,
-                            self.num_heads,
-                            num_queries,
-                            self.num_points,
-                            head_dim,
-                        ))
-                    })
-                    .map_err(|e| infer_err("deformable gather", e))?;
+            let corner_x = if dx == 0.0 {
+                (1.0 - &wx).map_err(|e| infer_err("deformable weight x", e))?
+            } else {
+                wx.clone()
+            };
+            let corner_y = if dy == 0.0 {
+                (1.0 - &wy).map_err(|e| infer_err("deformable weight y", e))?
+            } else {
+                wy.clone()
+            };
+            let weight = (corner_x * corner_y)
+                .and_then(|w| w * valid)
+                .and_then(|w| w.unsqueeze(4))
+                .map_err(|e| infer_err("deformable corner weight", e))?;
 
-                let corner_x = if dx == 0.0 {
-                    (1.0 - &wx).map_err(|e| infer_err("deformable weight x", e))?
-                } else {
-                    wx.clone()
-                };
-                let corner_y = if dy == 0.0 {
-                    (1.0 - &wy).map_err(|e| infer_err("deformable weight y", e))?
-                } else {
-                    wy.clone()
-                };
-                let weight = (corner_x * corner_y)
-                    .and_then(|w| w * valid)
-                    .and_then(|w| w.unsqueeze(4))
-                    .map_err(|e| infer_err("deformable corner weight", e))?;
-
-                let contribution = gathered
-                    .broadcast_mul(&weight)
-                    .map_err(|e| infer_err("deformable corner blend", e))?;
-                accumulated = Some(match accumulated {
-                    Some(acc) => (acc + contribution)
-                        .map_err(|e| infer_err("deformable corner accumulate", e))?,
-                    None => contribution,
-                });
-            }
-
-            let level_output = accumulated
-                .ok_or_else(|| Error::Config {
-                    message: "PP-DocLayout: deformable sampling produced no corners".to_string(),
-                })?
-                .unsqueeze(3)
-                .map_err(|e| infer_err("deformable level unsqueeze", e))?;
-            level_outputs.push(level_output);
+            let contribution = gathered
+                .broadcast_mul(&weight)
+                .map_err(|e| infer_err("deformable corner blend", e))?;
+            accumulated = Some(match accumulated {
+                Some(acc) => (acc + contribution)
+                    .map_err(|e| infer_err("deformable corner accumulate", e))?,
+                None => contribution,
+            });
         }
 
-        Tensor::cat(&level_outputs, 3).map_err(|e| infer_err("deformable level concat", e))
+        let level_output = accumulated
+            .ok_or_else(|| Error::Config {
+                message: "PP-DocLayout: deformable sampling produced no corners".to_string(),
+            })?
+            .unsqueeze(3)
+            .map_err(|e| infer_err("deformable level unsqueeze", e))?;
+        level_outputs.push(level_output);
     }
+
+    Tensor::cat(&level_outputs, 3).map_err(|e| infer_err("deformable level concat", e))
 }
 
 /// `1.0` where `coord` is a valid index into `[0, size)`, else `0.0`.
@@ -636,14 +657,17 @@ pub(super) struct Decoder {
     layers: Vec<DecoderLayer>,
     query_pos_head: MlpPredictionHead,
     heads: DecoderHeads,
+    num_coords: usize,
 }
 
 impl Decoder {
     /// `shared_heads` selects the V3 layout, where the class and box heads are
     /// tied to the encoder head instead of being stored per layer.
+    /// `num_coords` is 4 for `cxcywh` boxes (V2/V3) and 10 for the V4 quads.
     pub(super) fn load(
         cfg: &PpDocLayoutConfig,
         shared_heads: bool,
+        num_coords: usize,
         vb: VarBuilder,
     ) -> Result<Self, Error> {
         let layers_vb = vb.pp("layers");
@@ -667,7 +691,7 @@ impl Decoder {
                 bbox_embed.push(MlpPredictionHead::load(
                     cfg.d_model,
                     cfg.d_model,
-                    4,
+                    num_coords,
                     3,
                     bbox_vb.pp(i),
                 )?);
@@ -681,13 +705,14 @@ impl Decoder {
         Ok(Self {
             layers,
             query_pos_head: MlpPredictionHead::load(
-                4,
+                num_coords,
                 2 * cfg.d_model,
                 cfg.d_model,
                 2,
                 vb.pp("query_pos_head"),
             )?,
             heads,
+            num_coords,
         })
     }
 
@@ -708,7 +733,14 @@ impl Decoder {
 
         for (idx, layer) in self.layers.iter().enumerate() {
             let position = self.query_pos_head.forward(&reference)?;
-            hidden = layer.forward(&hidden, &position, &reference, encoder_hidden, shapes)?;
+            // V4 quads place the deformable sampling grid on their enclosing
+            // rectangle, while the position embedding sees the full quad.
+            let sampling_box = if self.num_coords == 4 {
+                reference.clone()
+            } else {
+                quad_to_rect(&reference)?
+            };
+            hidden = layer.forward(&hidden, &position, &sampling_box, encoder_hidden, shapes)?;
 
             let (corners, class_logits) = match (&self.heads, &shared) {
                 (
@@ -764,6 +796,28 @@ impl Decoder {
     }
 }
 
+/// Converts `[cx, cy, dx1, dy1, ..., dx4, dy4]` quads (offsets shifted by
+/// `+0.5`) to `[cx, cy, w, h]`: the predicted centre plus the full extent of
+/// the corner offsets, as `quad_to_rect` in PP-DocLayoutV4.
+pub(super) fn quad_to_rect(quad: &Tensor) -> Result<Tensor, Error> {
+    let err = |e| infer_err("quad rect", e);
+    let last = quad.rank() - 1;
+    let mut corners_shape = quad.dims()[..last].to_vec();
+    corners_shape.extend([4, 2]);
+    // `(..., 4, 2)` corner offsets; reducing over the corner axis gives the
+    // x and y extents together.
+    let offsets = quad
+        .narrow(last, 2, 8)
+        .and_then(|t| t.reshape(corners_shape))
+        .map_err(err)?;
+    let extent = (offsets.max_keepdim(last).map_err(err)?
+        - offsets.min_keepdim(last).map_err(err)?)
+    .and_then(|t| t.squeeze(last))
+    .map_err(err)?;
+    let center = quad.narrow(last, 0, 2).map_err(err)?;
+    Tensor::cat(&[center, extent], last).map_err(err)
+}
+
 /// `log(x / (1 - x))` with the upstream clamping.
 pub(super) fn inverse_sigmoid(x: &Tensor) -> Result<Tensor, Error> {
     const EPS: f64 = 1e-5;
@@ -784,6 +838,27 @@ pub(super) fn inverse_sigmoid(x: &Tensor) -> Result<Tensor, Error> {
 #[cfg(test)]
 mod tests {
     use candle_core::{Device, Tensor};
+
+    /// The rect is the predicted centre plus the corner-offset extents, not
+    /// the corner centroid.
+    #[test]
+    fn quad_to_rect_uses_the_predicted_center_and_offset_extents() {
+        let quad = Tensor::new(
+            &[[[0.3f32, 0.6, 0.4, 0.45, 0.62, 0.4, 0.6, 0.55, 0.38, 0.6]]],
+            &Device::Cpu,
+        )
+        .unwrap();
+        let rect = super::quad_to_rect(&quad)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let expected = [0.3, 0.6, 0.62 - 0.38, 0.6 - 0.4];
+        for (got, want) in rect.iter().zip(expected) {
+            assert!((got - want).abs() < 1e-6, "{rect:?}");
+        }
+    }
 
     /// The folded rank-3 reduction must equal the rank-6 `sum(4).sum(3)` form
     /// it stands in for.

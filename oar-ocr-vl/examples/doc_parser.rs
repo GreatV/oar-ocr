@@ -31,6 +31,15 @@
 //!     --layout-dir PaddlePaddle/PP-DocLayoutV3_safetensors \
 //!     document.jpg
 //!
+//! # Using PaddleOCR-VL-1.8 with PP-DocLayoutV4, rectifying crops of
+//! # photographed or skewed pages with the predicted page deformation
+//! cargo run -p oar-ocr-vl --example doc_parser -- \
+//!     --model-name paddleocr-vl-1.8 \
+//!     --model-dir PaddlePaddle/PaddleOCR-VL-1.8 \
+//!     --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors \
+//!     --use-layout-deform \
+//!     document.jpg
+//!
 //! # Using GLM-OCR model
 //! cargo run -p oar-ocr-vl --example doc_parser -- \
 //!     --model-name glmocr \
@@ -59,6 +68,10 @@
 //!     --layout-dir PaddlePaddle/PP-DocLayoutV3_safetensors \
 //!     document.jpg
 //! ```
+//!
+//! The layout directory's `config.json` selects the detector: a
+//! `pp_doclayout_v4` checkpoint loads `PpDocLayoutV4`, any other
+//! `PpDocLayout`.
 
 mod utils;
 
@@ -70,7 +83,10 @@ use tracing::{error, info};
 
 use oar_ocr_vl::utils::image::load_image;
 use oar_ocr_vl::utils::parse_device;
-use oar_ocr_vl::{DocParserOptions, LayoutPageParser, PageParser, PpDocLayout};
+use oar_ocr_vl::{
+    DocParserOptions, LayoutDeformOptions, LayoutPageParser, LayoutSource, PageParser, PpDocLayout,
+    PpDocLayoutV4, RecognitionBackend,
+};
 
 /// Recognition model type
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -84,6 +100,9 @@ enum ModelName {
     /// PaddleOCR-VL 1.6 (0.9B): region-aware enhanced recognition
     #[value(name = "paddleocr-vl-1.6")]
     PaddleOcrVl16,
+    /// PaddleOCR-VL 1.8 (0.9B): pairs with PP-DocLayoutV4
+    #[value(name = "paddleocr-vl-1.8")]
+    PaddleOcrVl18,
     /// GLM-OCR: OCR expert VLM (GLM-V)
     #[value(name = "glmocr")]
     GlmOcr,
@@ -106,7 +125,7 @@ enum ModelName {
 #[derive(Parser)]
 #[command(name = "doc_parser")]
 #[command(
-    about = "Unified external-layout DocParser - supports PaddleOCR-VL, PaddleOCR-VL-1.5/1.6, GLM-OCR, TeleOCR, jina-ocr-v1, WeVisDoc, and VenusOCR"
+    about = "Unified external-layout DocParser - supports PaddleOCR-VL, PaddleOCR-VL-1.5/1.6/1.8, GLM-OCR, TeleOCR, jina-ocr-v1, WeVisDoc, and VenusOCR"
 )]
 struct Args {
     /// Recognition model to use
@@ -117,7 +136,7 @@ struct Args {
     #[arg(short, long)]
     model_dir: PathBuf,
 
-    /// Path to a PP-DocLayoutV2/V3 checkpoint directory
+    /// Path to a PP-DocLayoutV2/V3/V4 checkpoint directory
     #[arg(short, long)]
     layout_dir: PathBuf,
 
@@ -143,14 +162,17 @@ struct Args {
     #[arg(long, default_value = "1")]
     region_batch_size: usize,
 
+    /// Rectify region crops with the page deformation PP-DocLayoutV4
+    /// predicts (roll, shear, keystone); other layout models ignore it.
+    #[arg(long)]
+    use_layout_deform: bool,
+
     /// Enable verbose output
     #[arg(short, long)]
     verbose: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use oar_ocr_vl::{GlmOcr, JinaOcr, PaddleOcrVl, TeleOcr, VenusOcr, WeVisDoc};
-
     utils::init_tracing();
     let args = Args::parse();
 
@@ -187,18 +209,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let device = parse_device(&args.device)?;
     info!("Device: {:?}", device);
 
-    info!("Loading PP-DocLayout...");
-    let layout = PpDocLayout::from_dir(&args.layout_dir, device.clone())?;
-    info!("Layout model: {:?}", layout.version());
+    let mut options = DocParserOptions::default();
+    if let Some(limit) = args.max_tokens {
+        options = options.with_max_tokens(limit);
+    }
+    if args.use_layout_deform {
+        options = options.with_layout_deform(LayoutDeformOptions::default().with_enabled(true));
+    }
 
-    let options = match args.max_tokens {
-        Some(limit) => DocParserOptions::default().with_max_tokens(limit),
-        None => DocParserOptions::default(),
-    };
+    info!("Loading PP-DocLayout...");
+    if oar_ocr_vl::pp_doclayout::checkpoint_model_type(&args.layout_dir)? == "pp_doclayout_v4" {
+        info!("Layout model: PP-DocLayoutV4");
+        let layout = PpDocLayoutV4::from_dir(&args.layout_dir, device.clone())?;
+        run_model(layout, device, options, &existing_images, &args)
+    } else {
+        let layout = PpDocLayout::from_dir(&args.layout_dir, device.clone())?;
+        info!("Layout model: {:?}", layout.version());
+        run_model(layout, device, options, &existing_images, &args)
+    }
+}
+
+fn run_model<L: LayoutSource>(
+    layout: L,
+    device: candle_core::Device,
+    options: DocParserOptions,
+    existing_images: &[PathBuf],
+    args: &Args,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use oar_ocr_vl::{GlmOcr, JinaOcr, PaddleOcrVl, TeleOcr, VenusOcr, WeVisDoc};
 
     // Process images with the selected model
     match args.model_name {
-        ModelName::PaddleOcrVl | ModelName::PaddleOcrVl15 | ModelName::PaddleOcrVl16 => {
+        ModelName::PaddleOcrVl
+        | ModelName::PaddleOcrVl15
+        | ModelName::PaddleOcrVl16
+        | ModelName::PaddleOcrVl18 => {
             info!("Loading PaddleOCR-VL model...");
             let load_start = Instant::now();
             let vl = PaddleOcrVl::from_dir(&args.model_dir, device)?;
@@ -210,7 +255,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let parser = LayoutPageParser::new(layout, vl)
                 .with_options(options)
                 .with_region_batch_size(args.region_batch_size);
-            process_images(&parser, &existing_images, &args)?;
+            process_images(&parser, existing_images, args)?;
         }
         ModelName::GlmOcr => {
             info!("Loading GLM-OCR model...");
@@ -224,7 +269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let parser = LayoutPageParser::new(layout, model)
                 .with_options(options)
                 .with_region_batch_size(args.region_batch_size);
-            process_images(&parser, &existing_images, &args)?;
+            process_images(&parser, existing_images, args)?;
         }
         ModelName::TeleOcr => {
             info!("Loading TeleOCR model...");
@@ -238,7 +283,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let parser = LayoutPageParser::new(layout, model)
                 .with_options(options)
                 .with_region_batch_size(args.region_batch_size);
-            process_images(&parser, &existing_images, &args)?;
+            process_images(&parser, existing_images, args)?;
         }
         ModelName::JinaOcr => {
             info!("Loading jina-ocr-v1 model...");
@@ -252,7 +297,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let parser = LayoutPageParser::new(layout, model)
                 .with_options(options)
                 .with_region_batch_size(args.region_batch_size);
-            process_images(&parser, &existing_images, &args)?;
+            process_images(&parser, existing_images, args)?;
         }
         ModelName::WeVisDoc => {
             info!("Loading WeVisDoc model...");
@@ -266,7 +311,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let parser = LayoutPageParser::new(layout, model)
                 .with_options(options)
                 .with_region_batch_size(args.region_batch_size);
-            process_images(&parser, &existing_images, &args)?;
+            process_images(&parser, existing_images, args)?;
         }
         ModelName::VenusOcr => {
             info!("Loading VenusOCR model...");
@@ -280,14 +325,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let parser = LayoutPageParser::new(layout, model)
                 .with_options(options)
                 .with_region_batch_size(args.region_batch_size);
-            process_images(&parser, &existing_images, &args)?;
+            process_images(&parser, existing_images, args)?;
         }
     }
     Ok(())
 }
 
-fn process_images<B: oar_ocr_vl::RecognitionBackend>(
-    parser: &LayoutPageParser<PpDocLayout, B>,
+fn process_images<L: LayoutSource, B: RecognitionBackend>(
+    parser: &LayoutPageParser<L, B>,
     images: &[PathBuf],
     args: &Args,
 ) -> Result<(), Box<dyn std::error::Error>> {

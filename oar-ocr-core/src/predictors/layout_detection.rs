@@ -8,9 +8,13 @@ use crate::core::OcrResult;
 use crate::core::errors::OCRError;
 use crate::core::traits::OrtConfigurable;
 use crate::core::traits::task::ImageTaskInput;
-use crate::domain::adapters::LayoutDetectionAdapterBuilder;
-use crate::domain::tasks::layout_detection::{LayoutDetectionConfig, LayoutDetectionTask};
-use crate::predictors::TaskPredictorCore;
+use crate::core::traits::task::Task;
+use crate::domain::adapters::{LayoutDetectionAdapter, LayoutDetectionAdapterBuilder};
+pub use crate::domain::tasks::layout_detection::PageDeformation;
+use crate::domain::tasks::layout_detection::{
+    LayoutDetectionConfig, LayoutDetectionDetailedOutput, LayoutDetectionOutput,
+    LayoutDetectionTask,
+};
 use image::RgbImage;
 
 /// Layout detection prediction result
@@ -25,9 +29,24 @@ pub struct LayoutDetectionResult {
     pub is_reading_order_sorted: bool,
 }
 
+/// Layout detection result with the page geometry of models that predict it.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct LayoutDetectionDetailedResult {
+    /// Detected layout elements for each input image.
+    pub elements: Vec<Vec<crate::domain::tasks::layout_detection::LayoutDetectionElement>>,
+    /// Whether elements are already sorted by reading order.
+    pub is_reading_order_sorted: bool,
+    /// Page geometry for each input image (PP-DocLayoutV4's `warp_params`);
+    /// `None` for models without a deformation head.
+    pub page_deformations: Vec<Option<PageDeformation>>,
+}
+
 /// Layout detection predictor
 pub struct LayoutDetectionPredictor {
-    core: TaskPredictorCore<LayoutDetectionTask>,
+    adapter: Box<LayoutDetectionAdapter>,
+    task: LayoutDetectionTask,
+    config: LayoutDetectionConfig,
 }
 
 impl LayoutDetectionPredictor {
@@ -37,11 +56,36 @@ impl LayoutDetectionPredictor {
 
     /// Predict layout elements in the given images.
     pub fn predict(&self, images: Vec<RgbImage>) -> OcrResult<LayoutDetectionResult> {
-        let input = ImageTaskInput::new(images);
-        let output = self.core.predict(input)?;
+        let result = self.predict_detailed(images)?;
         Ok(LayoutDetectionResult {
+            elements: result.elements,
+            is_reading_order_sorted: result.is_reading_order_sorted,
+        })
+    }
+
+    /// Predict layout elements and, for models that estimate it, each page's
+    /// deformation.
+    pub fn predict_detailed(
+        &self,
+        images: Vec<RgbImage>,
+    ) -> OcrResult<LayoutDetectionDetailedResult> {
+        let input = ImageTaskInput::new(images);
+        self.task.validate_input(&input)?;
+        let output = self.adapter.execute_detailed(input, Some(&self.config))?;
+        let LayoutDetectionDetailedOutput {
+            elements,
+            is_reading_order_sorted,
+            page_deformations,
+        } = output;
+        let output = LayoutDetectionOutput {
+            elements,
+            is_reading_order_sorted,
+        };
+        self.task.validate_output(&output)?;
+        Ok(LayoutDetectionDetailedResult {
             elements: output.elements,
             is_reading_order_sorted: output.is_reading_order_sorted,
+            page_deformations,
         })
     }
 }
@@ -101,7 +145,9 @@ impl LayoutDetectionPredictorBuilder {
         let adapter = super::build_adapter(adapter_builder, model_source)?;
         let task = LayoutDetectionTask::new(config.clone());
         Ok(LayoutDetectionPredictor {
-            core: TaskPredictorCore::new(adapter, task, config),
+            adapter,
+            task,
+            config,
         })
     }
 
@@ -126,6 +172,8 @@ impl LayoutDetectionPredictorBuilder {
         "pp_doclayout_v2",
         "pp_doclayoutv3",
         "pp_doclayout_v3",
+        "pp_doclayoutv4",
+        "pp_doclayout_v4",
     ];
 
     fn get_model_config(model_name: &str) -> OcrResult<crate::domain::adapters::LayoutModelConfig> {
@@ -152,6 +200,7 @@ impl LayoutDetectionPredictorBuilder {
             "pp_doclayout_plus_l" => LayoutModelConfig::pp_doclayout_plus_l(),
             "pp_doclayoutv2" | "pp_doclayout_v2" => LayoutModelConfig::pp_doclayoutv2(),
             "pp_doclayoutv3" | "pp_doclayout_v3" => LayoutModelConfig::pp_doclayoutv3(),
+            "pp_doclayoutv4" | "pp_doclayout_v4" => LayoutModelConfig::pp_doclayoutv4(),
             _ => {
                 return Err(OCRError::ConfigError {
                     message: format!(

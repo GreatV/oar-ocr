@@ -85,8 +85,12 @@ impl ResizeSource for CubicImage {
     }
 
     fn resized(&self, width: u32, height: u32, _filter: image::imageops::FilterType) -> Self {
-        let rgb = self.0.to_rgb8();
-        let resized = cv2_resize::cv2_cubic_resize(&rgb, width, height).unwrap_or(rgb);
+        let rgb = match self.0.as_rgb8() {
+            Some(rgb) => Cow::Borrowed(rgb),
+            None => Cow::Owned(self.0.to_rgb8()),
+        };
+        let resized =
+            cv2_resize::cv2_cubic_resize(&rgb, width, height).unwrap_or_else(|| rgb.into_owned());
         Self(DynamicImage::ImageRgb8(resized))
     }
 
@@ -238,6 +242,48 @@ impl DetResizeForTest {
                 (image.0, info)
             })
             .unzip()
+    }
+
+    /// The output `(height, width)` when every image resizes to one fixed
+    /// shape, which lets callers write a batch tensor directly.
+    pub(crate) fn fixed_output_shape(&self) -> Option<(u32, u32)> {
+        match self.resize_type {
+            ResizeType::Type1 {
+                image_shape,
+                keep_ratio: false,
+            } => Some(image_shape),
+            _ => None,
+        }
+    }
+
+    /// [`Self::apply_with_cv2_cubic`] for one image of a fixed-shape resize,
+    /// written straight into a planar `out` tensor through per-channel lookup
+    /// tables (see `cv2_resize::cv2_cubic_resize_to_chw`).
+    ///
+    /// Returns `None`, leaving `out` unspecified, when the resize has no fixed
+    /// shape or the image would first be padded.
+    pub(crate) fn cv2_cubic_resize_to_chw(
+        &self,
+        image: &RgbImage,
+        lut: &[[f32; 256]; 3],
+        src_channels: [usize; 3],
+        out: &mut [f32],
+    ) -> Option<ImageScaleInfo> {
+        let (height, width) = self.fixed_output_shape()?;
+        let (src_w, src_h) = image.dimensions();
+        if src_w + src_h < 64 {
+            return None;
+        }
+        cv2_resize::cv2_cubic_resize_to_chw(image, width, height, lut, src_channels, out).then(
+            || {
+                let (ratio_h, ratio_w) = if (src_w, src_h) == (width, height) {
+                    (1.0, 1.0)
+                } else {
+                    (height as f32 / src_h as f32, width as f32 / src_w as f32)
+                };
+                ImageScaleInfo::new(src_h as f32, src_w as f32, ratio_h, ratio_w)
+            },
+        )
     }
 
     /// Resizes a single image based on the configured resize type

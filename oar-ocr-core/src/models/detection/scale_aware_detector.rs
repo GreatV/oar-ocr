@@ -19,6 +19,7 @@ use crate::processors::{
 };
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbImage};
+use rayon::prelude::*;
 
 /// Specifies which auxiliary inputs the model requires for inference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +204,10 @@ impl ScaleAwareDetectorModel {
         // Validate input is not empty
         validate_non_empty(&images, "images")?;
 
+        if let Some(fused) = self.preprocess_fused(&images)? {
+            return Ok(fused);
+        }
+
         // Store original dimensions
         let orig_shapes: Vec<[f32; 2]> = images
             .iter()
@@ -235,6 +240,57 @@ impl ScaleAwareDetectorModel {
         let batch_tensor = self.normalizer.normalize_batch_to(resized_images)?;
 
         Ok((batch_tensor, img_shapes, orig_shapes, resized_shapes))
+    }
+
+    /// Resizes with the cv2 cubic kernel straight into the NCHW batch through
+    /// per-channel lookup tables, skipping the intermediate images and the
+    /// separate normalization pass. PP-DocLayout's fixed 800x800 input and
+    /// zero-offset normalization qualify; anything else returns `None` and
+    /// takes the general path.
+    fn preprocess_fused(
+        &self,
+        images: &[RgbImage],
+    ) -> Result<Option<ScaleAwareDetectorPreprocessArtifacts>, OCRError> {
+        let Some((height, width)) = self.resizer.fixed_output_shape() else {
+            return Ok(None);
+        };
+        // A zero offset keeps `v * alpha` bit-identical to the SIMD kernel's
+        // `v * alpha + beta`, fused or not.
+        if !self.cv2_cubic_resize
+            || !matches!(self.normalizer.order, TensorLayout::CHW)
+            || self.normalizer.beta.iter().any(|&beta| beta != 0.0)
+            || images
+                .iter()
+                .any(|image| image.width() + image.height() < 64)
+        {
+            return Ok(None);
+        }
+        let lut: [[f32; 256]; 3] =
+            std::array::from_fn(|c| std::array::from_fn(|v| v as f32 * self.normalizer.alpha[c]));
+        let src_channels = self.normalizer.src_channels();
+        let plane = 3 * height as usize * width as usize;
+        let mut batch =
+            ndarray::Array4::<f32>::zeros((images.len(), 3, height as usize, width as usize));
+        let data = batch.as_slice_mut().ok_or_else(|| OCRError::InvalidInput {
+            message: "batch tensor is not contiguous".to_string(),
+        })?;
+        let infos: Option<Vec<ImageScaleInfo>> = data
+            .par_chunks_mut(plane)
+            .zip(images.par_iter())
+            .map(|(out, image)| {
+                self.resizer
+                    .cv2_cubic_resize_to_chw(image, &lut, src_channels, out)
+            })
+            .collect();
+        let Some(infos) = infos else {
+            return Ok(None);
+        };
+        let orig_shapes = images
+            .iter()
+            .map(|image| [image.height() as f32, image.width() as f32])
+            .collect();
+        let resized_shapes = vec![[height as f32, width as f32]; images.len()];
+        Ok(Some((batch, infos, orig_shapes, resized_shapes)))
     }
 
     /// Runs inference on the preprocessed batch tensor.
@@ -270,6 +326,37 @@ impl ScaleAwareDetectorModel {
             });
         }
 
+        let scale_factor = Self::scale_factor(orig_shapes, resized_shapes)?;
+
+        // Handle different inference modes
+        match self.inference_mode {
+            ScaleAwareDetectorInferenceMode::ScaleFactorOnly => {
+                // PicoDet-style: only scale_factor
+                let inputs = vec![
+                    ("image", TensorInput::Array4(batch_tensor)),
+                    ("scale_factor", TensorInput::Array2(&scale_factor)),
+                ];
+                self.run_inference_with_inputs(&inputs, batch_size)
+            }
+            ScaleAwareDetectorInferenceMode::ScaleFactorAndImageShape => {
+                // PP-DocLayout-style: both scale_factor and image_shape
+                let image_shape = Self::image_shape_input(resized_shapes)?;
+                let inputs = vec![
+                    ("image", TensorInput::Array4(batch_tensor)),
+                    ("scale_factor", TensorInput::Array2(&scale_factor)),
+                    ("im_shape", TensorInput::Array2(&image_shape)),
+                ];
+                self.run_inference_with_inputs(&inputs, batch_size)
+            }
+        }
+    }
+
+    /// `[resized / original]` per image as the `(batch, 2)` `scale_factor` input.
+    fn scale_factor(
+        orig_shapes: &[[f32; 2]],
+        resized_shapes: &[[f32; 2]],
+    ) -> Result<ndarray::Array2<f32>, OCRError> {
+        let batch_size = orig_shapes.len();
         // Calculate scale factors (resized / original) with bounds checking and division validation
         let mut scale_factors = Vec::with_capacity(batch_size);
         for i in 0..batch_size {
@@ -296,46 +383,27 @@ impl ScaleAwareDetectorModel {
             scale_factors.push([scale_y, scale_x]);
         }
 
-        // Create scale_factor array
-        let scale_factor = ndarray::Array2::from_shape_vec(
+        ndarray::Array2::from_shape_vec(
             (batch_size, 2),
             scale_factors.into_iter().flatten().collect(),
         )
         .map_err(|e| OCRError::InvalidInput {
             message: format!("Failed to create scale_factor array: {}", e),
-        })?;
+        })
+    }
 
-        // Handle different inference modes
-        match self.inference_mode {
-            ScaleAwareDetectorInferenceMode::ScaleFactorOnly => {
-                // PicoDet-style: only scale_factor
-                let inputs = vec![
-                    ("image", TensorInput::Array4(batch_tensor)),
-                    ("scale_factor", TensorInput::Array2(&scale_factor)),
-                ];
-                self.run_inference_with_inputs(&inputs, batch_size)
-            }
-            ScaleAwareDetectorInferenceMode::ScaleFactorAndImageShape => {
-                // PP-DocLayout-style: both scale_factor and image_shape
-                let image_shape = ndarray::Array2::from_shape_vec(
-                    (batch_size, 2),
-                    resized_shapes
-                        .iter()
-                        .flat_map(|s| s.iter().copied())
-                        .collect(),
-                )
-                .map_err(|e| OCRError::InvalidInput {
-                    message: format!("Failed to create image_shape array: {}", e),
-                })?;
-
-                let inputs = vec![
-                    ("image", TensorInput::Array4(batch_tensor)),
-                    ("scale_factor", TensorInput::Array2(&scale_factor)),
-                    ("im_shape", TensorInput::Array2(&image_shape)),
-                ];
-                self.run_inference_with_inputs(&inputs, batch_size)
-            }
-        }
+    /// Resized `[h, w]` per image as the `(batch, 2)` `im_shape` input.
+    fn image_shape_input(resized_shapes: &[[f32; 2]]) -> Result<ndarray::Array2<f32>, OCRError> {
+        ndarray::Array2::from_shape_vec(
+            (resized_shapes.len(), 2),
+            resized_shapes
+                .iter()
+                .flat_map(|s| s.iter().copied())
+                .collect(),
+        )
+        .map_err(|e| OCRError::InvalidInput {
+            message: format!("Failed to create image_shape array: {}", e),
+        })
     }
 
     /// Helper method to run inference with the given inputs and handle output processing.
@@ -445,6 +513,204 @@ impl ScaleAwareDetectorModel {
         let predictions = self.infer(&batch_tensor, &orig_shapes, &resized_shapes)?;
         let output = self.postprocess(predictions, config)?;
         Ok((output, img_shapes))
+    }
+
+    /// Whether the session has the PP-DocLayoutV4 output layout: quad rows
+    /// `[class, score, x1, y1, ..., x4, y4]` followed by `bbox_num`, `qi` and
+    /// the two pairwise reading-order matrices.
+    pub(crate) fn is_pp_doclayout_v4(&self) -> bool {
+        let outputs = self.inference.output_shapes();
+        outputs.len() >= 5
+            && outputs[0].1.len() == 2
+            && outputs[0].1[1] == PP_DOCLAYOUT_V4_ROW_LEN as i64
+    }
+
+    /// Runs a PP-DocLayoutV4 export and hands its outputs to `f`, borrowed
+    /// from ONNX Runtime's buffers, with the per-image scale information.
+    ///
+    /// The other detectors read only the first output; V4 also needs the
+    /// reading-order matrices, so every output is passed through, uncopied.
+    pub(crate) fn forward_v4_with<R>(
+        &self,
+        images: Vec<RgbImage>,
+        f: impl FnOnce(&PpDocLayoutV4Outputs<'_>, &[ImageScaleInfo]) -> Result<R, OCRError>,
+    ) -> Result<R, OCRError> {
+        let (batch_tensor, img_shapes, orig_shapes, resized_shapes) = self.preprocess(images)?;
+        let batch_size = batch_tensor.shape()[0];
+        let scale_factor = Self::scale_factor(&orig_shapes, &resized_shapes)?;
+        let image_shape = Self::image_shape_input(&resized_shapes)?;
+        let inputs = vec![
+            ("image", TensorInput::Array4(&batch_tensor)),
+            ("scale_factor", TensorInput::Array2(&scale_factor)),
+            ("im_shape", TensorInput::Array2(&image_shape)),
+        ];
+        self.inference.infer_with_outputs(&inputs, |values| {
+            let outputs = PpDocLayoutV4Outputs::from_values(values, batch_size)?;
+            f(&outputs, &img_shapes)
+        })
+    }
+}
+
+/// Columns of one PP-DocLayoutV4 detection row.
+pub(crate) const PP_DOCLAYOUT_V4_ROW_LEN: usize = 10;
+
+/// The outputs of a PP-DocLayoutV4 ONNX export, borrowed and validated
+/// against each other.
+#[derive(Debug, Clone)]
+pub(crate) struct PpDocLayoutV4Outputs<'a> {
+    /// `total_boxes` rows `[class, score, x1, y1, ..., x4, y4]`, corners in
+    /// original-image pixels.
+    pub boxes: &'a [f32],
+    /// Number of rows belonging to each image, in batch order.
+    pub bbox_num: Vec<usize>,
+    /// `[batch, num_queries]` decoder query of each row; the export emits
+    /// `i64`, `i32` is accepted too.
+    pub qi: IntSlice<'a>,
+    pub num_queries: usize,
+    /// `[batch, num_queries, num_queries]` relative-order logits.
+    pub rel_logits: &'a [f32],
+    /// `[batch, num_queries, num_queries]` direct-successor logits.
+    pub roor_logits: &'a [f32],
+    /// `[batch, 5]` `[roll_deg, quadrant_conf, shear_deg, kx, ky]`, present
+    /// when the checkpoint has the page deformation head.
+    pub warp_params: Option<&'a [f32]>,
+}
+
+/// An integer output that may be exported as `i32` or `i64`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum IntSlice<'a> {
+    I32(&'a [i32]),
+    I64(&'a [i64]),
+}
+
+impl IntSlice<'_> {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::I32(values) => values.len(),
+            Self::I64(values) => values.len(),
+        }
+    }
+
+    pub(crate) fn get(&self, index: usize) -> i64 {
+        match self {
+            Self::I32(values) => i64::from(values[index]),
+            Self::I64(values) => values[index],
+        }
+    }
+}
+
+impl<'a> PpDocLayoutV4Outputs<'a> {
+    fn from_values(
+        values: &'a [ort::value::DynValue],
+        batch_size: usize,
+    ) -> Result<Self, OCRError> {
+        let invalid = |message: String| OCRError::InvalidInput {
+            message: format!("PP-DocLayoutV4 output: {message}"),
+        };
+        if values.len() < 5 {
+            return Err(invalid(format!(
+                "expected at least 5 outputs, got {}",
+                values.len()
+            )));
+        }
+        let floats = |index: usize| -> Result<(Vec<usize>, &'a [f32]), OCRError> {
+            let (shape, data) = values[index]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| invalid(format!("output {index} is not f32: {e}")))?;
+            Ok((shape.iter().map(|&d| d as usize).collect(), data))
+        };
+        let ints = |index: usize| -> Result<(Vec<usize>, IntSlice<'a>), OCRError> {
+            if let Ok((shape, data)) = values[index].try_extract_tensor::<i64>() {
+                return Ok((
+                    shape.iter().map(|&d| d as usize).collect(),
+                    IntSlice::I64(data),
+                ));
+            }
+            let (shape, data) = values[index]
+                .try_extract_tensor::<i32>()
+                .map_err(|e| invalid(format!("output {index} is not an integer tensor: {e}")))?;
+            Ok((
+                shape.iter().map(|&d| d as usize).collect(),
+                IntSlice::I32(data),
+            ))
+        };
+
+        let (box_shape, boxes) = floats(0)?;
+        let (_, bbox_num) = ints(1)?;
+        let (qi_shape, qi) = ints(2)?;
+        let (rel_shape, rel_logits) = floats(3)?;
+        let (roor_shape, roor_logits) = floats(4)?;
+        let warp_params = values
+            .get(5)
+            .map(|_| floats(5))
+            .transpose()?
+            .map(|(shape, data)| {
+                if shape.as_slice() != [batch_size, 5].as_slice() {
+                    return Err(invalid(format!(
+                        "expected warp_params of shape [{batch_size}, 5], got {shape:?}"
+                    )));
+                }
+                Ok(data)
+            })
+            .transpose()?;
+
+        let bbox_num = (0..bbox_num.len())
+            .map(|i| {
+                let n = bbox_num.get(i);
+                usize::try_from(n).map_err(|_| invalid(format!("negative bbox_num {n}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let outputs = Self {
+            boxes,
+            bbox_num,
+            qi,
+            num_queries: qi_shape.get(1).copied().unwrap_or(0),
+            rel_logits,
+            roor_logits,
+            warp_params,
+        };
+        outputs.validate(batch_size, &box_shape, &qi_shape, &rel_shape, &roor_shape)?;
+        Ok(outputs)
+    }
+
+    fn validate(
+        &self,
+        batch_size: usize,
+        box_shape: &[usize],
+        qi_shape: &[usize],
+        rel_shape: &[usize],
+        roor_shape: &[usize],
+    ) -> Result<(), OCRError> {
+        let invalid = |message: String| OCRError::InvalidInput {
+            message: format!("PP-DocLayoutV4 output: {message}"),
+        };
+        if box_shape.len() != 2 || box_shape[1] != PP_DOCLAYOUT_V4_ROW_LEN {
+            return Err(invalid(format!(
+                "expected boxes of shape [N, {PP_DOCLAYOUT_V4_ROW_LEN}], got {box_shape:?}"
+            )));
+        }
+        if self.bbox_num.len() != batch_size || self.bbox_num.iter().sum::<usize>() != box_shape[0]
+        {
+            return Err(invalid(format!(
+                "bbox_num {:?} does not cover {} boxes in a batch of {batch_size}",
+                self.bbox_num, box_shape[0]
+            )));
+        }
+        let q = self.num_queries;
+        if qi_shape != [batch_size, q].as_slice()
+            || rel_shape != [batch_size, q, q].as_slice()
+            || roor_shape != [batch_size, q, q].as_slice()
+        {
+            return Err(invalid(format!(
+                "qi {qi_shape:?}, rel_logits {rel_shape:?} and roor_logits {roor_shape:?} do not match batch {batch_size}"
+            )));
+        }
+        if self.bbox_num.iter().any(|&n| n > q)
+            || (0..self.qi.len()).any(|i| !(0..q as i64).contains(&self.qi.get(i)))
+        {
+            return Err(invalid("query indices exceed the order matrices".into()));
+        }
+        Ok(())
     }
 }
 

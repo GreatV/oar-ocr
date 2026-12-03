@@ -361,7 +361,7 @@ impl Ptp2Config {
                 .map_or(layers.use_sliding_window, |kind| {
                     kind == "sliding_attention"
                 });
-            sliding && !layers.sliding_window.is_some_and(|window| window > 0)
+            sliding && layers.sliding_window.is_none_or(|window| window == 0)
         }) {
             return Err(config_error(
                 "PTPv2 sliding layers need a positive sliding_window".to_string(),

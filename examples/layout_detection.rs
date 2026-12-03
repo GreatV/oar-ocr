@@ -68,7 +68,8 @@ struct Args {
     /// Model name to explicitly specify the model type (auto-detected from filename if not specified).
     /// Supported: pp_docblocklayout, pp_doclayout_s, pp_doclayout_m, pp_doclayout_l, pp_doclayout_plus_l,
     /// picodet_layout_1x, picodet_layout_1x_table, picodet_s_layout_3cls, picodet_l_layout_3cls,
-    /// picodet_s_layout_17cls, picodet_l_layout_17cls, rtdetr_h_layout_3cls, rtdetr_h_layout_17cls
+    /// picodet_s_layout_17cls, picodet_l_layout_17cls, rtdetr_h_layout_3cls, rtdetr_h_layout_17cls,
+    /// pp_doclayoutv2, pp_doclayoutv3, pp_doclayoutv4
     #[arg(long)]
     model_name: Option<String>,
 
@@ -110,7 +111,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_lowercase();
 
         // Detect model type from filename
-        if filename.contains("pp-docblocklayout") || filename.contains("pp_docblocklayout") {
+        if [
+            "pp-doclayoutv4",
+            "pp_doclayoutv4",
+            "pp-doclayout-v4",
+            "pp_doclayout_v4",
+        ]
+        .iter()
+        .any(|name| filename.contains(name))
+        {
+            "pp_doclayoutv4".to_string()
+        } else if filename.contains("pp-docblocklayout") || filename.contains("pp_docblocklayout") {
             "pp_docblocklayout".to_string()
         } else if filename.contains("pp-doclayout_plus-l")
             || filename.contains("pp_doclayout_plus_l")
@@ -170,9 +181,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Build the layout detection predictor
-    let mut base_config = match model_type.as_str() {
-        "pp_doclayoutv2" => LayoutDetectionConfig::with_pp_doclayoutv2_defaults(),
-        "pp_doclayoutv3" => LayoutDetectionConfig::with_pp_doclayoutv3_defaults(),
+    let mut base_config = match model_type.to_lowercase().replace('-', "_").as_str() {
+        "pp_doclayoutv2" | "pp_doclayout_v2" => {
+            LayoutDetectionConfig::with_pp_doclayoutv2_defaults()
+        }
+        "pp_doclayoutv3" | "pp_doclayout_v3" => {
+            LayoutDetectionConfig::with_pp_doclayoutv3_defaults()
+        }
+        "pp_doclayoutv4" | "pp_doclayout_v4" => {
+            LayoutDetectionConfig::with_pp_doclayoutv4_defaults()
+        }
         _ => LayoutDetectionConfig::default(),
     };
     base_config.max_elements = args.max_elements;
@@ -220,7 +238,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Run layout detection
         let start = Instant::now();
-        let output = match predictor.predict(vec![img]) {
+        let output = match predictor.predict_detailed(vec![img]) {
             Ok(output) => output,
             Err(e) => {
                 error!("Layout detection failed for {:?}: {}", image_path, e);
@@ -230,6 +248,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let duration = start.elapsed();
 
         info!("Detection completed in {:.2?}", duration);
+        if let Some(Some(deformation)) = output.page_deformations.first() {
+            info!(
+                "Page deformation: roll {:.2} deg (quadrant confidence {:.3}), shear {:.2} deg, keystone kx {:.3} ky {:.3}",
+                deformation.roll,
+                deformation.quadrant_conf,
+                deformation.shear,
+                deformation.kx,
+                deformation.ky
+            );
+        }
 
         // Process results
         if !output.elements.is_empty() {
@@ -308,7 +336,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "image": image_path,
                     "width": width,
                     "height": height,
-                    "elements": elements_json
+                    "elements": elements_json,
+                    "page_deformation": output.page_deformations.first().copied().flatten(),
                 });
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             }

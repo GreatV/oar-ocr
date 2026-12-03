@@ -31,6 +31,7 @@ This crate provides native Rust inference for document VLMs using [Candle](https
 | [PaddleOCR-VL](https://huggingface.co/PaddlePaddle/PaddleOCR-VL) | 0.9B | External-layout page parsing, text, table, formula, and chart recognition |
 | [PaddleOCR-VL-1.5](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5) | 0.9B | PaddleOCR-VL tasks plus text spotting and seal recognition |
 | [PaddleOCR-VL-1.6](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6) | 0.9B | Region-aware refinement, drop-in compatible with the 1.5 loader |
+| [PaddleOCR-VL-1.8](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8) | 0.9B | 1.5/1.6 architecture with new weights; page parsing with PP-DocLayoutV4 |
 | [TeleOCR](https://huggingface.co/XingChen-AGI/TeleOCR) | 1.2B | Qwen2.5-VL document parser with text, table (OTSL), formula, code, and layout tasks (formerly NaviDC-OCR) |
 | [Typhoon OCR V2 0.8B](https://huggingface.co/typhoon-ai/typhoon-ocr2-0.8b) / [2B](https://huggingface.co/typhoon-ai/typhoon-ocr2-2b) | 0.8B / 2B | Thai and English page parsing to layout JSON (reading-ordered blocks with categories and boxes) rendered to Markdown; key-information extraction and questions on the 2B (Qwen3.5; OpenTyphoon Terms and Conditions) |
 | [VenusOCR 2.0](https://huggingface.co/flow3rdown/VenusOCR) | 1B | PP-DocLayoutV3 page parsing and text, formula, and OTSL table recognition (SigLIP NaViT + Qwen3), with optional PTPv2 speculative decoding |
@@ -39,6 +40,7 @@ This crate provides native Rust inference for document VLMs using [Candle](https
 | [Xiaomi-OCR-0](https://huggingface.co/SeerRay-Lab/Xiaomi-OCR-0) | 0.8B | Model-native full-page document-to-Markdown parsing and text/table/formula/KIE region prompts (Qwen3.5) |
 | [Youtu-Parsing-Omni](https://huggingface.co/tencent/Youtu-Parsing-Omni) | 5B | Native image/document parsing to OmniSchema JSON, layout blocks, and Markdown (Youtu omni encoder and MLA decoder) |
 | [PP-DocLayoutV2](https://huggingface.co/PaddlePaddle/PP-DocLayoutV2_safetensors) / [V3](https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_safetensors) | 54M / 33M | Layout detection and reading-order prediction, feeding `DocParser` |
+| [PP-DocLayoutV4](https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_safetensors) | 34M | Quadrilateral layout detection, D²RO reading order and page-deformation prediction, feeding `DocParser` |
 
 See [`examples`](examples) for runnable examples.
 
@@ -46,10 +48,10 @@ See [`examples`](examples) for runnable examples.
 
 **DocParser** is a unified document parsing API for layout-first backends. It combines:
 
-1. **Layout detection** to identify document regions and their reading order. `PpDocLayout` is a native Candle port of PP-DocLayoutV2/V3; any other detector can be plugged in through the `LayoutSource` trait.
+1. **Layout detection** to identify document regions and their reading order. `PpDocLayout` is a native Candle port of PP-DocLayoutV2/V3 and `PpDocLayoutV4` of PP-DocLayoutV4; any other detector can be plugged in through the `LayoutSource` trait.
 2. **VL-based recognition** to extract content from each region
 
-Use DocParser with PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, GLM-OCR, TeleOCR, MiniCPM-OCR, VenusOCR, jina-ocr-v1, MonkeyOCRv2, OvisOCR2, OvisOCR3, WeVisDoc, Xiaomi-OCR-0, HunyuanOCR, MinerU2.5/Pro, or MinerU-Diffusion for externally detected crops. HPD-Parsing and Youtu-Parsing-Omni support their model-native page protocols. For complete pages, prefer each model's native path where available: MonkeyOCRv2 `Layout`/`EndToEnd`, OvisOCR2, OvisOCR3, jina-ocr-v1, WeVisDoc, Xiaomi-OCR-0, LightOnOCR-3, Infinity-Parser2-Flash, Typhoon OCR V2, Chandra OCR 2, HPD-Parsing, and Youtu-Parsing-Omni full-page parsing, HunyuanOCR full-page prompts, and the MinerU two-step extraction examples.
+Use DocParser with PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, PaddleOCR-VL-1.8, GLM-OCR, TeleOCR, MiniCPM-OCR, VenusOCR, jina-ocr-v1, MonkeyOCRv2, OvisOCR2, OvisOCR3, WeVisDoc, Xiaomi-OCR-0, HunyuanOCR, MinerU2.5/Pro, or MinerU-Diffusion for externally detected crops. HPD-Parsing and Youtu-Parsing-Omni support their model-native page protocols. For complete pages, prefer each model's native path where available: MonkeyOCRv2 `Layout`/`EndToEnd`, OvisOCR2, OvisOCR3, jina-ocr-v1, WeVisDoc, Xiaomi-OCR-0, LightOnOCR-3, Infinity-Parser2-Flash, Typhoon OCR V2, Chandra OCR 2, HPD-Parsing, and Youtu-Parsing-Omni full-page parsing, HunyuanOCR full-page prompts, and the MinerU two-step extraction examples.
 
 OXR also implements `RecognitionBackend` for text, formula, and table crops, composing with any `LayoutSource` through the shared `LayoutPageParser`/`DocParser` pipeline. Direct model inference additionally supports code and chemical-structure prompts.
 
@@ -101,7 +103,7 @@ let options = AnyPageParserOptions::default().with_max_new_tokens(8192);
 let page = parser.parse_page(&image, &options)?;
 ```
 
-Construct it from an already-loaded model with `From`: the model-native parsers (`HpdParsing`, `HunyuanOcr`, `JinaOcr`, `MinerU`, `MinerUDiffusion`, `LightOnOcr3`, `InfinityParser2`, `TyphoonOcr2`, `ChandraOcr2`, `MonkeyOcrV2`, `Ocria`, `OvisOcr2`, `UnlimitedOcr`, `WeVisDoc`, `XiaomiOcr`, `YoutuParsingOmni`) and `LayoutPageParser` compositions over `PpDocLayout` (`PaddleOcrVl`, `GlmOcr`, `TeleOcr`, `MiniCpmOcr`, `Oxr`). `AnyPageParserOptions` carries the knobs every parser shares: `max_new_tokens` maps to each model's generation budget (including `MinerUDiffusion`'s `gen_length`), and `region_batch_size` applies to the region-batching parsers (`MinerU` and the layout-composed models); parsers without a matching concept ignore the knob. OXR handles regions one at a time and first predicts their reading order with its own page request; `Oxr::with_reading_order(false)` keeps the detector order instead. Code and chemical-structure regions use OXR's dedicated prompts. The layout detector is any `LayoutSource`; the built-in loader uses PP-DocLayout.
+Construct it from an already-loaded model with `From`: the model-native parsers (`HpdParsing`, `HunyuanOcr`, `JinaOcr`, `MinerU`, `MinerUDiffusion`, `LightOnOcr3`, `InfinityParser2`, `TyphoonOcr2`, `ChandraOcr2`, `MonkeyOcrV2`, `Ocria`, `OvisOcr2`, `UnlimitedOcr`, `WeVisDoc`, `XiaomiOcr`, `YoutuParsingOmni`) and `LayoutPageParser` compositions over `PpDocLayout` (`PaddleOcrVl`, `GlmOcr`, `TeleOcr`, `MiniCpmOcr`, `Oxr`) or `PpDocLayoutV4` (`PaddleOcrVl`). `AnyPageParserOptions` carries the knobs every parser shares: `max_new_tokens` maps to each model's generation budget (including `MinerUDiffusion`'s `gen_length`), and `region_batch_size` applies to the region-batching parsers (`MinerU` and the layout-composed models); parsers without a matching concept ignore the knob. OXR handles regions one at a time and first predicts their reading order with its own page request; `Oxr::with_reading_order(false)` keeps the detector order instead. Code and chemical-structure regions use OXR's dedicated prompts. The layout detector is any `LayoutSource`; the built-in loader uses PP-DocLayout.
 
 `AnyPageParser::from_dir` loads a named parser from a model directory. The model is always named explicitly by its Hugging Face repo ID (`tencent/HunyuanOCR`, `PaddlePaddle/PaddleOCR-VL-1.5`, …) — most supported models are fine-tunes whose checkpoint configs match their public base models, so the directory cannot identify the model reliably on its own. Each model then loads through its own `from_dir` with its own defaults:
 
@@ -125,7 +127,7 @@ let parser = AnyPageParser::from_dir(AnyPageParserModel::HunyuanOcr, "tencent/Hu
 let model: AnyPageParserModel = "tencent/hunyuanocr".parse()?;
 ```
 
-The layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, VenusOCR) require a PP-DocLayout directory in the load options; loading fails with a clear error when it is missing.
+The layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, VenusOCR) require a PP-DocLayout directory in the load options; loading fails with a clear error when it is missing. PaddleOCR-VL loads a PP-DocLayoutV4 directory (its `config.json` says `pp_doclayout_v4`) with `PpDocLayoutV4` and any other with `PpDocLayout`, whichever PaddleOCR-VL revision it is.
 
 With the `auto-download` feature, `AnyPageParser::from_pretrained` downloads the checkpoint named by the model ID when it is not cached, then loads it through the same path:
 
@@ -146,7 +148,7 @@ let parser = AnyPageParser::from_pretrained(
 # }
 ```
 
-ModelScope is the default source and Hugging Face is selectable with `with_source(DownloadSource::HuggingFace)`; `with_revision` pins a revision (the sources' defaults are `master` and `main`), which resolves to an immutable commit before anything downloads. Snapshots land under `$OAR_HOME/models/<org>/<name>/<commit>` (`$OAR_HOME` defaults to `~/.oar`, shared with oar-ocr-core): each file is verified against the SHA-256 the source API publishes (Hugging Face publishes it for LFS files), a snapshot is staged and published atomically, and published snapshots are never modified — a cached commit is reused without any network listing. The layout-composed models also download a PP-DocLayout checkpoint — `PaddlePaddle/PP-DocLayoutV3_safetensors` by default, overridable with `with_layout` or replaced by a local directory with `with_layout_dir`. ModelScope publishes GLM-OCR under `ZhipuAI/GLM-OCR` and that mirror is used automatically; HunyuanOCR and WeVisDoc are not on ModelScope and download from Hugging Face instead (logged once via `tracing`), with the cache still keyed by the model ID.
+ModelScope is the default source and Hugging Face is selectable with `with_source(DownloadSource::HuggingFace)`; `with_revision` pins a revision (the sources' defaults are `master` and `main`), which resolves to an immutable commit before anything downloads. Snapshots land under `$OAR_HOME/models/<org>/<name>/<commit>` (`$OAR_HOME` defaults to `~/.oar`, shared with oar-ocr-core): each file is verified against the SHA-256 the source API publishes (Hugging Face publishes it for LFS files), a snapshot is staged and published atomically, and published snapshots are never modified — a cached commit is reused without any network listing. The layout-composed models also download a PP-DocLayout checkpoint — `PaddlePaddle/PP-DocLayoutV4_safetensors` (`DEFAULT_LAYOUT_V4_REPO`) for PaddleOCR-VL-1.8 and `PaddlePaddle/PP-DocLayoutV3_safetensors` (`DEFAULT_LAYOUT_REPO`) for the others, overridable with `with_layout` or replaced by a local directory with `with_layout_dir`. ModelScope publishes GLM-OCR under `ZhipuAI/GLM-OCR` and that mirror is used automatically; HunyuanOCR and WeVisDoc are not on ModelScope and download from Hugging Face instead (logged once via `tracing`), with the cache still keyed by the model ID.
 
 `PageParser::parse_document(&images, &options)` returns a `DocumentOutput` with the parsed pages and the document Markdown. Most backends parse each page separately. Unlimited-OCR-2, also through `AnyPageParser`, reads all pages in one request: text and tables that cross a page break are merged in the document Markdown, and `pages` keeps each page's own fragments. Pages left unparsed when generation hits its limit get a diagnostic, and a request longer than the model's context window returns an error.
 
@@ -224,7 +226,7 @@ let result = model
 println!("Result: {}", result);
 ```
 
-PaddleOCR-VL-1.5 and PaddleOCR-VL-1.6 are loaded the same way, with additional tasks. PaddleOCR-VL-1.6 is plug-compatible with the 1.5 loader; point the same API at its checkpoint directory.
+PaddleOCR-VL-1.5, PaddleOCR-VL-1.6 and PaddleOCR-VL-1.8 are loaded the same way, with additional tasks. PaddleOCR-VL-1.6 and 1.8 are plug-compatible with the 1.5 loader; point the same API at their checkpoint directories. PaddleOCR-VL-1.8 changes only the recognition weights; its official page pipeline swaps the layout model for PP-DocLayoutV4, which `AnyPageParser::from_pretrained` downloads for it by default.
 
 Region recognition uses the PaddleX pipeline's pixel bounds (112,896–1,003,520, or up to 1,605,632 for spotting); standalone generation uses the checkpoint's processor settings. Charts are skipped by default; `PaddleOcrVl::with_chart_recognition(true)` recognizes them and formats the result as an HTML table. Region text gets the pipeline's math-delimiter rewrites and repetition cleanup (above 50 characters, or 5000 for tables), and formulas keep their line breaks. `paddleocr_vl::postprocess_spotting_output(raw, width, height)` turns raw spotting output into texts, pixel quadrilaterals and Markdown.
 
@@ -251,6 +253,8 @@ println!("Result: {}", result);
 `PpDocLayout` detects layout regions and predicts their reading order, and implements `LayoutSource`, so it plugs straight into `DocParser` (see below). PP-DocLayoutV2 and PP-DocLayoutV3 load through the same API; the generation is read from `config.json`. Use the `_safetensors` repositories, which carry the `model.safetensors` weights this port loads.
 
 PP-DocLayoutV2 applies the per-class thresholds from its `config.json`; PP-DocLayoutV3 uses a single threshold, adjustable with `with_score_threshold`. Shared post-processing applies strict score thresholds, same/cross-class NMS, large-image filtering and class-specific containment. V3 masks select rectangular, quadrilateral or polygon crops through `LayoutShapeMode`; `Auto` follows the PaddleX geometry rules. `LayoutSource::detect_with_options` returns the rectangles, aligned crop polygons and trace in `LayoutPrediction`. The default cap is 100 regions after detector filtering; `with_max_elements` changes it, and `with_postprocess_options` selects the shared parameters.
+
+`PpDocLayoutV4` loads `PaddlePaddle/PP-DocLayoutV4_safetensors` with the same builder methods (default threshold 0.3). It shares the V3 backbone, encoder and decoder, regresses a quadrilateral per region and orders regions with D²RO: positive successor logits form a graph whose cycles are broken at the weakest edge, each component is sorted topologically with Borda-count tie-breaking on the relative-order scores, and components follow their mean vote, as in PaddleX 3.8. Outside `LayoutShapeMode::Rect`, NMS, the large-image filter, containment and the document overlap filter compare the quadrilaterals, which are also the crop polygons (`LayoutPrediction::quad_polygons`); `Rect` falls back to the enclosing rectangles. The checkpoint's deformation head reports `LayoutPrediction::page_deformation` (roll, quarter-turn confidence, shear and keystone). `DocParserOptions::with_layout_deform(LayoutDeformOptions::default().with_enabled(true))` uses it to rectify each region crop, as PaddleOCR-VL-1.8's `use_layout_deform`: a confident quarter turn alone is undone losslessly, and a residual roll, shear or keystone of at least 2 degrees selects the page homography, applied per region with equal-area scaling. It is off by default, so undeformed pages parse unchanged.
 
 ### OvisOCR2
 
@@ -598,7 +602,7 @@ Page parsing follows the official converter's formula formatting by default; `.w
 
 ### DocParser
 
-Parse an entire page into Markdown. This path is intended for external layout-first backends such as PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, and GLM-OCR.
+Parse an entire page into Markdown. This path is intended for external layout-first backends such as PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, PaddleOCR-VL-1.8, and GLM-OCR.
 
 ```rust
 use oar_ocr_vl::utils::image::load_image;
@@ -748,7 +752,7 @@ The `oar-ocr-vl` crate includes several examples demonstrating its capabilities.
 
 ### DocParser
 
-This example combines layout detection with a VLM for recognition. It supports PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, GLM-OCR, TeleOCR, jina-ocr-v1, WeVisDoc, and VenusOCR.
+This example combines layout detection with a VLM for recognition. It supports PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, PaddleOCR-VL-1.8, GLM-OCR, TeleOCR, jina-ocr-v1, WeVisDoc, and VenusOCR. The layout directory's `config.json` selects `PpDocLayoutV4` or `PpDocLayout`, and `--use-layout-deform` rectifies crops with the page deformation PP-DocLayoutV4 predicts.
 
 ```bash
 cargo run --release -p oar-ocr-vl --features cuda --example doc_parser -- \
@@ -757,6 +761,14 @@ cargo run --release -p oar-ocr-vl --features cuda --example doc_parser -- \
     --layout-dir PaddlePaddle/PP-DocLayoutV3_safetensors \
     --device cuda \
     document.jpg
+
+cargo run --release -p oar-ocr-vl --features cuda --example doc_parser -- \
+    --model-name paddleocr-vl-1.8 \
+    --model-dir PaddlePaddle/PaddleOCR-VL-1.8 \
+    --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors \
+    --use-layout-deform \
+    --device cuda \
+    photographed_page.jpg
 ```
 
 The CLI example exposes the layout-first PaddleOCR-VL, GLM-OCR, TeleOCR, and jina-ocr-v1 paths. MonkeyOCRv2, OvisOCR2, OvisOCR3, Xiaomi-OCR-0, HunyuanOCR, and the MinerU models also implement `RecognitionBackend`; their model-native parsers remain the preferred complete-page paths. HPD-Parsing uses its model-native full-page protocol instead of `RecognitionBackend`.
@@ -780,14 +792,14 @@ cargo run --release -p oar-ocr-vl --features cuda --example paddleocr_vl -- \
     --task table \
     table.jpg
 
-# Text spotting with PaddleOCR-VL-1.5 or 1.6
+# Text spotting with PaddleOCR-VL-1.5, 1.6 or 1.8
 cargo run --release -p oar-ocr-vl --features cuda --example paddleocr_vl -- \
     --model-dir PaddlePaddle/PaddleOCR-VL-1.5 \
     --device cuda \
     --task spotting \
     spotting.jpg
 
-# Seal recognition with PaddleOCR-VL-1.5 or 1.6
+# Seal recognition with PaddleOCR-VL-1.5, 1.6 or 1.8
 cargo run --release -p oar-ocr-vl --features cuda --example paddleocr_vl -- \
     --model-dir PaddlePaddle/PaddleOCR-VL-1.6 \
     --device cuda \

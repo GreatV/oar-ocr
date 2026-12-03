@@ -1,7 +1,7 @@
 //! Parameter-based document defaults and caller overrides.
 
 use crate::pipeline::crop::CropOptions;
-use crate::pipeline::layout::LayoutPostprocessOptions;
+use crate::pipeline::layout::{LayoutDeformOptions, LayoutPostprocessOptions};
 use crate::render::markdown::RenderStyle;
 use crate::render::table::OtslOptions;
 use crate::render::text::{DelimiterOptions, FormulaOptions, RepetitionOptions};
@@ -118,6 +118,8 @@ pub struct DocParserProfile {
     pub render_style: RenderStyle,
     /// Paint figure tokens in table crops and restore their image references.
     pub table_figure_tokens: bool,
+    /// Rectification of region crops with the detector's page deformation.
+    pub layout_deform: LayoutDeformOptions,
     pub(crate) repetition: Option<RepetitionOptions>,
     pub(crate) formula: FormulaOptions,
     pub(crate) delimiters: Option<DelimiterOptions>,
@@ -143,6 +145,7 @@ impl Default for DocParserProfile {
             layout: None,
             render_style: RenderStyle::default(),
             table_figure_tokens: false,
+            layout_deform: LayoutDeformOptions::default(),
             repetition: None,
             formula: FormulaOptions::default(),
             delimiters: None,
@@ -247,6 +250,12 @@ impl DocParserProfile {
         self.render_style = value;
         self
     }
+
+    /// Set the rectification of region crops with the page deformation.
+    pub fn with_layout_deform(mut self, value: LayoutDeformOptions) -> Self {
+        self.layout_deform = value;
+        self
+    }
 }
 
 /// Parser-level or per-call overrides of the selected profile.
@@ -287,6 +296,8 @@ pub struct DocParserOptions {
     pub layout: Option<LayoutPostprocessOptions>,
     /// Override the formatting parameters for the page renderer.
     pub render_style: Option<RenderStyle>,
+    /// Override the rectification of region crops with the page deformation.
+    pub layout_deform: Option<LayoutDeformOptions>,
 }
 
 impl DocParserOptions {
@@ -386,6 +397,12 @@ impl DocParserOptions {
         self
     }
 
+    /// Override the rectification of region crops with the page deformation.
+    pub fn with_layout_deform(mut self, value: LayoutDeformOptions) -> Self {
+        self.layout_deform = Some(value);
+        self
+    }
+
     pub(crate) fn apply(&self, profile: &mut DocParserProfile) {
         if let Some(value) = &self.max_tokens {
             profile.max_tokens = *value;
@@ -431,6 +448,9 @@ impl DocParserOptions {
         }
         if let Some(value) = &self.render_style {
             profile.render_style = value.clone();
+        }
+        if let Some(value) = self.layout_deform {
+            profile.layout_deform = value;
         }
     }
 
@@ -482,6 +502,9 @@ impl DocParserOptions {
         }
         if overrides.render_style.is_some() {
             self.render_style = overrides.render_style.clone();
+        }
+        if overrides.layout_deform.is_some() {
+            self.layout_deform = overrides.layout_deform;
         }
         self
     }

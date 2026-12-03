@@ -4,7 +4,7 @@
 //!
 //! ## Modules
 //!
-//! - `paddleocr_vl` - PaddleOCR-VL, 1.5, and 1.6 for OCR, table, formula,
+//! - `paddleocr_vl` - PaddleOCR-VL, 1.5, 1.6, and 1.8 for OCR, table, formula,
 //!   chart, spotting, and seal recognition
 //! - `hunyuanocr` - HunyuanOCR 1.5 / 1.0 OCR expert VLM
 //! - `hpd_parsing` - HPD-Parsing hierarchical parallel document parser
@@ -41,8 +41,8 @@
 //!   (Qwen3.5, sharing its text tower with OvisOCR2)
 //! - `youtu_parsing_omni` - Youtu-Parsing-Omni image-to-JSON document parser
 //! - `doc_parser` - Unified document parsing with pluggable recognition backends
-//! - `pp_doclayout` - Native PP-DocLayoutV2/V3 layout detection and reading
-//!   order
+//! - `pp_doclayout` - Native PP-DocLayoutV2/V3/V4 layout detection and reading
+//!   order, plus V4 quadrilaterals and page deformation
 //! - `layout` - Backend-agnostic [`LayoutSource`] trait feeding `doc_parser`
 //! - `api` - Stable recognition, page parsing, generation, and runtime
 //!   contracts, plus the model-agnostic [`AnyPageParser`]
@@ -57,7 +57,7 @@
 //! ## Candle only
 //!
 //! Everything here runs on Candle, including layout detection via
-//! [`PpDocLayout`], so `ort` never enters the dependency tree. To source layout
+//! [`PpDocLayout`] and [`PpDocLayoutV4`], so `ort` never enters the dependency tree. To source layout
 //! from somewhere else, implement [`LayoutSource`].
 //!
 //! GPU acceleration is gated behind the `cuda` feature. Parse device strings
@@ -182,7 +182,8 @@ pub use api::any_page_parser::{
 };
 #[cfg(feature = "auto-download")]
 pub use api::download::{
-    AnyPageParserPretrainedOptions, DEFAULT_LAYOUT_REPO, DownloadSource, download_snapshot,
+    AnyPageParserPretrainedOptions, DEFAULT_LAYOUT_REPO, DEFAULT_LAYOUT_V4_REPO, DownloadSource,
+    download_snapshot,
 };
 pub use api::generation::GenerationOptions;
 pub use api::page_parser::PageParser;
@@ -194,12 +195,12 @@ pub use document::page::{DocumentBlock, DocumentOutput, PageDocument, ParseDiagn
 pub use error::{BatchResult, Error, ProcessingStage, Result};
 pub use geometry::{BoundingBox, Point};
 pub use layout::{
-    ContainmentMode, ContainmentRule, LayoutDetectionElement, LayoutDetections,
-    LayoutPostprocessOptions, LayoutPrediction, LayoutShapeMode, LayoutSource, ScoreComparison,
-    StaticLayout,
+    ContainmentMode, ContainmentRule, LayoutDeformOptions, LayoutDetectionElement,
+    LayoutDetections, LayoutPostprocessOptions, LayoutPrediction, LayoutShapeMode, LayoutSource,
+    PageDeformation, ScoreComparison, StaticLayout,
 };
 pub use pipeline::page_parser::{LayoutPageParser, LayoutPageParserOptions};
 pub use pipeline::page_preprocessing::PagePreprocessor;
-pub use pp_doclayout::{PpDocLayout, PpDocLayoutVersion};
+pub use pp_doclayout::{PpDocLayout, PpDocLayoutV4, PpDocLayoutV4Config, PpDocLayoutVersion};
 pub use runtime::device::auto_device;
 pub use structure::{LayoutElement, LayoutElementType, StructureResult, TableResult, TableType};

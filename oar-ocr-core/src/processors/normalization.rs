@@ -33,7 +33,7 @@ impl NormalizeImage {
         batch_size > 1 && total_output_bytes > Self::PARALLEL_NORMALIZE_MIN_BYTES
     }
 
-    fn src_channels(&self) -> [usize; 3] {
+    pub(crate) fn src_channels(&self) -> [usize; 3] {
         match self.color_order {
             ColorOrder::RGB => [0, 1, 2],
             ColorOrder::BGR => [2, 1, 0],
