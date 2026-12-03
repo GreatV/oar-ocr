@@ -392,6 +392,9 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
 
         let mut prediction = match &self.profile.layout {
             Some(options) => layout.detect_with_options(&image, options)?,
+            // Crop rectification needs the page deformation, which the
+            // rectangles alone do not carry.
+            None if self.profile.layout_deform.enabled => layout.detect_prediction(&image)?,
             None => layout.detect(&image)?.into(),
         };
         let correction = prediction
@@ -1874,6 +1877,44 @@ mod tests {
             result.layout_elements[0].element_type,
             LayoutElementType::DocTitle
         );
+    }
+
+    /// A backend with the default profile (no layout options) still gets
+    /// the detector's page deformation when crop rectification is on: a
+    /// confident quarter turn rotates the 40x20 region crop to 20x40.
+    #[test]
+    fn default_profiles_receive_the_page_deformation() {
+        struct TurnedPage;
+        impl LayoutSource for TurnedPage {
+            fn detect(&self, _image: &RgbImage) -> Result<crate::LayoutDetections, Error> {
+                Ok(crate::LayoutDetections::new(vec![element(
+                    "text", 10.0, 10.0, 50.0, 30.0,
+                )]))
+            }
+            fn detect_with_options(
+                &self,
+                image: &RgbImage,
+                _: &crate::LayoutPostprocessOptions,
+            ) -> Result<crate::LayoutPrediction, Error> {
+                let mut prediction = crate::LayoutPrediction::from(self.detect(image)?);
+                prediction.page_deformation =
+                    Some(crate::PageDeformation::new(90.0, 0.99, 0.0, 0.0, 0.0));
+                Ok(prediction)
+            }
+        }
+        for (enabled, expected) in [(false, (40, 20)), (true, (20, 40))] {
+            let backend = RecordingBackend {
+                crops: RefCell::new(Vec::new()),
+            };
+            assert!(backend.doc_parser_profile().layout.is_none());
+            let parser = DocParser::new(&backend).with_options(
+                DocParserOptions::default().with_layout_deform(
+                    crate::LayoutDeformOptions::default().with_enabled(enabled),
+                ),
+            );
+            parser.parse(&TurnedPage, RgbImage::new(100, 100)).unwrap();
+            assert_eq!(*backend.crops.borrow(), vec![expected], "enabled={enabled}");
+        }
     }
 
     #[test]

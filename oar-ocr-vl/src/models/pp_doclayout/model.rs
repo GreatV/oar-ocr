@@ -1057,6 +1057,12 @@ impl LayoutSource for PpDocLayout {
     ) -> Result<LayoutPrediction, Error> {
         self.predict(image, options, true).map(layout_prediction)
     }
+
+    fn detect_prediction(&self, image: &RgbImage) -> Result<LayoutPrediction, Error> {
+        // The rectangles under the detector's own options; V2/V3 report no
+        // page deformation, so the mask polygons would be wasted work.
+        LayoutSource::detect(self, image).map(Into::into)
+    }
 }
 
 fn layout_prediction(detected: Vec<(LayoutCandidate, Option<BoundingBox>)>) -> LayoutPrediction {

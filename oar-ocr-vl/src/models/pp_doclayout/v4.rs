@@ -120,7 +120,9 @@ impl S2rFusion {
             if !vb.contains_tensor(name) {
                 return Ok(fallback);
             }
+            // Cast on the host: Metal has no F64.
             vb.get(1, name)
+                .and_then(|t| t.to_device(&Device::Cpu))
                 .and_then(|t| t.to_dtype(DType::F64))
                 .and_then(|t| t.to_vec1::<f64>())
                 .map(|v| v[0])
@@ -217,6 +219,7 @@ impl DeformHead {
         let read_centers = |vb: &VarBuilder, name: &str| -> Option<Result<Vec<f32>, Error>> {
             vb.contains_tensor(name).then(|| {
                 vb.get(bins, name)
+                    .and_then(|t| t.to_device(&Device::Cpu))
                     .and_then(|t| t.to_dtype(DType::F32))
                     .and_then(|t| t.to_vec1::<f32>())
                     .map_err(|e| infer_err("load v4 deformation bins", e))
@@ -717,6 +720,10 @@ impl LayoutSource for PpDocLayoutV4 {
     ) -> Result<LayoutPrediction, Error> {
         self.predict(image, options)
             .map(|p| layout_prediction(p, options.shape_mode != LayoutShapeMode::Rect))
+    }
+
+    fn detect_prediction(&self, image: &RgbImage) -> Result<LayoutPrediction, Error> {
+        self.detect_with_options(image, &self.postprocess_options)
     }
 }
 

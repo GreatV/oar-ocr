@@ -148,6 +148,18 @@ pub trait LayoutSource {
     ) -> Result<LayoutPrediction, Error> {
         self.detect(image).map(Into::into)
     }
+
+    /// Detect regions with the source's own post-processing, keeping the
+    /// crop geometry and page deformation it reports.
+    ///
+    /// [`DocParser`](crate::DocParser) uses this when its profile sets no
+    /// layout options but needs more than the rectangles, such as the page
+    /// deformation for [`LayoutDeformOptions`]. The default runs
+    /// [`detect_with_options`](Self::detect_with_options) with default
+    /// options.
+    fn detect_prediction(&self, image: &RgbImage) -> Result<LayoutPrediction, Error> {
+        self.detect_with_options(image, &LayoutPostprocessOptions::default())
+    }
 }
 
 impl<T: LayoutSource + ?Sized> LayoutSource for &T {
@@ -161,6 +173,10 @@ impl<T: LayoutSource + ?Sized> LayoutSource for &T {
         options: &LayoutPostprocessOptions,
     ) -> Result<LayoutPrediction, Error> {
         (**self).detect_with_options(image, options)
+    }
+
+    fn detect_prediction(&self, image: &RgbImage) -> Result<LayoutPrediction, Error> {
+        (**self).detect_prediction(image)
     }
 }
 
