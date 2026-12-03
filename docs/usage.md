@@ -160,6 +160,8 @@ use oar_ocr::oarocr::OARStructureBuilder;
 let structure = OARStructureBuilder::pp_structurev3().build()?;
 ```
 
+To use PP-DocLayoutV4 for layout, download `inference.onnx` from [`PaddlePaddle/PP-DocLayoutV4_onnx`](https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_onnx) and select its preset with `.layout_model_name("PP-DocLayoutV4")`; `LayoutDetectionConfig::with_pp_doclayoutv4_defaults()` holds the matching thresholds and merge modes. Duplicate suppression, the large-image filter and containment compare the predicted quadrilaterals, and regions come back in the reading order decoded from the model's successor and relative-order logits. Downstream stages receive each region's axis-aligned box. `OARStructure::predict_detailed()` (and `predict_image_detailed` / `predict_images_detailed`) and `LayoutDetectionPredictor::predict_detailed()` also return the page deformation the model estimates as a `PageDeformation` (roll, quadrant confidence, shear and keystone `kx`/`ky`, PaddleX's `warp_params`); models without a deformation head report `None`.
+
 Each component can also be selected explicitly to build a custom pipeline, for example with a single wired table model:
 
 ```rust
@@ -368,7 +370,7 @@ let ort_config = OrtSessionConfig::new()
 
 This functionality is available in the separate `oar-ocr-vl` crate, using [Candle](https://github.com/huggingface/candle) for native Rust inference.
 
-PaddleOCR-VL-1.5 and PaddleOCR-VL-1.6 are drop-in replacements via `PaddleOcrVl::from_dir`. Both add **text spotting** and **seal recognition** to the original model's task set.
+PaddleOCR-VL-1.5, PaddleOCR-VL-1.6 and PaddleOCR-VL-1.8 are drop-in replacements via `PaddleOcrVl::from_dir`. All three add **text spotting** and **seal recognition** to the original model's task set. PaddleOCR-VL-1.8 keeps the 1.5/1.6 recognition architecture with new weights; its page pipeline pairs it with PP-DocLayoutV4.
 
 Chart-region recognition in `DocParser` is opt-in through `PaddleOcrVl::with_chart_recognition(true)`. See the [PaddleOCR-VL guide](../oar-ocr-vl/README.md#paddleocr-vl) for region processing and standalone tasks.
 
@@ -390,14 +392,19 @@ oar-ocr-vl = { version = "0.11", features = ["cuda"] }
 
 On macOS, use the `metal` feature instead.
 
-Layout-first parsing with `DocParser` uses `PpDocLayout`, a native Candle port of PP-DocLayoutV2/V3, so no extra dependency is required — only the checkpoint. `PpDocLayout::from_dir` reads `config.json` and `model.safetensors`, which are published in the `_safetensors` repositories:
+Layout-first parsing with `DocParser` uses `PpDocLayout`, a native Candle port of PP-DocLayoutV2/V3, or `PpDocLayoutV4`, its PP-DocLayoutV4 counterpart, so no extra dependency is required — only the checkpoint. `from_dir` reads `config.json` and `model.safetensors`, which are published in the `_safetensors` repositories:
 
 ```bash
 git lfs install
 git clone https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_safetensors
 # or the V2 checkpoint, which predicts reading order with a pointer network
 git clone https://huggingface.co/PaddlePaddle/PP-DocLayoutV2_safetensors
+# or the V4 checkpoint used by PaddleOCR-VL-1.8: quadrilateral regions,
+# D²RO reading order and page-deformation prediction
+git clone https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_safetensors
 ```
+
+PP-DocLayoutV4 crops each region by its quadrilateral outside `LayoutShapeMode::Rect`. Its predicted page deformation is unused by default; `DocParserOptions::with_layout_deform(LayoutDeformOptions::default().with_enabled(true))` rectifies region crops of rotated, sheared or photographed pages, as PaddleOCR-VL-1.8's `use_layout_deform` does.
 
 The unsuffixed `PaddlePaddle/PP-DocLayoutV3` repository ships Paddle inference weights instead and cannot be loaded here. To source layout from somewhere else, implement `oar_ocr_vl::LayoutSource` and pass it to `DocParser::parse`.
 
@@ -416,10 +423,14 @@ git clone https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5
 # PaddleOCR-VL-1.6
 git clone https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6
 
+# PaddleOCR-VL-1.8
+git clone https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8
+
 # Or using hf
 hf download PaddlePaddle/PaddleOCR-VL --local-dir PaddleOCR-VL
 hf download PaddlePaddle/PaddleOCR-VL-1.5 --local-dir PaddleOCR-VL-1.5
 hf download PaddlePaddle/PaddleOCR-VL-1.6 --local-dir PaddleOCR-VL-1.6
+hf download PaddlePaddle/PaddleOCR-VL-1.8 --local-dir PaddleOCR-VL-1.8
 ```
 
 ### Basic Usage
@@ -447,7 +458,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-PaddleOCR-VL-1.5 and PaddleOCR-VL-1.6 use the same API:
+PaddleOCR-VL-1.5, PaddleOCR-VL-1.6 and PaddleOCR-VL-1.8 use the same API:
 
 ```rust,no_run
 use oar_ocr_vl::utils::image::load_image;
@@ -946,7 +957,7 @@ cargo run -p oar-ocr-vl --features cuda \
 
 ## DocParser
 
-`DocParser` combines any `LayoutSource` with a `RecognitionBackend` for layout-first document parsing. `PpDocLayout` supplies native Candle layout detection, and `LayoutPageParser` exposes the composition through `PageParser`. Backend reading-order predictions can reorder detected regions before crop recognition; OXR uses this path by default.
+`DocParser` combines any `LayoutSource` with a `RecognitionBackend` for layout-first document parsing. `PpDocLayout` (PP-DocLayoutV2/V3) and `PpDocLayoutV4` supply native Candle layout detection, and `LayoutPageParser` exposes the composition through `PageParser`. Backend reading-order predictions can reorder detected regions before crop recognition; OXR uses this path by default.
 
 Settings resolve from the backend's `DocParserProfile`, then an explicitly supplied `DocParserConfig`, then `DocParserOptions`. Per-call options override parser options. Custom backends use the default profile; use `with_options` for individual overrides.
 
@@ -959,7 +970,7 @@ Use `parser.render_markdown(&result)` for the selected profile's formatting. See
 ```rust
 use oar_ocr_vl::utils::image::load_image;
 use oar_ocr_vl::utils::parse_device;
-use oar_ocr_vl::{DocParser, GlmOcr, PaddleOcrVl, PpDocLayout};
+use oar_ocr_vl::{DocParser, GlmOcr, PaddleOcrVl, PpDocLayout, PpDocLayoutV4};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let device = parse_device("cpu")?;
@@ -990,7 +1001,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = parser.parse(&layout, image.clone())?;
     println!("{}", result.to_markdown());
 
-    // Option 4: Using GLM-OCR with external layout
+    // Option 4: Using PaddleOCR-VL-1.8 with PP-DocLayoutV4
+    let layout_v4 =
+        PpDocLayoutV4::from_dir("PaddlePaddle/PP-DocLayoutV4_safetensors", device.clone())?;
+    let paddleocr_vl_18 =
+        PaddleOcrVl::from_dir("PaddlePaddle/PaddleOCR-VL-1.8", device.clone())?;
+    let parser = DocParser::new(&paddleocr_vl_18);
+    let result = parser.parse(&layout_v4, image.clone())?;
+    println!("{}", result.to_markdown());
+
+    // Option 5: Using GLM-OCR with external layout
     let glmocr = GlmOcr::from_dir("zai-org/GLM-OCR", device)?;
     let parser = DocParser::new(&glmocr);
     let result = parser.parse(&layout, image)?;
@@ -1024,6 +1044,16 @@ cargo run -p oar-ocr-vl --features cuda --example doc_parser -- \
     --model-name paddleocr-vl-1.6 \
     --model-dir PaddlePaddle/PaddleOCR-VL-1.6 \
     --layout-dir PaddlePaddle/PP-DocLayoutV3_safetensors \
+    --device cuda \
+    document.jpg
+
+# Using PaddleOCR-VL-1.8 with PP-DocLayoutV4, rectifying crops with the
+# predicted page deformation
+cargo run -p oar-ocr-vl --features cuda --example doc_parser -- \
+    --model-name paddleocr-vl-1.8 \
+    --model-dir PaddlePaddle/PaddleOCR-VL-1.8 \
+    --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors \
+    --use-layout-deform \
     --device cuda \
     document.jpg
 

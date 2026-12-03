@@ -53,6 +53,7 @@ const PARSERS: &[AnyPageParserModel] = &[
     AnyPageParserModel::PaddleOcrVl,
     AnyPageParserModel::PaddleOcrVl1_5,
     AnyPageParserModel::PaddleOcrVl1_6,
+    AnyPageParserModel::PaddleOcrVl1_8,
     AnyPageParserModel::GlmOcr,
     AnyPageParserModel::TeleOcr,
     AnyPageParserModel::UnlimitedOcr2,

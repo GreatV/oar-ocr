@@ -2,15 +2,20 @@
 //!
 //! This module provides adapters for layout detection models.
 
+use super::pp_doclayout_v4::{self, V4Image, V4Params};
 use crate::core::inference::OrtInfer;
+use crate::core::traits::task::ImageTaskInput;
 use crate::core::traits::{
     adapter::{AdapterBuilder, AdapterInfo, ModelAdapter},
     task::Task,
 };
 use crate::core::{OCRError, TaskType};
 use crate::domain::tasks::{
-    LayoutDetectionConfig, LayoutDetectionElement, LayoutDetectionOutput, LayoutDetectionTask,
-    MergeBboxMode, UnclipRatio,
+    LayoutDetectionConfig, LayoutDetectionDetailedOutput, LayoutDetectionElement,
+    LayoutDetectionOutput, LayoutDetectionTask, MergeBboxMode, PageDeformation, UnclipRatio,
+};
+use crate::models::detection::scale_aware_detector::{
+    PP_DOCLAYOUT_V4_ROW_LEN, PpDocLayoutV4Outputs,
 };
 use crate::models::detection::{
     PPDocLayoutModel, PPDocLayoutModelBuilder, PPDocLayoutPostprocessConfig, PicoDetModel,
@@ -454,6 +459,41 @@ impl LayoutModelConfig {
             input_size: Some((800, 800)),
         }
     }
+
+    /// Create configuration for PP-DocLayoutV4 model (25 classes).
+    ///
+    /// PP-DocLayoutV4 keeps the PP-DocLayoutV3 labels and predicts a
+    /// quadrilateral per region plus pairwise reading-order logits.
+    pub fn pp_doclayoutv4() -> Self {
+        Self {
+            model_name: "pp-doclayoutv4".to_string(),
+            ..Self::pp_doclayoutv3()
+        }
+    }
+}
+
+/// Keeps the `max_elements` highest-scoring elements (ties to the earlier
+/// one), in their existing reading order.
+fn cap_by_score(elements: &mut Vec<LayoutDetectionElement>, max_elements: usize) {
+    if elements.len() <= max_elements {
+        return;
+    }
+    let mut ranked: Vec<usize> = (0..elements.len()).collect();
+    ranked.sort_by(|&a, &b| {
+        elements[b]
+            .score
+            .total_cmp(&elements[a].score)
+            .then(a.cmp(&b))
+    });
+    let mut keep = vec![false; elements.len()];
+    for &index in &ranked[..max_elements] {
+        keep[index] = true;
+    }
+    let mut index = 0;
+    elements.retain(|_| {
+        index += 1;
+        keep[index - 1]
+    });
 }
 
 /// Enum for different layout detection model types.
@@ -845,6 +885,232 @@ impl LayoutDetectionAdapter {
         }
     }
 
+    /// Post-processes PP-DocLayoutV4 outputs: quads are filtered by quad
+    /// geometry and the survivors sorted by the decoded reading order, then
+    /// emitted as their enclosing boxes clipped to the page, with each page's
+    /// predicted deformation.
+    fn postprocess_pp_doclayout_v4(
+        model_config: &LayoutModelConfig,
+        outputs: &PpDocLayoutV4Outputs<'_>,
+        img_shapes: &[ImageScaleInfo],
+        config: &LayoutDetectionConfig,
+    ) -> LayoutDetectionDetailedOutput {
+        // Task configs key thresholds and merge modes by label; the
+        // detector works with class IDs.
+        let class_thresholds: Option<HashMap<usize, f32>> =
+            config.class_thresholds.as_ref().map(|thresholds| {
+                model_config
+                    .class_labels
+                    .iter()
+                    .filter_map(|(id, label)| thresholds.get(label).map(|&t| (*id, t)))
+                    .collect()
+            });
+        let merge_modes: Option<HashMap<usize, MergeBboxMode>> =
+            config.class_merge_modes.as_ref().map(|modes| {
+                model_config
+                    .class_labels
+                    .iter()
+                    .filter_map(|(id, label)| modes.get(label).map(|&m| (*id, m)))
+                    .collect()
+            });
+        let class_of = |name: &str| {
+            model_config
+                .class_labels
+                .iter()
+                .find_map(|(id, label)| (label == name).then_some(*id))
+        };
+        let params = V4Params {
+            score_threshold: config.score_threshold.max(0.0),
+            class_thresholds: class_thresholds.as_ref(),
+            num_classes: model_config.num_classes,
+            layout_nms: config.layout_nms,
+            image_class_id: class_of("image"),
+            formula_class_id: class_of("formula"),
+            merge_modes: merge_modes.as_ref().filter(|m| !m.is_empty()),
+        };
+
+        let q = outputs.num_queries;
+        let mut first_row = 0;
+        let mut elements = Vec::with_capacity(img_shapes.len());
+        let mut page_deformations = Vec::with_capacity(img_shapes.len());
+        for (img_idx, img_shape) in img_shapes.iter().enumerate() {
+            let count = outputs.bbox_num[img_idx];
+            let row_len = PP_DOCLAYOUT_V4_ROW_LEN;
+            let boxes = &outputs.boxes[first_row * row_len..(first_row + count) * row_len];
+            first_row += count;
+            let qi: Vec<i64> = (0..count)
+                .map(|k| outputs.qi.get(img_idx * q + k))
+                .collect();
+            let matrix = img_idx * q * q..(img_idx + 1) * q * q;
+            let (width, height) = (img_shape.src_w, img_shape.src_h);
+            let detections = pp_doclayout_v4::postprocess_image(
+                &V4Image {
+                    boxes,
+                    qi: &qi,
+                    rel_logits: &outputs.rel_logits[matrix.clone()],
+                    roor_logits: &outputs.roor_logits[matrix],
+                    num_queries: q,
+                    width,
+                    height,
+                },
+                &params,
+            );
+
+            let classes: Vec<usize> = detections.iter().map(|d| d.class_id).collect();
+            let mut boxes: Vec<_> = detections
+                .iter()
+                .map(|d| {
+                    crate::processors::BoundingBox::from_coords(
+                        d.aabb[0], d.aabb[1], d.aabb[2], d.aabb[3],
+                    )
+                })
+                .collect();
+            if let Some(ref unclip_ratio) = config.layout_unclip_ratio {
+                let (width_ratio, height_ratio, per_class_ratios) = match unclip_ratio {
+                    UnclipRatio::Uniform(r) => (*r, *r, None),
+                    UnclipRatio::Separate(w, h) => (*w, *h, None),
+                    UnclipRatio::PerClass(ratios) => (1.0, 1.0, Some(ratios)),
+                };
+                boxes = unclip_boxes(
+                    &boxes,
+                    &classes,
+                    width_ratio,
+                    height_ratio,
+                    per_class_ratios,
+                );
+            }
+
+            let mut img_elements: Vec<LayoutDetectionElement> = boxes
+                .iter()
+                .zip(&detections)
+                .filter_map(|(bbox, detection)| {
+                    // PaddleX `restructured_boxes`: clip to the page, then
+                    // truncate to integer pixels.
+                    let x1 = bbox.x_min().max(0.0).trunc();
+                    let y1 = bbox.y_min().max(0.0).trunc();
+                    let x2 = bbox.x_max().min(width).trunc();
+                    let y2 = bbox.y_max().min(height).trunc();
+                    Self::is_valid_box(x1, y1, x2, y2).then(|| LayoutDetectionElement {
+                        bbox: crate::processors::BoundingBox::from_coords(x1, y1, x2, y2),
+                        element_type: model_config
+                            .class_labels
+                            .get(&detection.class_id)
+                            .cloned()
+                            .unwrap_or_else(|| "unknown".to_string()),
+                        score: detection.score,
+                    })
+                })
+                .collect();
+            cap_by_score(&mut img_elements, config.max_elements);
+            elements.push(img_elements);
+            page_deformations.push(outputs.warp_params.map(|params| {
+                let row = &params[img_idx * 5..(img_idx + 1) * 5];
+                PageDeformation::from_warp_params([row[0], row[1], row[2], row[3], row[4]])
+            }));
+        }
+
+        LayoutDetectionDetailedOutput {
+            elements,
+            is_reading_order_sorted: true,
+            page_deformations,
+        }
+    }
+
+    /// Runs layout detection and also returns the page geometry of models
+    /// that predict it (PP-DocLayoutV4's `warp_params`); other models report
+    /// `None` per image.
+    pub fn execute_detailed(
+        &self,
+        input: ImageTaskInput,
+        config: Option<&LayoutDetectionConfig>,
+    ) -> Result<LayoutDetectionDetailedOutput, OCRError> {
+        // Use provided config or fall back to stored config
+        let effective_config = config.unwrap_or(&self.config);
+        let batch_len = input.images.len();
+        let images = input.into_owned_images();
+
+        if let LayoutModel::PPDocLayout(model) = &self.model
+            && (self.model_config.model_name == "pp-doclayoutv4" || model.is_pp_doclayout_v4())
+        {
+            return model
+                .forward_v4_with(images, |outputs, img_shapes| {
+                    Ok(Self::postprocess_pp_doclayout_v4(
+                        &self.model_config,
+                        outputs,
+                        img_shapes,
+                        effective_config,
+                    ))
+                })
+                .map_err(|e| {
+                    OCRError::adapter_execution_error(
+                        "LayoutDetectionAdapter",
+                        format!("PP-DocLayoutV4 forward (batch_size={})", batch_len),
+                        e,
+                    )
+                });
+        }
+
+        // Run model-specific forward pass
+        let (predictions, img_shapes) = match &self.model {
+            LayoutModel::PicoDet(model) => {
+                let postprocess_config = PicoDetPostprocessConfig {
+                    num_classes: self.model_config.num_classes,
+                };
+                let (output, img_shapes) =
+                    model.forward(images, &postprocess_config).map_err(|e| {
+                        OCRError::adapter_execution_error(
+                            "LayoutDetectionAdapter",
+                            format!("PicoDet forward (batch_size={})", batch_len),
+                            e,
+                        )
+                    })?;
+                (output.predictions, img_shapes)
+            }
+            LayoutModel::RTDetr(model) => {
+                let postprocess_config = RTDetrPostprocessConfig {
+                    num_classes: self.model_config.num_classes,
+                };
+                let (output, img_shapes) =
+                    model.forward(images, &postprocess_config).map_err(|e| {
+                        OCRError::adapter_execution_error(
+                            "LayoutDetectionAdapter",
+                            format!("RTDetr forward (batch_size={})", batch_len),
+                            e,
+                        )
+                    })?;
+                (output.predictions, img_shapes)
+            }
+            LayoutModel::PPDocLayout(model) => {
+                let postprocess_config = PPDocLayoutPostprocessConfig {
+                    num_classes: self.model_config.num_classes,
+                };
+                let (output, img_shapes) =
+                    model.forward(images, &postprocess_config).map_err(|e| {
+                        tracing::error!("PPDocLayout forward error: {:?}", e);
+                        OCRError::adapter_execution_error(
+                            "LayoutDetectionAdapter",
+                            format!("PPDocLayout forward (batch_size={})", batch_len),
+                            e,
+                        )
+                    })?;
+                (output.predictions, img_shapes)
+            }
+        };
+
+        // Check if predictions include reading order info
+        // Shape is [batch, num_boxes, 1, N] where:
+        // - N=8: PP-DocLayoutV2 format with (col, row) order indices
+        // - N=7: PP-DocLayoutV3 format with single order_key index
+        let feature_dim = predictions.shape().get(3).copied().unwrap_or(0);
+        let has_reading_order = feature_dim == 7 || feature_dim == 8;
+
+        // Postprocess predictions
+        let mut output = self.postprocess(&predictions, img_shapes, effective_config);
+        output.is_reading_order_sorted = has_reading_order;
+
+        Ok(LayoutDetectionDetailedOutput::from_output(output))
+    }
+
     fn convert_bbox_coords(
         x1: f32,
         y1: f32,
@@ -1130,70 +1396,8 @@ impl ModelAdapter for LayoutDetectionAdapter {
         input: <Self::Task as Task>::Input,
         config: Option<&<Self::Task as Task>::Config>,
     ) -> Result<<Self::Task as Task>::Output, OCRError> {
-        // Use provided config or fall back to stored config
-        let effective_config = config.unwrap_or(&self.config);
-        let batch_len = input.images.len();
-        let images = input.into_owned_images();
-
-        // Run model-specific forward pass
-        let (predictions, img_shapes) = match &self.model {
-            LayoutModel::PicoDet(model) => {
-                let postprocess_config = PicoDetPostprocessConfig {
-                    num_classes: self.model_config.num_classes,
-                };
-                let (output, img_shapes) =
-                    model.forward(images, &postprocess_config).map_err(|e| {
-                        OCRError::adapter_execution_error(
-                            "LayoutDetectionAdapter",
-                            format!("PicoDet forward (batch_size={})", batch_len),
-                            e,
-                        )
-                    })?;
-                (output.predictions, img_shapes)
-            }
-            LayoutModel::RTDetr(model) => {
-                let postprocess_config = RTDetrPostprocessConfig {
-                    num_classes: self.model_config.num_classes,
-                };
-                let (output, img_shapes) =
-                    model.forward(images, &postprocess_config).map_err(|e| {
-                        OCRError::adapter_execution_error(
-                            "LayoutDetectionAdapter",
-                            format!("RTDetr forward (batch_size={})", batch_len),
-                            e,
-                        )
-                    })?;
-                (output.predictions, img_shapes)
-            }
-            LayoutModel::PPDocLayout(model) => {
-                let postprocess_config = PPDocLayoutPostprocessConfig {
-                    num_classes: self.model_config.num_classes,
-                };
-                let (output, img_shapes) =
-                    model.forward(images, &postprocess_config).map_err(|e| {
-                        tracing::error!("PPDocLayout forward error: {:?}", e);
-                        OCRError::adapter_execution_error(
-                            "LayoutDetectionAdapter",
-                            format!("PPDocLayout forward (batch_size={})", batch_len),
-                            e,
-                        )
-                    })?;
-                (output.predictions, img_shapes)
-            }
-        };
-
-        // Check if predictions include reading order info
-        // Shape is [batch, num_boxes, 1, N] where:
-        // - N=8: PP-DocLayoutV2 format with (col, row) order indices
-        // - N=7: PP-DocLayoutV3 format with single order_key index
-        let feature_dim = predictions.shape().get(3).copied().unwrap_or(0);
-        let has_reading_order = feature_dim == 7 || feature_dim == 8;
-
-        // Postprocess predictions
-        let mut output = self.postprocess(&predictions, img_shapes, effective_config);
-        output.is_reading_order_sorted = has_reading_order;
-
-        Ok(output)
+        self.execute_detailed(input, config)
+            .map(LayoutDetectionDetailedOutput::into_output)
     }
 
     fn supports_batching(&self) -> bool {
@@ -1210,6 +1414,30 @@ impl ModelAdapter for LayoutDetectionAdapter {
 pub struct LayoutDetectionAdapterBuilder {
     config: super::builder_config::AdapterBuilderConfig<LayoutDetectionConfig>,
     model_config: Option<LayoutModelConfig>,
+}
+
+/// Defaults an unset CUDA `cudnn_conv_algo_search` to `Heuristic` for layout
+/// detectors.
+///
+/// The crate's `Default` choice exists for variable-size OCR inputs, where
+/// every new shape re-runs the algorithm search. Layout detectors always
+/// resize to one fixed square, so the heuristic choice is made once; measured
+/// on an RTX 4090 it is several times faster for PP-DocLayout models, cold
+/// and warm, with matching detections. Explicit settings are kept.
+fn prefer_heuristic_cudnn_search(
+    mut config: crate::core::config::OrtSessionConfig,
+) -> crate::core::config::OrtSessionConfig {
+    use crate::core::config::OrtExecutionProvider;
+    for provider in config.execution_providers.iter_mut().flatten() {
+        if let OrtExecutionProvider::CUDA {
+            cudnn_conv_algo_search: search @ None,
+            ..
+        } = provider
+        {
+            *search = Some("Heuristic".to_string());
+        }
+    }
+    config
 }
 
 impl LayoutDetectionAdapterBuilder {
@@ -1263,7 +1491,7 @@ impl LayoutDetectionAdapterBuilder {
                 _ => None,
             };
             let common_config = ModelInferenceConfig {
-                ort_session: ort_config,
+                ort_session: ort_config.map(prefer_heuristic_cudnn_search),
                 ..Default::default()
             };
             OrtInfer::from_config(&common_config, model_source, input_name)?
@@ -1577,6 +1805,7 @@ impl PPDocLayoutAdapterBuilder {
     ///   - `"PP-DocLayout_plus-L"` - Plus-Large model (800x800)
     ///   - `"PP-DocLayoutV2"` / `"PP-DocLayout-V2"` - PP-DocLayoutV2 model (800x800)
     ///   - `"PP-DocLayoutV3"` / `"PP-DocLayout-V3"` - PP-DocLayoutV3 model (800x800)
+    ///   - `"PP-DocLayoutV4"` / `"PP-DocLayout-V4"` - PP-DocLayoutV4 model (800x800, quadrilaterals and decoded reading order)
     ///   - `"PP-DocBlockLayout"` - Block layout model (640x640)
     ///
     /// # Example
@@ -1601,6 +1830,7 @@ impl PPDocLayoutAdapterBuilder {
             "PP-DocLayout_plus-L" => LayoutModelConfig::pp_doclayout_plus_l(),
             "PP-DocLayoutV2" | "PP-DocLayout-V2" => LayoutModelConfig::pp_doclayoutv2(),
             "PP-DocLayoutV3" | "PP-DocLayout-V3" => LayoutModelConfig::pp_doclayoutv3(),
+            "PP-DocLayoutV4" | "PP-DocLayout-V4" => LayoutModelConfig::pp_doclayoutv4(),
             "PP-DocBlockLayout" => LayoutModelConfig::pp_docblocklayout(),
             _ => {
                 // Default to pp-doclayout-l for unknown variants
@@ -1664,6 +1894,95 @@ impl AdapterBuilder for PPDocLayoutAdapterBuilder {
 mod tests {
     use super::*;
 
+    /// Rows are split per image by `bbox_num`, each image decodes order from
+    /// its own matrices, boxes are clipped to their own page, and each page
+    /// keeps its own deformation.
+    #[test]
+    fn pp_doclayoutv4_slices_rows_per_image() {
+        use crate::models::detection::scale_aware_detector::IntSlice;
+
+        let quad = |x1: f32, y1: f32, x2: f32, y2: f32| [x1, y1, x2, y1, x2, y2, x1, y2];
+        let row = |class: f32, score: f32, q: [f32; 8]| {
+            let mut row = vec![class, score];
+            row.extend(q);
+            row
+        };
+        let rows = [
+            row(22., 0.9, quad(10., 60., 90., 80.)),
+            row(22., 0.8, quad(10., 10., 90., 30.)),
+            row(6., 0.7, quad(-5., 5., 250., 40.)),
+        ]
+        .concat();
+        // Image 0: query 1 directly precedes query 0. Image 1 has one box.
+        let mut roor = vec![-1.0f32; 2 * 2 * 2];
+        roor[2] = 4.0;
+        let rel = vec![0.0f32; 8];
+        let warp = [10., 0.95, 1., 0., 0., -90., 0.5, 0., 0.1, 0.];
+        let mut outputs = PpDocLayoutV4Outputs {
+            boxes: &rows,
+            bbox_num: vec![2, 1],
+            qi: IntSlice::I32(&[0, 1, 0, 0]),
+            num_queries: 2,
+            rel_logits: &rel,
+            roor_logits: &roor,
+            warp_params: Some(&warp),
+        };
+        let shapes = [
+            ImageScaleInfo::new(100., 100., 8., 8.),
+            ImageScaleInfo::new(50., 200., 16., 4.),
+        ];
+        let run = |outputs: &PpDocLayoutV4Outputs<'_>| {
+            LayoutDetectionAdapter::postprocess_pp_doclayout_v4(
+                &LayoutModelConfig::pp_doclayoutv4(),
+                outputs,
+                &shapes,
+                &LayoutDetectionConfig::with_pp_doclayoutv4_defaults(),
+            )
+        };
+        let output = run(&outputs);
+        assert!(output.is_reading_order_sorted);
+        let summary: Vec<Vec<_>> = output
+            .elements
+            .iter()
+            .map(|page| {
+                page.iter()
+                    .map(|e| (e.element_type.as_str(), e.bbox.y_min(), e.bbox.x_max()))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                vec![("text", 10., 90.), ("text", 60., 90.)],
+                vec![("doc_title", 5., 200.)],
+            ]
+        );
+        assert_eq!(
+            output.page_deformations,
+            vec![
+                Some(PageDeformation::new(10., 0.95, 1., 0., 0.)),
+                Some(PageDeformation::new(-90., 0.5, 0., 0.1, 0.)),
+            ]
+        );
+
+        outputs.warp_params = None;
+        assert_eq!(run(&outputs).page_deformations, vec![None, None]);
+    }
+
+    /// Over the cap, the lowest scores go and the rest keep reading order.
+    #[test]
+    fn capping_drops_the_lowest_scores_in_reading_order() {
+        let element = |score| LayoutDetectionElement {
+            bbox: crate::processors::BoundingBox::from_coords(0., 0., 1., 1.),
+            element_type: "text".into(),
+            score,
+        };
+        let mut elements: Vec<_> = [0.5, 0.9, 0.4, 0.8].map(element).into();
+        cap_by_score(&mut elements, 2);
+        let scores: Vec<f32> = elements.iter().map(|e| e.score).collect();
+        assert_eq!(scores, vec![0.9, 0.8]);
+    }
+
     fn compacting_nms_reference(
         boxes: &[crate::processors::BoundingBox],
         classes: &[usize],
@@ -1721,5 +2040,46 @@ mod tests {
         let actual = LayoutDetectionAdapter::paddlex_layout_nms(&boxes, &classes, &scores);
 
         assert_eq!(actual, expected);
+    }
+
+    /// An unset cuDNN search becomes Heuristic for layout detectors, while
+    /// explicit choices and other providers are left alone.
+    #[test]
+    fn layout_sessions_default_cudnn_search_to_heuristic() {
+        use crate::core::config::{OrtExecutionProvider, OrtSessionConfig};
+        let cuda = |search: Option<&str>| OrtExecutionProvider::CUDA {
+            device_id: Some(0),
+            gpu_mem_limit: None,
+            arena_extend_strategy: None,
+            cudnn_conv_algo_search: search.map(str::to_string),
+            cudnn_conv_use_max_workspace: None,
+        };
+        let config = OrtSessionConfig::new().with_execution_providers(vec![
+            cuda(None),
+            cuda(Some("Default")),
+            cuda(Some("Exhaustive")),
+            OrtExecutionProvider::CPU,
+        ]);
+        let searches: Vec<_> = prefer_heuristic_cudnn_search(config)
+            .execution_providers
+            .unwrap()
+            .into_iter()
+            .map(|provider| match provider {
+                OrtExecutionProvider::CUDA {
+                    cudnn_conv_algo_search,
+                    ..
+                } => cudnn_conv_algo_search,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            searches,
+            [
+                Some("Heuristic".to_string()),
+                Some("Default".to_string()),
+                Some("Exhaustive".to_string()),
+                None
+            ]
+        );
     }
 }

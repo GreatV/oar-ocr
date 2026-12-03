@@ -610,11 +610,13 @@ fn form_lines(
     /// OCR, scripts and unreliable font mappings retain their grid checks.
     fn native_gap(a: &ProjectedTextItem, b: &ProjectedTextItem) -> Option<f32> {
         let latin = |p: &ProjectedTextItem| {
-            !p.rotated
-                && p.item.confidence.is_none()
-                && !p.item.font_is_buggy
-                && !p.item.has_unicode_map_error
-                && !(p.item.sup || p.item.sub || p.item.script_geom.is_some())
+            !(p.rotated
+                || p.item.confidence.is_some()
+                || p.item.font_is_buggy
+                || p.item.has_unicode_map_error
+                || p.item.sup
+                || p.item.sub
+                || p.item.script_geom.is_some())
                 && p.item.text.chars().filter(|c| c.is_alphabetic()).all(
                     |c| matches!(c as u32, 0x0000..=0x024F | 0x1E00..=0x1EFF | 0xFB00..=0xFB06),
                 )

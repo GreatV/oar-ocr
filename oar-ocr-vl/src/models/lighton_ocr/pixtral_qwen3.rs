@@ -242,9 +242,9 @@ impl ImageConfig {
                 "expects do_resize, do_rescale and do_normalize",
             ));
         }
-        if !processor["resample"]
+        if processor["resample"]
             .as_u64()
-            .is_none_or(|resample| resample == 3)
+            .is_some_and(|resample| resample != 3)
         {
             return Err(config_error("supports bicubic resampling only"));
         }

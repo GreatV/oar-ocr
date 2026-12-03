@@ -19,7 +19,8 @@ use crate::document::structure::{
 use crate::pipeline::geometry::{
     calculate_overlap_ratio, calculate_projection_overlap_ratio, crop_margin,
 };
-use crate::pipeline::layout::LayoutSource;
+use crate::pipeline::layout::{LayoutShapeMode, LayoutSource};
+use crate::pipeline::page_rectify::PageCorrection;
 use crate::render::table::convert_otsl_to_html_with_options;
 use crate::render::text::{self, truncate_repetitive_content};
 use image::RgbImage;
@@ -180,14 +181,55 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
 
     fn crop_region(
         &self,
+        correction: Option<&PageCorrection>,
         image: &RgbImage,
         bbox: &BoundingBox,
         polygon: Option<&BoundingBox>,
         figures: Option<(&super::table_figures::TableFigures, usize)>,
     ) -> Result<RgbImage, Error> {
+        let bounds = [bbox.x_min(), bbox.y_min(), bbox.x_max(), bbox.y_max()].map(f64::from);
+        let polygon = polygon.filter(|_| self.profile.crop.shape_mode != LayoutShapeMode::Rect);
+        match correction {
+            Some(PageCorrection::Homography(homography)) => {
+                let shape = region_shape(bounds, polygon);
+                if let Some((mut crop, matrix)) =
+                    super::page_rectify::rectify_shape_crop(image, &shape, homography)
+                {
+                    if let Some((figures, index)) = figures {
+                        figures.paint_projected(index, &mut crop, &matrix);
+                    }
+                    return Ok(crop);
+                }
+                // A degenerate rectified region falls back to the plain crop.
+            }
+            Some(&PageCorrection::Rot90(turns)) => {
+                let (crop, origin) = super::crop::crop_with_polygon_origin(
+                    image,
+                    bounds,
+                    polygon,
+                    &self.profile.crop,
+                )?;
+                let (width, height) = crop.dimensions();
+                let mut turned = super::page_rectify::rotate_quarter_turns(&crop, turns);
+                if let Some((figures, index)) = figures {
+                    let shift = [
+                        [1., 0., -f64::from(origin[0])],
+                        [0., 1., -f64::from(origin[1])],
+                        [0., 0., 1.],
+                    ];
+                    let matrix = super::page_rectify::mul(
+                        &super::page_rectify::rot90_matrix(turns, width, height),
+                        &shift,
+                    );
+                    figures.paint_projected(index, &mut turned, &matrix);
+                }
+                return Ok(turned);
+            }
+            None => {}
+        }
         super::crop::crop_with_polygon_and_paint(
             image,
-            [bbox.x_min(), bbox.y_min(), bbox.x_max(), bbox.y_max()].map(f64::from),
+            bounds,
             polygon,
             &self.profile.crop,
             |crop, origin| {
@@ -350,8 +392,21 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
 
         let mut prediction = match &self.profile.layout {
             Some(options) => layout.detect_with_options(&image, options)?,
+            // Crop rectification needs the page deformation, which the
+            // rectangles alone do not carry.
+            None if self.profile.layout_deform.enabled => layout.detect_prediction(&image)?,
             None => layout.detect(&image)?.into(),
         };
+        let correction = prediction
+            .page_deformation
+            .filter(|_| self.profile.layout_deform.enabled)
+            .and_then(|deformation| {
+                super::page_rectify::plan_page_correction(
+                    (image.height(), image.width()),
+                    &deformation,
+                    &self.profile.layout_deform,
+                )
+            });
         let table_figure_pool = self.profile.table_figure_tokens.then(|| {
             prediction
                 .detections
@@ -448,7 +503,44 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
         // Vertically stack compatible adjacent text crops before recognition.
         // This improves recognition quality for fragmented detections.
         let merge_groups = if !self.profile.merge_labels.is_empty() {
-            compute_adjacent_text_merge_groups_with_profile(&sorted_elements, &self.profile)
+            // A corrected page groups regions by where they land after the
+            // correction; the elements keep their page coordinates.
+            let merge_elements = match &correction {
+                Some(correction) => Cow::Owned(
+                    sorted_elements
+                        .iter()
+                        .zip(&polygons)
+                        .map(|(element, polygon)| {
+                            let polygon = polygon
+                                .as_ref()
+                                .filter(|_| self.profile.crop.shape_mode != LayoutShapeMode::Rect);
+                            let b = &element.bbox;
+                            let shape = region_shape(
+                                [b.x_min(), b.y_min(), b.x_max(), b.y_max()].map(f64::from),
+                                polygon,
+                            );
+                            let transform = correction.transform();
+                            let points: Vec<_> = shape
+                                .iter()
+                                .map(|&p| super::page_rectify::project(&transform, p))
+                                .collect();
+                            let axis = |a: usize, f: fn(f64, f64) -> f64, init: f64| {
+                                points.iter().map(|p| p[a]).fold(init, f) as f32
+                            };
+                            let mut projected = element.clone();
+                            projected.bbox = BoundingBox::from_coords(
+                                axis(0, f64::min, f64::INFINITY),
+                                axis(1, f64::min, f64::INFINITY),
+                                axis(0, f64::max, f64::NEG_INFINITY),
+                                axis(1, f64::max, f64::NEG_INFINITY),
+                            );
+                            projected
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                None => Cow::Borrowed(sorted_elements.as_slice()),
+            };
+            compute_adjacent_text_merge_groups_with_profile(&merge_elements, &self.profile)
         } else {
             Vec::new()
         };
@@ -567,6 +659,7 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
                         bbox.clone()
                     };
                     let crop = match self.crop_region(
+                        correction.as_ref(),
                         &image,
                         &crop_bbox,
                         polygons.get(g_idx).and_then(Option::as_ref),
@@ -604,6 +697,7 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
                         element.bbox.clone()
                     };
                     match self.crop_region(
+                        correction.as_ref(),
                         &image,
                         &crop_bbox,
                         polygons.get(idx).and_then(Option::as_ref),
@@ -630,6 +724,7 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
                     element.bbox.clone()
                 };
                 match self.crop_region(
+                    correction.as_ref(),
                     &image,
                     &crop_bbox,
                     polygons.get(idx).and_then(Option::as_ref),
@@ -911,6 +1006,22 @@ fn task_for_element_type(element_type: LayoutElementType) -> Option<RecognitionT
         | LayoutElementType::FooterImage
         | LayoutElementType::Seal => None,
         _ => Some(RecognitionTask::Ocr),
+    }
+}
+
+/// The shape a corrected crop is framed by: the detector polygon, or the
+/// rectangle corners of the truncated bounds (PaddleX `_region_shape`).
+fn region_shape(bounds: [f64; 4], polygon: Option<&BoundingBox>) -> Vec<[f64; 2]> {
+    match polygon {
+        Some(polygon) if polygon.points.len() >= 3 => polygon
+            .points
+            .iter()
+            .map(|p| [f64::from(p.x), f64::from(p.y)])
+            .collect(),
+        _ => {
+            let [x1, y1, x2, y2] = bounds.map(f64::trunc);
+            vec![[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+        }
     }
 }
 
@@ -1766,6 +1877,44 @@ mod tests {
             result.layout_elements[0].element_type,
             LayoutElementType::DocTitle
         );
+    }
+
+    /// A backend with the default profile (no layout options) still gets
+    /// the detector's page deformation when crop rectification is on: a
+    /// confident quarter turn rotates the 40x20 region crop to 20x40.
+    #[test]
+    fn default_profiles_receive_the_page_deformation() {
+        struct TurnedPage;
+        impl LayoutSource for TurnedPage {
+            fn detect(&self, _image: &RgbImage) -> Result<crate::LayoutDetections, Error> {
+                Ok(crate::LayoutDetections::new(vec![element(
+                    "text", 10.0, 10.0, 50.0, 30.0,
+                )]))
+            }
+            fn detect_with_options(
+                &self,
+                image: &RgbImage,
+                _: &crate::LayoutPostprocessOptions,
+            ) -> Result<crate::LayoutPrediction, Error> {
+                let mut prediction = crate::LayoutPrediction::from(self.detect(image)?);
+                prediction.page_deformation =
+                    Some(crate::PageDeformation::new(90.0, 0.99, 0.0, 0.0, 0.0));
+                Ok(prediction)
+            }
+        }
+        for (enabled, expected) in [(false, (40, 20)), (true, (20, 40))] {
+            let backend = RecordingBackend {
+                crops: RefCell::new(Vec::new()),
+            };
+            assert!(backend.doc_parser_profile().layout.is_none());
+            let parser = DocParser::new(&backend).with_options(
+                DocParserOptions::default().with_layout_deform(
+                    crate::LayoutDeformOptions::default().with_enabled(enabled),
+                ),
+            );
+            parser.parse(&TurnedPage, RgbImage::new(100, 100)).unwrap();
+            assert_eq!(*backend.crops.borrow(), vec![expected], "enabled={enabled}");
+        }
     }
 
     #[test]

@@ -282,3 +282,71 @@ impl LayoutPostprocessOptions {
         self
     }
 }
+
+/// Rectification of region crops with the page deformation a layout detector
+/// predicts (PP-DocLayoutV4 `warp_params`).
+///
+/// Off by default, as in PaddleOCR-VL-1.8. When enabled and the detector
+/// reports a [`PageDeformation`](super::layout::PageDeformation) whose quarter
+/// turn is at least `conf_thresh` confident, every region crop is either
+/// rectified with the page homography (when the residual roll, the shear or
+/// the keystone reaches its minimum) or losslessly turned by the predicted
+/// quarter turn. Region coordinates stay in page pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct LayoutDeformOptions {
+    /// Apply the predicted page deformation to region crops.
+    pub enabled: bool,
+    /// Minimum quarter-turn confidence for any correction.
+    pub conf_thresh: f64,
+    /// Residual roll, in degrees, that triggers rectification.
+    pub min_roll: f64,
+    /// Shear, in degrees, that triggers rectification.
+    pub min_shear: f64,
+    /// Keystone border tilt, in degrees, that triggers rectification.
+    pub min_keystone: f64,
+}
+
+impl Default for LayoutDeformOptions {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            conf_thresh: 0.9,
+            min_roll: 2.0,
+            min_shear: 2.0,
+            min_keystone: 2.0,
+        }
+    }
+}
+
+impl LayoutDeformOptions {
+    /// Set whether to apply the predicted page deformation to region crops.
+    pub fn with_enabled(mut self, value: bool) -> Self {
+        self.enabled = value;
+        self
+    }
+
+    /// Set the minimum quarter-turn confidence for any correction.
+    pub fn with_conf_thresh(mut self, value: f64) -> Self {
+        self.conf_thresh = value;
+        self
+    }
+
+    /// Set the residual roll, in degrees, that triggers rectification.
+    pub fn with_min_roll(mut self, value: f64) -> Self {
+        self.min_roll = value;
+        self
+    }
+
+    /// Set the shear, in degrees, that triggers rectification.
+    pub fn with_min_shear(mut self, value: f64) -> Self {
+        self.min_shear = value;
+        self
+    }
+
+    /// Set the keystone border tilt, in degrees, that triggers rectification.
+    pub fn with_min_keystone(mut self, value: f64) -> Self {
+        self.min_keystone = value;
+        self
+    }
+}

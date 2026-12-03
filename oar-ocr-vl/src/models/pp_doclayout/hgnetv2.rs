@@ -4,10 +4,12 @@
 //! checkpoints use the `L` architecture with `use_learnable_affine_block =
 //! false`, so the learnable-affine path is intentionally absent here.
 
+use super::dw_conv2d::FastConv2d;
 use super::err::{MODEL_NAME, infer_err};
+use super::layers::load_folded_conv;
 use crate::error::Error;
 use candle_core::{D, Tensor};
-use candle_nn::{BatchNorm, BatchNormConfig, Conv2d, Conv2dConfig, Module, ModuleT, VarBuilder};
+use candle_nn::{Conv2dConfig, Module, VarBuilder};
 
 /// Stage layout of the `L` architecture, the only one these checkpoints use.
 const STEM_CHANNELS: [usize; 3] = [3, 32, 48];
@@ -22,11 +24,11 @@ const STAGE_LIGHT_BLOCK: [bool; 4] = [false, false, true, true];
 const STAGE_KERNEL_SIZE: [usize; 4] = [3, 3, 5, 5];
 const STAGE_NUM_LAYERS: [usize; 4] = [6, 6, 6, 6];
 
-/// Convolution + batch norm, optionally followed by ReLU.
+/// Convolution + batch norm (folded into the convolution at load time),
+/// optionally followed by ReLU.
 #[derive(Debug)]
 struct ConvLayer {
-    conv: Conv2d,
-    norm: BatchNorm,
+    conv: FastConv2d,
     activation: bool,
 }
 
@@ -49,28 +51,16 @@ impl ConvLayer {
             groups,
             ..Default::default()
         };
-        let conv = candle_nn::conv2d_no_bias(
+        let conv = load_folded_conv(
             in_channels,
             out_channels,
             kernel_size,
             cfg,
+            batch_norm_eps,
             vb.pp("convolution"),
-        )
-        .map_err(|e| infer_err("load backbone convolution", e))?;
-        let norm = candle_nn::batch_norm(
-            out_channels,
-            BatchNormConfig {
-                eps: batch_norm_eps,
-                ..Default::default()
-            },
             vb.pp("normalization"),
-        )
-        .map_err(|e| infer_err("load backbone normalization", e))?;
-        Ok(Self {
-            conv,
-            norm,
-            activation,
-        })
+        )?;
+        Ok(Self { conv, activation })
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
@@ -78,10 +68,6 @@ impl ConvLayer {
             .conv
             .forward(x)
             .map_err(|e| infer_err("backbone convolution", e))?;
-        let x = self
-            .norm
-            .forward_t(&x, false)
-            .map_err(|e| infer_err("backbone normalization", e))?;
         if self.activation {
             x.relu().map_err(|e| infer_err("backbone relu", e))
         } else {

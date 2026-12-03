@@ -7,3 +7,7 @@
 #include "backbones/qwen3_5/gated_delta.cu"
 
 #include "runtime/cuda/activation.cu"
+
+#include "models/pp_doclayout/deformable_attn.cu"
+
+#include "models/pp_doclayout/dw_conv2d.cu"

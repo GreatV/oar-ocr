@@ -300,6 +300,42 @@ impl OrtInfer {
         inputs: &[(&str, TensorInput)],
         f: impl FnOnce(&[usize], &[f32]) -> Result<R, OCRError>,
     ) -> Result<R, OCRError> {
+        let outputs = self.run_owned_outputs(inputs)?;
+        let value = outputs.first().ok_or_else(|| OCRError::InvalidInput {
+            message: format!("Model '{}': no output returned", self.model_name),
+        })?;
+        let (shape, data) =
+            value
+                .try_extract_tensor::<f32>()
+                .map_err(|e| OCRError::InvalidInput {
+                    message: format!(
+                        "Model '{}': failed to extract f32 first output: {}",
+                        self.model_name, e
+                    ),
+                })?;
+        let shape: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+        f(&shape, data)
+    }
+
+    /// Runs inference and hands every output, in declared order, to `f`
+    /// without copying tensor data, like
+    /// [`infer_first_output_f32`](Self::infer_first_output_f32) does for the
+    /// first one. The session lock is released before `f` runs.
+    pub(crate) fn infer_with_outputs<R>(
+        &self,
+        inputs: &[(&str, TensorInput)],
+        f: impl FnOnce(&[ort::value::DynValue]) -> Result<R, OCRError>,
+    ) -> Result<R, OCRError> {
+        let outputs = self.run_owned_outputs(inputs)?;
+        f(&outputs)
+    }
+
+    /// Runs one session and moves its owned output values out, in declared
+    /// order, before unlocking it.
+    fn run_owned_outputs(
+        &self,
+        inputs: &[(&str, TensorInput)],
+    ) -> Result<Vec<ort::value::DynValue>, OCRError> {
         if inputs.is_empty() {
             return Err(OCRError::InvalidInput {
                 message: "No inputs provided for inference".to_string(),
@@ -321,8 +357,6 @@ impl OrtInfer {
                 ),
             })?;
 
-        // Take the first output by position below to avoid
-        // allocating its name as a `String` on every call; validate it exists here.
         if session_guard.outputs().is_empty() {
             return Err(OCRError::InvalidInput {
                 message: format!("Model '{}': no declared outputs", self.model_name),
@@ -359,25 +393,9 @@ impl OrtInfer {
 
         // SessionOutputs borrows the session's output names; its DynValues own
         // their buffers and retain the session's allocator through an Arc.
-        // Discard the borrowed names before unlocking, keeping only that handle.
-        let value = outputs
-            .into_iter()
-            .next()
-            .map(|(_, value)| value)
-            .ok_or_else(|| OCRError::InvalidInput {
-                message: format!("Model '{}': no output returned", self.model_name),
-            })?;
+        // Discard the borrowed names before unlocking, keeping only those handles.
+        let values: Vec<_> = outputs.into_iter().map(|(_, value)| value).collect();
         drop(session_guard);
-        let (shape, data) =
-            value
-                .try_extract_tensor::<f32>()
-                .map_err(|e| OCRError::InvalidInput {
-                    message: format!(
-                        "Model '{}': failed to extract f32 first output: {}",
-                        self.model_name, e
-                    ),
-                })?;
-        let shape: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
-        f(&shape, data)
+        Ok(values)
     }
 }

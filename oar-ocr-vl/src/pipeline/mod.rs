@@ -9,6 +9,7 @@ mod layout_options;
 pub mod mineru_layout;
 pub(crate) mod mineru_postprocess;
 pub mod page_parser;
+pub(crate) mod page_rectify;
 mod table_figures;
 
 pub mod page_preprocessing;

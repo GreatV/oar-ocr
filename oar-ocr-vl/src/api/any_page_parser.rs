@@ -25,7 +25,7 @@ use crate::ovisocr3::{OvisOcr3, OvisOcr3ParseOptions};
 use crate::oxr::Oxr;
 use crate::paddleocr_vl::PaddleOcrVl;
 use crate::pipeline::page_parser::{LayoutPageParser, LayoutPageParserOptions};
-use crate::pp_doclayout::PpDocLayout;
+use crate::pp_doclayout::{PpDocLayout, PpDocLayoutV4};
 use crate::teleocr::TeleOcr;
 use crate::typhoon_ocr::{TyphoonOcr2, TyphoonOcr2ParseOptions};
 use crate::unlimited_ocr::{UnlimitedOcr, UnlimitedOcrParseOptions};
@@ -172,6 +172,8 @@ pub enum AnyPageParserModel {
     /// (research, personal use, and organizations under $2M in revenue or funding; no competitors of Datalab),
     /// whose terms also apply to the output; see [`ChandraOcr2`].
     ChandraOcr2,
+    /// PaddlePaddle/PaddleOCR-VL-1.8, composed with PP-DocLayoutV4 by default.
+    PaddleOcrVl1_8,
 }
 
 /// The canonical ID table backing [`AnyPageParserModel`] string conversions.
@@ -228,6 +230,10 @@ const MODEL_IDS: &[(&str, AnyPageParserModel)] = &[
     (
         "PaddlePaddle/PaddleOCR-VL-1.6",
         AnyPageParserModel::PaddleOcrVl1_6,
+    ),
+    (
+        "PaddlePaddle/PaddleOCR-VL-1.8",
+        AnyPageParserModel::PaddleOcrVl1_8,
     ),
     ("zai-org/GLM-OCR", AnyPageParserModel::GlmOcr),
     ("XingChen-AGI/TeleOCR", AnyPageParserModel::TeleOcr),
@@ -299,6 +305,7 @@ impl AnyPageParserModel {
             Self::PaddleOcrVl => "PaddlePaddle/PaddleOCR-VL",
             Self::PaddleOcrVl1_5 => "PaddlePaddle/PaddleOCR-VL-1.5",
             Self::PaddleOcrVl1_6 => "PaddlePaddle/PaddleOCR-VL-1.6",
+            Self::PaddleOcrVl1_8 => "PaddlePaddle/PaddleOCR-VL-1.8",
             Self::GlmOcr => "zai-org/GLM-OCR",
             Self::TeleOcr => "XingChen-AGI/TeleOCR",
             Self::YoutuParsingOmni => "tencent/Youtu-Parsing-Omni",
@@ -346,7 +353,9 @@ impl FromStr for AnyPageParserModel {
 /// The layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR) combine their
 /// recognition backbone with an external PP-DocLayout detector, so loading
 /// them needs a PP-DocLayout checkpoint directory in `layout_dir`. Every
-/// other model ignores it.
+/// other model ignores it. PaddleOCR-VL loads a PP-DocLayoutV4 directory
+/// (`model_type` `pp_doclayout_v4`) with [`PpDocLayoutV4`] and any other with
+/// [`PpDocLayout`].
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct AnyPageParserLoadOptions {
@@ -455,6 +464,8 @@ pub enum AnyPageParser {
     TyphoonOcr2(Box<TyphoonOcr2>),
     /// Chandra OCR 2 end-to-end HTML layout page parsing.
     ChandraOcr2(Box<ChandraOcr2>),
+    /// PaddleOCR-VL over a native PP-DocLayoutV4 layout source.
+    PaddleOcrVlV4(Box<LayoutPageParser<PpDocLayoutV4, PaddleOcrVl>>),
 }
 
 impl From<HpdParsing> for AnyPageParser {
@@ -556,6 +567,12 @@ impl From<YoutuParsingOmni> for AnyPageParser {
 impl From<LayoutPageParser<PpDocLayout, PaddleOcrVl>> for AnyPageParser {
     fn from(model: LayoutPageParser<PpDocLayout, PaddleOcrVl>) -> Self {
         Self::PaddleOcrVl(Box::new(model))
+    }
+}
+
+impl From<LayoutPageParser<PpDocLayoutV4, PaddleOcrVl>> for AnyPageParser {
+    fn from(model: LayoutPageParser<PpDocLayoutV4, PaddleOcrVl>) -> Self {
+        Self::PaddleOcrVlV4(Box::new(model))
     }
 }
 
@@ -704,11 +721,25 @@ impl AnyPageParser {
             }
             AnyPageParserModel::PaddleOcrVl
             | AnyPageParserModel::PaddleOcrVl1_5
-            | AnyPageParserModel::PaddleOcrVl1_6 => LayoutPageParser::new(
-                PpDocLayout::from_dir(required_layout_dir(options, model)?, device.clone())?,
-                PaddleOcrVl::from_dir(model_dir, device)?,
-            )
-            .into(),
+            | AnyPageParserModel::PaddleOcrVl1_6
+            | AnyPageParserModel::PaddleOcrVl1_8 => {
+                // The layout checkpoint's own model_type picks the detector,
+                // so every PaddleOCR-VL revision runs with V2, V3 or V4.
+                let layout_dir = required_layout_dir(options, model)?;
+                if crate::pp_doclayout::checkpoint_model_type(layout_dir)? == "pp_doclayout_v4" {
+                    LayoutPageParser::new(
+                        PpDocLayoutV4::from_dir(layout_dir, device.clone())?,
+                        PaddleOcrVl::from_dir(model_dir, device)?,
+                    )
+                    .into()
+                } else {
+                    LayoutPageParser::new(
+                        PpDocLayout::from_dir(layout_dir, device.clone())?,
+                        PaddleOcrVl::from_dir(model_dir, device)?,
+                    )
+                    .into()
+                }
+            }
             AnyPageParserModel::GlmOcr => LayoutPageParser::new(
                 PpDocLayout::from_dir(required_layout_dir(options, model)?, device.clone())?,
                 GlmOcr::from_dir_with_options(
@@ -761,8 +792,8 @@ impl AnyPageParser {
     /// default revision.
     /// OpenThai Markdown, Nemotron Parse, OCRia-1, VenusOCR, LightOnOCR-3, Infinity-Parser2-Flash, Typhoon OCR V2 and Chandra OCR 2 default to pinned Hugging Face releases. Other models default to ModelScope. The
     /// layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, VenusOCR) also download
-    /// a PP-DocLayout checkpoint (DEFAULT_LAYOUT_REPO by default) unless the
-    /// options point at a local layout directory. Loading then goes
+    /// a PP-DocLayout checkpoint (DEFAULT_LAYOUT_V4_REPO for PaddleOCR-VL-1.8, DEFAULT_LAYOUT_REPO for the
+    /// others) unless the options name another layout repo or point at a local layout directory. Loading then goes
     /// through [`from_dir`](Self::from_dir) with each model's own defaults.
     ///
     /// ```no_run
@@ -861,7 +892,7 @@ impl AnyPageParser {
             // revision; a pinned model revision never applies to it.
             let layout_dir = match &options.layout_dir {
                 Some(dir) => dir.clone(),
-                None => crate::api::download::snapshot(source, options.layout(), None)?,
+                None => crate::api::download::snapshot(source, options.layout_for(model), None)?,
             };
             load_options = load_options.with_layout_dir(layout_dir);
         }
@@ -876,6 +907,7 @@ impl AnyPageParser {
             AnyPageParserModel::PaddleOcrVl
                 | AnyPageParserModel::PaddleOcrVl1_5
                 | AnyPageParserModel::PaddleOcrVl1_6
+                | AnyPageParserModel::PaddleOcrVl1_8
                 | AnyPageParserModel::GlmOcr
                 | AnyPageParserModel::TeleOcr
                 | AnyPageParserModel::MiniCpmOcr
@@ -953,6 +985,7 @@ impl PageParser for AnyPageParser {
             }
             Self::TyphoonOcr2(model) => model.parse_page(image, &typhoon_ocr2_options(options)),
             Self::ChandraOcr2(model) => model.parse_page(image, &chandra_ocr2_options(options)),
+            Self::PaddleOcrVlV4(model) => model.parse_page(image, &layout_options(model, options)),
         }
     }
 }

@@ -428,57 +428,125 @@ pub fn pil_bicubic_resize(image: &RgbImage, width: u32, height: u32) -> Result<R
 
 /// OpenCV's generic uint8 `INTER_CUBIC` path, without antialiasing.
 /// Optimized OpenCV SIMD/IPP paths can round some pixels differently.
+#[cfg(test)]
 pub(crate) fn cv2_cubic_resize(
     image: &RgbImage,
     width: u32,
     height: u32,
 ) -> Result<RgbImage, Error> {
-    if image.width() == 0 || image.height() == 0 || width == 0 || height == 0 {
-        return Err(Error::invalid_input(
-            "Cubic resize requires nonempty images",
-        ));
-    }
-    if image.dimensions() == (width, height) {
+    if image.dimensions() == (width, height) && width > 0 && height > 0 {
         return Ok(image.clone());
     }
-    let horizontal = cv2_cubic_taps(image.width(), width);
-    let vertical = cv2_cubic_taps(image.height(), height);
+    let pass = Cv2CubicPass::new(image, width, height)?;
     let stride = width as usize * 3;
-    let mut rows = vec![0i32; stride * image.height() as usize];
-    rows.par_chunks_mut(stride)
-        .enumerate()
-        .for_each(|(y, row)| {
-            for (x, tap) in horizontal.iter().enumerate() {
-                for channel in 0..3 {
-                    row[x * 3 + channel] = tap
-                        .indices
-                        .iter()
-                        .zip(tap.weights)
-                        .map(|(&sx, weight)| {
-                            image.get_pixel(sx as u32, y as u32)[channel] as i32 * weight
-                        })
-                        .sum();
-                }
-            }
-        });
     let mut output = RgbImage::new(width, height);
     output
         .as_mut()
         .par_chunks_mut(stride)
         .enumerate()
         .for_each(|(y, row)| {
-            let tap = &vertical[y];
             for (index, value) in row.iter_mut().enumerate() {
-                let sum: i32 = tap
-                    .indices
-                    .iter()
-                    .zip(tap.weights)
-                    .map(|(&sy, weight)| rows[sy * stride + index] * weight)
-                    .sum();
-                *value = ((sum + (1 << 21)) >> 22).clamp(0, 255) as u8;
+                *value = pass.value(y, index);
             }
         });
     Ok(output)
+}
+
+/// [`cv2_cubic_resize`] written straight into planar RGB `f32` values,
+/// `[R plane, G plane, B plane]`, each pixel mapped through `lut`, so no
+/// intermediate image is allocated.
+pub(crate) fn cv2_cubic_resize_to_chw_f32(
+    image: &RgbImage,
+    width: u32,
+    height: u32,
+    lut: &[f32; 256],
+) -> Result<Vec<f32>, Error> {
+    let (w, h) = (width as usize, height as usize);
+    let mut data = vec![0f32; 3 * w * h];
+    let (red, rest) = data.split_at_mut(w * h);
+    let (green, blue) = rest.split_at_mut(w * h);
+    if image.dimensions() == (width, height) && w > 0 && h > 0 {
+        for (i, pixel) in image.as_raw().as_chunks::<3>().0.iter().enumerate() {
+            red[i] = lut[pixel[0] as usize];
+            green[i] = lut[pixel[1] as usize];
+            blue[i] = lut[pixel[2] as usize];
+        }
+        return Ok(data);
+    }
+    let pass = Cv2CubicPass::new(image, width, height)?;
+    red.par_chunks_mut(w)
+        .zip(green.par_chunks_mut(w))
+        .zip(blue.par_chunks_mut(w))
+        .enumerate()
+        .for_each(|(y, ((r, g), b))| {
+            for x in 0..w {
+                r[x] = lut[pass.value(y, x * 3) as usize];
+                g[x] = lut[pass.value(y, x * 3 + 1) as usize];
+                b[x] = lut[pass.value(y, x * 3 + 2) as usize];
+            }
+        });
+    Ok(data)
+}
+
+/// The horizontal pass of OpenCV's separable cubic resize over the source
+/// rows the vertical taps reference, plus those taps.
+struct Cv2CubicPass {
+    rows: Vec<i32>,
+    stride: usize,
+    vertical: Vec<Cv2CubicTap>,
+}
+
+impl Cv2CubicPass {
+    fn new(image: &RgbImage, width: u32, height: u32) -> Result<Self, Error> {
+        if image.width() == 0 || image.height() == 0 || width == 0 || height == 0 {
+            return Err(Error::invalid_input(
+                "Cubic resize requires nonempty images",
+            ));
+        }
+        let horizontal = cv2_cubic_taps(image.width(), width);
+        let vertical = cv2_cubic_taps(image.height(), height);
+        let stride = width as usize * 3;
+        let source_stride = image.width() as usize * 3;
+        let raw = image.as_raw();
+        let mut used = vec![false; image.height() as usize];
+        for tap in &vertical {
+            for &sy in &tap.indices {
+                used[sy] = true;
+            }
+        }
+        let mut rows = vec![0i32; stride * image.height() as usize];
+        rows.par_chunks_mut(stride)
+            .enumerate()
+            .filter(|(y, _)| used[*y])
+            .for_each(|(y, row)| {
+                let source = &raw[y * source_stride..(y + 1) * source_stride];
+                for (x, tap) in horizontal.iter().enumerate() {
+                    let [i0, i1, i2, i3] = tap.indices.map(|sx| sx * 3);
+                    let [w0, w1, w2, w3] = tap.weights;
+                    for channel in 0..3 {
+                        row[x * 3 + channel] = source[i0 + channel] as i32 * w0
+                            + source[i1 + channel] as i32 * w1
+                            + source[i2 + channel] as i32 * w2
+                            + source[i3 + channel] as i32 * w3;
+                    }
+                }
+            });
+        Ok(Self {
+            rows,
+            stride,
+            vertical,
+        })
+    }
+
+    /// Output byte `index` (`x * 3 + channel`) of output row `y`.
+    #[inline]
+    fn value(&self, y: usize, index: usize) -> u8 {
+        let tap = &self.vertical[y];
+        let [s0, s1, s2, s3] = tap.indices.map(|sy| sy * self.stride + index);
+        let [w0, w1, w2, w3] = tap.weights;
+        let sum = self.rows[s0] * w0 + self.rows[s1] * w1 + self.rows[s2] * w2 + self.rows[s3] * w3;
+        ((sum + (1 << 21)) >> 22).clamp(0, 255) as u8
+    }
 }
 
 struct Cv2CubicTap {

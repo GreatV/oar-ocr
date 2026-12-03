@@ -89,6 +89,27 @@ pub(crate) fn crop_with_polygon_and_paint(
     options: &CropOptions,
     paint: impl FnOnce(&mut RgbImage, [f64; 2]),
 ) -> Result<RgbImage, Error> {
+    crop_with_origin(image, bounds, polygon, options, paint).map(|(crop, _)| crop)
+}
+
+/// [`crop_with_polygon`] plus the page-pixel origin `[x1, y1]` the crop was
+/// cut at, after rounding and clamping.
+pub(crate) fn crop_with_polygon_origin(
+    image: &RgbImage,
+    bounds: [f64; 4],
+    polygon: Option<&BoundingBox>,
+    options: &CropOptions,
+) -> Result<(RgbImage, [u32; 2]), Error> {
+    crop_with_origin(image, bounds, polygon, options, |_, _| {})
+}
+
+fn crop_with_origin(
+    image: &RgbImage,
+    bounds: [f64; 4],
+    polygon: Option<&BoundingBox>,
+    options: &CropOptions,
+    paint: impl FnOnce(&mut RgbImage, [f64; 2]),
+) -> Result<(RgbImage, [u32; 2]), Error> {
     if image.width() == 0 || image.height() == 0 || bounds.iter().any(|v| !v.is_finite()) {
         return Err(crop_error(
             "crop requires a nonempty image and finite bounds".into(),
@@ -129,12 +150,13 @@ pub(crate) fn crop_with_polygon_and_paint(
         super::geometry::polygon::mask_crop(&mut crop, polygon, (x1, y1));
     }
     paint(&mut crop, [bounds[0], bounds[1]]);
-    Ok(match options.angle {
+    let crop = match options.angle {
         Some(90) => image::imageops::rotate270(&crop),
         Some(180) => image::imageops::rotate180(&crop),
         Some(270) => image::imageops::rotate90(&crop),
         _ => crop,
-    })
+    };
+    Ok((crop, [x1, y1]))
 }
 
 /// Crops the axis-aligned extent of `bbox` out of `image`, clamped to the image

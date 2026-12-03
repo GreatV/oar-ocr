@@ -114,6 +114,19 @@ fn intersection_area(a: &[Xy], b: &[Xy]) -> (f64, f64, f64) {
     areas
 }
 
+/// Intersection area of two simple polygons.
+pub(crate) fn intersection(a: &[Xy], b: &[Xy]) -> f64 {
+    if a.len() < 3 || b.len() < 3 {
+        return 0.;
+    }
+    intersection_area(a, b).0
+}
+
+/// Shoelace area of a polygon.
+pub(crate) fn shoelace_area(p: &[Xy]) -> f64 {
+    area(p)
+}
+
 pub(crate) fn polygon_overlap(a: &BoundingBox, b: &BoundingBox, union: bool) -> f64 {
     let (a, b) = (points(a), points(b));
     if a.len() < 3 || b.len() < 3 {

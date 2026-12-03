@@ -1,9 +1,11 @@
 //! PaddleOCR-VL Recognition Example (Candle-based)
 //!
-//! This example runs PaddleOCR-VL, PaddleOCR-VL-1.5, or PaddleOCR-VL-1.6 for
+//! This example runs PaddleOCR-VL, PaddleOCR-VL-1.5, 1.6, or 1.8 for
 //! task-specific recognition using the Candle ML framework. All variants
-//! support text, formula, table, and chart recognition. Versions 1.5 and 1.6
-//! also support text spotting and seal recognition.
+//! support text, formula, table, and chart recognition. Versions 1.5, 1.6 and
+//! 1.8 also support text spotting and seal recognition. 1.8 keeps the 1.5/1.6
+//! recognition architecture with new weights; its page pipeline pairs it with
+//! PP-DocLayoutV4 (see the `doc_parser` example).
 //!
 //! # Usage
 //!
@@ -38,13 +40,13 @@
 //! cargo run -p oar-ocr-vl --example paddleocr_vl -- \
 //!     -m PaddlePaddle/PaddleOCR-VL --task chart chart.jpg
 //!
-//! # Text spotting with PaddleOCR-VL-1.5 or 1.6
+//! # Text spotting with PaddleOCR-VL-1.5, 1.6 or 1.8
 //! cargo run -p oar-ocr-vl --example paddleocr_vl -- \
 //!     -m PaddlePaddle/PaddleOCR-VL-1.5 --task spotting spotting.jpg
 //!
-//! # Seal recognition with PaddleOCR-VL-1.5 or 1.6
+//! # Seal recognition with PaddleOCR-VL-1.5, 1.6 or 1.8
 //! cargo run -p oar-ocr-vl --example paddleocr_vl -- \
-//!     -m PaddlePaddle/PaddleOCR-VL-1.6 --task seal seal.jpg
+//!     -m PaddlePaddle/PaddleOCR-VL-1.8 --task seal seal.jpg
 //!
 //! # Run on CUDA GPU
 //! cargo run -p oar-ocr-vl --features cuda --example paddleocr_vl -- \

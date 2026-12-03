@@ -246,6 +246,14 @@ impl LayoutDetectionConfig {
         }
     }
 
+    /// Creates a config with PP-DocLayoutV4 defaults, matching PaddleX's
+    /// `PaddleOCR-VL-1.8` pipeline: a 0.3 threshold, layout NMS, the
+    /// PP-DocLayout merge modes and a unit unclip ratio, which are the
+    /// PP-DocLayoutV3 values.
+    pub fn with_pp_doclayoutv4_defaults() -> Self {
+        Self::with_pp_doclayoutv3_defaults()
+    }
+
     /// Creates a config with PP-StructureV3 default thresholds, merge modes, and unclip ratio.
     ///
     /// Merge modes follow standard configuration:
@@ -349,6 +357,83 @@ impl LayoutDetectionOutput {
     pub fn with_reading_order_sorted(mut self, sorted: bool) -> Self {
         self.is_reading_order_sorted = sorted;
         self
+    }
+}
+
+/// Page geometry predicted by layout models with a deformation head
+/// (PP-DocLayoutV4's `warp_params`).
+///
+/// The values describe the correction that rectifies the page as the model
+/// saw it, squashed to its square input: `roll` and `shear` in degrees, `kx`
+/// and `ky` the perspective (keystone) terms. Field names match
+/// `oar_ocr_vl::PageDeformation`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PageDeformation {
+    /// Rotation in degrees, in `[-180, 180)`.
+    pub roll: f32,
+    /// Confidence of the predicted quarter turn, in `[0, 1]`.
+    pub quadrant_conf: f32,
+    /// Horizontal shear in degrees.
+    pub shear: f32,
+    /// Horizontal perspective term.
+    pub kx: f32,
+    /// Vertical perspective term.
+    pub ky: f32,
+}
+
+impl PageDeformation {
+    /// Creates a page deformation from its components.
+    pub fn new(roll: f32, quadrant_conf: f32, shear: f32, kx: f32, ky: f32) -> Self {
+        Self {
+            roll,
+            quadrant_conf,
+            shear,
+            kx,
+            ky,
+        }
+    }
+
+    /// Reads PaddleX's `warp_params` order: `[roll, quadrant_conf, shear, kx, ky]`.
+    pub fn from_warp_params(params: [f32; 5]) -> Self {
+        let [roll, quadrant_conf, shear, kx, ky] = params;
+        Self::new(roll, quadrant_conf, shear, kx, ky)
+    }
+
+    /// Returns PaddleX's `warp_params` order: `[roll, quadrant_conf, shear, kx, ky]`.
+    pub fn to_warp_params(&self) -> [f32; 5] {
+        [self.roll, self.quadrant_conf, self.shear, self.kx, self.ky]
+    }
+}
+
+/// [`LayoutDetectionOutput`] plus the page geometry of models that predict it.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct LayoutDetectionDetailedOutput {
+    /// Detected layout elements per image.
+    pub elements: Vec<Vec<LayoutDetectionElement>>,
+    /// Whether elements are already sorted by reading order.
+    pub is_reading_order_sorted: bool,
+    /// Page geometry per image; `None` for models without a deformation head.
+    pub page_deformations: Vec<Option<PageDeformation>>,
+}
+
+impl LayoutDetectionDetailedOutput {
+    /// Wraps an output whose model predicts no page geometry.
+    pub fn from_output(output: LayoutDetectionOutput) -> Self {
+        Self {
+            page_deformations: vec![None; output.elements.len()],
+            elements: output.elements,
+            is_reading_order_sorted: output.is_reading_order_sorted,
+        }
+    }
+
+    /// Drops the page geometry.
+    pub fn into_output(self) -> LayoutDetectionOutput {
+        LayoutDetectionOutput {
+            elements: self.elements,
+            is_reading_order_sorted: self.is_reading_order_sorted,
+        }
     }
 }
 

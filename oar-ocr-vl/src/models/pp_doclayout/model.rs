@@ -90,29 +90,56 @@ impl V3OrderHead {
     }
 }
 
-/// The detector trunk shared by both versions.
+/// The detector trunk shared by every version: backbone, hybrid encoder,
+/// encoder head with query selection, and the deformable decoder.
 #[derive(Debug)]
-struct Detector {
-    backbone: HGNetV2,
-    encoder_input_proj: Vec<SequentialConvNorm>,
-    encoder: HybridEncoder,
+pub(super) struct Detector {
+    pub(super) backbone: HGNetV2,
+    pub(super) encoder_input_proj: Vec<SequentialConvNorm>,
+    pub(super) encoder: HybridEncoder,
     decoder_input_proj: Vec<SequentialConvNorm>,
     enc_output_dense: Linear,
     enc_output_norm: LayerNorm,
     enc_score_head: Linear,
     enc_bbox_head: MlpPredictionHead,
-    decoder: Decoder,
+    pub(super) decoder: Decoder,
     num_queries: usize,
+    num_coords: usize,
+    /// Anchors and validity mask for the level shapes of the fixed 800x800
+    /// input, keyed by `(height, width)` per level.
+    cached_anchors: Option<CachedAnchors>,
+}
+
+/// Level shapes with their anchors and validity mask.
+type CachedAnchors = (Vec<(usize, usize)>, Tensor, Tensor);
+
+/// Trunk activations up to the decoder input.
+pub(super) struct TrunkOutput {
+    /// Fused encoder levels, fine to coarse.
+    pub encoded: Vec<Tensor>,
+    /// Stride-4 backbone map when the backbone returns one (V3 mask branch).
+    pub x4: Option<Tensor>,
+    /// Flattened decoder memory `(1, sum(h*w), d_model)`.
+    pub source: Tensor,
+    pub shapes: Vec<LevelShape>,
+    /// Selected query embeddings `(1, num_queries, d_model)`.
+    pub queries: Tensor,
+    /// Selected reference boxes in logit space `(1, num_queries, num_coords)`.
+    pub reference_points: Tensor,
 }
 
 impl Detector {
-    fn load(
+    /// `shared_heads` ties the decoder heads to the encoder heads (V3),
+    /// `mask_head` loads the V3 mask branch, and `num_coords` is 4 for
+    /// `cxcywh` boxes or 10 for V4 quads.
+    pub(super) fn load(
         cfg: &PpDocLayoutConfig,
-        version: PpDocLayoutVersion,
+        shared_heads: bool,
+        mask_head: bool,
+        num_coords: usize,
         vb: VarBuilder,
     ) -> Result<Self, Error> {
         let vb = vb.pp("model");
-        let shared_heads = version == PpDocLayoutVersion::V3;
         let backbone = HGNetV2::load(
             &cfg.backbone_return_idx(),
             cfg.batch_norm_eps,
@@ -145,11 +172,29 @@ impl Detector {
             )?);
         }
 
+        let shapes: Vec<LevelShape> = cfg
+            .strides()
+            .iter()
+            .map(|&stride| {
+                let side = super::processing::INPUT_SIZE as usize / stride;
+                LevelShape {
+                    height: side,
+                    width: side,
+                }
+            })
+            .collect();
+        let (anchors, valid_mask) = generate_anchors(&shapes, num_coords, vb.device())?;
+        let cached_anchors = Some((
+            shapes.iter().map(|s| (s.height, s.width)).collect(),
+            anchors,
+            valid_mask,
+        ));
+
         let enc_output_vb = vb.pp("enc_output");
         Ok(Self {
             backbone,
             encoder_input_proj,
-            encoder: HybridEncoder::load(cfg, shared_heads, vb.pp("encoder"))?,
+            encoder: HybridEncoder::load(cfg, mask_head, vb.pp("encoder"))?,
             decoder_input_proj,
             enc_output_dense: linear(cfg.d_model, cfg.d_model, enc_output_vb.pp(0))
                 .map_err(|e| infer_err("load enc_output dense", e))?,
@@ -160,35 +205,173 @@ impl Detector {
             enc_bbox_head: MlpPredictionHead::load(
                 cfg.d_model,
                 cfg.d_model,
-                4,
+                num_coords,
                 3,
                 vb.pp("enc_bbox_head"),
             )?,
-            decoder: Decoder::load(cfg, shared_heads, vb.pp("decoder"))?,
+            decoder: Decoder::load(cfg, shared_heads, num_coords, vb.pp("decoder"))?,
             num_queries: cfg.num_queries,
+            num_coords,
+            cached_anchors,
         })
     }
+
+    /// Runs backbone, encoder and the encoder head, then selects the
+    /// `num_queries` positions with the highest class logit.
+    pub(super) fn forward_trunk(&self, pixel_values: &Tensor) -> Result<TrunkOutput, Error> {
+        let features = self.backbone.forward(pixel_values)?;
+
+        // V3's backbone also returns the stride-4 map, which feeds the mask
+        // branch rather than the encoder.
+        let skip = features.len().saturating_sub(self.encoder_input_proj.len());
+        let x4 = (skip > 0).then(|| features[0].clone());
+        let projected: Result<Vec<Tensor>, Error> = features[skip..]
+            .iter()
+            .zip(self.encoder_input_proj.iter())
+            .map(|(feature, proj)| proj.forward(feature))
+            .collect();
+        let encoded = self.encoder.forward(&projected?)?;
+
+        let mut shapes = Vec::with_capacity(encoded.len());
+        let mut flattened = Vec::with_capacity(encoded.len());
+        for (level, source) in encoded.iter().enumerate() {
+            let source = self.decoder_input_proj[level].forward(source)?;
+            let (_, _, height, width) = source
+                .dims4()
+                .map_err(|e| infer_err("decoder source shape", e))?;
+            shapes.push(LevelShape { height, width });
+            flattened.push(
+                source
+                    .flatten_from(2)
+                    .and_then(|t| t.transpose(1, 2))
+                    .and_then(|t| t.contiguous())
+                    .map_err(|e| infer_err("decoder source flatten", e))?,
+            );
+        }
+        let source =
+            Tensor::cat(&flattened, 1).map_err(|e| infer_err("decoder source concat", e))?;
+
+        // Only the encoder head sees the anchor-masked features; the decoder
+        // cross-attends to the unmasked ones.
+        let (anchors, valid_mask) = match &self.cached_anchors {
+            Some((cached, anchors, valid))
+                if cached.len() == shapes.len()
+                    && cached
+                        .iter()
+                        .zip(&shapes)
+                        .all(|(&(h, w), s)| h == s.height && w == s.width)
+                    && anchors.device().same_device(source.device()) =>
+            {
+                (anchors.clone(), valid.clone())
+            }
+            _ => generate_anchors(&shapes, self.num_coords, source.device())?,
+        };
+        let memory = source
+            .broadcast_mul(&valid_mask)
+            .map_err(|e| infer_err("anchor masking", e))?;
+        let output_memory = self
+            .enc_output_dense
+            .forward(&memory)
+            .and_then(|t| self.enc_output_norm.forward(&t))
+            .map_err(|e| infer_err("encoder output head", e))?;
+
+        let enc_class = self
+            .enc_score_head
+            .forward(&output_memory)
+            .map_err(|e| infer_err("encoder score head", e))?;
+        let enc_coords = self
+            .enc_bbox_head
+            .forward(&output_memory)?
+            .broadcast_add(&anchors)
+            .map_err(|e| infer_err("encoder box head", e))?;
+
+        let topk = topk_indices(&enc_class, self.num_queries)?;
+        let index = Tensor::from_vec(topk, self.num_queries, source.device())
+            .map_err(|e| infer_err("topk index tensor", e))?;
+        let reference_points = enc_coords
+            .index_select(&index, 1)
+            .map_err(|e| infer_err("gather reference points", e))?;
+        let queries = output_memory
+            .index_select(&index, 1)
+            .map_err(|e| infer_err("gather queries", e))?;
+        Ok(TrunkOutput {
+            encoded,
+            x4,
+            source,
+            shapes,
+            queries,
+            reference_points,
+        })
+    }
+
+    /// The encoder heads V3 shares with its decoder.
+    fn shared_heads<'a>(&'a self, norm: &'a LayerNorm) -> SharedHeads<'a> {
+        SharedHeads {
+            class_embed: &self.enc_score_head,
+            bbox_embed: &self.enc_bbox_head,
+            norm,
+        }
+    }
+}
+
+/// Indices of the `k` highest per-position maximum class logits, in
+/// descending score order, matching `torch.topk`.
+fn topk_indices(enc_class: &Tensor, k: usize) -> Result<Vec<u32>, Error> {
+    let scores = enc_class
+        .max(candle_core::D::Minus1)
+        .map_err(|e| infer_err("encoder class max", e))?
+        .flatten_all()
+        .and_then(|t| t.to_vec1::<f32>())
+        .map_err(|e| infer_err("encoder class to host", e))?;
+    let mut order: Vec<u32> = (0..scores.len() as u32).collect();
+    let by_score = |a: &u32, b: &u32| {
+        scores[*b as usize]
+            .total_cmp(&scores[*a as usize])
+            .then(a.cmp(b))
+    };
+    // Partial selection, then a full order over the k winners only; the
+    // comparator is total, so the result equals a full sort's prefix.
+    if k < order.len() {
+        order.select_nth_unstable_by(k, by_score);
+        order.truncate(k);
+    }
+    order.sort_unstable_by(by_score);
+    Ok(order)
 }
 
 /// Anchor priors in logit space, plus the validity mask that zeroes out anchors
 /// too close to the image border.
-fn generate_anchors(shapes: &[LevelShape], device: &Device) -> Result<(Tensor, Tensor), Error> {
+///
+/// `num_coords == 4` gives RT-DETR `cxcywh` anchors; `num_coords == 10` gives
+/// the V4 quads `[cx, cy, x1, y1, ..., x4, y4]`: a square of side
+/// `0.05 * 2^level` centred at 0.5 with corners TL, TR, BR, BL.
+fn generate_anchors(
+    shapes: &[LevelShape],
+    num_coords: usize,
+    device: &Device,
+) -> Result<(Tensor, Tensor), Error> {
     const GRID_SIZE: f32 = 0.05;
     const EPS: f32 = 1e-2;
 
     let total: usize = shapes.iter().map(|s| s.height * s.width).sum();
-    let mut anchors = Vec::with_capacity(total * 4);
+    let mut anchors = Vec::with_capacity(total * num_coords);
     let mut valid = Vec::with_capacity(total);
     for (level, shape) in shapes.iter().enumerate() {
         let wh = GRID_SIZE * 2f32.powi(level as i32);
+        let half = wh / 2.0;
         for y in 0..shape.height {
             for x in 0..shape.width {
                 let cx = (x as f32 + 0.5) / shape.width as f32;
                 let cy = (y as f32 + 0.5) / shape.height as f32;
-                let coords = [cx, cy, wh, wh];
+                let (lo, hi) = (0.5 - half, 0.5 + half);
+                let coords: &[f32] = if num_coords == 4 {
+                    &[cx, cy, wh, wh]
+                } else {
+                    &[cx, cy, lo, lo, hi, lo, hi, hi, lo, hi]
+                };
                 let is_valid = coords.iter().all(|&c| c > EPS && c < 1.0 - EPS);
                 valid.push(if is_valid { 1.0f32 } else { 0.0 });
-                for &c in &coords {
+                for &c in coords {
                     anchors.push(if is_valid {
                         (c / (1.0 - c)).ln()
                     } else {
@@ -199,7 +382,7 @@ fn generate_anchors(shapes: &[LevelShape], device: &Device) -> Result<(Tensor, T
         }
     }
 
-    let anchors = Tensor::from_vec(anchors, (1, total, 4), device)
+    let anchors = Tensor::from_vec(anchors, (1, total, num_coords), device)
         .map_err(|e| infer_err("build anchors", e))?;
     let valid = Tensor::from_vec(valid, (1, total, 1), device)
         .map_err(|e| infer_err("build anchor mask", e))?;
@@ -264,7 +447,8 @@ impl PpDocLayout {
                 .map_err(|e| infer_err("map safetensors", e))?
         };
 
-        let detector = Detector::load(&config, version, vb.clone())?;
+        let v3 = version == PpDocLayoutVersion::V3;
+        let detector = Detector::load(&config, v3, v3, 4, vb.clone())?;
         let (reading_order, v3_order) = match version {
             PpDocLayoutVersion::V2 => (
                 Some(ReadingOrder::load(
@@ -426,86 +610,18 @@ impl PpDocLayout {
         with_masks: bool,
     ) -> Result<DetectorOutput, Error> {
         let detector = &self.detector;
-        let features = detector.backbone.forward(&prepared.pixel_values)?;
-
-        // V3's backbone also returns the stride-4 map, which feeds the mask
-        // branch rather than the encoder.
-        let skip = features
-            .len()
-            .saturating_sub(detector.encoder_input_proj.len());
-        let x4_feature = (skip > 0).then(|| features[0].clone());
-        let projected: Result<Vec<Tensor>, Error> = features[skip..]
-            .iter()
-            .zip(detector.encoder_input_proj.iter())
-            .map(|(feature, proj)| proj.forward(feature))
-            .collect();
-        let encoded = detector.encoder.forward(&projected?)?;
-        let mask_features = match &x4_feature {
+        let TrunkOutput {
+            encoded,
+            x4,
+            source,
+            shapes,
+            queries,
+            reference_points,
+        } = detector.forward_trunk(&prepared.pixel_values)?;
+        let mask_features = match &x4 {
             Some(x4) => detector.encoder.mask_features(&encoded, x4)?,
             None => None,
         };
-
-        let mut shapes = Vec::with_capacity(encoded.len());
-        let mut flattened = Vec::with_capacity(encoded.len());
-        for (level, source) in encoded.iter().enumerate() {
-            let source = detector.decoder_input_proj[level].forward(source)?;
-            let (_, _, height, width) = source
-                .dims4()
-                .map_err(|e| infer_err("decoder source shape", e))?;
-            shapes.push(LevelShape { height, width });
-            flattened.push(
-                source
-                    .flatten_from(2)
-                    .and_then(|t| t.transpose(1, 2))
-                    .and_then(|t| t.contiguous())
-                    .map_err(|e| infer_err("decoder source flatten", e))?,
-            );
-        }
-        let source =
-            Tensor::cat(&flattened, 1).map_err(|e| infer_err("decoder source concat", e))?;
-
-        // Only the encoder head sees the anchor-masked features; the decoder
-        // cross-attends to the unmasked ones.
-        let (anchors, valid_mask) = generate_anchors(&shapes, &self.device)?;
-        let memory = source
-            .broadcast_mul(&valid_mask)
-            .map_err(|e| infer_err("anchor masking", e))?;
-        let output_memory = detector
-            .enc_output_dense
-            .forward(&memory)
-            .and_then(|t| detector.enc_output_norm.forward(&t))
-            .map_err(|e| infer_err("encoder output head", e))?;
-
-        let enc_class = detector
-            .enc_score_head
-            .forward(&output_memory)
-            .map_err(|e| infer_err("encoder score head", e))?;
-        let enc_coords = detector
-            .enc_bbox_head
-            .forward(&output_memory)?
-            .broadcast_add(&anchors)
-            .map_err(|e| infer_err("encoder box head", e))?;
-
-        let topk = self.topk_indices(&enc_class, detector.num_queries)?;
-        let index = Tensor::from_vec(topk, (1, detector.num_queries), &self.device)
-            .map_err(|e| infer_err("topk index tensor", e))?;
-
-        let reference_points = enc_coords
-            .index_select(
-                &index
-                    .flatten_all()
-                    .map_err(|e| infer_err("index flatten", e))?,
-                1,
-            )
-            .map_err(|e| infer_err("gather reference points", e))?;
-        let queries = output_memory
-            .index_select(
-                &index
-                    .flatten_all()
-                    .map_err(|e| infer_err("index flatten", e))?,
-                1,
-            )
-            .map_err(|e| infer_err("gather queries", e))?;
 
         // PP-DocLayoutV3 replaces the encoder's initial boxes with tight boxes
         // around the prototype masks of the selected queries.
@@ -536,11 +652,10 @@ impl PpDocLayout {
         };
 
         // V3 reuses the encoder heads inside the decoder; V2 has its own.
-        let shared = self.v3_order.as_ref().map(|order| SharedHeads {
-            class_embed: &detector.enc_score_head,
-            bbox_embed: &detector.enc_bbox_head,
-            norm: order.norm(),
-        });
+        let shared = self
+            .v3_order
+            .as_ref()
+            .map(|order| detector.shared_heads(order.norm()));
         let output =
             detector
                 .decoder
@@ -580,25 +695,6 @@ impl PpDocLayout {
             hidden: output.last_hidden_state,
             masks,
         })
-    }
-
-    /// Indices of the `k` highest per-position maximum class logits, in
-    /// descending score order, matching `torch.topk`.
-    fn topk_indices(&self, enc_class: &Tensor, k: usize) -> Result<Vec<u32>, Error> {
-        let scores = enc_class
-            .max(candle_core::D::Minus1)
-            .map_err(|e| infer_err("encoder class max", e))?
-            .flatten_all()
-            .and_then(|t| t.to_vec1::<f32>())
-            .map_err(|e| infer_err("encoder class to host", e))?;
-        let mut order: Vec<u32> = (0..scores.len() as u32).collect();
-        order.sort_by(|&a, &b| {
-            scores[b as usize]
-                .total_cmp(&scores[a as usize])
-                .then(a.cmp(&b))
-        });
-        order.truncate(k);
-        Ok(order)
     }
 
     /// Applies thresholds and reading order, mapping boxes back to the
@@ -845,6 +941,7 @@ impl PpDocLayout {
                     .copied()
                     .unwrap_or("unknown")
                     .into(),
+                quad: None,
             });
         }
         Ok(detections)
@@ -911,7 +1008,7 @@ fn scaled_corners_f32(box_cxcywh: &[f32], scale: f32) -> [f32; 4] {
     ]
 }
 
-const NATIVE_LABELS: [&str; 25] = [
+pub(super) const NATIVE_LABELS: [&str; 25] = [
     "abstract",
     "algorithm",
     "aside_text",
@@ -959,6 +1056,12 @@ impl LayoutSource for PpDocLayout {
         options: &LayoutPostprocessOptions,
     ) -> Result<LayoutPrediction, Error> {
         self.predict(image, options, true).map(layout_prediction)
+    }
+
+    fn detect_prediction(&self, image: &RgbImage) -> Result<LayoutPrediction, Error> {
+        // The rectangles under the detector's own options; V2/V3 report no
+        // page deformation, so the mask polygons would be wasted work.
+        LayoutSource::detect(self, image).map(Into::into)
     }
 }
 

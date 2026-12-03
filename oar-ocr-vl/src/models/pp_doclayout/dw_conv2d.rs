@@ -1,0 +1,379 @@
+//! Convolution fast paths for the PP-DocLayout trunk.
+//!
+//! Candle runs a grouped convolution as one im2col + GEMM per group, so a
+//! depthwise convolution over `C` channels costs `C` launches, and a 1x1
+//! convolution still goes through im2col. [`FastConv2d`] wraps a loaded
+//! [`Conv2d`] and runs depthwise convolutions as one direct op (CPU with
+//! rayon, CUDA with `dw_conv2d.cu`) and 1x1 convolutions as one matmul;
+//! every other configuration, dtype or device uses the wrapped convolution.
+
+use super::err::infer_err;
+use crate::error::Error;
+#[cfg(feature = "cuda")]
+use crate::runtime::cuda::CUDA_KERNEL_MODULE;
+#[cfg(feature = "cuda")]
+use candle_core::backend::BackendStorage;
+use candle_core::{CpuStorage, CustomOp3, DType, Layout, Module, Result, Shape, Tensor};
+use candle_nn::Conv2d;
+use rayon::prelude::*;
+
+#[cfg(feature = "cuda")]
+const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/oar_vl_kernels.ptx"));
+
+#[derive(Debug, Clone)]
+enum Path {
+    /// `(out, in)` weight and `(1, out, 1, 1)` bias.
+    Pointwise {
+        weight: Tensor,
+        bias: Option<Tensor>,
+    },
+    /// `(channels, k * k)` weight and `(channels,)` bias.
+    Depthwise {
+        weight: Tensor,
+        bias: Tensor,
+        kernel: usize,
+        stride: usize,
+        padding: usize,
+    },
+    General,
+}
+
+/// A [`Conv2d`] with depthwise and 1x1 fast paths.
+#[derive(Debug, Clone)]
+pub(super) struct FastConv2d {
+    conv: Conv2d,
+    path: Path,
+}
+
+impl FastConv2d {
+    pub(super) fn new(conv: Conv2d) -> std::result::Result<Self, Error> {
+        let err = |e| infer_err("prepare fast convolution", e);
+        let cfg = *conv.config();
+        let (out_channels, in_per_group, kh, kw) = conv.weight().dims4().map_err(err)?;
+        let path = if cfg.groups == 1
+            && kh == 1
+            && kw == 1
+            && cfg.stride == 1
+            && cfg.padding == 0
+            && cfg.dilation == 1
+        {
+            Path::Pointwise {
+                weight: conv
+                    .weight()
+                    .reshape((out_channels, in_per_group))
+                    .map_err(err)?,
+                bias: conv
+                    .bias()
+                    .map(|b| b.reshape((1, out_channels, 1, 1)))
+                    .transpose()
+                    .map_err(err)?,
+            }
+        } else if cfg.groups == out_channels && in_per_group == 1 && kh == kw && cfg.dilation == 1 {
+            Path::Depthwise {
+                weight: conv
+                    .weight()
+                    .reshape((out_channels, kh * kw))
+                    .and_then(|t| t.contiguous())
+                    .map_err(err)?,
+                bias: match conv.bias() {
+                    Some(bias) => bias.contiguous().map_err(err)?,
+                    None => {
+                        Tensor::zeros(out_channels, conv.weight().dtype(), conv.weight().device())
+                            .map_err(err)?
+                    }
+                },
+                kernel: kh,
+                stride: cfg.stride,
+                padding: cfg.padding,
+            }
+        } else {
+            Path::General
+        };
+        Ok(Self { conv, path })
+    }
+
+    /// The wrapped convolution.
+    pub(super) fn conv(&self) -> &Conv2d {
+        &self.conv
+    }
+}
+
+impl Module for FastConv2d {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match &self.path {
+            Path::Pointwise { weight, bias } if x.dtype() == weight.dtype() => {
+                let (batch, channels, height, width) = x.dims4()?;
+                let out = weight
+                    .broadcast_matmul(&x.contiguous()?.reshape((
+                        batch,
+                        channels,
+                        height * width,
+                    ))?)?
+                    .reshape((batch, weight.dim(0)?, height, width))?;
+                match bias {
+                    Some(bias) => out.broadcast_add(bias),
+                    None => Ok(out),
+                }
+            }
+            Path::Depthwise {
+                weight,
+                bias,
+                kernel,
+                stride,
+                padding,
+            } if x.dtype() == DType::F32
+                && weight.dtype() == DType::F32
+                && (x.device().is_cpu() || x.device().is_cuda()) =>
+            {
+                let (batch, channels, height, width) = x.dims4()?;
+                let out = |size: usize| {
+                    (size + 2 * padding)
+                        .checked_sub(*kernel)
+                        .map_or(0, |span| span / stride + 1)
+                };
+                let (out_h, out_w) = (out(height), out(width));
+                if batch == 0 || channels == 0 || out_h == 0 || out_w == 0 {
+                    return Tensor::zeros((batch, channels, out_h, out_w), x.dtype(), x.device());
+                }
+                let op = DepthwiseConv {
+                    batch,
+                    channels,
+                    height,
+                    width,
+                    kernel: *kernel,
+                    stride: *stride,
+                    padding: *padding,
+                    out_h,
+                    out_w,
+                };
+                x.contiguous()?.apply_op3_no_bwd(weight, bias, &op)
+            }
+            _ => self.conv.forward(x),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DepthwiseConv {
+    batch: usize,
+    channels: usize,
+    height: usize,
+    width: usize,
+    kernel: usize,
+    stride: usize,
+    padding: usize,
+    out_h: usize,
+    out_w: usize,
+}
+
+impl DepthwiseConv {
+    fn shape(&self) -> Shape {
+        Shape::from_dims(&[self.batch, self.channels, self.out_h, self.out_w])
+    }
+
+    fn validate(&self, x: &Layout, weight: &Layout, bias: &Layout) -> Result<()> {
+        let k = self.kernel * self.kernel;
+        if !x.is_contiguous() || !weight.is_contiguous() || !bias.is_contiguous() {
+            candle_core::bail!("depthwise convolution requires contiguous inputs")
+        }
+        if x.shape().dims() != [self.batch, self.channels, self.height, self.width]
+            || weight.shape().dims() != [self.channels, k]
+            || bias.shape().dims() != [self.channels]
+        {
+            candle_core::bail!(
+                "depthwise convolution shape mismatch: x {:?}, weight {:?}, bias {:?}",
+                x.shape(),
+                weight.shape(),
+                bias.shape()
+            )
+        }
+        Ok(())
+    }
+}
+
+fn f32_slice<'a>(storage: &'a CpuStorage, layout: &Layout) -> Result<&'a [f32]> {
+    let (start, end) = layout.contiguous_offsets().ok_or_else(|| {
+        candle_core::Error::Msg("depthwise convolution input must be contiguous".into())
+    })?;
+    Ok(&storage.as_slice::<f32>()?[start..end])
+}
+
+impl CustomOp3 for DepthwiseConv {
+    fn name(&self) -> &'static str {
+        "pp-doclayout-depthwise-conv2d"
+    }
+
+    fn cpu_fwd(
+        &self,
+        x: &CpuStorage,
+        x_layout: &Layout,
+        weight: &CpuStorage,
+        weight_layout: &Layout,
+        bias: &CpuStorage,
+        bias_layout: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        self.validate(x_layout, weight_layout, bias_layout)?;
+        let (x, weight, bias) = (
+            f32_slice(x, x_layout)?,
+            f32_slice(weight, weight_layout)?,
+            f32_slice(bias, bias_layout)?,
+        );
+        let op = *self;
+        let (plane, out_plane, k) = (op.height * op.width, op.out_h * op.out_w, op.kernel);
+        let mut output = vec![0f32; op.batch * op.channels * out_plane];
+        output
+            .par_chunks_exact_mut(out_plane)
+            .enumerate()
+            .for_each(|(bc, out)| {
+                let c = bc % op.channels;
+                let input = &x[bc * plane..(bc + 1) * plane];
+                let taps = &weight[c * k * k..(c + 1) * k * k];
+                for oy in 0..op.out_h {
+                    for ox in 0..op.out_w {
+                        let mut acc = 0f32;
+                        for ky in 0..k {
+                            let iy = (oy * op.stride + ky) as isize - op.padding as isize;
+                            if iy < 0 || iy >= op.height as isize {
+                                continue;
+                            }
+                            let row = &input[iy as usize * op.width..(iy as usize + 1) * op.width];
+                            for kx in 0..k {
+                                let ix = (ox * op.stride + kx) as isize - op.padding as isize;
+                                if ix >= 0 && ix < op.width as isize {
+                                    acc += row[ix as usize] * taps[ky * k + kx];
+                                }
+                            }
+                        }
+                        out[oy * op.out_w + ox] = acc + bias[c];
+                    }
+                }
+            });
+        Ok((CpuStorage::F32(output), self.shape()))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        x: &candle_core::CudaStorage,
+        x_layout: &Layout,
+        weight: &candle_core::CudaStorage,
+        weight_layout: &Layout,
+        bias: &candle_core::CudaStorage,
+        bias_layout: &Layout,
+    ) -> Result<(candle_core::CudaStorage, Shape)> {
+        use candle_core::cuda_backend::WrapErr;
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+
+        self.validate(x_layout, weight_layout, bias_layout)?;
+        let elements = self.batch * self.channels * self.out_h * self.out_w;
+        if elements == 0 {
+            candle_core::bail!("depthwise convolution CUDA kernel needs a non-empty output")
+        }
+        let device = x.device().clone();
+        let x = x.as_cuda_slice::<f32>()?;
+        let x = x.slice(x_layout.start_offset()..);
+        let weight = weight.as_cuda_slice::<f32>()?;
+        let weight = weight.slice(weight_layout.start_offset()..);
+        let bias = bias.as_cuda_slice::<f32>()?;
+        let bias = bias.slice(bias_layout.start_offset()..);
+        let output = unsafe { device.alloc::<f32>(elements) }?;
+        let function = device.get_or_load_custom_func(
+            "pp_doclayout_dw_conv2d_f32",
+            CUDA_KERNEL_MODULE,
+            PTX,
+        )?;
+        let mut builder = function.builder();
+        builder.arg(&x);
+        builder.arg(&weight);
+        builder.arg(&bias);
+        builder.arg(&output);
+        candle_core::builder_arg!(
+            builder,
+            elements as u32,
+            self.channels as u32,
+            self.height as u32,
+            self.width as u32,
+            self.out_h as u32,
+            self.out_w as u32,
+            self.kernel as u32,
+            self.stride as u32,
+            self.padding as u32
+        );
+        const THREADS: u32 = 256;
+        unsafe {
+            builder.launch(LaunchConfig {
+                grid_dim: ((elements as u32).div_ceil(THREADS), 1, 1),
+                block_dim: (THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .w()?;
+        Ok((
+            candle_core::CudaStorage::wrap_cuda_slice(output, device),
+            self.shape(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+    use candle_nn::Conv2dConfig;
+
+    /// Depthwise (3x3 stride 2, 5x5 stride 1) and 1x1 fast paths equal
+    /// Candle's convolution for batch 1 and 2 on `device`.
+    fn check(device: &Device) -> Result<()> {
+        let cpu = Device::Cpu;
+        let cases = [
+            (16, 16, 3, 2, 1, 16),
+            (16, 16, 5, 1, 2, 16),
+            (12, 8, 1, 1, 0, 1),
+        ];
+        for (in_c, out_c, k, stride, padding, groups) in cases {
+            let weight =
+                Tensor::randn(0f32, 1., (out_c, in_c / groups, k, k), &cpu)?.to_device(device)?;
+            let bias = Tensor::randn(0f32, 1., out_c, &cpu)?.to_device(device)?;
+            let cfg = Conv2dConfig {
+                padding,
+                stride,
+                groups,
+                ..Default::default()
+            };
+            let conv = Conv2d::new(weight, Some(bias), cfg);
+            let fast = FastConv2d::new(conv.clone()).unwrap();
+            assert!(
+                !matches!(fast.path, Path::General),
+                "{k}x{k} took the general path"
+            );
+            for batch in [1, 2] {
+                let x = Tensor::randn(0f32, 1., (batch, in_c, 13, 11), &cpu)?.to_device(device)?;
+                let diff = (fast.forward(&x)? - conv.forward(&x)?)?
+                    .abs()?
+                    .flatten_all()?
+                    .max(0)?
+                    .to_scalar::<f32>()?;
+                assert!(
+                    diff < 1e-5,
+                    "{k}x{k} g{groups} b{batch} on {device:?}: off by {diff}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fast_convolutions_match_candle() -> Result<()> {
+        check(&Device::Cpu)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_fast_convolutions_match_candle() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            eprintln!("skipping: no CUDA device");
+            return Ok(());
+        };
+        check(&device)
+    }
+}
