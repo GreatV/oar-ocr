@@ -78,43 +78,54 @@ impl Qwen35VlConfig {
                 ),
             });
         }
-        self.text_config.validate_for(model)?;
-        self.vision_config.validate_for(model)?;
-        if !self.tie_word_embeddings() {
-            return Err(Error::Config {
-                message: format!("{model} requires tied token embeddings"),
-            });
-        }
-        for (name, token_id) in [
-            ("image_token_id", Some(self.image_token_id)),
-            ("video_token_id", Some(self.video_token_id)),
-            ("vision_start_token_id", Some(self.vision_start_token_id)),
-            ("vision_end_token_id", Some(self.vision_end_token_id)),
-            ("eos_token_id", self.eos_token_id),
-            ("pad_token_id", self.pad_token_id),
-        ] {
-            let Some(token_id) = token_id else {
-                continue;
-            };
-            if token_id as usize >= self.text_config.vocab_size {
-                return Err(Error::Config {
-                    message: format!(
-                        "{model} {name} {token_id} is outside vocab_size {}",
-                        self.text_config.vocab_size
-                    ),
-                });
-            }
-        }
-        if self.vision_config.out_hidden_size != self.text_config.hidden_size {
-            return Err(Error::Config {
-                message: format!(
-                    "{model} vision out_hidden_size ({}) must equal text hidden_size ({})",
-                    self.vision_config.out_hidden_size, self.text_config.hidden_size
-                ),
-            });
-        }
-        Ok(())
+        validate_towers(
+            model,
+            &self.text_config,
+            &self.vision_config,
+            self.tie_word_embeddings(),
+            [
+                ("image_token_id", Some(self.image_token_id)),
+                ("video_token_id", Some(self.video_token_id)),
+                ("vision_start_token_id", Some(self.vision_start_token_id)),
+                ("vision_end_token_id", Some(self.vision_end_token_id)),
+                ("eos_token_id", self.eos_token_id),
+                ("pad_token_id", self.pad_token_id),
+            ],
+        )
     }
+}
+
+pub(crate) fn validate_towers<const OVIS: bool>(
+    model: &str,
+    text: &Qwen35TextConfig,
+    vision: &VisionConfig<OVIS>,
+    tied: bool,
+    special_tokens: impl IntoIterator<Item = (&'static str, Option<u32>)>,
+) -> Result<(), Error> {
+    text.validate_for(model)?;
+    vision.validate_for(model)?;
+    if !tied {
+        return Err(Error::config(format!(
+            "{model} requires tied token embeddings"
+        )));
+    }
+    for (name, id) in special_tokens {
+        if let Some(id) = id
+            && id as usize >= text.vocab_size
+        {
+            return Err(Error::config(format!(
+                "{model} {name} {id} is outside vocab_size {}",
+                text.vocab_size
+            )));
+        }
+    }
+    if vision.out_hidden_size != text.hidden_size {
+        return Err(Error::config(format!(
+            "{model} vision out_hidden_size ({}) must equal text hidden_size ({})",
+            vision.out_hidden_size, text.hidden_size
+        )));
+    }
+    Ok(())
 }
 
 /// `processor_config.json` of a `Qwen3_5ForConditionalGeneration` checkpoint.
@@ -162,9 +173,9 @@ impl Qwen35VlProcessorConfig {
         self.validate_vision_compatibility_for(vision_cfg, GENERIC_NAME)
     }
 
-    pub(crate) fn validate_vision_compatibility_for(
+    pub(crate) fn validate_vision_compatibility_for<const OVIS: bool>(
         &self,
-        vision_cfg: &Qwen35VlVisionConfig,
+        vision_cfg: &VisionConfig<OVIS>,
         model: &str,
     ) -> Result<(), Error> {
         let image_processor = &self.image_processor;
@@ -211,7 +222,7 @@ impl Qwen35VlProcessorConfig {
 /// checkpoint tags the identical tower `qwen3_5`), so only the `model_type`
 /// check differs from the OvisOCR2 binding.
 #[derive(Debug, Clone, Deserialize)]
-pub struct Qwen35VlVisionConfig {
+pub struct VisionConfig<const OVIS: bool> {
     pub model_type: String,
     pub depth: usize,
     pub hidden_size: usize,
@@ -230,9 +241,13 @@ pub struct Qwen35VlVisionConfig {
     pub deepstack_visual_indexes: Vec<usize>,
 }
 
-impl Qwen35VlVisionConfig {
+pub type Qwen35VlVisionConfig = VisionConfig<false>;
+
+impl<const OVIS: bool> VisionConfig<OVIS> {
+    const NAME: &str = if OVIS { "OvisOCR2" } else { GENERIC_NAME };
+
     pub fn head_dim(&self) -> Result<usize, Error> {
-        self.head_dim_for(GENERIC_NAME)
+        self.head_dim_for(Self::NAME)
     }
 
     fn head_dim_for(&self, model: &str) -> Result<usize, Error> {
@@ -248,7 +263,7 @@ impl Qwen35VlVisionConfig {
     }
 
     pub fn position_grid_size(&self) -> Result<usize, Error> {
-        self.position_grid_size_for(GENERIC_NAME)
+        self.position_grid_size_for(Self::NAME)
     }
 
     fn position_grid_size_for(&self, model: &str) -> Result<usize, Error> {
@@ -287,12 +302,18 @@ impl Qwen35VlVisionConfig {
     }
 
     pub fn validate(&self) -> Result<(), Error> {
-        self.validate_for(GENERIC_NAME)
+        self.validate_for(Self::NAME)
     }
 
     pub(crate) fn validate_for(&self, model: &str) -> Result<(), Error> {
+        if OVIS && self.model_type != "qwen3_5" {
+            return Err(Error::config(format!(
+                "{model} expected vision model_type 'qwen3_5', got '{}'",
+                self.model_type
+            )));
+        }
         // OCRia-1 tags the same tower `qwen3_5`.
-        if self.model_type != "qwen3_5_vision" && self.model_type != "qwen3_5" {
+        if self.model_type != "qwen3_5" && self.model_type != "qwen3_5_vision" {
             return Err(Error::Config {
                 message: format!(
                     "{model} expected vision model_type 'qwen3_5_vision' or 'qwen3_5', got '{}'",

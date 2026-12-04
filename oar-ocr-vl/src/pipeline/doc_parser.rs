@@ -430,17 +430,6 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
         let mut polygons = Vec::with_capacity(detected.len());
         let mut crop_polygons = prediction.polygons.into_iter();
 
-        // If no layout elements detected, run OCR on the whole image
-        if detected.is_empty() {
-            return self.empty_layout_result(
-                input_path,
-                index,
-                image,
-                prediction.raw_output,
-                prediction.diagnostics,
-            );
-        }
-
         // Step 2: Filter and prepare elements
         let mut elements: Vec<LayoutElement> = Vec::with_capacity(detected.len());
         for element in detected {
@@ -544,86 +533,44 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
         } else {
             Vec::new()
         };
-        let mut group_first_for_index: Vec<Option<usize>> = vec![None; sorted_elements.len()];
-        let mut group_by_first: std::collections::HashMap<usize, MergeGroup> =
-            std::collections::HashMap::new();
-        for group in merge_groups {
-            let first = group.indices[0];
-            for &idx in &group.indices {
-                if idx < group_first_for_index.len() {
-                    group_first_for_index[idx] = Some(first);
-                }
-            }
-            group_by_first.insert(first, group);
-        }
+        let group_by_first: std::collections::HashMap<_, _> = merge_groups
+            .into_iter()
+            .map(|group| (group.indices[0], group))
+            .collect();
+        let mut merged = vec![false; sorted_elements.len()];
 
-        let element_bboxes: Vec<BoundingBox> =
-            sorted_elements.iter().map(|el| el.bbox.clone()).collect();
-
-        struct RecognitionJob {
-            element_index: usize,
-            image: RgbImage,
-            task: RecognitionTask,
-            label: String,
-            max_tokens: usize,
-        }
-
-        let mut jobs_by_batch: std::collections::BTreeMap<
-            (usize, usize, u64),
-            Vec<RecognitionJob>,
-        > = std::collections::BTreeMap::new();
+        // A queue contains only crops with the same task, budget and backend batch key.
+        type Job<'a> = (usize, RgbImage, &'a str);
+        let mut queues = std::collections::BTreeMap::new();
         let max_pending_jobs = self.region_batch_size.saturating_mul(8).max(8);
-        let mut pending_jobs = 0usize;
-        let mut tasks_by_element = vec![None; sorted_elements.len()];
-        let mut generated_by_element: Vec<Option<Result<String, Error>>> =
-            std::iter::repeat_with(|| None)
-                .take(sorted_elements.len())
-                .collect();
-        let flush_batch = |jobs: &mut Vec<RecognitionJob>,
-                           generated: &mut [Option<Result<String, Error>>]|
-         -> Result<(), Error> {
-            let max_tokens = jobs[0].max_tokens;
-            let batch = std::mem::take(jobs);
-            let element_indices: Vec<usize> = batch.iter().map(|job| job.element_index).collect();
-            let tasks: Vec<RecognitionTask> = batch.iter().map(|job| job.task).collect();
-            let (images, labels): (Vec<_>, Vec<_>) =
-                batch.into_iter().map(|job| (job.image, job.label)).unzip();
-            let labels: Vec<_> = labels.iter().map(String::as_str).collect();
+        let mut pending = 0;
+        let mut generated_by_element: Vec<_> = (0..sorted_elements.len()).map(|_| None).collect();
+        let mut flush = |(task, budget, _), jobs: Vec<Job<'_>>| -> Result<(), Error> {
+            let (indices, images, labels): (Vec<_>, Vec<_>, Vec<_>) = jobs.into_iter().collect();
             let results = self.backend.recognize_labeled_batch_with_options(
                 images,
-                &tasks,
+                &vec![task; indices.len()],
                 &labels,
-                &GenerationOptions::new(max_tokens),
+                &GenerationOptions::new(budget),
             )?;
-            if results.len() != element_indices.len() {
-                return Err(Error::InvalidInput {
-                    message: format!(
-                        "recognition backend returned {} results for {} inputs",
-                        results.len(),
-                        element_indices.len()
-                    ),
-                });
+            if results.len() != indices.len() {
+                return Err(Error::invalid_input(format!(
+                    "recognition backend returned {} results for {} inputs",
+                    results.len(),
+                    indices.len()
+                )));
             }
-
-            for (element_index, result) in element_indices.into_iter().zip(results) {
-                generated[element_index] = Some(result);
+            for (index, result) in indices.into_iter().zip(results) {
+                generated_by_element[index] = Some((task, result));
             }
             Ok(())
         };
         let table_figures = table_figure_pool
             .as_ref()
             .map(|pool| super::table_figures::TableFigures::from_pool(&sorted_elements, pool));
-        let mut merged_by_first: std::collections::HashMap<usize, bool> =
-            std::collections::HashMap::new();
-        for (idx, element) in sorted_elements.iter_mut().enumerate() {
-            if let Some(first) = group_first_for_index.get(idx).and_then(|v| *v)
-                && first != idx
-            {
-                // Drop non-first blocks only when a merge actually happens.
-                // When the group is not merged (aspect_ratio >= 3), each block is recognized separately.
-                if merged_by_first.get(&first).copied().unwrap_or(false) {
-                    continue;
-                }
+        for (idx, element) in sorted_elements.iter().enumerate() {
+            if merged[idx] {
+                continue;
             }
 
             // Determine task for element
@@ -645,101 +592,56 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
                 continue;
             }
 
-            let group = group_by_first.get(&idx);
-            let mut cropped = if let Some(group) = group {
-                // Merge all crops in the group into a single stacked image.
-                let mut crops: Vec<RgbImage> = Vec::with_capacity(group.indices.len());
-                for &g_idx in &group.indices {
-                    let Some(bbox) = element_bboxes.get(g_idx) else {
-                        continue;
-                    };
-                    let crop_bbox = if self.config.crop_pad_ratio > 0.0 {
-                        pad_bbox(bbox, page_w, page_h, self.config.crop_pad_ratio)
-                    } else {
-                        bbox.clone()
-                    };
-                    let crop = match self.crop_region(
-                        correction.as_ref(),
-                        &image,
-                        &crop_bbox,
-                        polygons.get(g_idx).and_then(Option::as_ref),
-                        table_figures.as_ref().map(|figures| (figures, g_idx)),
-                    ) {
-                        Ok(crop) => crop,
-                        Err(error) => {
-                            diagnostics.push(ParseDiagnostic {
-                                block_index: Some(g_idx),
-                                stage: "crop".to_string(),
-                                message: error.to_string(),
-                            });
-                            continue;
-                        }
-                    };
-                    crops.push(crop);
-                }
+            let mut crop = |index: usize| {
+                let bbox = &sorted_elements.get(index)?.bbox;
+                let padded;
+                let bbox = if self.config.crop_pad_ratio > 0.0 {
+                    padded = pad_bbox(bbox, page_w, page_h, self.config.crop_pad_ratio);
+                    &padded
+                } else {
+                    bbox
+                };
+                self.crop_region(
+                    correction.as_ref(),
+                    &image,
+                    bbox,
+                    polygons[index].as_ref(),
+                    table_figures.as_ref().map(|figures| (figures, index)),
+                )
+                .inspect_err(|error| {
+                    diagnostics.push(ParseDiagnostic {
+                        block_index: Some(index),
+                        stage: "crop".into(),
+                        message: error.to_string(),
+                    })
+                })
+                .ok()
+            };
+            let stacked = if let Some(group) = group_by_first.get(&idx) {
+                let crops: Vec<_> = group
+                    .indices
+                    .iter()
+                    .copied()
+                    .filter_map(&mut crop)
+                    .collect();
                 if crops.is_empty() {
                     continue;
                 }
-                // Skip merging when the stacked crop would be too tall (h/w >= 3).
-                let max_w = crops.iter().map(|c| c.width()).max().unwrap_or(0);
-                let sum_h: u32 = crops.iter().map(|c| c.height()).sum();
-                let aspect_ratio = if max_w == 0 {
-                    f32::INFINITY
-                } else {
-                    sum_h as f32 / max_w as f32
-                };
-                if aspect_ratio >= 3.0 || crops.len() == 1 {
-                    merged_by_first.insert(idx, false);
-                    // Fallback: use this element's own crop only.
-                    let crop_bbox = if self.config.crop_pad_ratio > 0.0 {
-                        pad_bbox(&element.bbox, page_w, page_h, self.config.crop_pad_ratio)
-                    } else {
-                        element.bbox.clone()
-                    };
-                    match self.crop_region(
-                        correction.as_ref(),
-                        &image,
-                        &crop_bbox,
-                        polygons.get(idx).and_then(Option::as_ref),
-                        table_figures.as_ref().map(|figures| (figures, idx)),
-                    ) {
-                        Ok(crop) => crop,
-                        Err(error) => {
-                            diagnostics.push(ParseDiagnostic {
-                                block_index: Some(idx),
-                                stage: "crop".to_string(),
-                                message: error.to_string(),
-                            });
-                            continue;
-                        }
+                let width = crops.iter().map(RgbImage::width).max().unwrap_or(0);
+                let height: u32 = crops.iter().map(RgbImage::height).sum();
+                if crops.len() > 1 && width > 0 && (height as f32 / width as f32) < 3.0 {
+                    for &index in &group.indices {
+                        merged[index] = true;
                     }
+                    Some(merge_images_vertically(&crops, &group.aligns))
                 } else {
-                    merged_by_first.insert(idx, true);
-                    merge_images_vertically(&crops, &group.aligns)
+                    None
                 }
             } else {
-                let crop_bbox = if self.config.crop_pad_ratio > 0.0 {
-                    pad_bbox(&element.bbox, page_w, page_h, self.config.crop_pad_ratio)
-                } else {
-                    element.bbox.clone()
-                };
-                match self.crop_region(
-                    correction.as_ref(),
-                    &image,
-                    &crop_bbox,
-                    polygons.get(idx).and_then(Option::as_ref),
-                    table_figures.as_ref().map(|figures| (figures, idx)),
-                ) {
-                    Ok(cropped) => cropped,
-                    Err(error) => {
-                        diagnostics.push(ParseDiagnostic {
-                            block_index: Some(idx),
-                            stage: "crop".to_string(),
-                            message: error.to_string(),
-                        });
-                        continue;
-                    }
-                }
+                None
+            };
+            let Some(mut cropped) = stacked.or_else(|| crop(idx)) else {
+                continue;
             };
 
             // Apply preprocessing if needed
@@ -749,68 +651,46 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
                 cropped = crop_margin(&cropped);
             }
 
-            tasks_by_element[idx] = Some(task);
             let max_tokens = self
                 .backend
                 .region_token_budget(label, task)
                 .map_or(self.config.max_tokens, |budget| {
                     budget.min(self.config.max_tokens)
                 });
-            let batch_key = (
-                recognition_task_index(task),
+            let key = (
+                task,
                 max_tokens,
                 self.backend.recognition_batch_key(&cropped, task),
             );
-            {
-                let jobs = jobs_by_batch.entry(batch_key).or_default();
-                jobs.push(RecognitionJob {
-                    element_index: idx,
-                    image: cropped,
-                    task,
-                    label: label.to_string(),
-                    max_tokens,
-                });
-                pending_jobs += 1;
-                if jobs.len() == self.region_batch_size {
-                    flush_batch(jobs, &mut generated_by_element)?;
-                    pending_jobs -= self.region_batch_size;
-                }
-            }
-
-            // Exact token-count bucketing can produce many sparse queues on a
-            // page with varied region sizes. Bound retained crop memory and
-            // flush the fullest queue when the cap is reached.
-            if pending_jobs >= max_pending_jobs
-                && let Some(key) = jobs_by_batch
+            let queue: &mut Vec<_> = queues.entry(key).or_default();
+            queue.push((idx, cropped, label));
+            pending += 1;
+            // Keep only nonempty queues. At the global crop cap, drain the fullest
+            // queue, using the ordered batch key to break ties as before.
+            let ready = if queue.len() == self.region_batch_size {
+                Some(key)
+            } else if pending >= max_pending_jobs {
+                queues
                     .iter()
-                    .filter(|(_, jobs)| !jobs.is_empty())
                     .max_by_key(|(_, jobs)| jobs.len())
-                    .map(|(key, _)| *key)
-            {
-                let jobs = jobs_by_batch
-                    .get_mut(&key)
-                    .expect("selected recognition queue must exist");
-                pending_jobs -= jobs.len();
-                flush_batch(jobs, &mut generated_by_element)?;
+                    .map(|(&key, _)| key)
+            } else {
+                None
+            };
+            if let Some(key) = ready {
+                let jobs = queues.remove(&key).expect("selected a pending batch");
+                pending -= jobs.len();
+                flush(key, jobs)?;
             }
         }
-
-        // Native VLM batches are most efficient when prompts/tasks are
-        // homogeneous. Full queues and the global pending-job cap keep retained
-        // crop memory bounded rather than proportional to all page regions.
-        for jobs in jobs_by_batch.values_mut() {
-            if !jobs.is_empty() {
-                flush_batch(jobs, &mut generated_by_element)?;
-            }
+        for (key, jobs) in queues {
+            flush(key, jobs)?;
         }
 
         let mut tables: Vec<TableResult> = Vec::new();
         let mut table_indices = Vec::new();
         for (idx, generated) in generated_by_element.into_iter().enumerate() {
-            let Some(generated) = generated else {
-                continue;
-            };
-            let Some(task) = tasks_by_element[idx] else {
+            let Some((task, generated)) = generated else {
                 continue;
             };
             let element = &mut sorted_elements[idx];
@@ -985,21 +865,11 @@ fn is_auxiliary_element(element_type: LayoutElementType) -> bool {
     )
 }
 
-const fn recognition_task_index(task: RecognitionTask) -> usize {
-    match task {
-        RecognitionTask::Ocr => 0,
-        RecognitionTask::Table => 1,
-        RecognitionTask::Formula => 2,
-        RecognitionTask::Chart => 3,
-    }
-}
-
 fn task_for_element_type(element_type: LayoutElementType) -> Option<RecognitionTask> {
     match element_type {
         LayoutElementType::Table => Some(RecognitionTask::Table),
         LayoutElementType::Chart => Some(RecognitionTask::Chart),
         LayoutElementType::Formula => Some(RecognitionTask::Formula),
-        LayoutElementType::FormulaNumber => Some(RecognitionTask::Ocr),
         // Skip pure visual regions
         LayoutElementType::Image
         | LayoutElementType::HeaderImage
@@ -1076,7 +946,7 @@ fn should_have_order_index(element_type: LayoutElementType) -> bool {
     )
 }
 
-/// Document parser using PaddleOCR-VL backend.
+/// Horizontal alignment of two successive crops in a stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MergeAlign {
     Left,
@@ -1135,159 +1005,79 @@ fn compute_adjacent_text_merge_groups_with_profile(
         "chart",
     ];
 
-    let mut blocks_to_merge: Vec<usize> = Vec::new();
-    for (idx, element) in elements.iter().enumerate() {
+    let candidates = elements.iter().enumerate().filter_map(|(idx, element)| {
         let label = element.label.as_deref().unwrap_or("");
         let blocked = profile.merge_blocker_labels.as_ref().map_or_else(
             || NON_MERGE_LABELS.contains(&label),
             |labels| labels.iter().any(|v| v == label),
         );
-        if blocked {
-            continue;
+        (!blocked).then_some(idx)
+    });
+
+    let alignment = |prev_idx: usize, idx: usize| {
+        let prev = &elements[prev_idx];
+        let curr = &elements[idx];
+        let label = curr.label.as_deref().unwrap_or("");
+        if prev.label.as_deref().unwrap_or("") != label
+            || !profile.merge_labels.iter().any(|v| v == label)
+        {
+            return None;
         }
-        blocks_to_merge.push(idx);
-    }
-
-    if blocks_to_merge.len() < 2 {
-        return Vec::new();
-    }
-
-    let mut merged_groups: Vec<MergeGroup> = Vec::new();
-    let mut current_indices: Vec<usize> = Vec::new();
-    let mut current_aligns: Vec<MergeAlign> = Vec::new();
-
-    fn is_aligned(a1: f32, a2: f32) -> bool {
-        (a1 - a2).abs() <= 5.0
-    }
-
-    fn rect_xyxy(bbox: &BoundingBox) -> (f32, f32, f32, f32) {
-        (bbox.x_min(), bbox.y_min(), bbox.x_max(), bbox.y_max())
-    }
-
-    fn get_alignment(curr: (f32, f32, f32, f32), prev: (f32, f32, f32, f32)) -> MergeAlign {
-        if is_aligned(curr.0, prev.0) {
-            MergeAlign::Left
-        } else if is_aligned(curr.2, prev.2) {
-            MergeAlign::Right
-        } else {
-            MergeAlign::Center
+        let (a, b) = (&prev.bbox, &curr.bbox);
+        let (ax, ay, ar, ab) = (a.x_min(), a.y_min(), a.x_max(), a.y_max());
+        let (bx, by, br, bb) = (b.x_min(), b.y_min(), b.x_max(), b.y_max());
+        let overlap = calculate_projection_overlap_ratio(b, a, "horizontal", "union");
+        if overlap == 0.0 && bx > ar && by < ab && bx - ar < (ar - ax).max(br - bx).max(0.0) * 0.3 {
+            return Some(MergeAlign::Center);
         }
-    }
-
-    fn overlapwith_other_box(
-        block_idx: usize,
-        prev_idx: usize,
-        elements: &[LayoutElement],
-        blockers: Option<&[String]>,
-    ) -> bool {
-        let prev_bbox = &elements[prev_idx].bbox;
-        let block_bbox = &elements[block_idx].bbox;
-
-        let (px1, py1, px2, py2) = rect_xyxy(prev_bbox);
-        let (bx1, by1, bx2, by2) = rect_xyxy(block_bbox);
-
-        let min_box =
-            BoundingBox::from_coords(px1.min(bx1), py1.min(by1), px2.max(bx2), py2.max(by2));
-
-        for (idx, other) in elements.iter().enumerate() {
-            if idx == block_idx || idx == prev_idx {
-                continue;
-            }
+        let left = (bx - ax).abs() <= 5.0;
+        let right = (br - ar).abs() <= 5.0;
+        let vertical =
+            overlap > 0.0 && bb >= ay && (by - ab).abs() < (ab - ay).max(bb - by).max(0.0) * 0.5;
+        if !vertical || left == right {
+            return None;
+        }
+        let bounds = BoundingBox::from_coords(ax.min(bx), ay.min(by), ar.max(br), ab.max(bb));
+        let intersects_other = elements.iter().enumerate().any(|(i, other)| {
             let label = other
                 .label
                 .as_deref()
                 .unwrap_or(other.element_type.as_str());
-            if blockers.is_some_and(|labels| !labels.iter().any(|v| v == label)) {
-                continue;
-            }
-            if calculate_overlap_ratio(&min_box, &other.bbox, "union") > 0.0 {
-                return true;
-            }
-        }
-        false
-    }
-
-    for (i, &idx) in blocks_to_merge.iter().enumerate() {
-        if current_indices.is_empty() {
-            current_indices.push(idx);
-            continue;
-        }
-
-        let prev_idx = blocks_to_merge[i - 1];
-        let prev_label = elements[prev_idx].label.as_deref().unwrap_or("");
-        let curr_label = elements[idx].label.as_deref().unwrap_or("");
-
-        let prev_rect = rect_xyxy(&elements[prev_idx].bbox);
-        let curr_rect = rect_xyxy(&elements[idx].bbox);
-
-        let iou_h = calculate_projection_overlap_ratio(
-            &elements[idx].bbox,
-            &elements[prev_idx].bbox,
-            "horizontal",
-            "union",
-        );
-
-        let prev_w = (prev_rect.2 - prev_rect.0).max(0.0);
-        let curr_w = (curr_rect.2 - curr_rect.0).max(0.0);
-        let prev_h = (prev_rect.3 - prev_rect.1).max(0.0);
-        let curr_h = (curr_rect.3 - curr_rect.1).max(0.0);
-
-        let is_cross = iou_h == 0.0
-            && profile.merge_labels.iter().any(|label| label == curr_label)
-            && curr_label == prev_label
-            && curr_rect.0 > prev_rect.2
-            && curr_rect.1 < prev_rect.3
-            && (curr_rect.0 - prev_rect.2) < prev_w.max(curr_w) * 0.3;
-
-        let left_aligned = is_aligned(curr_rect.0, prev_rect.0);
-        let right_aligned = is_aligned(curr_rect.2, prev_rect.2);
-
-        let is_updown_align = iou_h > 0.0
-            && profile.merge_labels.iter().any(|label| label == curr_label)
-            && curr_label == prev_label
-            && curr_rect.3 >= prev_rect.1
-            && (curr_rect.1 - prev_rect.3).abs() < prev_h.max(curr_h) * 0.5
-            && (left_aligned ^ right_aligned)
-            && overlapwith_other_box(
-                idx,
-                prev_idx,
-                elements,
-                profile.merge_blocker_labels.as_deref(),
-            );
-
-        let align_mode = if is_cross {
-            Some(MergeAlign::Center)
-        } else if is_updown_align {
-            Some(get_alignment(curr_rect, prev_rect))
-        } else {
-            None
-        };
-
-        if is_cross || is_updown_align {
-            current_indices.push(idx);
-            if let Some(a) = align_mode {
-                current_aligns.push(a);
-            }
-        } else {
-            merged_groups.push(MergeGroup {
-                indices: std::mem::take(&mut current_indices),
-                aligns: std::mem::take(&mut current_aligns),
-            });
-            current_indices.push(idx);
-        }
-    }
-
-    if !current_indices.is_empty() {
-        merged_groups.push(MergeGroup {
-            indices: current_indices,
-            aligns: current_aligns,
+            i != prev_idx
+                && i != idx
+                && profile
+                    .merge_blocker_labels
+                    .as_ref()
+                    .is_none_or(|labels| labels.iter().any(|v| v == label))
+                && calculate_overlap_ratio(&bounds, &other.bbox, "union") > 0.0
         });
-    }
+        intersects_other.then_some(if left {
+            MergeAlign::Left
+        } else {
+            MergeAlign::Right
+        })
+    };
 
-    merged_groups
-        .into_iter()
-        .filter(|g| g.indices.len() > 1 && g.aligns.len() + 1 == g.indices.len())
-        .collect()
+    let mut groups: Vec<MergeGroup> = Vec::new();
+    let mut previous = None;
+    for idx in candidates {
+        if let Some(prev) = previous
+            && let Some(align) = alignment(prev, idx)
+        {
+            match groups.last_mut() {
+                Some(group) if group.indices.last() == Some(&prev) => {
+                    group.indices.push(idx);
+                    group.aligns.push(align);
+                }
+                _ => groups.push(MergeGroup {
+                    indices: vec![prev, idx],
+                    aligns: vec![align],
+                }),
+            }
+        }
+        previous = Some(idx);
+    }
+    groups
 }
 
 #[cfg(test)]

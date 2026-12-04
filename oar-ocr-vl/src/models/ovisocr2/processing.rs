@@ -1,54 +1,42 @@
 use super::config::{OvisOcr2ImageProcessorConfig, OvisOcr2VisionConfig};
-use crate::backbones::qwen_vl_processing::{self, QwenVlImageProcessorConfig};
+use crate::backbones::qwen_vl_processing::QwenVlImageProcessorConfig;
+use crate::backbones::qwen3_5::vlm_config::Qwen35VlProcessorConfig;
+pub use crate::backbones::qwen3_5::vlm_processing::Qwen35VlImageInputs as OvisOcr2ImageInputs;
+use crate::backbones::qwen3_5::vlm_processing::{Qwen35VlResize, preprocess_validated};
 use crate::error::Error;
-use crate::utils::image::{qwen_vl_resize, smart_resize};
-use candle_core::{DType, Device, Tensor};
+use candle_core::{DType, Device};
 use image::RgbImage;
 
-#[derive(Debug, Clone)]
-pub struct OvisOcr2ImageInputs {
-    pub pixel_values: Tensor,
-    pub grid_thw: (usize, usize, usize),
-    pub num_image_tokens: usize,
-}
-
-pub(crate) fn validate_processor_vision_compatibility(
-    cfg: &OvisOcr2ImageProcessorConfig,
-    vision_cfg: &OvisOcr2VisionConfig,
-) -> Result<(), Error> {
-    if cfg.patch_size != vision_cfg.patch_size {
-        return Err(Error::Config {
-            message: format!(
-                "OvisOCR2 patch_size mismatch: processor {} != vision {}",
-                cfg.patch_size, vision_cfg.patch_size
-            ),
-        });
+impl OvisOcr2ImageProcessorConfig {
+    pub(super) fn processor(
+        &self,
+        vision: &OvisOcr2VisionConfig,
+    ) -> Result<Qwen35VlProcessorConfig, Error> {
+        self.validate()?;
+        vision.validate()?;
+        let (min, max) = self.runtime_pixel_bounds();
+        let processor = Qwen35VlProcessorConfig {
+            processor_class: self.processor_class.clone(),
+            image_processor: QwenVlImageProcessorConfig {
+                size: None,
+                min_pixels: Some(min),
+                max_pixels: Some(max),
+                do_resize: self.do_resize,
+                do_rescale: self.do_rescale,
+                do_normalize: self.do_normalize,
+                do_convert_rgb: self.do_convert_rgb,
+                patch_size: self.patch_size,
+                temporal_patch_size: self.temporal_patch_size,
+                merge_size: self.merge_size,
+                resample: self.resample,
+                rescale_factor: self.rescale_factor,
+                image_mean: self.image_mean.clone(),
+                image_std: self.image_std.clone(),
+            },
+        };
+        processor.validate_vision_compatibility_for(vision, "OvisOCR2")?;
+        Ok(processor)
     }
-    if cfg.temporal_patch_size != vision_cfg.temporal_patch_size {
-        return Err(Error::Config {
-            message: format!(
-                "OvisOCR2 temporal_patch_size mismatch: processor {} != vision {}",
-                cfg.temporal_patch_size, vision_cfg.temporal_patch_size
-            ),
-        });
-    }
-    if cfg.merge_size != vision_cfg.spatial_merge_size {
-        return Err(Error::Config {
-            message: format!(
-                "OvisOCR2 merge_size mismatch: processor {} != vision {}",
-                cfg.merge_size, vision_cfg.spatial_merge_size
-            ),
-        });
-    }
-    if vision_cfg.in_channels != 3 {
-        return Err(Error::Config {
-            message: format!(
-                "OvisOCR2 image preprocessing supports three RGB channels, got {}",
-                vision_cfg.in_channels
-            ),
-        });
-    }
-    Ok(())
 }
 
 pub fn preprocess_image(
@@ -58,73 +46,15 @@ pub fn preprocess_image(
     device: &Device,
     dtype: DType,
 ) -> Result<OvisOcr2ImageInputs, Error> {
-    cfg.validate()?;
-    vision_cfg.validate()?;
-    validate_processor_vision_compatibility(cfg, vision_cfg)?;
-
-    let factor = cfg
-        .patch_size
-        .checked_mul(cfg.merge_size)
-        .and_then(|factor| u32::try_from(factor).ok())
-        .ok_or_else(|| Error::Config {
-            message: "OvisOCR2 patch/merge factor overflow".to_string(),
-        })?;
-    let (min_pixels, max_pixels) = cfg.runtime_pixel_bounds();
-    let (height, width) = (image.height(), image.width());
-    if height == 0 || width == 0 {
-        return Err(Error::InvalidInput {
-            message: format!("OvisOCR2 input image must be non-empty, got {width}x{height}"),
-        });
-    }
-    let (resized_height, resized_width) = if cfg.do_resize {
-        smart_resize(height, width, factor, min_pixels, max_pixels)?
-    } else {
-        (height, width)
-    };
-
-    if resized_height % factor != 0 || resized_width % factor != 0 {
-        return Err(Error::InvalidInput {
-            message: format!(
-                "OvisOCR2 preprocessed dimensions {resized_height}x{resized_width} must be divisible by {factor}"
-            ),
-        });
-    }
-
-    // OvisOCR2/3 reference fast processors use torchvision antialiased
-    // bicubic. This portable Pillow path can differ in uint8 rounding.
-    let resized = if resized_height != height || resized_width != width {
-        qwen_vl_resize(image, resized_width, resized_height, cfg.resample)?
-    } else {
-        image.clone()
-    };
-
-    // The resize above carries this model's semantics (fixed runtime pixel
-    // bounds); normalize, temporal repetition, and patchify are the shared
-    // Qwen-VL processing.
-    let shared_cfg = QwenVlImageProcessorConfig::for_resized_frames(
-        cfg.patch_size,
-        cfg.temporal_patch_size,
-        cfg.merge_size,
-        cfg.image_mean.clone(),
-        cfg.image_std.clone(),
-        cfg.do_normalize,
-        cfg.do_rescale.then_some(cfg.rescale_factor),
-    );
-    let inputs = qwen_vl_processing::preprocess_resized_frames(
-        std::slice::from_ref(&resized),
-        &shared_cfg,
+    let processor = cfg.processor(vision_cfg)?;
+    preprocess_validated(
+        image,
+        &processor,
+        Qwen35VlResize::Pillow,
+        "OvisOCR2",
         device,
         dtype,
-        "OvisOCR2",
-    )?;
-    let grid_thw = inputs.image_grid_thw[0];
-    let num_image_tokens = (grid_thw.1 * grid_thw.2) / (cfg.merge_size * cfg.merge_size);
-
-    Ok(OvisOcr2ImageInputs {
-        pixel_values: inputs.pixel_values,
-        grid_thw,
-        num_image_tokens,
-    })
+    )
 }
 
 #[cfg(test)]

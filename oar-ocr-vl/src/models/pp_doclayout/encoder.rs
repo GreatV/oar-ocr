@@ -7,114 +7,20 @@
 
 use super::config::PpDocLayoutConfig;
 use super::dw_conv2d::FastConv2d;
-use super::err::infer_err;
+use super::err::{InferenceResult, infer_err};
 use super::layers::{Activation, ConvNormLayer};
+use super::layers::{FeedForward, SelfAttention};
 use super::mask_head::MaskFeatureHead;
 use crate::error::Error;
 use candle_core::{DType, Device, Tensor};
-use candle_nn::{Conv2d, LayerNorm, Linear, Module, VarBuilder, layer_norm, linear};
-
-/// Multi-head self-attention where the position embedding is added to the
-/// query and key inputs but not to the values.
-#[derive(Debug)]
-struct SelfAttention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    out_proj: Linear,
-    num_heads: usize,
-    head_dim: usize,
-    scaling: f64,
-}
-
-impl SelfAttention {
-    fn load(hidden_size: usize, num_heads: usize, vb: VarBuilder) -> Result<Self, Error> {
-        let head_dim = hidden_size / num_heads;
-        Ok(Self {
-            q_proj: linear(hidden_size, hidden_size, vb.pp("q_proj"))
-                .map_err(|e| infer_err("load encoder q_proj", e))?,
-            k_proj: linear(hidden_size, hidden_size, vb.pp("k_proj"))
-                .map_err(|e| infer_err("load encoder k_proj", e))?,
-            v_proj: linear(hidden_size, hidden_size, vb.pp("v_proj"))
-                .map_err(|e| infer_err("load encoder v_proj", e))?,
-            out_proj: linear(hidden_size, hidden_size, vb.pp("out_proj"))
-                .map_err(|e| infer_err("load encoder out_proj", e))?,
-            num_heads,
-            head_dim,
-            scaling: (head_dim as f64).powf(-0.5),
-        })
-    }
-
-    fn forward(&self, hidden: &Tensor, position: Option<&Tensor>) -> Result<Tensor, Error> {
-        let (batch, seq_len, _) = hidden
-            .dims3()
-            .map_err(|e| infer_err("encoder attention shape", e))?;
-        let query_key_input = match position {
-            Some(pos) => hidden
-                .broadcast_add(pos)
-                .map_err(|e| infer_err("encoder position add", e))?,
-            None => hidden.clone(),
-        };
-
-        let split = |t: Tensor, what: &'static str| -> Result<Tensor, Error> {
-            t.reshape((batch, seq_len, self.num_heads, self.head_dim))
-                .and_then(|t| t.transpose(1, 2))
-                .and_then(|t| t.contiguous())
-                .map_err(|e| infer_err(what, e))
-        };
-
-        let query = split(
-            self.q_proj
-                .forward(&query_key_input)
-                .map_err(|e| infer_err("encoder q projection", e))?,
-            "encoder q reshape",
-        )?;
-        let key = split(
-            self.k_proj
-                .forward(&query_key_input)
-                .map_err(|e| infer_err("encoder k projection", e))?,
-            "encoder k reshape",
-        )?;
-        let value = split(
-            self.v_proj
-                .forward(hidden)
-                .map_err(|e| infer_err("encoder v projection", e))?,
-            "encoder v reshape",
-        )?;
-
-        let scores = (query
-            .matmul(
-                &key.transpose(2, 3)
-                    .and_then(|t| t.contiguous())
-                    .map_err(|e| infer_err("encoder key transpose", e))?,
-            )
-            .map_err(|e| infer_err("encoder attention scores", e))?
-            * self.scaling)
-            .map_err(|e| infer_err("encoder attention scaling", e))?;
-        let probs = candle_nn::ops::softmax_last_dim(&scores)
-            .map_err(|e| infer_err("encoder attention softmax", e))?;
-        let context = probs
-            .matmul(&value)
-            .map_err(|e| infer_err("encoder attention context", e))?
-            .transpose(1, 2)
-            .map_err(|e| infer_err("encoder context transpose", e))?
-            .reshape((batch, seq_len, self.num_heads * self.head_dim))
-            .map_err(|e| infer_err("encoder context reshape", e))?;
-        self.out_proj
-            .forward(&context)
-            .map_err(|e| infer_err("encoder output projection", e))
-    }
-}
+use candle_nn::{Conv2d, LayerNorm, Module, VarBuilder, layer_norm};
 
 /// One post-norm transformer encoder layer.
 #[derive(Debug)]
 struct EncoderLayer {
     self_attn: SelfAttention,
     self_attn_layer_norm: LayerNorm,
-    fc1: Linear,
-    fc2: Linear,
-    final_layer_norm: LayerNorm,
-    activation: Activation,
+    ffn: FeedForward,
 }
 
 impl EncoderLayer {
@@ -131,38 +37,33 @@ impl EncoderLayer {
                 cfg.layer_norm_eps,
                 vb.pp("self_attn_layer_norm"),
             )
-            .map_err(|e| infer_err("load encoder self_attn_layer_norm", e))?,
-            fc1: linear(hidden, cfg.encoder_ffn_dim, vb.pp("fc1"))
-                .map_err(|e| infer_err("load encoder fc1", e))?,
-            fc2: linear(cfg.encoder_ffn_dim, hidden, vb.pp("fc2"))
-                .map_err(|e| infer_err("load encoder fc2", e))?,
-            final_layer_norm: layer_norm(hidden, cfg.layer_norm_eps, vb.pp("final_layer_norm"))
-                .map_err(|e| infer_err("load encoder final_layer_norm", e))?,
-            activation: Activation::parse(&cfg.encoder_activation_function)?,
+            .infer("load encoder self_attn_layer_norm")?,
+            ffn: FeedForward::load(
+                hidden,
+                cfg.encoder_ffn_dim,
+                cfg.layer_norm_eps,
+                &cfg.encoder_activation_function,
+                vb.clone(),
+            )?,
         })
     }
 
     fn forward(&self, hidden: &Tensor, position: Option<&Tensor>) -> Result<Tensor, Error> {
-        let attn = self.self_attn.forward(hidden, position)?;
-        let hidden = (hidden + attn).map_err(|e| infer_err("encoder attention residual", e))?;
+        let query_key = match position {
+            Some(pos) => hidden.broadcast_add(pos).infer("encoder position add")?,
+            None => hidden.clone(),
+        };
+        let attn = self
+            .self_attn
+            .forward(hidden, &query_key)
+            .infer("encoder self-attention")?;
+        let hidden = (hidden + attn).infer("encoder attention residual")?;
         let hidden = self
             .self_attn_layer_norm
             .forward(&hidden)
-            .map_err(|e| infer_err("encoder attention norm", e))?;
+            .infer("encoder attention norm")?;
 
-        let ffn = self
-            .fc1
-            .forward(&hidden)
-            .map_err(|e| infer_err("encoder fc1", e))?;
-        let ffn = self.activation.apply(&ffn)?;
-        let ffn = self
-            .fc2
-            .forward(&ffn)
-            .map_err(|e| infer_err("encoder fc2", e))?;
-        let hidden = (hidden + ffn).map_err(|e| infer_err("encoder ffn residual", e))?;
-        self.final_layer_norm
-            .forward(&hidden)
-            .map_err(|e| infer_err("encoder ffn norm", e))
+        self.ffn.forward(&hidden)
     }
 }
 
@@ -201,14 +102,12 @@ impl AifiLayer {
     }
 
     fn forward(&self, feature_map: &Tensor) -> Result<Tensor, Error> {
-        let (batch, channels, height, width) = feature_map
-            .dims4()
-            .map_err(|e| infer_err("aifi input shape", e))?;
+        let (batch, channels, height, width) = feature_map.dims4().infer("aifi input shape")?;
         let mut hidden = feature_map
             .flatten_from(2)
             .and_then(|t| t.permute((0, 2, 1)))
             .and_then(|t| t.contiguous())
-            .map_err(|e| infer_err("aifi flatten", e))?;
+            .infer("aifi flatten")?;
 
         let position = match &self.cached_position {
             Some((size, position))
@@ -236,7 +135,7 @@ impl AifiLayer {
             .permute((0, 2, 1))
             .and_then(|t| t.reshape((batch, channels, height, width)))
             .and_then(|t| t.contiguous())
-            .map_err(|e| infer_err("aifi reshape", e))
+            .infer("aifi reshape")
     }
 }
 
@@ -283,7 +182,7 @@ fn sine_position_embedding(
     Tensor::from_vec(data, (1, height * width, embed_dim), &Device::Cpu)
         .and_then(|t| t.to_dtype(dtype))
         .and_then(|t| t.to_device(device))
-        .map_err(|e| infer_err("build position embedding", e))
+        .infer("build position embedding")
 }
 
 /// RepVGG block: a 3x3 and a 1x1 branch summed, then activated.
@@ -300,26 +199,20 @@ struct RepVggBlock {
 impl RepVggBlock {
     fn load(cfg: &PpDocLayoutConfig, vb: VarBuilder) -> Result<Self, Error> {
         let hidden = (cfg.encoder_hidden_dim as f64 * cfg.hidden_expansion) as usize;
-        let conv1 = ConvNormLayer::load(
-            hidden,
-            hidden,
-            3,
-            1,
-            Some(1),
-            Activation::Identity,
-            cfg.batch_norm_eps,
-            vb.pp("conv1"),
-        )?;
-        let conv2 = ConvNormLayer::load(
-            hidden,
-            hidden,
-            1,
-            1,
-            Some(0),
-            Activation::Identity,
-            cfg.batch_norm_eps,
-            vb.pp("conv2"),
-        )?;
+        let branch = |kernel, name: &str| {
+            ConvNormLayer::load(
+                hidden,
+                hidden,
+                kernel,
+                1,
+                None,
+                Activation::Identity,
+                cfg.batch_norm_eps,
+                vb.pp(name),
+            )
+        };
+        let conv1 = branch(3, "conv1")?;
+        let conv2 = branch(1, "conv2")?;
         Self::reparameterize(&conv1, &conv2, Activation::parse(&cfg.activation_function)?)
     }
 
@@ -348,10 +241,7 @@ impl RepVggBlock {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
-        let y = self
-            .conv
-            .forward(x)
-            .map_err(|e| infer_err("repvgg convolution", e))?;
+        let y = self.conv.forward(x).infer("repvgg convolution")?;
         self.activation.apply(&y)
     }
 }
@@ -382,27 +272,21 @@ impl CspRepLayer {
         for i in 0..Self::NUM_BLOCKS {
             bottlenecks.push(RepVggBlock::load(cfg, bottlenecks_vb.pp(i))?);
         }
+        let project = |name: &str| {
+            ConvNormLayer::load(
+                in_channels,
+                hidden,
+                1,
+                1,
+                None,
+                activation,
+                cfg.batch_norm_eps,
+                vb.pp(name),
+            )
+        };
         Ok(Self {
-            conv1: ConvNormLayer::load(
-                in_channels,
-                hidden,
-                1,
-                1,
-                None,
-                activation,
-                cfg.batch_norm_eps,
-                vb.pp("conv1"),
-            )?,
-            conv2: ConvNormLayer::load(
-                in_channels,
-                hidden,
-                1,
-                1,
-                None,
-                activation,
-                cfg.batch_norm_eps,
-                vb.pp("conv2"),
-            )?,
+            conv1: project("conv1")?,
+            conv2: project("conv2")?,
             bottlenecks,
         })
     }
@@ -413,7 +297,7 @@ impl CspRepLayer {
             branch = block.forward(&branch)?;
         }
         let other = self.conv2.forward(x)?;
-        (branch + other).map_err(|e| infer_err("csp merge", e))
+        (branch + other).infer("csp merge")
     }
 }
 
@@ -422,10 +306,8 @@ impl CspRepLayer {
 pub(super) struct HybridEncoder {
     aifi: Vec<AifiLayer>,
     encode_proj_layers: Vec<usize>,
-    lateral_convs: Vec<ConvNormLayer>,
-    fpn_blocks: Vec<CspRepLayer>,
-    downsample_convs: Vec<ConvNormLayer>,
-    pan_blocks: Vec<CspRepLayer>,
+    fpn: Vec<(ConvNormLayer, CspRepLayer)>,
+    pan: Vec<(ConvNormLayer, CspRepLayer)>,
     mask_head: Option<MaskFeatureHead>,
 }
 
@@ -451,49 +333,31 @@ impl HybridEncoder {
             aifi.push(AifiLayer::load(cfg, side, aifi_vb.pp(i))?);
         }
 
-        let lateral_vb = vb.pp("lateral_convs");
-        let fpn_vb = vb.pp("fpn_blocks");
-        let mut lateral_convs = Vec::with_capacity(num_stages);
-        let mut fpn_blocks = Vec::with_capacity(num_stages);
-        for i in 0..num_stages {
-            lateral_convs.push(ConvNormLayer::load(
-                hidden,
-                hidden,
-                1,
-                1,
-                None,
-                activation,
-                cfg.batch_norm_eps,
-                lateral_vb.pp(i),
-            )?);
-            fpn_blocks.push(CspRepLayer::load(cfg, fpn_vb.pp(i))?);
-        }
-
-        let downsample_vb = vb.pp("downsample_convs");
-        let pan_vb = vb.pp("pan_blocks");
-        let mut downsample_convs = Vec::with_capacity(num_stages);
-        let mut pan_blocks = Vec::with_capacity(num_stages);
-        for i in 0..num_stages {
-            downsample_convs.push(ConvNormLayer::load(
-                hidden,
-                hidden,
-                3,
-                2,
-                None,
-                activation,
-                cfg.batch_norm_eps,
-                downsample_vb.pp(i),
-            )?);
-            pan_blocks.push(CspRepLayer::load(cfg, pan_vb.pp(i))?);
-        }
+        let stages = |convs: &str, blocks: &str, kernel, stride| {
+            (0..num_stages)
+                .map(|i| {
+                    Ok((
+                        ConvNormLayer::load(
+                            hidden,
+                            hidden,
+                            kernel,
+                            stride,
+                            None,
+                            activation,
+                            cfg.batch_norm_eps,
+                            vb.pp(convs).pp(i),
+                        )?,
+                        CspRepLayer::load(cfg, vb.pp(blocks).pp(i))?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, Error>>()
+        };
 
         Ok(Self {
             aifi,
             encode_proj_layers: cfg.encode_proj_layers.clone(),
-            lateral_convs,
-            fpn_blocks,
-            downsample_convs,
-            pan_blocks,
+            fpn: stages("lateral_convs", "fpn_blocks", 1, 1)?,
+            pan: stages("downsample_convs", "pan_blocks", 3, 2)?,
             mask_head: with_mask_head
                 .then(|| MaskFeatureHead::load(cfg, vb.clone()))
                 .transpose()?,
@@ -529,41 +393,27 @@ impl HybridEncoder {
             features[level] = self.aifi[i].forward(feature)?;
         }
 
-        let num_stages = self.lateral_convs.len();
+        let num_stages = self.fpn.len();
         let mut fpn = vec![features[features.len() - 1].clone()];
-        for (idx, (lateral, block)) in self
-            .lateral_convs
-            .iter()
-            .zip(self.fpn_blocks.iter())
-            .enumerate()
-        {
+        for (idx, (lateral, block)) in self.fpn.iter().enumerate() {
             let backbone_feature = &features[num_stages - idx - 1];
             let top = lateral.forward(&fpn[fpn.len() - 1])?;
             let last = fpn.len() - 1;
             fpn[last] = top.clone();
 
-            let (_, _, height, width) = top
-                .dims4()
-                .map_err(|e| infer_err("fpn upsample shape", e))?;
+            let (_, _, height, width) = top.dims4().infer("fpn upsample shape")?;
             let upsampled = top
                 .upsample_nearest2d(height * 2, width * 2)
-                .map_err(|e| infer_err("fpn upsample", e))?;
-            let fused = Tensor::cat(&[&upsampled, backbone_feature], 1)
-                .map_err(|e| infer_err("fpn concat", e))?;
+                .infer("fpn upsample")?;
+            let fused = Tensor::cat(&[&upsampled, backbone_feature], 1).infer("fpn concat")?;
             fpn.push(block.forward(&fused)?);
         }
         fpn.reverse();
 
         let mut pan = vec![fpn[0].clone()];
-        for (idx, (downsample, block)) in self
-            .downsample_convs
-            .iter()
-            .zip(self.pan_blocks.iter())
-            .enumerate()
-        {
+        for (idx, (downsample, block)) in self.pan.iter().enumerate() {
             let downsampled = downsample.forward(&pan[pan.len() - 1])?;
-            let fused = Tensor::cat(&[&downsampled, &fpn[idx + 1]], 1)
-                .map_err(|e| infer_err("pan concat", e))?;
+            let fused = Tensor::cat(&[&downsampled, &fpn[idx + 1]], 1).infer("pan concat")?;
             pan.push(block.forward(&fused)?);
         }
 

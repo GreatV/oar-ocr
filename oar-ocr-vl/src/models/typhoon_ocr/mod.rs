@@ -38,12 +38,3 @@ pub const DEFAULT_MIN_PIXELS: u32 = 2_048;
 
 /// Default upper bound on the resized page area, in pixels (the model card's `max_pixels`).
 pub const DEFAULT_MAX_PIXELS: u32 = 16_777_216;
-
-/// The checkpoint files that inference reads.
-#[cfg(feature = "auto-download")]
-pub(crate) const INFERENCE_FILES: &[&str] = &[
-    "config.json",
-    "processor_config.json",
-    "tokenizer.json",
-    "model.safetensors",
-];

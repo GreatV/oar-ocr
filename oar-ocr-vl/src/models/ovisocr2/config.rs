@@ -1,6 +1,7 @@
 use crate::backbones::qwen3_5::text::{Qwen35RopeParameters, Qwen35TextConfig};
-use crate::backbones::qwen3_vl::vision::Qwen3VlVisionConfig;
+use crate::backbones::qwen3_5::vlm_config::{VisionConfig, validate_towers};
 use crate::error::Error;
+#[cfg(test)]
 use candle_nn::Activation;
 use serde::Deserialize;
 use std::path::Path;
@@ -15,124 +16,9 @@ pub const OVIS_OCR2_MAX_PIXELS: u32 = 2880 * 2880;
 pub type OvisOcr2RopeParameters = Qwen35RopeParameters;
 pub type OvisOcr2TextConfig = Qwen35TextConfig;
 
-fn default_true() -> bool {
-    true
-}
+use crate::runtime::checkpoint::{default_rescale_factor, default_true};
 
-fn default_rescale_factor() -> f32 {
-    1.0 / 255.0
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct OvisOcr2VisionConfig {
-    pub model_type: String,
-    pub depth: usize,
-    pub hidden_size: usize,
-    pub intermediate_size: usize,
-    pub num_heads: usize,
-    pub in_channels: usize,
-    pub patch_size: usize,
-    pub spatial_merge_size: usize,
-    pub temporal_patch_size: usize,
-    pub out_hidden_size: usize,
-    pub num_position_embeddings: usize,
-    pub hidden_act: Activation,
-    #[serde(default)]
-    pub initializer_range: f64,
-    #[serde(default)]
-    pub deepstack_visual_indexes: Vec<usize>,
-}
-
-impl OvisOcr2VisionConfig {
-    pub fn head_dim(&self) -> Result<usize, Error> {
-        if self.num_heads == 0 || !self.hidden_size.is_multiple_of(self.num_heads) {
-            return Err(Error::Config {
-                message: format!(
-                    "OvisOCR2 vision hidden_size {} must be divisible by num_heads {}",
-                    self.hidden_size, self.num_heads
-                ),
-            });
-        }
-        Ok(self.hidden_size / self.num_heads)
-    }
-
-    pub fn position_grid_size(&self) -> Result<usize, Error> {
-        let side = (self.num_position_embeddings as f64).sqrt() as usize;
-        if side == 0 || side * side != self.num_position_embeddings {
-            return Err(Error::Config {
-                message: format!(
-                    "OvisOCR2 num_position_embeddings must be a non-zero square, got {}",
-                    self.num_position_embeddings
-                ),
-            });
-        }
-        Ok(side)
-    }
-
-    /// Backbone configuration for the shared Qwen3-VL vision tower.
-    ///
-    /// The OvisOCR2 (`qwen3_5`) vision tower is architecturally a Qwen3-VL
-    /// tower without DeepStack taps, so the fields map one to one; only the
-    /// `model_type` tag differs (`initializer_range` has no runtime meaning
-    /// and is intentionally not carried over). Field-by-field on purpose:
-    /// a new field on either struct must fail to compile here rather than
-    /// be silently dropped.
-    pub(crate) fn to_qwen3_vl(&self) -> Qwen3VlVisionConfig {
-        Qwen3VlVisionConfig {
-            model_type: "qwen3_vl".to_string(),
-            depth: self.depth,
-            hidden_size: self.hidden_size,
-            intermediate_size: self.intermediate_size,
-            num_heads: self.num_heads,
-            in_channels: self.in_channels,
-            patch_size: self.patch_size,
-            spatial_merge_size: self.spatial_merge_size,
-            temporal_patch_size: self.temporal_patch_size,
-            out_hidden_size: self.out_hidden_size,
-            num_position_embeddings: self.num_position_embeddings,
-            hidden_act: self.hidden_act,
-            deepstack_visual_indexes: self.deepstack_visual_indexes.clone(),
-        }
-    }
-
-    pub fn validate(&self) -> Result<(), Error> {
-        if self.model_type != "qwen3_5" {
-            return Err(Error::Config {
-                message: format!(
-                    "OvisOCR2 expected vision model_type 'qwen3_5', got '{}'",
-                    self.model_type
-                ),
-            });
-        }
-        if self.hidden_size == 0
-            || self.intermediate_size == 0
-            || self.in_channels == 0
-            || self.patch_size == 0
-            || self.spatial_merge_size == 0
-            || self.temporal_patch_size == 0
-            || self.out_hidden_size == 0
-        {
-            return Err(Error::Config {
-                message: "OvisOCR2 vision dimensions must be non-zero".to_string(),
-            });
-        }
-        let head_dim = self.head_dim()?;
-        if !head_dim.is_multiple_of(4) {
-            return Err(Error::Config {
-                message: format!(
-                    "OvisOCR2 vision head_dim must be divisible by 4 for 2D RoPE, got {head_dim}"
-                ),
-            });
-        }
-        self.position_grid_size()?;
-        if !self.deepstack_visual_indexes.is_empty() {
-            return Err(Error::Config {
-                message: "OvisOCR2 deepstack vision features are not supported".to_string(),
-            });
-        }
-        Ok(())
-    }
-}
+pub type OvisOcr2VisionConfig = VisionConfig<true>;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct OvisOcr2Config {
@@ -170,45 +56,22 @@ impl OvisOcr2Config {
                 ),
             });
         }
-        self.text_config.validate_for("OvisOCR2")?;
-        self.vision_config.validate()?;
-        if !self.tie_word_embeddings() {
-            return Err(Error::Config {
-                message: "OvisOCR2 requires tied token embeddings".to_string(),
-            });
-        }
-        for (name, token_id) in [
-            ("image_token_id", self.image_token_id),
-            ("video_token_id", self.video_token_id),
-            ("vision_start_token_id", self.vision_start_token_id),
-            ("vision_end_token_id", self.vision_end_token_id),
-        ] {
-            if token_id as usize >= self.text_config.vocab_size {
-                return Err(Error::Config {
-                    message: format!(
-                        "OvisOCR2 {name} {token_id} is outside vocab_size {}",
-                        self.text_config.vocab_size
-                    ),
-                });
-            }
-        }
-        if self.vision_config.out_hidden_size != self.text_config.hidden_size {
-            return Err(Error::Config {
-                message: format!(
-                    "OvisOCR2 vision out_hidden_size ({}) must equal text hidden_size ({})",
-                    self.vision_config.out_hidden_size, self.text_config.hidden_size
-                ),
-            });
-        }
-        Ok(())
+        validate_towers(
+            "OvisOCR2",
+            &self.text_config,
+            &self.vision_config,
+            self.tie_word_embeddings(),
+            [
+                ("image_token_id", Some(self.image_token_id)),
+                ("video_token_id", Some(self.video_token_id)),
+                ("vision_start_token_id", Some(self.vision_start_token_id)),
+                ("vision_end_token_id", Some(self.vision_end_token_id)),
+            ],
+        )
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct OvisOcr2ImageProcessorSize {
-    pub shortest_edge: u32,
-    pub longest_edge: u32,
-}
+pub use crate::backbones::qwen_vl_processing::QwenVlImageSize as OvisOcr2ImageProcessorSize;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct OvisOcr2ImageProcessorConfig {

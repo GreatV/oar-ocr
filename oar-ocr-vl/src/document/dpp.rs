@@ -13,7 +13,7 @@ use crate::render::table::{
 };
 use crate::render::text::{
     BracketMatching, DelimiterOptions, FormulaOptions, FormulaRepair, MathStripping,
-    format_formula_with_options, map_html_equations, normalize_math_delimiters,
+    backtick_delimiter, format_formula_with_options, map_html_equations, normalize_math_delimiters,
     strip_math_wrappers,
 };
 use regex::Regex;
@@ -311,7 +311,7 @@ impl Default for DppPage {
 }
 
 /// One MUST violation, tied to a DPP rule and optionally to a parsed block.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct DppFinding {
     /// One-based page number.
@@ -471,20 +471,14 @@ impl DppReport {
     }
 
     fn finish(&mut self) {
-        self.findings.sort_by(|a, b| {
-            (a.page, a.block_index, &a.rule_id, &a.message).cmp(&(
-                b.page,
-                b.block_index,
-                &b.rule_id,
-                &b.message,
-            ))
-        });
-        self.findings.dedup_by(|a, b| {
-            a.page == b.page
-                && a.block_index == b.block_index
-                && a.rule_id == b.rule_id
-                && a.message == b.message
-        });
+        self.findings.sort();
+        self.findings.dedup();
+    }
+
+    fn traceability(&mut self, page: usize, index: Option<usize>, message: &str) {
+        for rule in ["output-the-sidecar", "principles-traceability"] {
+            self.add(page, index, rule, message);
+        }
     }
 }
 
@@ -542,36 +536,25 @@ fn lower_page(
         .as_deref()
         .or(source.raw_output.as_deref())
         .unwrap_or("");
-    if context.blank
-        && source.blocks.is_empty()
-        && source
-            .markdown
-            .as_deref()
-            .is_none_or(|s| s.trim().is_empty())
-        && source
-            .raw_output
-            .as_deref()
-            .is_none_or(|s| s.trim().is_empty())
-    {
-        return LoweredPage {
-            page: output,
-            markdown: "<!-- blank page -->".into(),
-            tables: Vec::new(),
-        };
-    }
     if source.blocks.is_empty() {
-        for rule in ["output-the-sidecar", "principles-traceability"] {
-            report.add(
+        let blank = context.blank
+            && [&source.markdown, &source.raw_output]
+                .iter()
+                .all(|text| text.as_deref().is_none_or(|s| s.trim().is_empty()));
+        let markdown = if blank {
+            "<!-- blank page -->"
+        } else {
+            report.traceability(
                 page,
                 None,
-                rule,
                 "Page has no layout blocks; sidecar items are empty",
             );
-        }
-        separator_findings(transcript, page, None, report);
+            separator_findings(transcript, page, None, report);
+            transcript
+        };
         return LoweredPage {
             page: output,
-            markdown: transcript.into(),
+            markdown: markdown.into(),
             tables: Vec::new(),
         };
     }
@@ -585,23 +568,24 @@ fn lower_page(
     for (index, block) in source.blocks.iter().enumerate() {
         let settings = overrides[index].cloned().unwrap_or_default();
         let label = block.block_type.to_lowercase();
+        let base_label = label
+            .strip_prefix("cross_")
+            .or_else(|| label.strip_prefix("append_"))
+            .unwrap_or(&label);
         let class = settings
             .class
-            .unwrap_or_else(|| classify(&label, block, context));
+            .unwrap_or_else(|| classify(base_label, block, context));
         let mut item = DppItem {
             item_type: class,
             b_box: region_box(block.bbox, output.width, output.height),
             ..DppItem::default()
         };
         if item.b_box.is_none() {
-            for rule in ["output-the-sidecar", "principles-traceability"] {
-                report.add(
-                    page,
-                    Some(index),
-                    rule,
-                    "Block box missing or invalid; bBox and anchor omitted",
-                );
-            }
+            report.traceability(
+                page,
+                Some(index),
+                "Block box missing or invalid; bBox and anchor omitted",
+            );
         }
         if class == DppClass::Table {
             item.continues_from_previous_page =
@@ -615,7 +599,9 @@ fn lower_page(
                 DppClass::CheckboxSelected | DppClass::CheckboxUnselected
             )
         {
-            item.md = format_content(content, &label, class, &settings, page, index, report);
+            item.md = format_content(content, base_label, class, &settings, |rule, message| {
+                report.add(page, Some(index), rule, message)
+            });
         }
         regions.push(Region {
             index,
@@ -741,10 +727,6 @@ fn check_continuation(pages: &[LoweredPage], report: &mut DppReport) {
 
 fn classify(label: &str, block: &DocumentBlock, context: &DppPageContext) -> DppClass {
     use DppClass::*;
-    let label = label
-        .strip_prefix("cross_")
-        .or_else(|| label.strip_prefix("append_"))
-        .unwrap_or(label);
     let canonical = LayoutElementType::from_label(canonical_alias(label));
     match label {
         "doc_title" => {
@@ -790,11 +772,6 @@ fn classify(label: &str, block: &DocumentBlock, context: &DppPageContext) -> Dpp
             LayoutElementType::Header | LayoutElementType::HeaderImage => PageHeader,
             LayoutElementType::Footer | LayoutElementType::FooterImage => PageFooter,
             LayoutElementType::Algorithm => Code,
-            LayoutElementType::Text
-            | LayoutElementType::Abstract
-            | LayoutElementType::Reference
-            | LayoutElementType::ReferenceContent
-            | LayoutElementType::AsideText => Text,
             _ => Text,
         },
     }
@@ -805,9 +782,7 @@ fn format_content(
     label: &str,
     class: DppClass,
     settings: &DppBlockOptions,
-    page: usize,
-    index: usize,
-    report: &mut DppReport,
+    mut finding: impl FnMut(&str, &str),
 ) -> String {
     use DppClass::*;
     let text = content.trim();
@@ -830,34 +805,29 @@ fn format_content(
                 format!("{body}\n{fence}")
             }
         } else {
-            let longest = body.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
-            let fence = "`".repeat((longest + 1).max(3));
+            let fence = backtick_delimiter(body, 3);
             format!("{fence}\n{body}\n{fence}")
         };
     }
-    let base_label = label
-        .strip_prefix("cross_")
-        .or_else(|| label.strip_prefix("append_"))
-        .unwrap_or(label);
     let diagram = text.starts_with("```mermaid\n") || text.starts_with("```diagram/");
-    let chart = base_label == "chart" && !diagram;
-    if class == Picture && matches!(base_label, "seal" | "stamp") {
+    let chart = label == "chart" && !diagram;
+    if class == Picture && matches!(label, "seal" | "stamp") {
         let text = text
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        return if (text.starts_with(&format!("[{base_label}:")) && text.ends_with(']'))
-            || text == format!("[{base_label}]")
+        return if (text.starts_with(&format!("[{label}:")) && text.ends_with(']'))
+            || text == format!("[{label}]")
         {
             text
         } else {
-            format!("[{base_label}: {text}]")
+            format!("[{label}: {text}]")
         };
     }
     let text = if class == Table || (class == Picture && chart) {
-        format_table(text, chart, page, index, report)
+        format_table(text, chart, &mut finding)
     } else {
         text.to_string()
     };
@@ -909,20 +879,10 @@ fn format_content(
         }
     });
     if unpaired {
-        report.add(
-            page,
-            Some(index),
-            "text-inline-equations",
-            "Unpaired single-dollar delimiter",
-        );
+        finding("text-inline-equations", "Unpaired single-dollar delimiter");
     }
     if unmatched {
-        report.add(
-            page,
-            Some(index),
-            "text-inline-equations",
-            "Unmatched math delimiter",
-        );
+        finding("text-inline-equations", "Unmatched math delimiter");
         if class == Formula {
             return text;
         }
@@ -1008,15 +968,13 @@ fn format_content(
                 } else {
                     "forms-the-key-value-list"
                 };
-                report.add(page, Some(index), rule, "Content is not a structured list");
+                finding(rule, "Content is not a structured list");
             }
             text
         }
         Picture => {
             if text.contains("![") || text.contains("<img") || text.starts_with("[Non-Text]") {
-                report.add(
-                    page,
-                    Some(index),
+                finding(
                     "images-images-and-figures",
                     "Picture uses an image reference or placeholder",
                 );
@@ -1041,13 +999,7 @@ fn unheading(line: &str) -> &str {
     }
 }
 
-fn format_table(
-    text: &str,
-    chart: bool,
-    page: usize,
-    index: usize,
-    report: &mut DppReport,
-) -> String {
+fn format_table(text: &str, chart: bool, finding: &mut impl FnMut(&str, &str)) -> String {
     let lower = text.to_ascii_lowercase();
     let mut html = if ["<fcel>", "<ecel>", "<lcel>", "<ucel>", "<xcel>"]
         .iter()
@@ -1073,12 +1025,7 @@ fn format_table(
     };
     if let Some((start, closing)) = table_bounds(&html) {
         if html[start..closing].to_ascii_lowercase().contains("<table") {
-            report.add(
-                page,
-                Some(index),
-                "tables-nested-tables",
-                "Nested table kept as is",
-            );
+            finding("tables-nested-tables", "Nested table kept as is");
         }
         let opening = &html[..start];
         if chart && !opening.contains("data-source=") {
@@ -1087,32 +1034,24 @@ fn format_table(
             && !opening.contains("data-source=\"chart\"")
             && !opening.contains("data-source='chart'")
         {
-            report.add(
-                page,
-                Some(index),
+            finding(
                 "output-markdown-rendering",
                 "Chart table has an unexpected data-source attribute",
             );
         } else if !chart && opening.contains("data-source=") {
-            report.add(
-                page,
-                Some(index),
+            finding(
                 "output-markdown-rendering",
                 "Table has a data-source attribute",
             );
         }
     } else {
-        report.add(
-            page,
-            Some(index),
+        finding(
             "output-markdown-rendering",
             "Table is not complete HTML or a simple pipe grid; kept as is",
         );
     }
     if html.to_ascii_lowercase().contains("<img") {
-        report.add(
-            page,
-            Some(index),
+        finding(
             "images-images-and-figures",
             "Table contains image references in place of picture descriptions",
         );
@@ -1348,21 +1287,20 @@ fn inline_markup(text: &str, escape_code: bool) -> String {
     });
     MARKUP
         .replace_all(text, |caps: &regex::Captures<'_>| {
-            if let Some(code) = caps.name("code") {
-                let code = code.as_str();
-                if escape_code {
-                    format!("<code>{}</code>", html_escape::encode_text(code))
-                } else {
-                    format!("<code>{code}</code>")
+            for tag in ["code", "strong", "em"] {
+                if let Some(body) = caps.name(tag) {
+                    let body = body.as_str();
+                    let body = if tag == "code" && escape_code {
+                        html_escape::encode_text(body)
+                    } else {
+                        body.into()
+                    };
+                    return format!("<{tag}>{body}</{tag}>");
                 }
-            } else if let Some(text) = caps.name("strong") {
-                format!("<strong>{}</strong>", text.as_str())
-            } else if let Some(text) = caps.name("em") {
-                format!("<em>{}</em>", text.as_str())
-            } else if let Some(href) = caps.name("href") {
-                format!(r#"<a href="{}">{}</a>"#, href.as_str(), &caps["text"])
-            } else {
-                caps[0].to_string()
+            }
+            match caps.name("href") {
+                Some(href) => format!(r#"<a href="{}">{}</a>"#, href.as_str(), &caps["text"]),
+                None => caps[0].to_string(),
             }
         })
         .into_owned()

@@ -179,102 +179,89 @@ pub enum AnyPageParserModel {
     GraniteDoclingV2_2B,
 }
 
-/// The canonical ID table backing [`AnyPageParserModel`] string conversions.
-const MODEL_IDS: &[(&str, AnyPageParserModel)] = &[
-    ("PaddlePaddle/HPD-Parsing", AnyPageParserModel::HpdParsing),
-    ("tencent/HunyuanOCR", AnyPageParserModel::HunyuanOcr),
-    ("jinaai/jina-ocr-v1", AnyPageParserModel::JinaOcr),
-    (
-        "opendatalab/MinerU2.5-2509-1.2B",
-        AnyPageParserModel::MinerU2509,
-    ),
-    (
-        "opendatalab/MinerU2.5-Pro-2605-1.2B",
-        AnyPageParserModel::MinerUPro,
-    ),
-    (
-        "opendatalab/MinerU-Diffusion-V1-0320-2.5B",
-        AnyPageParserModel::MinerUDiffusion,
-    ),
-    ("openbmb/MiniCPM-OCR-1.0", AnyPageParserModel::MiniCpmOcr),
-    (
-        "zenosai/MonkeyOCRv2-S-Parsing",
-        AnyPageParserModel::MonkeyOcrV2S,
-    ),
-    (
-        "zenosai/MonkeyOCRv2-B-Parsing",
-        AnyPageParserModel::MonkeyOcrV2B,
-    ),
-    (
-        "nvidia/Nemotron-3.5-Parse",
-        AnyPageParserModel::Nemotron35Parse,
-    ),
-    (
-        "iapp/OpenThai2.0-OCR-Markdown",
-        AnyPageParserModel::OpenThaiMarkdown,
-    ),
-    (
-        "iapp/OpenThai2.2-OCR-Markdown-20261127",
-        AnyPageParserModel::OpenThai22Markdown,
-    ),
-    ("llamaindex/OCRia-1", AnyPageParserModel::Ocria),
-    ("ATH-MaaS/OvisOCR2", AnyPageParserModel::OvisOcr2),
-    ("ATH-MaaS/OvisOCR3", AnyPageParserModel::OvisOcr3),
-    ("SoMarkAI/OXR-1.0", AnyPageParserModel::Oxr),
-    ("baidu/Unlimited-OCR-2", AnyPageParserModel::UnlimitedOcr2),
-    (
-        "ibm-granite/granite-docling-v2-2b",
-        AnyPageParserModel::GraniteDoclingV2_2B,
-    ),
-    ("tencent/WeVisDoc-2B", AnyPageParserModel::WeVisDoc2B),
-    ("tencent/WeVisDoc-4B", AnyPageParserModel::WeVisDoc4B),
-    ("SeerRay-Lab/Xiaomi-OCR-0", AnyPageParserModel::XiaomiOcr),
-    ("PaddlePaddle/PaddleOCR-VL", AnyPageParserModel::PaddleOcrVl),
-    (
-        "PaddlePaddle/PaddleOCR-VL-1.5",
-        AnyPageParserModel::PaddleOcrVl1_5,
-    ),
-    (
-        "PaddlePaddle/PaddleOCR-VL-1.6",
-        AnyPageParserModel::PaddleOcrVl1_6,
-    ),
-    (
-        "PaddlePaddle/PaddleOCR-VL-1.8",
-        AnyPageParserModel::PaddleOcrVl1_8,
-    ),
-    ("zai-org/GLM-OCR", AnyPageParserModel::GlmOcr),
-    ("XingChen-AGI/TeleOCR", AnyPageParserModel::TeleOcr),
-    (
-        "tencent/Youtu-Parsing-Omni",
-        AnyPageParserModel::YoutuParsingOmni,
-    ),
-    ("flow3rdown/VenusOCR", AnyPageParserModel::VenusOcr),
-    (
-        "lightonai/LightOnOCR-3-0.8B",
-        AnyPageParserModel::LightOnOcr3_0_8B,
-    ),
-    (
-        "lightonai/LightOnOCR-3-1B",
-        AnyPageParserModel::LightOnOcr3_1B,
-    ),
-    (
-        "lightonai/LightOnOCR-3-4B",
-        AnyPageParserModel::LightOnOcr3_4B,
-    ),
-    (
-        "infly/Infinity-Parser2-Flash",
-        AnyPageParserModel::InfinityParser2Flash,
-    ),
-    (
-        "typhoon-ai/typhoon-ocr2-0.8b",
-        AnyPageParserModel::TyphoonOcr2_0_8B,
-    ),
-    (
-        "typhoon-ai/typhoon-ocr2-2b",
-        AnyPageParserModel::TyphoonOcr2_2B,
-    ),
-    ("datalab-to/chandra-ocr-2", AnyPageParserModel::ChandraOcr2),
-];
+/// Metadata for explicit Hub IDs. Pinned file sets apply only to the publisher's revision.
+struct ModelSpec {
+    repo: &'static str,
+    #[cfg(feature = "auto-download")]
+    download: DownloadSpec,
+}
+
+#[derive(Default)]
+#[cfg(feature = "auto-download")]
+struct DownloadSpec {
+    layout: bool,
+    mirror: Option<&'static str>,
+    huggingface_only: bool,
+    pinned: Option<(&'static str, &'static [&'static str])>,
+}
+
+macro_rules! model_specs {
+    ($($model:ident => $repo:expr $(, $field:ident = $value:expr)*;)*) => {
+        const MODELS: &[AnyPageParserModel] = &[$(AnyPageParserModel::$model),*];
+        impl AnyPageParserModel {
+            fn spec(self) -> ModelSpec {
+                match self {
+                    $(Self::$model => ModelSpec {
+                        repo: $repo,
+                        #[cfg(feature = "auto-download")]
+                        download: DownloadSpec { $($field: $value,)* ..Default::default() },
+                    },)*
+                }
+            }
+        }
+    };
+}
+
+model_specs! {
+    HpdParsing => "PaddlePaddle/HPD-Parsing";
+    HunyuanOcr => "tencent/HunyuanOCR", huggingface_only = true;
+    JinaOcr => "jinaai/jina-ocr-v1";
+    MinerU2509 => "opendatalab/MinerU2.5-2509-1.2B";
+    MinerUPro => "opendatalab/MinerU2.5-Pro-2605-1.2B";
+    MinerUDiffusion => "opendatalab/MinerU-Diffusion-V1-0320-2.5B";
+    MiniCpmOcr => "openbmb/MiniCPM-OCR-1.0", layout = true;
+    MonkeyOcrV2S => "zenosai/MonkeyOCRv2-S-Parsing";
+    MonkeyOcrV2B => "zenosai/MonkeyOCRv2-B-Parsing";
+    Nemotron35Parse => "nvidia/Nemotron-3.5-Parse",
+        pinned = Some(("ea2e1fe486bea3e7d0d505df9bafa4ad562407a0", crate::nemotron_parse::INFERENCE_FILES));
+    OpenThaiMarkdown => "iapp/OpenThai2.0-OCR-Markdown",
+        pinned = Some(("b6d9c95c9542de44ab03744d56b841ed212035e3", crate::nemotron_parse::INFERENCE_FILES));
+    OpenThai22Markdown => "iapp/OpenThai2.2-OCR-Markdown-20261127",
+        pinned = Some(("a9357989091e4d70310d6fb29de5527b9febe825", crate::nemotron_parse::INFERENCE_FILES));
+    Ocria => "llamaindex/OCRia-1",
+        pinned = Some(("489f5fa8f63858545368b9aff44256bbea6e46bc", crate::ocria::INFERENCE_FILES));
+    OvisOcr2 => "ATH-MaaS/OvisOCR2";
+    OvisOcr3 => "ATH-MaaS/OvisOCR3";
+    Oxr => "SoMarkAI/OXR-1.0", layout = true, huggingface_only = true;
+    UnlimitedOcr2 => "baidu/Unlimited-OCR-2", mirror = Some("PaddlePaddle/Unlimited-OCR-2");
+    GraniteDoclingV2_2B => "ibm-granite/granite-docling-v2-2b";
+    WeVisDoc2B => "tencent/WeVisDoc-2B", huggingface_only = true;
+    WeVisDoc4B => "tencent/WeVisDoc-4B", huggingface_only = true;
+    XiaomiOcr => "SeerRay-Lab/Xiaomi-OCR-0";
+    PaddleOcrVl => "PaddlePaddle/PaddleOCR-VL", layout = true;
+    PaddleOcrVl1_5 => "PaddlePaddle/PaddleOCR-VL-1.5", layout = true;
+    PaddleOcrVl1_6 => "PaddlePaddle/PaddleOCR-VL-1.6", layout = true;
+    PaddleOcrVl1_8 => "PaddlePaddle/PaddleOCR-VL-1.8", layout = true;
+    GlmOcr => "zai-org/GLM-OCR", layout = true, mirror = Some("ZhipuAI/GLM-OCR");
+    TeleOcr => "XingChen-AGI/TeleOCR", layout = true;
+    YoutuParsingOmni => "tencent/Youtu-Parsing-Omni", mirror = Some("tencent-community/Youtu-Parsing-Omni");
+    VenusOcr => "flow3rdown/VenusOCR", layout = true,
+        pinned = Some(("bbbb04c4ef100513f3663a9553baf5045ee3a607", crate::venusocr::INFERENCE_FILES));
+    LightOnOcr3_0_8B => LightOnOcr3Variant::V0_8B.repo_id(),
+        pinned = Some(("36d8636925327c671bd8e479c517a004f7566bd9", crate::api::download::QWEN35_FILES));
+    LightOnOcr3_1B => LightOnOcr3Variant::V1B.repo_id(),
+        pinned = Some(("23d544085c886bbdace647bcfab91203299417e2", crate::lighton_ocr::PIXTRAL_INFERENCE_FILES));
+    LightOnOcr3_4B => LightOnOcr3Variant::V4B.repo_id(),
+        pinned = Some(("b71010f095dc3735de7ee6b9969bff8f8f50b39a", crate::api::download::QWEN35_FILES));
+    InfinityParser2Flash => crate::infinity_parser2::REPO_ID,
+        pinned = Some(("fd86b0c3ef936b483184c8fb25b4aa75d0c3fdb3", crate::api::download::QWEN35_FILES));
+    TyphoonOcr2_0_8B => "typhoon-ai/typhoon-ocr2-0.8b",
+        pinned = Some(("199b7b41f6ac6a65bdcc1c560d277f8a2c6e84d7", crate::api::download::QWEN35_FILES));
+    TyphoonOcr2_2B => "typhoon-ai/typhoon-ocr2-2b",
+        pinned = Some(("ed9f6e3e85c4737e6b6c67f932522afda6b927aa", crate::api::download::QWEN35_FILES));
+    ChandraOcr2 => crate::chandra_ocr::REPO_ID,
+        pinned = Some(("af93b47dba1b47b6640c86ccf487ed2260ab9a09", crate::chandra_ocr::INFERENCE_FILES));
+}
 
 impl AnyPageParserModel {
     /// Pages to send per `parse_document` request: 10 for Unlimited-OCR-2, its
@@ -288,45 +275,22 @@ impl AnyPageParserModel {
 
     /// The canonical Hugging Face repo ID, for manifests and CLIs.
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::HpdParsing => "PaddlePaddle/HPD-Parsing",
-            Self::HunyuanOcr => "tencent/HunyuanOCR",
-            Self::JinaOcr => "jinaai/jina-ocr-v1",
-            Self::MinerU2509 => "opendatalab/MinerU2.5-2509-1.2B",
-            Self::MinerUPro => "opendatalab/MinerU2.5-Pro-2605-1.2B",
-            Self::MinerUDiffusion => "opendatalab/MinerU-Diffusion-V1-0320-2.5B",
-            Self::MiniCpmOcr => "openbmb/MiniCPM-OCR-1.0",
-            Self::MonkeyOcrV2S => "zenosai/MonkeyOCRv2-S-Parsing",
-            Self::MonkeyOcrV2B => "zenosai/MonkeyOCRv2-B-Parsing",
-            Self::Nemotron35Parse => "nvidia/Nemotron-3.5-Parse",
-            Self::OpenThaiMarkdown => "iapp/OpenThai2.0-OCR-Markdown",
-            Self::OpenThai22Markdown => "iapp/OpenThai2.2-OCR-Markdown-20261127",
-            Self::Ocria => "llamaindex/OCRia-1",
-            Self::OvisOcr2 => "ATH-MaaS/OvisOCR2",
-            Self::OvisOcr3 => "ATH-MaaS/OvisOCR3",
-            Self::Oxr => "SoMarkAI/OXR-1.0",
-            Self::UnlimitedOcr2 => "baidu/Unlimited-OCR-2",
-            Self::GraniteDoclingV2_2B => "ibm-granite/granite-docling-v2-2b",
-            Self::WeVisDoc2B => "tencent/WeVisDoc-2B",
-            Self::WeVisDoc4B => "tencent/WeVisDoc-4B",
-            Self::XiaomiOcr => "SeerRay-Lab/Xiaomi-OCR-0",
-            Self::PaddleOcrVl => "PaddlePaddle/PaddleOCR-VL",
-            Self::PaddleOcrVl1_5 => "PaddlePaddle/PaddleOCR-VL-1.5",
-            Self::PaddleOcrVl1_6 => "PaddlePaddle/PaddleOCR-VL-1.6",
-            Self::PaddleOcrVl1_8 => "PaddlePaddle/PaddleOCR-VL-1.8",
-            Self::GlmOcr => "zai-org/GLM-OCR",
-            Self::TeleOcr => "XingChen-AGI/TeleOCR",
-            Self::YoutuParsingOmni => "tencent/Youtu-Parsing-Omni",
-            Self::VenusOcr => "flow3rdown/VenusOCR",
-            Self::LightOnOcr3_0_8B => LightOnOcr3Variant::V0_8B.repo_id(),
-            Self::LightOnOcr3_1B => LightOnOcr3Variant::V1B.repo_id(),
-            Self::LightOnOcr3_4B => LightOnOcr3Variant::V4B.repo_id(),
-            Self::InfinityParser2Flash => crate::infinity_parser2::REPO_ID,
-            Self::TyphoonOcr2_0_8B => "typhoon-ai/typhoon-ocr2-0.8b",
-            Self::TyphoonOcr2_2B => "typhoon-ai/typhoon-ocr2-2b",
-            Self::ChandraOcr2 => crate::chandra_ocr::REPO_ID,
-        }
+        self.spec().repo
     }
+
+    #[cfg(feature = "auto-download")]
+    pub(super) fn mirror(self) -> Option<&'static str> {
+        self.spec().download.mirror
+    }
+    #[cfg(feature = "auto-download")]
+    pub(super) fn huggingface_only(self) -> bool {
+        self.spec().download.huggingface_only
+    }
+}
+
+#[cfg(feature = "auto-download")]
+pub(super) fn model_for_repo(repo: &str) -> Option<AnyPageParserModel> {
+    MODELS.iter().copied().find(|model| model.as_str() == repo)
 }
 
 impl fmt::Display for AnyPageParserModel {
@@ -341,14 +305,14 @@ impl FromStr for AnyPageParserModel {
     /// Parses a Hugging Face repo ID. Hub IDs are case-insensitive, so the
     /// comparison is too; an unknown ID lists every supported one.
     fn from_str(id: &str) -> Result<Self, Self::Err> {
-        MODEL_IDS
+        MODELS
             .iter()
-            .find(|(known, _)| known.eq_ignore_ascii_case(id))
-            .map(|(_, model)| *model)
+            .copied()
+            .find(|model| model.as_str().eq_ignore_ascii_case(id))
             .ok_or_else(|| {
-                let valid = MODEL_IDS
+                let valid = MODELS
                     .iter()
-                    .map(|(known, _)| *known)
+                    .map(|model| model.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
                 Error::config(format!("unknown model id {id:?}; valid ids: {valid}"))
@@ -484,164 +448,48 @@ pub enum AnyPageParser {
     GraniteDocling(Box<GraniteDocling>),
 }
 
-impl From<HpdParsing> for AnyPageParser {
-    fn from(model: HpdParsing) -> Self {
-        Self::HpdParsing(Box::new(model))
-    }
+// Keep conversions and page dispatch together so each backend uses the same
+// native options whether loaded from a directory or supplied by the caller.
+macro_rules! parser_dispatch {
+    (native: $($native:ident => $options:ident),*; layout: $($backend:ident),*) => {
+        $(impl From<$native> for AnyPageParser {
+            fn from(model: $native) -> Self { Self::$native(Box::new(model)) }
+        })*
+        $(impl<L: LayoutSource + Into<PpDocLayoutSource>> From<LayoutPageParser<L, $backend>> for AnyPageParser {
+            fn from(model: LayoutPageParser<L, $backend>) -> Self { Self::$backend(Box::new(model.into_layout())) }
+        })*
+        impl AnyPageParser {
+            fn dispatch_page(&self, image: &RgbImage, options: &AnyPageParserOptions) -> Result<PageDocument, Error> {
+                match self {
+                    $(Self::$native(model) => parser_dispatch!(@page model, image, options, $options),)*
+                    $(Self::$backend(model) => model.parse_page(image, &layout_options(options)),)*
+                }
+            }
+        }
+    };
+    (@page $model:ident, $image:ident, $options:ident, unified) => { $model.parse_page($image, $options) };
+    (@page $model:ident, $image:ident, $options:ident, mineru) => {{
+        let mut native = mineru_options($options);
+        if $options.region_batch_size.is_none() {
+            native.region_batch_size = native.region_batch_size.max($model.recommended_region_batch_size());
+        }
+        $model.parse_page($image, &native)
+    }};
+    (@page $model:ident, $image:ident, $options:ident, $native:ident) => {
+        $model.parse_page($image, &$native($options))
+    };
 }
 
-impl From<HunyuanOcr> for AnyPageParser {
-    fn from(model: HunyuanOcr) -> Self {
-        Self::HunyuanOcr(Box::new(model))
-    }
-}
-
-impl From<JinaOcr> for AnyPageParser {
-    fn from(model: JinaOcr) -> Self {
-        Self::JinaOcr(Box::new(model))
-    }
-}
-
-impl From<MinerU> for AnyPageParser {
-    fn from(model: MinerU) -> Self {
-        Self::MinerU(Box::new(model))
-    }
-}
-
-impl From<MinerUDiffusion> for AnyPageParser {
-    fn from(model: MinerUDiffusion) -> Self {
-        Self::MinerUDiffusion(Box::new(model))
-    }
-}
-
-impl<L: LayoutSource + Into<PpDocLayoutSource>> From<LayoutPageParser<L, MiniCpmOcr>>
-    for AnyPageParser
-{
-    fn from(model: LayoutPageParser<L, MiniCpmOcr>) -> Self {
-        Self::MiniCpmOcr(Box::new(model.into_layout()))
-    }
-}
-
-impl From<MonkeyOcrV2> for AnyPageParser {
-    fn from(model: MonkeyOcrV2) -> Self {
-        Self::MonkeyOcrV2(Box::new(model))
-    }
-}
-
-impl From<NemotronParse> for AnyPageParser {
-    fn from(model: NemotronParse) -> Self {
-        Self::NemotronParse(Box::new(model))
-    }
-}
-
-impl From<OvisOcr2> for AnyPageParser {
-    fn from(model: OvisOcr2) -> Self {
-        Self::OvisOcr2(Box::new(model))
-    }
-}
-
-impl From<Ocria> for AnyPageParser {
-    fn from(model: Ocria) -> Self {
-        Self::Ocria(Box::new(model))
-    }
-}
-
-impl From<OvisOcr3> for AnyPageParser {
-    fn from(model: OvisOcr3) -> Self {
-        Self::OvisOcr3(Box::new(model))
-    }
-}
-
-impl<L: LayoutSource + Into<PpDocLayoutSource>> From<LayoutPageParser<L, Oxr>> for AnyPageParser {
-    fn from(model: LayoutPageParser<L, Oxr>) -> Self {
-        Self::Oxr(Box::new(model.into_layout()))
-    }
-}
-
-impl From<UnlimitedOcr> for AnyPageParser {
-    fn from(model: UnlimitedOcr) -> Self {
-        Self::UnlimitedOcr(Box::new(model))
-    }
-}
-
-impl From<GraniteDocling> for AnyPageParser {
-    fn from(model: GraniteDocling) -> Self {
-        Self::GraniteDocling(Box::new(model))
-    }
-}
-
-impl From<WeVisDoc> for AnyPageParser {
-    fn from(model: WeVisDoc) -> Self {
-        Self::WeVisDoc(Box::new(model))
-    }
-}
-
-impl From<XiaomiOcr> for AnyPageParser {
-    fn from(model: XiaomiOcr) -> Self {
-        Self::XiaomiOcr(Box::new(model))
-    }
-}
-
-impl From<YoutuParsingOmni> for AnyPageParser {
-    fn from(model: YoutuParsingOmni) -> Self {
-        Self::YoutuParsingOmni(Box::new(model))
-    }
-}
-
-impl<L: LayoutSource + Into<PpDocLayoutSource>> From<LayoutPageParser<L, PaddleOcrVl>>
-    for AnyPageParser
-{
-    fn from(model: LayoutPageParser<L, PaddleOcrVl>) -> Self {
-        Self::PaddleOcrVl(Box::new(model.into_layout()))
-    }
-}
-
-impl<L: LayoutSource + Into<PpDocLayoutSource>> From<LayoutPageParser<L, GlmOcr>>
-    for AnyPageParser
-{
-    fn from(model: LayoutPageParser<L, GlmOcr>) -> Self {
-        Self::GlmOcr(Box::new(model.into_layout()))
-    }
-}
-
-impl<L: LayoutSource + Into<PpDocLayoutSource>> From<LayoutPageParser<L, TeleOcr>>
-    for AnyPageParser
-{
-    fn from(model: LayoutPageParser<L, TeleOcr>) -> Self {
-        Self::TeleOcr(Box::new(model.into_layout()))
-    }
-}
-
-impl<L: LayoutSource + Into<PpDocLayoutSource>> From<LayoutPageParser<L, VenusOcr>>
-    for AnyPageParser
-{
-    fn from(model: LayoutPageParser<L, VenusOcr>) -> Self {
-        Self::VenusOcr(Box::new(model.into_layout()))
-    }
-}
-
-impl From<LightOnOcr3> for AnyPageParser {
-    fn from(model: LightOnOcr3) -> Self {
-        Self::LightOnOcr3(Box::new(model))
-    }
-}
-
-impl From<InfinityParser2> for AnyPageParser {
-    fn from(model: InfinityParser2) -> Self {
-        Self::InfinityParser2(Box::new(model))
-    }
-}
-
-impl From<TyphoonOcr2> for AnyPageParser {
-    fn from(model: TyphoonOcr2) -> Self {
-        Self::TyphoonOcr2(Box::new(model))
-    }
-}
-
-impl From<ChandraOcr2> for AnyPageParser {
-    fn from(model: ChandraOcr2) -> Self {
-        Self::ChandraOcr2(Box::new(model))
-    }
+parser_dispatch! {
+    native:
+        HpdParsing => hpd_options, HunyuanOcr => hunyuan_options, JinaOcr => jina_options,
+        MinerU => mineru, MinerUDiffusion => mineru_diffusion_options, MonkeyOcrV2 => monkeyocrv2_options,
+        NemotronParse => unified, Ocria => ocria_options, OvisOcr2 => ovisocr2_options,
+        OvisOcr3 => ovisocr3_options, UnlimitedOcr => unlimited_ocr_options, WeVisDoc => wevisdoc_options,
+        XiaomiOcr => xiaomi_options, YoutuParsingOmni => youtu_options, LightOnOcr3 => lighton_ocr_options,
+        InfinityParser2 => infinity_parser2_options, TyphoonOcr2 => typhoon_ocr2_options,
+        ChandraOcr2 => chandra_ocr2_options, GraniteDocling => granite_options;
+    layout: MiniCpmOcr, Oxr, PaddleOcrVl, GlmOcr, TeleOcr, VenusOcr
 }
 
 impl AnyPageParser {
@@ -702,62 +550,50 @@ impl AnyPageParser {
         // Sibling variants of one family share its loader; the loaders tell
         // revisions apart from the directory's own config structure, which the
         // ID has already vouched for.
+        use AnyPageParserModel as Id;
         Ok(match model {
-            AnyPageParserModel::HpdParsing => HpdParsing::from_dir(model_dir, device)?.into(),
-            AnyPageParserModel::HunyuanOcr => HunyuanOcr::from_dir(model_dir, device)?.into(),
-            AnyPageParserModel::JinaOcr => JinaOcr::from_dir_with_options(
+            Id::HpdParsing => HpdParsing::from_dir(model_dir, device)?.into(),
+            Id::HunyuanOcr => HunyuanOcr::from_dir(model_dir, device)?.into(),
+            Id::JinaOcr => JinaOcr::from_dir_with_options(
                 model_dir,
                 crate::RuntimeConfig::new(device),
                 options.jina.clone(),
             )?
             .into(),
-            AnyPageParserModel::MinerU2509 | AnyPageParserModel::MinerUPro => {
-                MinerU::from_dir(model_dir, device)?.into()
-            }
-            AnyPageParserModel::MinerUDiffusion => {
-                MinerUDiffusion::from_dir(model_dir, device)?.into()
-            }
-            AnyPageParserModel::MiniCpmOcr => {
+            Id::MinerU2509 | Id::MinerUPro => MinerU::from_dir(model_dir, device)?.into(),
+            Id::MinerUDiffusion => MinerUDiffusion::from_dir(model_dir, device)?.into(),
+            Id::MiniCpmOcr => {
                 LayoutPageParser::new(load_layout()?, MiniCpmOcr::from_dir(model_dir, device)?)
                     .into()
             }
-            AnyPageParserModel::MonkeyOcrV2S | AnyPageParserModel::MonkeyOcrV2B => {
-                MonkeyOcrV2::from_dir(model_dir, device)?.into()
-            }
-            AnyPageParserModel::Nemotron35Parse | AnyPageParserModel::OpenThaiMarkdown => {
+            Id::MonkeyOcrV2S | Id::MonkeyOcrV2B => MonkeyOcrV2::from_dir(model_dir, device)?.into(),
+            Id::Nemotron35Parse | Id::OpenThaiMarkdown => {
                 NemotronParse::from_dir(model_dir, device)?.into()
             }
-            AnyPageParserModel::OpenThai22Markdown => NemotronParse::from_dir(model_dir, device)?
+            Id::OpenThai22Markdown => NemotronParse::from_dir(model_dir, device)?
                 .with_output(crate::nemotron_parse::NemotronParseOutput::OpenThai)
                 .into(),
-            AnyPageParserModel::Ocria => Ocria::from_dir(model_dir, device)?.into(),
-            AnyPageParserModel::OvisOcr2 => OvisOcr2::from_dir(model_dir, device)?.into(),
-            AnyPageParserModel::OvisOcr3 => OvisOcr3::from_dir(model_dir, device)?.into(),
-            AnyPageParserModel::Oxr => {
+            Id::Ocria => Ocria::from_dir(model_dir, device)?.into(),
+            Id::OvisOcr2 => OvisOcr2::from_dir(model_dir, device)?.into(),
+            Id::OvisOcr3 => OvisOcr3::from_dir(model_dir, device)?.into(),
+            Id::Oxr => {
                 LayoutPageParser::new(load_layout()?, Oxr::from_dir(model_dir, device)?).into()
             }
-            AnyPageParserModel::UnlimitedOcr2 => UnlimitedOcr::from_dir(model_dir, device)?.into(),
-            AnyPageParserModel::GraniteDoclingV2_2B => GraniteDocling::from_dir_with_options(
+            Id::UnlimitedOcr2 => UnlimitedOcr::from_dir(model_dir, device)?.into(),
+            Id::GraniteDoclingV2_2B => GraniteDocling::from_dir_with_options(
                 model_dir,
                 crate::RuntimeConfig::new(device),
                 options.granite_docling.clone(),
             )?
             .into(),
-            AnyPageParserModel::WeVisDoc2B | AnyPageParserModel::WeVisDoc4B => {
-                WeVisDoc::from_dir(model_dir, device)?.into()
-            }
-            AnyPageParserModel::XiaomiOcr => XiaomiOcr::from_dir(model_dir, device)?.into(),
-            AnyPageParserModel::YoutuParsingOmni => {
-                YoutuParsingOmni::from_dir(model_dir, device)?.into()
-            }
-            AnyPageParserModel::PaddleOcrVl
-            | AnyPageParserModel::PaddleOcrVl1_5
-            | AnyPageParserModel::PaddleOcrVl1_6
-            | AnyPageParserModel::PaddleOcrVl1_8 => {
+            Id::WeVisDoc2B | Id::WeVisDoc4B => WeVisDoc::from_dir(model_dir, device)?.into(),
+            Id::XiaomiOcr => XiaomiOcr::from_dir(model_dir, device)?.into(),
+            Id::YoutuParsingOmni => YoutuParsingOmni::from_dir(model_dir, device)?.into(),
+            Id::PaddleOcrVl | Id::PaddleOcrVl1_5 | Id::PaddleOcrVl1_6 | Id::PaddleOcrVl1_8 => {
                 LayoutPageParser::new(load_layout()?, PaddleOcrVl::from_dir(model_dir, device)?)
                     .into()
             }
-            AnyPageParserModel::GlmOcr => LayoutPageParser::new(
+            Id::GlmOcr => LayoutPageParser::new(
                 load_layout()?,
                 GlmOcr::from_dir_with_options(
                     model_dir,
@@ -766,28 +602,26 @@ impl AnyPageParser {
                 )?,
             )
             .into(),
-            AnyPageParserModel::TeleOcr => {
+            Id::TeleOcr => {
                 LayoutPageParser::new(load_layout()?, TeleOcr::from_dir(model_dir, device)?).into()
             }
-            AnyPageParserModel::VenusOcr => {
+            Id::VenusOcr => {
                 LayoutPageParser::new(load_layout()?, VenusOcr::from_dir(model_dir, device)?).into()
             }
-            AnyPageParserModel::LightOnOcr3_0_8B => {
+            Id::LightOnOcr3_0_8B => {
                 LightOnOcr3::from_dir(model_dir, LightOnOcr3Variant::V0_8B, device)?.into()
             }
-            AnyPageParserModel::LightOnOcr3_1B => {
+            Id::LightOnOcr3_1B => {
                 LightOnOcr3::from_dir(model_dir, LightOnOcr3Variant::V1B, device)?.into()
             }
-            AnyPageParserModel::LightOnOcr3_4B => {
+            Id::LightOnOcr3_4B => {
                 LightOnOcr3::from_dir(model_dir, LightOnOcr3Variant::V4B, device)?.into()
             }
-            AnyPageParserModel::InfinityParser2Flash => {
-                InfinityParser2::from_dir(model_dir, device)?.into()
-            }
-            AnyPageParserModel::TyphoonOcr2_0_8B | AnyPageParserModel::TyphoonOcr2_2B => {
+            Id::InfinityParser2Flash => InfinityParser2::from_dir(model_dir, device)?.into(),
+            Id::TyphoonOcr2_0_8B | Id::TyphoonOcr2_2B => {
                 TyphoonOcr2::from_dir(model_dir, device)?.into()
             }
-            AnyPageParserModel::ChandraOcr2 => ChandraOcr2::from_dir(model_dir, device)?.into(),
+            Id::ChandraOcr2 => ChandraOcr2::from_dir(model_dir, device)?.into(),
         })
     }
 }
@@ -830,57 +664,7 @@ impl AnyPageParser {
     ) -> Result<Self, Error> {
         use crate::api::download::DownloadSource;
         // A pinned release comes from its publisher's Hugging Face repository with the files inference reads.
-        let pinned = match model {
-            AnyPageParserModel::Nemotron35Parse => Some((
-                "ea2e1fe486bea3e7d0d505df9bafa4ad562407a0",
-                crate::nemotron_parse::INFERENCE_FILES,
-            )),
-            AnyPageParserModel::OpenThaiMarkdown => Some((
-                "b6d9c95c9542de44ab03744d56b841ed212035e3",
-                crate::nemotron_parse::INFERENCE_FILES,
-            )),
-            AnyPageParserModel::OpenThai22Markdown => Some((
-                "a9357989091e4d70310d6fb29de5527b9febe825",
-                crate::nemotron_parse::INFERENCE_FILES,
-            )),
-            AnyPageParserModel::Ocria => Some((
-                "489f5fa8f63858545368b9aff44256bbea6e46bc",
-                crate::ocria::INFERENCE_FILES,
-            )),
-            AnyPageParserModel::VenusOcr => Some((
-                "bbbb04c4ef100513f3663a9553baf5045ee3a607",
-                crate::venusocr::INFERENCE_FILES,
-            )),
-            AnyPageParserModel::LightOnOcr3_0_8B => Some((
-                "36d8636925327c671bd8e479c517a004f7566bd9",
-                crate::lighton_ocr::QWEN3_5_INFERENCE_FILES,
-            )),
-            AnyPageParserModel::LightOnOcr3_1B => Some((
-                "23d544085c886bbdace647bcfab91203299417e2",
-                crate::lighton_ocr::PIXTRAL_INFERENCE_FILES,
-            )),
-            AnyPageParserModel::LightOnOcr3_4B => Some((
-                "b71010f095dc3735de7ee6b9969bff8f8f50b39a",
-                crate::lighton_ocr::QWEN3_5_INFERENCE_FILES,
-            )),
-            AnyPageParserModel::InfinityParser2Flash => Some((
-                "fd86b0c3ef936b483184c8fb25b4aa75d0c3fdb3",
-                crate::infinity_parser2::INFERENCE_FILES,
-            )),
-            AnyPageParserModel::TyphoonOcr2_0_8B => Some((
-                "199b7b41f6ac6a65bdcc1c560d277f8a2c6e84d7",
-                crate::typhoon_ocr::INFERENCE_FILES,
-            )),
-            AnyPageParserModel::TyphoonOcr2_2B => Some((
-                "ed9f6e3e85c4737e6b6c67f932522afda6b927aa",
-                crate::typhoon_ocr::INFERENCE_FILES,
-            )),
-            AnyPageParserModel::ChandraOcr2 => Some((
-                "af93b47dba1b47b6640c86ccf487ed2260ab9a09",
-                crate::chandra_ocr::INFERENCE_FILES,
-            )),
-            _ => None,
-        };
+        let pinned = model.spec().download.pinned;
         let release = pinned.map(|(commit, _)| commit);
         let source = match (options.source, release) {
             (None, Some(_)) => DownloadSource::HuggingFace,
@@ -900,7 +684,7 @@ impl AnyPageParser {
             .with_glm_options(options.glm.clone())
             .with_jina_options(options.jina.clone())
             .with_granite_docling_options(options.granite_docling.clone());
-        if Self::needs_layout_dir(model) {
+        if model.spec().download.layout {
             // The layout checkpoint always uses its source's default
             // revision; a pinned model revision never applies to it.
             let layout_dir = match &options.layout_dir {
@@ -910,23 +694,6 @@ impl AnyPageParser {
             load_options = load_options.with_layout_dir(layout_dir);
         }
         Self::from_dir_with_options(model, &model_dir, device, &load_options)
-    }
-
-    /// Whether the model composes an external PP-DocLayout detector and so
-    /// needs a layout directory to load.
-    fn needs_layout_dir(model: AnyPageParserModel) -> bool {
-        matches!(
-            model,
-            AnyPageParserModel::PaddleOcrVl
-                | AnyPageParserModel::PaddleOcrVl1_5
-                | AnyPageParserModel::PaddleOcrVl1_6
-                | AnyPageParserModel::PaddleOcrVl1_8
-                | AnyPageParserModel::GlmOcr
-                | AnyPageParserModel::TeleOcr
-                | AnyPageParserModel::MiniCpmOcr
-                | AnyPageParserModel::Oxr
-                | AnyPageParserModel::VenusOcr
-        )
     }
 }
 
@@ -963,82 +730,36 @@ impl PageParser for AnyPageParser {
     }
 
     fn parse_page(&self, image: &RgbImage, options: &Self::Options) -> Result<PageDocument, Error> {
-        match self {
-            Self::HpdParsing(model) => model.parse_page(image, &hpd_options(options)),
-            Self::HunyuanOcr(model) => model.parse_page(image, &hunyuan_options(options)),
-            Self::JinaOcr(model) => model.parse_page(image, &jina_options(options)),
-            Self::MinerU(model) => {
-                let mut native = mineru_options(options);
-                if options.region_batch_size.is_none() {
-                    native.region_batch_size = native
-                        .region_batch_size
-                        .max(model.recommended_region_batch_size());
-                }
-                model.parse_page(image, &native)
-            }
-            Self::MinerUDiffusion(model) => {
-                model.parse_page(image, &mineru_diffusion_options(options))
-            }
-            Self::MiniCpmOcr(model) => model.parse_page(image, &layout_options(model, options)),
-            Self::MonkeyOcrV2(model) => model.parse_page(image, &monkeyocrv2_options(options)),
-            Self::NemotronParse(model) => model.parse_page(image, options),
-            Self::OvisOcr2(model) => model.parse_page(image, &ovisocr2_options(options)),
-            Self::OvisOcr3(model) => model.parse_page(image, &ovisocr3_options(options)),
-            Self::Ocria(model) => model.parse_page(image, &ocria_options(options)),
-            Self::Oxr(model) => model.parse_page(image, &layout_options(model, options)),
-            Self::UnlimitedOcr(model) => model.parse_page(image, &unlimited_ocr_options(options)),
-            Self::GraniteDocling(model) => {
-                let mut opts = GraniteDoclingParseOptions::default();
-                if let Some(limit) = options.max_new_tokens {
-                    opts.max_new_tokens = limit;
-                }
-                model.parse_page(image, &opts)
-            }
-            Self::WeVisDoc(model) => model.parse_page(image, &wevisdoc_options(options)),
-            Self::XiaomiOcr(model) => model.parse_page(image, &xiaomi_options(options)),
-            Self::YoutuParsingOmni(model) => {
-                let mut model_options = YoutuParsingOmniParseOptions::default();
-                if let Some(max_new_tokens) = options.max_new_tokens {
-                    model_options.max_new_tokens = max_new_tokens;
-                }
-                model.parse_page(image, &model_options)
-            }
-            Self::PaddleOcrVl(model) => model.parse_page(image, &layout_options(model, options)),
-            Self::GlmOcr(model) => model.parse_page(image, &layout_options(model, options)),
-            Self::TeleOcr(model) => model.parse_page(image, &layout_options(model, options)),
-            Self::VenusOcr(model) => model.parse_page(image, &layout_options(model, options)),
-            Self::LightOnOcr3(model) => model.parse_page(image, &lighton_ocr_options(options)),
-            Self::InfinityParser2(model) => {
-                model.parse_page(image, &infinity_parser2_options(options))
-            }
-            Self::TyphoonOcr2(model) => model.parse_page(image, &typhoon_ocr2_options(options)),
-            Self::ChandraOcr2(model) => model.parse_page(image, &chandra_ocr2_options(options)),
-        }
+        self.dispatch_page(image, options)
     }
 }
 
-fn hpd_options(options: &AnyPageParserOptions) -> HpdGenerationConfig {
-    let mut model_options = HpdGenerationConfig::default();
-    if let Some(max_new_tokens) = options.max_new_tokens {
-        model_options.max_new_tokens = max_new_tokens;
-    }
-    model_options
+macro_rules! token_limit_options {
+    ($($name:ident => $options:ty),* $(,)?) => {
+        $(fn $name(unified: &AnyPageParserOptions) -> $options {
+            let mut options = <$options>::default();
+            if let Some(limit) = unified.max_new_tokens { options.max_new_tokens = limit; }
+            options
+        })*
+    };
 }
 
-fn hunyuan_options(options: &AnyPageParserOptions) -> HunyuanOcrParseOptions {
-    let mut model_options = HunyuanOcrParseOptions::default();
-    if let Some(max_new_tokens) = options.max_new_tokens {
-        model_options.max_new_tokens = max_new_tokens;
-    }
-    model_options
-}
-
-fn jina_options(options: &AnyPageParserOptions) -> JinaOcrParseOptions {
-    let mut model_options = JinaOcrParseOptions::default();
-    if let Some(max_new_tokens) = options.max_new_tokens {
-        model_options.max_new_tokens = max_new_tokens;
-    }
-    model_options
+token_limit_options! {
+    hpd_options => HpdGenerationConfig,
+    hunyuan_options => HunyuanOcrParseOptions,
+    jina_options => JinaOcrParseOptions,
+    monkeyocrv2_options => MonkeyOcrV2ParseOptions,
+    ovisocr2_options => OvisOcr2ParseOptions,
+    ovisocr3_options => OvisOcr3ParseOptions,
+    ocria_options => OcriaParseOptions,
+    lighton_ocr_options => LightOnOcr3ParseOptions,
+    infinity_parser2_options => InfinityParser2ParseOptions,
+    typhoon_ocr2_options => TyphoonOcr2ParseOptions,
+    chandra_ocr2_options => ChandraOcr2ParseOptions,
+    wevisdoc_options => WeVisDocParseOptions,
+    xiaomi_options => XiaomiOcrParseOptions,
+    granite_options => GraniteDoclingParseOptions,
+    youtu_options => YoutuParsingOmniParseOptions,
 }
 
 fn mineru_options(options: &AnyPageParserOptions) -> MinerUParseOptions {
@@ -1060,78 +781,6 @@ fn mineru_diffusion_options(options: &AnyPageParserOptions) -> MinerUDiffusionPa
     model_options
 }
 
-fn monkeyocrv2_options(options: &AnyPageParserOptions) -> MonkeyOcrV2ParseOptions {
-    let mut model_options = MonkeyOcrV2ParseOptions::default();
-    if let Some(max_new_tokens) = options.max_new_tokens {
-        model_options.max_new_tokens = max_new_tokens;
-    }
-    model_options
-}
-
-fn ovisocr2_options(options: &AnyPageParserOptions) -> OvisOcr2ParseOptions {
-    let mut model_options = OvisOcr2ParseOptions::default();
-    if let Some(max_new_tokens) = options.max_new_tokens {
-        model_options.max_new_tokens = max_new_tokens;
-    }
-    model_options
-}
-
-fn ovisocr3_options(options: &AnyPageParserOptions) -> OvisOcr3ParseOptions {
-    let mut model_options = OvisOcr3ParseOptions::default();
-    if let Some(max_new_tokens) = options.max_new_tokens {
-        model_options.max_new_tokens = max_new_tokens;
-    }
-    model_options
-}
-
-fn ocria_options(options: &AnyPageParserOptions) -> OcriaParseOptions {
-    let mut model_options = OcriaParseOptions::default();
-    if let Some(max_new_tokens) = options.max_new_tokens {
-        model_options.max_new_tokens = max_new_tokens;
-    }
-    model_options
-}
-
-fn lighton_ocr_options(options: &AnyPageParserOptions) -> LightOnOcr3ParseOptions {
-    let mut model_options = LightOnOcr3ParseOptions::default();
-    if let Some(max_new_tokens) = options.max_new_tokens {
-        model_options.max_new_tokens = max_new_tokens;
-    }
-    model_options
-}
-
-fn infinity_parser2_options(options: &AnyPageParserOptions) -> InfinityParser2ParseOptions {
-    let mut model_options = InfinityParser2ParseOptions::default();
-    if let Some(max_new_tokens) = options.max_new_tokens {
-        model_options.max_new_tokens = max_new_tokens;
-    }
-    model_options
-}
-
-fn typhoon_ocr2_options(options: &AnyPageParserOptions) -> TyphoonOcr2ParseOptions {
-    let mut model_options = TyphoonOcr2ParseOptions::default();
-    if let Some(max_new_tokens) = options.max_new_tokens {
-        model_options.max_new_tokens = max_new_tokens;
-    }
-    model_options
-}
-
-fn chandra_ocr2_options(options: &AnyPageParserOptions) -> ChandraOcr2ParseOptions {
-    let mut model_options = ChandraOcr2ParseOptions::default();
-    if let Some(max_new_tokens) = options.max_new_tokens {
-        model_options.max_new_tokens = max_new_tokens;
-    }
-    model_options
-}
-
-fn wevisdoc_options(options: &AnyPageParserOptions) -> WeVisDocParseOptions {
-    let mut model_options = WeVisDocParseOptions::default();
-    if let Some(max_new_tokens) = options.max_new_tokens {
-        model_options.max_new_tokens = max_new_tokens;
-    }
-    model_options
-}
-
 fn unlimited_ocr_options(options: &AnyPageParserOptions) -> UnlimitedOcrParseOptions {
     let mut model_options = UnlimitedOcrParseOptions::default();
     if let Some(max_new_tokens) = options.max_new_tokens {
@@ -1140,19 +789,8 @@ fn unlimited_ocr_options(options: &AnyPageParserOptions) -> UnlimitedOcrParseOpt
     model_options
 }
 
-fn xiaomi_options(options: &AnyPageParserOptions) -> XiaomiOcrParseOptions {
-    let mut model_options = XiaomiOcrParseOptions::default();
-    if let Some(max_new_tokens) = options.max_new_tokens {
-        model_options.max_new_tokens = max_new_tokens;
-    }
-    model_options
-}
-
 /// Pass explicit unified overrides to the composed parser.
-fn layout_options<L: LayoutSource, B: RecognitionBackend>(
-    _parser: &LayoutPageParser<L, B>,
-    options: &AnyPageParserOptions,
-) -> LayoutPageParserOptions {
+fn layout_options(options: &AnyPageParserOptions) -> LayoutPageParserOptions {
     let mut document = options.doc_parser.clone();
     if let Some(max_new_tokens) = options.max_new_tokens {
         document = document.with_max_tokens(max_new_tokens);
@@ -1217,9 +855,9 @@ mod tests {
 
     #[test]
     fn model_ids_round_trip_and_unknown_ids_list_the_valid_ones() {
-        for (id, model) in MODEL_IDS {
-            assert_eq!(model.as_str(), *id);
-            assert_eq!(model.to_string(), *id);
+        for model in MODELS {
+            let id = model.as_str();
+            assert_eq!(model.to_string(), id);
             assert_eq!(&id.parse::<AnyPageParserModel>().unwrap(), model);
         }
         // Hub IDs are case-insensitive.
@@ -1229,7 +867,7 @@ mod tests {
         );
         let error = "a/b".parse::<AnyPageParserModel>().unwrap_err().to_string();
         assert!(error.contains("unknown model id \"a/b\""), "{error}");
-        for (id, _) in MODEL_IDS {
+        for id in MODELS.iter().map(|m| m.as_str()) {
             assert!(error.contains(id), "{error}");
         }
     }
@@ -1428,14 +1066,13 @@ mod tests {
     #[test]
     fn layout_options_keep_the_parser_configuration_by_default() {
         let parser = recording_parser();
-        let produced = layout_options(&parser, &AnyPageParserOptions::default());
+        let produced = layout_options(&AnyPageParserOptions::default());
         assert!(produced.config.is_none());
         assert!(produced.doc_parser.max_tokens.is_none());
         assert_eq!(parser.config().max_tokens, 1234);
         assert!(produced.region_batch_size.is_none());
 
         let produced = layout_options(
-            &parser,
             &AnyPageParserOptions::default()
                 .with_max_new_tokens(777)
                 .with_region_batch_size(5),
@@ -1445,7 +1082,6 @@ mod tests {
         assert_eq!(produced.region_batch_size, Some(5));
 
         let produced = layout_options(
-            &parser,
             &AnyPageParserOptions::default().with_doc_parser_options(
                 DocParserOptions::default()
                     .with_max_tokens(333)
@@ -1471,10 +1107,7 @@ mod tests {
         let parser = recording_parser();
         let image = RgbImage::new(100, 100);
         let page = parser
-            .parse_page(
-                &image,
-                &layout_options(&parser, &AnyPageParserOptions::default()),
-            )
+            .parse_page(&image, &layout_options(&AnyPageParserOptions::default()))
             .unwrap();
         assert_eq!(page.blocks.len(), 1);
         assert_eq!(parser.backend().max_new_tokens.get(), 1234);
@@ -1483,7 +1116,6 @@ mod tests {
             .parse_page(
                 &image,
                 &layout_options(
-                    &parser,
                     &AnyPageParserOptions::default()
                         .with_doc_parser_options(DocParserOptions::default().with_max_tokens(333))
                         .with_max_new_tokens(555),

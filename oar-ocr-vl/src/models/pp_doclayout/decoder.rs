@@ -5,14 +5,14 @@
 //! and the shared `MultiScaleDeformableAttention` sampler).
 
 use super::config::PpDocLayoutConfig;
-use super::err::infer_err;
-use super::layers::Activation;
+use super::err::{InferenceResult, infer_err};
+use super::layers::{FeedForward, SelfAttention};
 use crate::error::Error;
 use candle_core::{DType, Tensor};
 use candle_nn::{LayerNorm, Linear, Module, VarBuilder, layer_norm, linear};
 
 /// Spatial size of one feature level.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LevelShape {
     pub height: usize,
     pub width: usize,
@@ -48,10 +48,7 @@ impl MlpPredictionHead {
             } else {
                 hidden_dim
             };
-            layers.push(
-                linear(in_dim, out_dim, layers_vb.pp(i))
-                    .map_err(|e| infer_err("load mlp head layer", e))?,
-            );
+            layers.push(linear(in_dim, out_dim, layers_vb.pp(i)).infer("load mlp head layer")?);
         }
         Ok(Self { layers })
     }
@@ -60,99 +57,12 @@ impl MlpPredictionHead {
         let mut hidden = x.clone();
         let last = self.layers.len().saturating_sub(1);
         for (i, layer) in self.layers.iter().enumerate() {
-            hidden = layer
-                .forward(&hidden)
-                .map_err(|e| infer_err("mlp head layer", e))?;
+            hidden = layer.forward(&hidden).infer("mlp head layer")?;
             if i != last {
-                hidden = hidden.relu().map_err(|e| infer_err("mlp head relu", e))?;
+                hidden = hidden.relu().infer("mlp head relu")?;
             }
         }
         Ok(hidden)
-    }
-}
-
-/// Self-attention over the object queries. Position embeddings are added to
-/// queries and keys but not to values.
-#[derive(Debug)]
-struct QuerySelfAttention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    out_proj: Linear,
-    num_heads: usize,
-    head_dim: usize,
-    scaling: f64,
-}
-
-impl QuerySelfAttention {
-    fn load(hidden_size: usize, num_heads: usize, vb: VarBuilder) -> Result<Self, Error> {
-        let head_dim = hidden_size / num_heads;
-        Ok(Self {
-            q_proj: linear(hidden_size, hidden_size, vb.pp("q_proj"))
-                .map_err(|e| infer_err("load decoder q_proj", e))?,
-            k_proj: linear(hidden_size, hidden_size, vb.pp("k_proj"))
-                .map_err(|e| infer_err("load decoder k_proj", e))?,
-            v_proj: linear(hidden_size, hidden_size, vb.pp("v_proj"))
-                .map_err(|e| infer_err("load decoder v_proj", e))?,
-            out_proj: linear(hidden_size, hidden_size, vb.pp("out_proj"))
-                .map_err(|e| infer_err("load decoder out_proj", e))?,
-            num_heads,
-            head_dim,
-            scaling: (head_dim as f64).powf(-0.5),
-        })
-    }
-
-    fn forward(&self, hidden: &Tensor, position: &Tensor) -> Result<Tensor, Error> {
-        let (batch, seq_len, _) = hidden
-            .dims3()
-            .map_err(|e| infer_err("decoder attention shape", e))?;
-        let query_key_input =
-            (hidden + position).map_err(|e| infer_err("decoder query position add", e))?;
-
-        let split = |t: Tensor| -> Result<Tensor, Error> {
-            t.reshape((batch, seq_len, self.num_heads, self.head_dim))
-                .and_then(|t| t.transpose(1, 2))
-                .and_then(|t| t.contiguous())
-                .map_err(|e| infer_err("decoder attention reshape", e))
-        };
-
-        let query = split(
-            self.q_proj
-                .forward(&query_key_input)
-                .map_err(|e| infer_err("decoder q projection", e))?,
-        )?;
-        let key = split(
-            self.k_proj
-                .forward(&query_key_input)
-                .map_err(|e| infer_err("decoder k projection", e))?,
-        )?;
-        let value = split(
-            self.v_proj
-                .forward(hidden)
-                .map_err(|e| infer_err("decoder v projection", e))?,
-        )?;
-
-        let scores = (query
-            .matmul(
-                &key.transpose(2, 3)
-                    .and_then(|t| t.contiguous())
-                    .map_err(|e| infer_err("decoder key transpose", e))?,
-            )
-            .map_err(|e| infer_err("decoder attention scores", e))?
-            * self.scaling)
-            .map_err(|e| infer_err("decoder attention scaling", e))?;
-        let probs = candle_nn::ops::softmax_last_dim(&scores)
-            .map_err(|e| infer_err("decoder attention softmax", e))?;
-        let context = probs
-            .matmul(&value)
-            .map_err(|e| infer_err("decoder attention context", e))?
-            .transpose(1, 2)
-            .map_err(|e| infer_err("decoder context transpose", e))?
-            .reshape((batch, seq_len, self.num_heads * self.head_dim))
-            .map_err(|e| infer_err("decoder context reshape", e))?;
-        self.out_proj
-            .forward(&context)
-            .map_err(|e| infer_err("decoder output projection", e))
     }
 }
 
@@ -189,17 +99,17 @@ impl DeformableAttention {
                 num_heads * num_levels * num_points * 2,
                 vb.pp("sampling_offsets"),
             )
-            .map_err(|e| infer_err("load sampling_offsets", e))?,
+            .infer("load sampling_offsets")?,
             attention_weights: linear(
                 cfg.d_model,
                 num_heads * num_levels * num_points,
                 vb.pp("attention_weights"),
             )
-            .map_err(|e| infer_err("load attention_weights", e))?,
+            .infer("load attention_weights")?,
             value_proj: linear(cfg.d_model, cfg.d_model, vb.pp("value_proj"))
-                .map_err(|e| infer_err("load value_proj", e))?,
+                .infer("load value_proj")?,
             output_proj: linear(cfg.d_model, cfg.d_model, vb.pp("output_proj"))
-                .map_err(|e| infer_err("load output_proj", e))?,
+                .infer("load output_proj")?,
             num_heads,
             num_levels,
             num_points,
@@ -215,14 +125,12 @@ impl DeformableAttention {
         reference_points: &Tensor,
         shapes: &[LevelShape],
     ) -> Result<Tensor, Error> {
-        let hidden = (hidden + position).map_err(|e| infer_err("deformable position add", e))?;
-        let (batch, num_queries, _) = hidden
-            .dims3()
-            .map_err(|e| infer_err("deformable query shape", e))?;
+        let hidden = (hidden + position).infer("deformable position add")?;
+        let (batch, num_queries, _) = hidden.dims3().infer("deformable query shape")?;
         let value = self
             .value_proj
             .forward(encoder_hidden)
-            .map_err(|e| infer_err("deformable value projection", e))?;
+            .infer("deformable value projection")?;
 
         let offsets = self
             .sampling_offsets
@@ -237,7 +145,7 @@ impl DeformableAttention {
                     2,
                 ))
             })
-            .map_err(|e| infer_err("deformable sampling offsets", e))?;
+            .infer("deformable sampling offsets")?;
 
         let weights = self
             .attention_weights
@@ -250,7 +158,7 @@ impl DeformableAttention {
                     self.num_levels * self.num_points,
                 ))
             })
-            .map_err(|e| infer_err("deformable attention weights", e))?;
+            .infer("deformable attention weights")?;
         let weights = candle_nn::ops::softmax_last_dim(&weights)
             .and_then(|t| {
                 t.reshape((
@@ -261,27 +169,27 @@ impl DeformableAttention {
                     self.num_points,
                 ))
             })
-            .map_err(|e| infer_err("deformable weight softmax", e))?;
+            .infer("deformable weight softmax")?;
 
         let reference = reference_points
             .reshape((batch, num_queries, 1, 1, 1, 4))
-            .map_err(|e| infer_err("deformable reference reshape", e))?;
+            .infer("deformable reference reshape")?;
         let centers = reference
             .narrow(5, 0, 2)
-            .map_err(|e| infer_err("deformable reference centers", e))?;
+            .infer("deformable reference centers")?;
         let sizes = reference
             .narrow(5, 2, 2)
-            .map_err(|e| infer_err("deformable reference sizes", e))?;
+            .infer("deformable reference sizes")?;
 
         let scaled_offsets = ((offsets / self.num_points as f64)
-            .map_err(|e| infer_err("deformable offset scale", e))?
+            .infer("deformable offset scale")?
             .broadcast_mul(&sizes)
-            .map_err(|e| infer_err("deformable offset size", e))?
+            .infer("deformable offset size")?
             * 0.5)
-            .map_err(|e| infer_err("deformable offset half", e))?;
+            .infer("deformable offset half")?;
         let locations = scaled_offsets
             .broadcast_add(&centers)
-            .map_err(|e| infer_err("deformable sampling locations", e))?;
+            .infer("deformable sampling locations")?;
 
         let output = if super::deformable_attn::supports(&value, shapes) {
             super::deformable_attn::multi_scale_deformable_attention(
@@ -296,7 +204,7 @@ impl DeformableAttention {
         };
         self.output_proj
             .forward(&output)
-            .map_err(|e| infer_err("deformable output projection", e))
+            .infer("deformable output projection")
     }
 }
 
@@ -323,22 +231,21 @@ pub(super) fn reference_attention(
             ),
         });
     };
-    let d_model = value
-        .dim(2)
-        .map_err(|e| infer_err("deformable value shape", e))?;
+    let d_model = value.dim(2).infer("deformable value shape")?;
     let head_dim = d_model / num_heads;
     let sampled = sample(
         value,
         locations,
         shapes,
         [batch, num_heads, num_queries, num_points, head_dim],
-    )?;
+    )
+    .infer("deformable bilinear sampling")?;
 
     let weights = weights
         .permute((0, 2, 1, 3, 4))
         .and_then(|t| t.contiguous())
         .and_then(|t| t.reshape((batch, num_heads, num_queries, num_levels, num_points, 1)))
-        .map_err(|e| infer_err("deformable weight permute", e))?;
+        .infer("deformable weight permute")?;
     // Fold (levels, points) into one axis and reduce a rank-3 view. The
     // natural `sum(4).sum(3)` over the rank-6 product is wrong on Metal:
     // candle's strided reduce mis-indexes any non-final axis of a rank>=5
@@ -355,13 +262,13 @@ pub(super) fn reference_attention(
         })
         .and_then(|t| t.sum(1))
         .and_then(|t| t.reshape((batch, num_heads, num_queries, head_dim)))
-        .map_err(|e| infer_err("deformable blend", e))?;
+        .infer("deformable blend")?;
 
     blended
         .permute((0, 2, 1, 3))
         .and_then(|t| t.contiguous())
         .and_then(|t| t.reshape((batch, num_queries, d_model)))
-        .map_err(|e| infer_err("deformable output reshape", e))
+        .infer("deformable output reshape")
 }
 
 /// Bilinear sampling equivalent to `grid_sample(..., align_corners=False,
@@ -372,50 +279,38 @@ fn sample(
     locations: &Tensor,
     shapes: &[LevelShape],
     [batch, num_heads, num_queries, num_points, head_dim]: [usize; 5],
-) -> Result<Tensor, Error> {
+) -> candle_core::Result<Tensor> {
     let device = value.device();
     let value = value
-        .reshape((batch, (), num_heads, head_dim))
-        .and_then(|t| t.permute((0, 2, 1, 3)))
-        .and_then(|t| t.contiguous())
-        .map_err(|e| infer_err("deformable value reshape", e))?;
+        .reshape((batch, (), num_heads, head_dim))?
+        .permute((0, 2, 1, 3))?
+        .contiguous()?;
 
     let mut level_outputs = Vec::with_capacity(shapes.len());
     let mut offset = 0usize;
     for (level, shape) in shapes.iter().enumerate() {
         let (height, width) = (shape.height, shape.width);
         let level_value = value
-            .narrow(2, offset, shape.len())
-            .and_then(|t| t.contiguous())
-            .and_then(|t| t.reshape((batch * num_heads * shape.len(), head_dim)))
-            .map_err(|e| infer_err("deformable level value", e))?;
+            .narrow(2, offset, shape.len())?
+            .contiguous()?
+            .reshape((batch * num_heads * shape.len(), head_dim))?;
         offset += shape.len();
 
         let level_loc = locations
-            .narrow(3, level, 1)
-            .and_then(|t| t.squeeze(3))
-            .and_then(|t| t.permute((0, 2, 1, 3, 4)))
-            .and_then(|t| t.contiguous())
-            .map_err(|e| infer_err("deformable level locations", e))?;
-        let x = level_loc
-            .narrow(4, 0, 1)
-            .and_then(|t| t.squeeze(4))
-            .map_err(|e| infer_err("deformable level x", e))?;
-        let y = level_loc
-            .narrow(4, 1, 1)
-            .and_then(|t| t.squeeze(4))
-            .map_err(|e| infer_err("deformable level y", e))?;
-
-        // align_corners=False maps a normalized coordinate to
-        // `coord * size - 0.5` in pixel space.
-        let gx = ((x * width as f64).map_err(|e| infer_err("deformable x scale", e))? - 0.5)
-            .map_err(|e| infer_err("deformable x shift", e))?;
-        let gy = ((y * height as f64).map_err(|e| infer_err("deformable y scale", e))? - 0.5)
-            .map_err(|e| infer_err("deformable y shift", e))?;
-        let x0 = gx.floor().map_err(|e| infer_err("deformable x floor", e))?;
-        let y0 = gy.floor().map_err(|e| infer_err("deformable y floor", e))?;
-        let wx = (&gx - &x0).map_err(|e| infer_err("deformable x frac", e))?;
-        let wy = (&gy - &y0).map_err(|e| infer_err("deformable y frac", e))?;
+            .narrow(3, level, 1)?
+            .squeeze(3)?
+            .permute((0, 2, 1, 3, 4))?
+            .contiguous()?;
+        // align_corners=False maps each normalized axis into pixel space.
+        let axis = |index, size: usize| -> candle_core::Result<_> {
+            let coord = level_loc.narrow(4, index, 1)?.squeeze(4)?;
+            let grid = ((coord * size as f64)? - 0.5)?;
+            let base = grid.floor()?;
+            let fraction = (&grid - &base)?;
+            Ok((base, fraction))
+        };
+        let (x0, wx) = axis(0, width)?;
+        let (y0, wy) = axis(1, height)?;
 
         let plane = plane_offsets(
             batch,
@@ -426,87 +321,41 @@ fn sample(
             device,
         )?;
 
-        let mut accumulated: Option<Tensor> = None;
-        for (dx, dy) in [(0f64, 0f64), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-            let xi = (&x0 + dx).map_err(|e| infer_err("deformable corner x", e))?;
-            let yi = (&y0 + dy).map_err(|e| infer_err("deformable corner y", e))?;
-
-            let valid = in_range(&xi, width)?
-                .mul(&in_range(&yi, height)?)
-                .map_err(|e| infer_err("deformable corner validity", e))?;
-
-            let xc = clamp_index(&xi, width)?;
-            let yc = clamp_index(&yi, height)?;
-            let flat = ((yc * width as f64).map_err(|e| infer_err("deformable row offset", e))?
-                + xc)
-                .and_then(|t| t + &plane)
-                .map_err(|e| infer_err("deformable flat index", e))?;
-            let flat = flat
-                .flatten_all()
-                .and_then(|t| t.to_dtype(DType::U32))
-                .map_err(|e| infer_err("deformable index cast", e))?;
-
-            let gathered = level_value
-                .index_select(&flat, 0)
-                .and_then(|t| t.reshape((batch, num_heads, num_queries, num_points, head_dim)))
-                .map_err(|e| infer_err("deformable gather", e))?;
-
-            let corner_x = if dx == 0.0 {
-                (1.0 - &wx).map_err(|e| infer_err("deformable weight x", e))?
-            } else {
-                wx.clone()
-            };
-            let corner_y = if dy == 0.0 {
-                (1.0 - &wy).map_err(|e| infer_err("deformable weight y", e))?
-            } else {
-                wy.clone()
-            };
-            let weight = (corner_x * corner_y)
-                .and_then(|w| w * valid)
-                .and_then(|w| w.unsqueeze(4))
-                .map_err(|e| infer_err("deformable corner weight", e))?;
-
-            let contribution = gathered
-                .broadcast_mul(&weight)
-                .map_err(|e| infer_err("deformable corner blend", e))?;
-            accumulated = Some(match accumulated {
-                Some(acc) => (acc + contribution)
-                    .map_err(|e| infer_err("deformable corner accumulate", e))?,
-                None => contribution,
-            });
+        let corner = |dx: f64, dy: f64| -> candle_core::Result<Tensor> {
+            let xi = (&x0 + dx)?;
+            let yi = (&y0 + dy)?;
+            let valid = in_range(&xi, width)?.mul(&in_range(&yi, height)?)?;
+            let xc = xi.clamp(0f64, (width - 1) as f64)?;
+            let yc = yi.clamp(0f64, (height - 1) as f64)?;
+            let index = (((yc * width as f64)? + xc)? + &plane)?;
+            let flat = index.flatten_all()?.to_dtype(DType::U32)?;
+            let gathered = level_value.index_select(&flat, 0)?.reshape((
+                batch,
+                num_heads,
+                num_queries,
+                num_points,
+                head_dim,
+            ))?;
+            let ax = if dx == 0.0 { (1.0 - &wx)? } else { wx.clone() };
+            let ay = if dy == 0.0 { (1.0 - &wy)? } else { wy.clone() };
+            let weight = ((ax * ay)? * valid)?.unsqueeze(4)?;
+            gathered.broadcast_mul(&weight)
+        };
+        let mut sampled = corner(0., 0.)?;
+        for (dx, dy) in [(1., 0.), (0., 1.), (1., 1.)] {
+            sampled = (sampled + corner(dx, dy)?)?;
         }
-
-        let level_output = accumulated
-            .ok_or_else(|| Error::Config {
-                message: "PP-DocLayout: deformable sampling produced no corners".to_string(),
-            })?
-            .unsqueeze(3)
-            .map_err(|e| infer_err("deformable level unsqueeze", e))?;
-        level_outputs.push(level_output);
+        level_outputs.push(sampled.unsqueeze(3)?);
     }
 
-    Tensor::cat(&level_outputs, 3).map_err(|e| infer_err("deformable level concat", e))
+    Tensor::cat(&level_outputs, 3)
 }
 
 /// `1.0` where `coord` is a valid index into `[0, size)`, else `0.0`.
-fn in_range(coord: &Tensor, size: usize) -> Result<Tensor, Error> {
-    let low = coord
-        .ge(0f64)
-        .map_err(|e| infer_err("deformable range low", e))?;
-    let high = coord
-        .le((size - 1) as f64)
-        .map_err(|e| infer_err("deformable range high", e))?;
-    low.mul(&high)
-        .and_then(|t| t.to_dtype(coord.dtype()))
-        .map_err(|e| infer_err("deformable range mask", e))
-}
-
-/// Clamps a coordinate into `[0, size - 1]` so the gather stays in bounds; the
-/// validity mask zeroes out whatever the clamp pulled back in.
-fn clamp_index(coord: &Tensor, size: usize) -> Result<Tensor, Error> {
-    coord
-        .clamp(0f64, (size - 1) as f64)
-        .map_err(|e| infer_err("deformable clamp", e))
+fn in_range(coord: &Tensor, size: usize) -> candle_core::Result<Tensor> {
+    let low = coord.ge(0f64)?;
+    let high = coord.le((size - 1) as f64)?;
+    low.mul(&high)?.to_dtype(coord.dtype())
 }
 
 /// Per-(batch, head) base offsets into the flattened level buffer, broadcast to
@@ -518,34 +367,30 @@ fn plane_offsets(
     num_queries: usize,
     num_points: usize,
     device: &candle_core::Device,
-) -> Result<Tensor, Error> {
+) -> candle_core::Result<Tensor> {
     let values: Vec<f32> = (0..batch * num_heads)
         .map(|i| (i * level_len) as f32)
         .collect();
-    Tensor::from_vec(values, (batch, num_heads, 1, 1), device)
-        .and_then(|t| t.broadcast_as((batch, num_heads, num_queries, num_points)))
-        .and_then(|t| t.contiguous())
-        .map_err(|e| infer_err("deformable plane offsets", e))
+    Tensor::from_vec(values, (batch, num_heads, 1, 1), device)?
+        .broadcast_as((batch, num_heads, num_queries, num_points))?
+        .contiguous()
 }
 
 /// One decoder layer: query self-attention, deformable cross-attention, MLP.
 #[derive(Debug)]
 struct DecoderLayer {
-    self_attn: QuerySelfAttention,
+    self_attn: SelfAttention,
     self_attn_layer_norm: LayerNorm,
     encoder_attn: DeformableAttention,
     encoder_attn_layer_norm: LayerNorm,
-    fc1: Linear,
-    fc2: Linear,
-    final_layer_norm: LayerNorm,
-    activation: Activation,
+    ffn: FeedForward,
 }
 
 impl DecoderLayer {
     fn load(cfg: &PpDocLayoutConfig, vb: VarBuilder) -> Result<Self, Error> {
         let hidden = cfg.d_model;
         Ok(Self {
-            self_attn: QuerySelfAttention::load(
+            self_attn: SelfAttention::load(
                 hidden,
                 cfg.decoder_attention_heads,
                 vb.pp("self_attn"),
@@ -555,21 +400,21 @@ impl DecoderLayer {
                 cfg.layer_norm_eps,
                 vb.pp("self_attn_layer_norm"),
             )
-            .map_err(|e| infer_err("load decoder self_attn_layer_norm", e))?,
+            .infer("load decoder self_attn_layer_norm")?,
             encoder_attn: DeformableAttention::load(cfg, vb.pp("encoder_attn"))?,
             encoder_attn_layer_norm: layer_norm(
                 hidden,
                 cfg.layer_norm_eps,
                 vb.pp("encoder_attn_layer_norm"),
             )
-            .map_err(|e| infer_err("load decoder encoder_attn_layer_norm", e))?,
-            fc1: linear(hidden, cfg.decoder_ffn_dim, vb.pp("fc1"))
-                .map_err(|e| infer_err("load decoder fc1", e))?,
-            fc2: linear(cfg.decoder_ffn_dim, hidden, vb.pp("fc2"))
-                .map_err(|e| infer_err("load decoder fc2", e))?,
-            final_layer_norm: layer_norm(hidden, cfg.layer_norm_eps, vb.pp("final_layer_norm"))
-                .map_err(|e| infer_err("load decoder final_layer_norm", e))?,
-            activation: Activation::parse(&cfg.decoder_activation_function)?,
+            .infer("load decoder encoder_attn_layer_norm")?,
+            ffn: FeedForward::load(
+                hidden,
+                cfg.decoder_ffn_dim,
+                cfg.layer_norm_eps,
+                &cfg.decoder_activation_function,
+                vb.clone(),
+            )?,
         })
     }
 
@@ -581,12 +426,16 @@ impl DecoderLayer {
         encoder_hidden: &Tensor,
         shapes: &[LevelShape],
     ) -> Result<Tensor, Error> {
-        let attn = self.self_attn.forward(hidden, position)?;
-        let hidden = (hidden + attn).map_err(|e| infer_err("decoder self residual", e))?;
+        let query_key = (hidden + position).infer("decoder query position add")?;
+        let attn = self
+            .self_attn
+            .forward(hidden, &query_key)
+            .infer("decoder self-attention")?;
+        let hidden = (hidden + attn).infer("decoder self residual")?;
         let hidden = self
             .self_attn_layer_norm
             .forward(&hidden)
-            .map_err(|e| infer_err("decoder self norm", e))?;
+            .infer("decoder self norm")?;
 
         let cross = self.encoder_attn.forward(
             &hidden,
@@ -595,25 +444,13 @@ impl DecoderLayer {
             reference_points,
             shapes,
         )?;
-        let hidden = (hidden + cross).map_err(|e| infer_err("decoder cross residual", e))?;
+        let hidden = (hidden + cross).infer("decoder cross residual")?;
         let hidden = self
             .encoder_attn_layer_norm
             .forward(&hidden)
-            .map_err(|e| infer_err("decoder cross norm", e))?;
+            .infer("decoder cross norm")?;
 
-        let ffn = self
-            .fc1
-            .forward(&hidden)
-            .map_err(|e| infer_err("decoder fc1", e))?;
-        let ffn = self.activation.apply(&ffn)?;
-        let ffn = self
-            .fc2
-            .forward(&ffn)
-            .map_err(|e| infer_err("decoder fc2", e))?;
-        let hidden = (hidden + ffn).map_err(|e| infer_err("decoder ffn residual", e))?;
-        self.final_layer_norm
-            .forward(&hidden)
-            .map_err(|e| infer_err("decoder ffn norm", e))
+        self.ffn.forward(&hidden)
     }
 }
 
@@ -686,7 +523,7 @@ impl Decoder {
             for i in 0..cfg.decoder_layers {
                 class_embed.push(
                     linear(cfg.d_model, cfg.num_labels(), class_vb.pp(i))
-                        .map_err(|e| infer_err("load decoder class head", e))?,
+                        .infer("load decoder class head")?,
                 );
                 bbox_embed.push(MlpPredictionHead::load(
                     cfg.d_model,
@@ -727,8 +564,8 @@ impl Decoder {
         shared: Option<SharedHeads<'_>>,
     ) -> Result<DecoderOutput, Error> {
         let mut hidden = queries.clone();
-        let mut reference = candle_nn::ops::sigmoid(reference_points)
-            .map_err(|e| infer_err("decoder reference sigmoid", e))?;
+        let mut reference =
+            candle_nn::ops::sigmoid(reference_points).infer("decoder reference sigmoid")?;
         let mut logits = None;
 
         for (idx, layer) in self.layers.iter().enumerate() {
@@ -753,21 +590,18 @@ impl Decoder {
                     bbox_embed[idx].forward(&hidden)?,
                     class_embed[idx]
                         .forward(&hidden)
-                        .map_err(|e| infer_err("decoder class head", e))?,
+                        .infer("decoder class head")?,
                 ),
                 (DecoderHeads::Shared, Some(shared)) => {
                     // Boxes come off the raw states, classes off the normalized
                     // ones, matching PP-DocLayoutV3.
-                    let normed = shared
-                        .norm
-                        .forward(&hidden)
-                        .map_err(|e| infer_err("decoder shared norm", e))?;
+                    let normed = shared.norm.forward(&hidden).infer("decoder shared norm")?;
                     (
                         shared.bbox_embed.forward(&hidden)?,
                         shared
                             .class_embed
                             .forward(&normed)
-                            .map_err(|e| infer_err("decoder shared class head", e))?,
+                            .infer("decoder shared class head")?,
                     )
                 }
                 (DecoderHeads::Shared, None) => {
@@ -777,10 +611,9 @@ impl Decoder {
                 }
             };
 
-            let refined = (corners + inverse_sigmoid(&reference)?)
-                .map_err(|e| infer_err("decoder box refinement", e))?;
-            reference = candle_nn::ops::sigmoid(&refined)
-                .map_err(|e| infer_err("decoder box sigmoid", e))?;
+            let refined =
+                (corners + inverse_sigmoid(&reference)?).infer("decoder box refinement")?;
+            reference = candle_nn::ops::sigmoid(&refined).infer("decoder box sigmoid")?;
             logits = Some(class_logits);
         }
 
@@ -821,18 +654,16 @@ pub(super) fn quad_to_rect(quad: &Tensor) -> Result<Tensor, Error> {
 /// `log(x / (1 - x))` with the upstream clamping.
 pub(super) fn inverse_sigmoid(x: &Tensor) -> Result<Tensor, Error> {
     const EPS: f64 = 1e-5;
-    let x = x
-        .clamp(0f64, 1f64)
-        .map_err(|e| infer_err("inverse sigmoid clamp", e))?;
+    let x = x.clamp(0f64, 1f64).infer("inverse sigmoid clamp")?;
     let numerator = x
         .clamp(EPS, f64::INFINITY)
-        .map_err(|e| infer_err("inverse sigmoid numerator", e))?;
+        .infer("inverse sigmoid numerator")?;
     let denominator = (1.0 - &x)
         .and_then(|t| t.clamp(EPS, f64::INFINITY))
-        .map_err(|e| infer_err("inverse sigmoid denominator", e))?;
+        .infer("inverse sigmoid denominator")?;
     (numerator / denominator)
         .and_then(|t| t.log())
-        .map_err(|e| infer_err("inverse sigmoid log", e))
+        .infer("inverse sigmoid log")
 }
 
 #[cfg(test)]
