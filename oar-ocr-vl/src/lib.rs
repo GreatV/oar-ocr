@@ -90,6 +90,8 @@ pub mod error;
 pub mod geometry;
 #[path = "models/glmocr/mod.rs"]
 pub mod glmocr;
+#[path = "models/granite_docling/mod.rs"]
+pub mod granite_docling;
 #[path = "models/hpd_parsing/mod.rs"]
 pub mod hpd_parsing;
 #[path = "models/hunyuanocr/mod.rs"]
@@ -150,6 +152,9 @@ pub use paddleocr_vl::{
 
 pub use chandra_ocr::{ChandraOcr2, ChandraOcr2ParseOptions, ChandraOcr2Task};
 pub use glmocr::{GlmOcr, GlmOcrLoadOptions};
+pub use granite_docling::{
+    GraniteDocling, GraniteDoclingLoadOptions, GraniteDoclingParseOptions, GraniteDoclingTask,
+};
 pub use hpd_parsing::{HpdGenerationConfig, HpdOutput, HpdParsing, HpdRuntimeStats};
 pub use hunyuanocr::{
     DFlashConfig, DFlashTargetConfig, HunyuanOcr, HunyuanOcrParseOptions, HunyuanOcrVersion,

@@ -8,6 +8,7 @@ This crate provides native Rust inference for document VLMs using [Candle](https
 
 | Model | Parameters | Inference path |
 |---|---:|---|
+| [Granite Docling v2](https://huggingface.co/ibm-granite/granite-docling-v2-2b) | 2B | Page parsing to native DocLang XML, including reading order, locations, tables, formulas and picture descriptions |
 | [Chandra OCR 2](https://huggingface.co/datalab-to/chandra-ocr-2) | 5B | Page OCR to HTML layout blocks with labels and boxes, rendered to Markdown: tables, math, forms, image descriptions and chart data (Qwen3.5; modified OpenRAIL-M weights license) |
 | [GLM-OCR](https://huggingface.co/zai-org/GLM-OCR) | 0.9B | External-layout page parsing, text, table, and formula recognition |
 | [HPD-Parsing](https://huggingface.co/PaddlePaddle/HPD-Parsing) | 1B | Model-native hierarchical full-page parsing with forked KV-prefix reuse and optional P-MTP |
@@ -103,7 +104,7 @@ let options = AnyPageParserOptions::default().with_max_new_tokens(8192);
 let page = parser.parse_page(&image, &options)?;
 ```
 
-Construct it from an already-loaded model with `From`: the model-native parsers (`HpdParsing`, `HunyuanOcr`, `JinaOcr`, `MinerU`, `MinerUDiffusion`, `LightOnOcr3`, `InfinityParser2`, `TyphoonOcr2`, `ChandraOcr2`, `MonkeyOcrV2`, `Ocria`, `OvisOcr2`, `UnlimitedOcr`, `WeVisDoc`, `XiaomiOcr`, `YoutuParsingOmni`) and `LayoutPageParser` compositions over `PpDocLayout` (`PaddleOcrVl`, `GlmOcr`, `TeleOcr`, `MiniCpmOcr`, `Oxr`) or `PpDocLayoutV4` (`PaddleOcrVl`). `AnyPageParserOptions` carries the knobs every parser shares: `max_new_tokens` maps to each model's generation budget (including `MinerUDiffusion`'s `gen_length`), and `region_batch_size` applies to the region-batching parsers (`MinerU` and the layout-composed models); parsers without a matching concept ignore the knob. OXR handles regions one at a time and first predicts their reading order with its own page request; `Oxr::with_reading_order(false)` keeps the detector order instead. Code and chemical-structure regions use OXR's dedicated prompts. The layout detector is any `LayoutSource`; the built-in loader uses PP-DocLayout.
+Construct it from an already-loaded model with `From`: the model-native parsers (`GraniteDocling`, `HpdParsing`, `HunyuanOcr`, `JinaOcr`, `MinerU`, `MinerUDiffusion`, `LightOnOcr3`, `InfinityParser2`, `TyphoonOcr2`, `ChandraOcr2`, `MonkeyOcrV2`, `Ocria`, `OvisOcr2`, `UnlimitedOcr`, `WeVisDoc`, `XiaomiOcr`, `YoutuParsingOmni`) and `LayoutPageParser` compositions over `PpDocLayout` (`PaddleOcrVl`, `GlmOcr`, `TeleOcr`, `MiniCpmOcr`, `Oxr`) or `PpDocLayoutV4` (`PaddleOcrVl`). `AnyPageParserOptions` carries the knobs every parser shares: `max_new_tokens` maps to each model's generation budget (including `MinerUDiffusion`'s `gen_length`), and `region_batch_size` applies to the region-batching parsers (`MinerU` and the layout-composed models); parsers without a matching concept ignore the knob. OXR handles regions one at a time and first predicts their reading order with its own page request; `Oxr::with_reading_order(false)` keeps the detector order instead. Code and chemical-structure regions use OXR's dedicated prompts. The layout detector is any `LayoutSource`; the built-in loader uses PP-DocLayout.
 
 `AnyPageParser::from_dir` loads a named parser from a model directory. The model is always named explicitly by its Hugging Face repo ID (`tencent/HunyuanOCR`, `PaddlePaddle/PaddleOCR-VL-1.5`, …) — most supported models are fine-tunes whose checkpoint configs match their public base models, so the directory cannot identify the model reliably on its own. Each model then loads through its own `from_dir` with its own defaults:
 
@@ -466,6 +467,16 @@ println!("{}", page.markdown.unwrap_or_default());
 `PageParser` follows the official `typhoon-ocr2` package and the model card's Transformers recipe. A page whose long side is under 1,600 pixels is first enlarged to it with Pillow's Lanczos filter, which the model card calls required (`with_upscale_min_long(None)` turns it off). The Transformers processor then resizes the page with torchvision's bicubic filter to 32-pixel multiples within 2,048 to 16,777,216 pixels; the model was trained up to 4 megapixels, and the card reports more accurate text at the larger cap. Decoding is greedy up to 16,384 tokens. The answer goes through a port of the package's `output.py`: text after the JSON is ignored, an answer cut off mid-element keeps its complete elements, and every element becomes a page block with its category and its box normalized to `[0, 1]` (`PageDocument::to_json` gives pixels). The Markdown joins the element texts with blank lines and leaves out headers, footers and page footnotes unless `with_keep_header_footer(true)`. When no element can be recovered, the Markdown is empty and a diagnostic says why, as in the package. Extraction answers become the Markdown as JSON text, and question answers as plain text. `parse_output` applies the same post-processing to raw output, and `raw_output` keeps the text as generated.
 
 The weights are Apache-2.0 and also subject to the [OpenTyphoon Terms and Conditions](https://opentyphoon.ai/tac), which among other things forbid using the output to train or fine-tune models.
+
+### Granite Docling v2
+
+`ibm-granite/granite-docling-v2-2b` reads a whole page with a tiled vision encoder and a Granite decoder. The default `GraniteDoclingTask::DocLang` generates native DocLang with a budget of 16,384 tokens. Use `Detailed` for picture descriptions, `Table` or `Formula` for selected content, and `OcrLayout` for located text. Use `Custom` for a model-card combination such as `<doclang> [<table>, <formula>]`.
+
+`PageParser::parse_page` returns the XML in `raw_output`, normalized blocks, Markdown, and diagnostics for incomplete pages. `GraniteDoclingParseOptions::with_include_headers_footers(true)` keeps page furniture in Markdown. Greedy generation uses the checkpoint's MTP heads when present. Use `GraniteDoclingLoadOptions::with_mtp(false)` for target-only decoding and `with_cuda_graphs(false)` for eager execution.
+
+```bash
+cargo run --release -p oar-ocr-vl --example granite_docling -- --model-dir ibm-granite/granite-docling-v2-2b --prompt '<doclang> [<table>]' page.png
+```
 
 ### Chandra OCR 2
 

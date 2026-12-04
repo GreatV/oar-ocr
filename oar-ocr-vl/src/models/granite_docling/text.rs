@@ -1,0 +1,241 @@
+use super::config::TextConfig;
+use crate::runtime::{
+    attention::{
+        ATTENTION_CHUNK_SCRATCH_BUDGET, attention_query_chunk, flash_attention,
+        scaled_dot_product_attention_gqa,
+    },
+    cache::TrimmableKvCache,
+};
+use candle_core::{DType, Device, Result, Tensor};
+use candle_nn::{
+    Embedding, Linear, Module, RmsNorm, VarBuilder, embedding, linear_no_bias, rms_norm,
+};
+
+/// Select the first vocabulary index on ties, including CUDA half-precision logits.
+pub(super) fn greedy_ids(logits: &Tensor) -> Result<Vec<u32>> {
+    let vocab = logits.dim(candle_core::D::Minus1)?;
+    let rows = logits.reshape(((), vocab))?;
+    #[cfg(feature = "cuda")]
+    if rows.device().is_cuda() {
+        use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32};
+        let tokens = if rows.dtype() == DType::BF16 {
+            rows.contiguous()?.apply_op1_no_bwd(&ArgmaxFirstBf16)?
+        } else {
+            rows.to_dtype(DType::F32)?
+                .contiguous()?
+                .apply_op1_no_bwd(&ArgmaxFirstF32)?
+        };
+        return tokens.to_vec1();
+    }
+    rows.argmax(1)?.to_vec1()
+}
+
+/// Half-split RoPE tables shared by the target and the independently positioned MTP heads.
+pub(super) struct Rope {
+    cos: Tensor,
+    sin: Tensor,
+}
+impl Rope {
+    pub fn new(c: &TextConfig, len: usize, dtype: DType, device: &Device) -> Result<Self> {
+        let half = c.hidden_size / c.num_attention_heads / 2;
+        let freq: Vec<_> = (0..half)
+            .map(|i| c.rope_parameters.rope_theta.powf(-(i as f64) / half as f64) as f32)
+            .collect();
+        let phase = Tensor::arange(0u32, len as u32, device)?
+            .to_dtype(DType::F32)?
+            .unsqueeze(1)?
+            .broadcast_mul(&Tensor::from_vec(freq, (1, half), device)?)?;
+        Ok(Self {
+            cos: phase.cos()?.to_dtype(dtype)?,
+            sin: phase.sin()?.to_dtype(dtype)?,
+        })
+    }
+    pub fn at(&self, start: usize, len: usize) -> Result<(Tensor, Tensor)> {
+        Ok((
+            self.cos.narrow(0, start, len)?,
+            self.sin.narrow(0, start, len)?,
+        ))
+    }
+}
+
+pub(super) struct Block {
+    norm: RmsNorm,
+    post: RmsNorm,
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
+    gate: Linear,
+    up: Linear,
+    down: Linear,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    scale: f64,
+    residual: f64,
+}
+impl Block {
+    pub fn load(c: &TextConfig, vb: VarBuilder) -> Result<Self> {
+        let d = c.hidden_size;
+        let hd = d / c.num_attention_heads;
+        let attn = vb.pp("self_attn");
+        let mlp = vb.pp("mlp");
+        Ok(Self {
+            norm: rms_norm(d, c.rms_norm_eps, vb.pp("input_layernorm"))?,
+            post: rms_norm(d, c.rms_norm_eps, vb.pp("post_attention_layernorm"))?,
+            q: linear_no_bias(d, d, attn.pp("q_proj"))?,
+            k: linear_no_bias(d, hd * c.num_key_value_heads, attn.pp("k_proj"))?,
+            v: linear_no_bias(d, hd * c.num_key_value_heads, attn.pp("v_proj"))?,
+            out: linear_no_bias(d, d, attn.pp("o_proj"))?,
+            gate: linear_no_bias(d, c.intermediate_size, mlp.pp("gate_proj"))?,
+            up: linear_no_bias(d, c.intermediate_size, mlp.pp("up_proj"))?,
+            down: linear_no_bias(c.intermediate_size, d, mlp.pp("down_proj"))?,
+            heads: c.num_attention_heads,
+            kv_heads: c.num_key_value_heads,
+            head_dim: hd,
+            scale: c.attention_multiplier,
+            residual: c.residual_multiplier,
+        })
+    }
+    fn qkv(&self, x: &Tensor, cs: &(Tensor, Tensor)) -> Result<(Tensor, Tensor, Tensor)> {
+        let norm = self.norm.forward(x)?;
+        let (b, s, _) = x.dims3()?;
+        let project = |p: &Linear, h| {
+            p.forward(&norm)?
+                .reshape((b, s, h, self.head_dim))?
+                .transpose(1, 2)?
+                .contiguous()
+        };
+        let rotate = |p| candle_nn::rotary_emb::rope(&p, &cs.0.contiguous()?, &cs.1.contiguous()?);
+        Ok((
+            rotate(project(&self.q, self.heads)?)?,
+            rotate(project(&self.k, self.kv_heads)?)?,
+            project(&self.v, self.kv_heads)?,
+        ))
+    }
+    fn finish(&self, x: &Tensor, attn: Tensor) -> Result<Tensor> {
+        let attn = attn.transpose(1, 2)?.reshape(x.shape())?;
+        let x = (x + (self.out.forward(&attn)? * self.residual)?)?;
+        let norm = self.post.forward(&x)?;
+        let mid = (self.gate.forward(&norm)?.silu()? * self.up.forward(&norm)?)?;
+        x + (self.down.forward(&mid)? * self.residual)?
+    }
+    pub fn forward(
+        &self,
+        x: &Tensor,
+        cs: &(Tensor, Tensor),
+        cache: &mut TrimmableKvCache,
+    ) -> Result<Tensor> {
+        let (q, k, v) = self.qkv(x, cs)?;
+        let past = cache.current_seq_len();
+        let (k, v) = cache.append(&k, &v)?;
+        let len = q.dim(2)?;
+        let attn = if let Some(attn) = flash_attention(&q, &k, &v, self.scale, len > 1)? {
+            attn
+        } else {
+            let chunk =
+                attention_query_chunk(self.heads, past + len, ATTENTION_CHUNK_SCRATCH_BUDGET);
+            let mut chunks = Vec::new();
+            for offset in (0..len).step_by(chunk) {
+                let count = chunk.min(len - offset);
+                let keys = past + offset + count;
+                chunks.push(scaled_dot_product_attention_gqa(
+                    &q.narrow(2, offset, count)?,
+                    &k.narrow(2, 0, keys)?,
+                    &v.narrow(2, 0, keys)?,
+                    None,
+                    self.scale,
+                    count > 1,
+                    self.heads / self.kv_heads,
+                )?);
+            }
+            Tensor::cat(&chunks, 2)?
+        };
+        self.finish(x, attn)
+    }
+    #[cfg(feature = "cuda")]
+    pub fn graph_forward(
+        &self,
+        x: &Tensor,
+        cs: &(Tensor, Tensor),
+        kv: &(Tensor, Tensor),
+        lengths: &Tensor,
+        query_lengths: &Tensor,
+    ) -> Result<Tensor> {
+        use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
+        let (q, k, v) = self.qkv(x, cs)?;
+        let append = DynamicKvAppend {
+            query_len: q.dim(2)?,
+            cache_len: kv.0.dim(2)?,
+        };
+        kv.0.inplace_op3(&k.contiguous()?, lengths, &append)?;
+        kv.1.inplace_op3(&v.contiguous()?, lengths, &append)?;
+        // Match eager FlashAttention's accumulation; only the live KV bound changes on replay.
+        let packed = |t: &Tensor| t.squeeze(0)?.transpose(0, 1);
+        let attn = candle_flash_attn::flash_attn_varlen(
+            &packed(&q)?,
+            &packed(&kv.0)?,
+            &packed(&kv.1)?,
+            query_lengths,
+            lengths,
+            append.query_len,
+            append.cache_len,
+            self.scale as f32,
+            append.query_len > 1,
+        )?
+        .transpose(0, 1)?
+        .unsqueeze(0)?;
+        self.finish(x, attn)
+    }
+}
+
+pub(super) struct Text {
+    pub embed: Embedding,
+    pub blocks: Vec<Block>,
+    pub norm: RmsNorm,
+    pub head: Linear,
+    pub multiplier: f64,
+    pub logits_scaling: f64,
+}
+impl Text {
+    pub fn load(c: &TextConfig, vb: VarBuilder) -> Result<Self> {
+        let text = vb.pp("model.text_model");
+        let embed = embedding(c.vocab_size, c.hidden_size, text.pp("embed_tokens"))?;
+        let head = if !c.tie_word_embeddings {
+            linear_no_bias(c.hidden_size, c.vocab_size, vb.pp("lm_head"))?
+        } else {
+            Linear::new(embed.embeddings().clone(), None)
+        };
+        Ok(Self {
+            head,
+            embed,
+            blocks: (0..c.num_hidden_layers)
+                .map(|i| Block::load(c, text.pp("layers").pp(i)))
+                .collect::<Result<_>>()?,
+            norm: rms_norm(c.hidden_size, c.rms_norm_eps, text.pp("norm"))?,
+            multiplier: c.embedding_multiplier,
+            logits_scaling: c.logits_scaling,
+        })
+    }
+    pub fn forward(
+        &self,
+        emb: &Tensor,
+        rope: &Rope,
+        kv: &mut [TrimmableKvCache],
+        deep: &[Tensor],
+        positions: &Tensor,
+    ) -> Result<Tensor> {
+        let cs = rope.at(kv[0].current_seq_len(), emb.dim(1)?)?;
+        let mut x = (emb * self.multiplier)?;
+        for (i, (block, cache)) in self.blocks.iter().zip(kv).enumerate() {
+            x = block.forward(&x, &cs, cache)?;
+            if let Some(tap) = deep.get(i) {
+                x = x.squeeze(0)?.index_add(positions, tap, 0)?.unsqueeze(0)?;
+            }
+        }
+        self.norm.forward(&x)
+    }
+    pub fn logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        self.head.forward(hidden)? / self.logits_scaling
+    }
+}

@@ -119,7 +119,9 @@ pub(crate) fn recognize(
         .into_iter()
         .map(|page| {
             let json = page.to_json();
-            let text = if format == IndraFormat::Text {
+            let text = if format == IndraFormat::Doclang {
+                page.to_doclang()
+            } else if format == IndraFormat::Text {
                 page.lines
                     .iter()
                     .map(|line| line.text.as_str())

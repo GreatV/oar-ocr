@@ -1289,6 +1289,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Pages whose long side is under 1,600 pixels are enlarged to it first, as the model card requires, and pages are read at up to 16.7 megapixels; block boxes are normalized to `[0, 1]`. The weights are Apache-2.0 and also subject to the [OpenTyphoon Terms and Conditions](https://opentyphoon.ai/tac). See the [crate guide](../oar-ocr-vl/README.md#typhoon-ocr-v2) for the decoding and post-processing details.
 
+## Granite Docling v2 and DocLang export
+
+Select the explicit repository ID `ibm-granite/granite-docling-v2-2b` for native DocLang page parsing. The CLI downloads from ModelScope by default. Use `--source huggingface` to select the Hugging Face mirror or `--model-dir` to load a local checkpoint.
+
+```bash
+oar parse --model ibm-granite/granite-docling-v2-2b --format doclang document.pdf
+oar structure --format doclang -o pages document.pdf
+oar indra --format doclang page.png
+```
+
+In Rust, use `PageDocument::to_doclang()`, `DocumentOutput::to_doclang()`, `StructureResult::to_doclang(width, height)`, or `IndraPage::to_doclang()`. See the [DocLang export format](page-format.md#doclang-export).
+
 ## Chandra OCR 2
 
 [Chandra OCR 2](https://huggingface.co/datalab-to/chandra-ocr-2) writes whole pages as HTML layout blocks, each with a label and a box, holding paragraphs, tables, math, forms, image descriptions and chart data, and renders them to Markdown without page headers and footers. Select it with the explicit ID `datalab-to/chandra-ocr-2` through `AnyPageParser` and `oar parse --model`.

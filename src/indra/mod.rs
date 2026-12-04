@@ -463,7 +463,52 @@ pub struct IndraPage {
     pub markdown: String,
 }
 
+impl IndraBlock {
+    fn canonical_label(&self) -> &str {
+        match self.label.as_str() {
+            "Text" => "text",
+            "Section-Header" => "paragraph_title",
+            "Page-Header" => "header",
+            "Page-Footer" => "footer",
+            "List-Group" => "list",
+            "Table" => "table",
+            "Caption" => "figure_table_chart_title",
+            "Footnote" => "footnote",
+            "Table-Of-Contents" => "content",
+            other => other,
+        }
+    }
+}
+
 impl IndraPage {
+    /// Export layout blocks (or individual lines on a sparse page) as DocLang.
+    pub fn to_doclang(&self) -> String {
+        let mut xml = String::from("<doclang>");
+        let mut push = |label: &str, bbox, text: &str| {
+            oar_ocr_core::domain::doclang::push_block(
+                &mut xml,
+                label,
+                oar_ocr_core::domain::doclang::normalize(bbox, self.width, self.height),
+                text,
+            )
+        };
+        if self.blocks.is_empty() {
+            for line in &self.lines {
+                push("text", line.bbox, &line.text);
+            }
+        } else {
+            for block in &self.blocks {
+                push(
+                    block.canonical_label(),
+                    block.bbox,
+                    block.html.as_deref().unwrap_or(&block.text),
+                );
+            }
+        }
+        xml.push_str("</doclang>");
+        xml
+    }
+
     /// Exports this page in the shared page JSON format
     /// (`docs/page-format.md`) with `pipeline` `"indra"`.
     ///
@@ -481,18 +526,7 @@ impl IndraPage {
             .iter()
             .enumerate()
             .map(|(i, block)| {
-                let canonical = match block.label.as_str() {
-                    "Text" => "text",
-                    "Section-Header" => "paragraph_title",
-                    "Page-Header" => "header",
-                    "Page-Footer" => "footer",
-                    "List-Group" => "list",
-                    "Table" => "table",
-                    "Caption" => "figure_table_chart_title",
-                    "Footnote" => "footnote",
-                    "Table-Of-Contents" => "content",
-                    other => other,
-                };
+                let canonical = block.canonical_label();
                 let mut value = serde_json::json!({
                     "type": canonical,
                     // Boxes are rounded to 0.1 px; widen without float noise.
@@ -1514,6 +1548,29 @@ fn input_error(e: ort::Error) -> OCRError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doclang_uses_upright_dimensions_for_sparse_pages() {
+        let page = IndraPage {
+            index: 0,
+            width: 100,
+            height: 200,
+            rotation: 90,
+            skew: 0.,
+            vertical: false,
+            blocks: Vec::new(),
+            lines: vec![IndraLine {
+                bbox: [0., 0., 50., 50.],
+                text: "A & B".into(),
+                confidence: 1.,
+            }],
+            markdown: String::new(),
+        };
+        assert_eq!(
+            page.to_doclang(),
+            r#"<doclang><text><location value="0"/><location value="0"/><location value="256"/><location value="128"/>A &amp; B</text></doclang>"#
+        );
+    }
 
     /// numpy's arange makes the third fine angle around 0 read
     /// -0.30000000000000004, which passes the deskew threshold; `-0.5 + 0.2`

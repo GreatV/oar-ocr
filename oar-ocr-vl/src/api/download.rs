@@ -171,6 +171,8 @@ fn encode_path(value: &str) -> String {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct AnyPageParserPretrainedOptions {
+    /// Granite Docling acceleration options.
+    pub granite_docling: crate::GraniteDoclingLoadOptions,
     /// GLM-OCR load options.
     pub glm: crate::GlmOcrLoadOptions,
     /// Jina OCR load options.
@@ -187,6 +189,15 @@ pub struct AnyPageParserPretrainedOptions {
 }
 
 impl AnyPageParserPretrainedOptions {
+    /// Set the Granite Docling acceleration options.
+    pub fn with_granite_docling_options(
+        mut self,
+        options: crate::GraniteDoclingLoadOptions,
+    ) -> Self {
+        self.granite_docling = options;
+        self
+    }
+
     /// Set the GLM-OCR load options.
     pub fn with_glm_options(mut self, options: crate::GlmOcrLoadOptions) -> Self {
         self.glm = options;

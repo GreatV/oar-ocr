@@ -17,7 +17,7 @@
 //! `first_step_top3` (`[token_id, logit]` triples), and `generated_ids`.
 //!
 //! Every test reads `<PREFIX>_MODEL_DIR` and `<PREFIX>_ALIGNMENT_FIXTURE`
-//! and skips when either is unset; the prefixes are `XIAOMIOCR`, `OCRIA`,
+//! and skips when either is unset; the prefixes are `GRANITEDOCLING`, `XIAOMIOCR`, `OCRIA`,
 //! `MINERU`, `TELEOCR` and `PADDLEOCRVL`:
 //!
 //! ```bash
@@ -186,4 +186,30 @@ fn paddleocr_vl() {
         .generate_traced(&case.image, PaddleOcrVlTask::Ocr, case.budget())
         .expect("traced generation");
     case.assert_matches(&trace.tokens, &trace.step_top);
+}
+
+#[test]
+fn granite_docling() {
+    use oar_ocr_vl::{GraniteDocling, GraniteDoclingLoadOptions, GraniteDoclingTask};
+    let Some(case) = Case::load("GRANITEDOCLING") else {
+        return;
+    };
+    let run = |mtp| {
+        let model = GraniteDocling::from_dir_with_options(
+            &case.model_dir,
+            Case::runtime(),
+            GraniteDoclingLoadOptions::default().with_mtp(mtp),
+        )
+        .expect("load Granite Docling");
+        model
+            .generate_traced(&case.image, &GraniteDoclingTask::DocLang, case.budget())
+            .expect("Granite Docling generation")
+    };
+    let drafted = run(true);
+    case.assert_matches(&drafted.tokens, &drafted.step_top);
+    let greedy = run(false);
+    assert_eq!(
+        drafted.tokens, greedy.tokens,
+        "verified MTP and target-only greedy decode"
+    );
 }
