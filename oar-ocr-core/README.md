@@ -4,7 +4,7 @@ ONNX Runtime predictors for text, layout, tables, formulas, and document preproc
 
 Three layers connect the predictor API to inference. **Tasks** define the inputs and results, **adapters** preprocess images and decode outputs, and **models** run tensors through ONNX Runtime sessions.
 
-## Installation and features
+## Installation and Features
 
 ```bash
 cargo add oar-ocr-core
@@ -19,7 +19,7 @@ cargo add oar-ocr-core
 | `directml`, `coreml` | Enable DirectML on Windows or Core ML on Apple platforms. |
 | `webgpu`, `openvino` | Enable WebGPU on supported targets or Intel OpenVINO. |
 
-The higher-level crate forwards these features. [Provider requirements and feature combinations](https://github.com/GreatV/oar-ocr/blob/main/docs/features.md)
+The higher-level crate forwards these features. See the [Cargo feature guide](https://github.com/GreatV/oar-ocr/blob/main/docs/features.md) for provider requirements and feature combinations.
 
 ## Quick Start
 
@@ -71,7 +71,7 @@ for block in &pages.elements[0] {
 }
 ```
 
-## Available predictors
+## Available Predictors
 
 | Predictor | Output |
 |---|---|

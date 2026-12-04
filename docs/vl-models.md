@@ -1,11 +1,11 @@
-# Vision-language model reference
+# Vision-Language Model Reference
 
-Choose a checkpoint by its Hugging Face repository ID. The [VL quick start](../oar-ocr-vl/README.md#quick-start) covers loading, devices and page export. For shared region budgets, label handling and Markdown assembly, see [DocParser](#docparser).
+Choose a checkpoint by its Hugging Face repository ID. The [VL quick start](../oar-ocr-vl/README.md#quick-start) covers loading, devices, and page export. For shared region budgets, label handling, and Markdown assembly, see [DocParser](#docparser).
 
 
 ## PaddleOCR-VL
 
-[PaddlePaddle/PaddleOCR-VL](https://huggingface.co/PaddlePaddle/PaddleOCR-VL) · [PaddlePaddle/PaddleOCR-VL-1.5](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5) · [PaddlePaddle/PaddleOCR-VL-1.6](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6) · [PaddlePaddle/PaddleOCR-VL-1.8](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8)
+[PaddlePaddle/PaddleOCR-VL](https://huggingface.co/PaddlePaddle/PaddleOCR-VL), [PaddlePaddle/PaddleOCR-VL-1.5](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5), [PaddlePaddle/PaddleOCR-VL-1.6](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6), [PaddlePaddle/PaddleOCR-VL-1.8](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8)
 
 - Pass one `PaddleOcrVlTask` per image to `generate`. Base tasks are `Ocr`, `Table`, `Formula` and `Chart`. Versions 1.5 onward add `Spotting` and `Seal`. The 1.6 region-aware refinement and the new 1.8 recognition weights use the 1.5 loader. The official 1.8 page pipeline pairs them with PP-DocLayoutV4.
 - Region crops follow PaddleX bounds of 112,896–1,003,520 pixels, or up to 1,605,632 for spotting. Standalone generation follows the checkpoint processor. `paddleocr_vl::postprocess_spotting_output(raw, width, height)` returns texts, pixel quadrilaterals and Markdown.
@@ -14,7 +14,7 @@ Choose a checkpoint by its Hugging Face repository ID. The [VL quick start](../o
 
 ## PP-DocLayout
 
-[PaddlePaddle/PP-DocLayoutV2_safetensors](https://huggingface.co/PaddlePaddle/PP-DocLayoutV2_safetensors) · [PaddlePaddle/PP-DocLayoutV3_safetensors](https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_safetensors) · [PaddlePaddle/PP-DocLayoutV4_safetensors](https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_safetensors)
+[PaddlePaddle/PP-DocLayoutV2_safetensors](https://huggingface.co/PaddlePaddle/PP-DocLayoutV2_safetensors), [PaddlePaddle/PP-DocLayoutV3_safetensors](https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_safetensors), [PaddlePaddle/PP-DocLayoutV4_safetensors](https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_safetensors)
 
 - Load the `_safetensors` checkpoints. `PpDocLayout` selects V2 or V3 from `config.json`. V2 uses per-class score thresholds. V3 uses a single `with_score_threshold` and masks for rectangular, quadrilateral or polygon crops. `LayoutShapeMode::Auto` follows PaddleX geometry.
 - Both apply strict score thresholds, same- and cross-class NMS, large-image filtering and class-specific containment. `with_max_elements` changes the default cap of 100 surviving regions. `with_postprocess_options` configures filtering. `LayoutSource::detect_with_options` returns rectangles, aligned crop polygons and a trace.
@@ -78,7 +78,7 @@ Choose a checkpoint by its Hugging Face repository ID. The [VL quick start](../o
 - A SigLIP2 NaViT tokenizer feeds a tied Qwen3-0.6B decoder. The page parser pairs PP-DocLayout regions with OXR's grounding-box reading-order prompt. The official pipeline uses D-FINE. Invalid permutations fall back to detector order. `Oxr::with_reading_order(false)` skips the ordering request.
 - `Oxr::generate` accepts `OxrTask::{Text, Formula, Table, Code, ChemicalStructure, WholePage}`. `generate_with_options` accepts `OxrGenerationOptions`. Defaults are 32-pixel alignment, 200,704–921,600 pixels, greedy decoding, repetition penalty 1.0 and stop IDs 151643 and 151645. Pillow-exact bilinear filtering can differ from the official torchvision processor by one intensity level. Generation is sequential and eager. Non-null `fullatt_block_indexes` are unsupported.
 - Any `LayoutSource` can supply regions. Set pixel bounds (`with_min_pixels`, `with_max_pixels`) and repetition penalty through `Oxr::with_generation_options`, and the region budget via `DocParserConfig::max_tokens`. Code and chemical structures keep indentation, SMILES and repeated lines. Token-limited crops retain their first response. The official pipeline retries tables at 0.75× scale and text-like crops at penalty ≥1.1. Crop bounds truncate toward zero here and round ties to even upstream.
-- Accept the publisher's license before using local or auto-downloaded Hugging Face weights. It supplements Apache 2.0 with commercial thresholds, attribution and restrictions on competing hosted APIs. [OXR License](https://huggingface.co/SoMarkAI/OXR-1.0/blob/main/LICENSE)
+- Accept the [OXR License](https://huggingface.co/SoMarkAI/OXR-1.0/blob/main/LICENSE) before using local or auto-downloaded Hugging Face weights. It supplements Apache 2.0 with commercial thresholds, attribution, and restrictions on competing hosted APIs.
 
 ## Xiaomi-OCR-0
 
@@ -95,11 +95,11 @@ Choose a checkpoint by its Hugging Face repository ID. The [VL quick start](../o
 - This Qwen3.5-4B fine-tune uses the Xiaomi-OCR-0 engine with the model directory's `prompt.txt` system turn, an image-only user turn, thinking off and greedy decoding up to 24,576 tokens. Pages contain HTML tables and chart data, LaTeX and Mermaid diagrams.
 - `generate` returns the raw fenced answer. `parse` and `PageParser` strip its outer Markdown fence, retaining `<page_header>`, `<page_footer>`, `<page_number>`, `<watermark>` and `![label: description]`. The benchmark scorer separately removes furniture, diagrams and image markers. The publisher's `ocria_grounding` layout-box code is outside this parser.
 - `PageParser` downscales above the published 4.1-megapixel budget with Lanczos (about 210 DPI on letter). `OcriaParseOptions::with_max_pixels` changes or removes the limit. Direct generation uses `256²`–`4096²` bounds, so a 300-DPI page costs about twice the image tokens.
-- The weights and prompt come from a local directory or a pinned snapshot downloaded directly from LlamaIndex. Accept the license before use. It permits research, personal use and organizations under $2M in both annual revenue and total funding. Above either threshold, or for a parsing, OCR or extraction product competing with LlamaParse or LlamaCloud, a commercial license is required. [OCRia-1 Model and Code License](https://huggingface.co/llamaindex/OCRia-1/blob/main/LICENSE)
+- The weights and prompt come from a local directory or a pinned snapshot downloaded directly from LlamaIndex. Accept the [OCRia-1 Model and Code License](https://huggingface.co/llamaindex/OCRia-1/blob/main/LICENSE) before use. It permits research, personal use, and organizations under $2M in both annual revenue and total funding. Above either threshold, or for a parsing, OCR, or extraction product competing with LlamaParse or LlamaCloud, a commercial license is required.
 
 ## LightOnOCR-3
 
-[lightonai/LightOnOCR-3-0.8B](https://huggingface.co/lightonai/LightOnOCR-3-0.8B) · [lightonai/LightOnOCR-3-1B](https://huggingface.co/lightonai/LightOnOCR-3-1B) · [lightonai/LightOnOCR-3-4B](https://huggingface.co/lightonai/LightOnOCR-3-4B)
+[lightonai/LightOnOCR-3-0.8B](https://huggingface.co/lightonai/LightOnOCR-3-0.8B), [lightonai/LightOnOCR-3-1B](https://huggingface.co/lightonai/LightOnOCR-3-1B), [lightonai/LightOnOCR-3-4B](https://huggingface.co/lightonai/LightOnOCR-3-4B)
 
 - Select the checkpoint with `LightOnOcr3Variant`, such as `LightOnOcr3Variant::V1B`. The 0.8B and 4B variants use Qwen3.5 with torchvision bicubic resizing to 32-pixel multiples within checkpoint bounds. The 1B retains LightOnOCR-2's Pixtral encoder and Qwen3 decoder, rounding up to 14-pixel patches.
 - The default image-only prompt transcribes a page to Markdown. `LightOnOcr3ParseOptions::with_mode(LightOnOcr3Mode::Grounding)` selects the `grounding` prompt, emitting `![label](x1,y1,x2,y2)` on a 0–1000 grid, image descriptions and chart data as HTML. Each marker yields a labeled block. A trailing `+` joins a continuation to its previous paragraph, including across columns.
@@ -116,12 +116,12 @@ Choose a checkpoint by its Hugging Face repository ID. The [VL quick start](../o
 
 ## Typhoon OCR V2
 
-[typhoon-ai/typhoon-ocr2-0.8b](https://huggingface.co/typhoon-ai/typhoon-ocr2-0.8b) · [typhoon-ai/typhoon-ocr2-2b](https://huggingface.co/typhoon-ai/typhoon-ocr2-2b)
+[typhoon-ai/typhoon-ocr2-0.8b](https://huggingface.co/typhoon-ai/typhoon-ocr2-0.8b), [typhoon-ai/typhoon-ocr2-2b](https://huggingface.co/typhoon-ai/typhoon-ocr2-2b)
 
 - Both Thai/English checkpoints use the shared Qwen3.5 engine. The 0.8B derives from OvisOCR2 and the 2B from Infinity-Parser2-Flash. `TyphoonOcr2::from_dir` accepts either. `TyphoonOcr2Task::Parse` uses doc2json for ordered categories, boxes, Markdown text, HTML tables and LaTeX. The 2B also supports `ExtractAll`, named `ExtractFields` (JSON), and `Ask` (plain text).
 - Pages below a 1600-pixel long edge are enlarged with Pillow Lanczos unless `with_upscale_min_long(None)` is set. Torchvision bicubic then fits a 32-pixel grid in 2048–16,777,216 pixels. Training used up to 4 MP, and the card reports better recognition at the larger cap. The upstream PDF target is 2048 pixels on the long edge (about 175 DPI on A4 or 186 on letter).
 - Greedy decoding allows 16,384 tokens. As in upstream `output.py`, parsing ignores text after JSON, recovers complete elements after truncation and normalizes boxes. Markdown joins elements with blank lines and omits headers, footers and page footnotes unless `with_keep_header_footer(true)`. An unrecoverable answer yields empty Markdown and a diagnostic. Extraction and question answers are returned as Markdown text. `parse_output` processes raw responses and `raw_output` retains them.
-- The Apache-2.0 weights also carry terms forbidding use of the output to train or fine-tune models. [OpenTyphoon Terms and Conditions](https://opentyphoon.ai/tac)
+- The Apache-2.0 weights are also subject to the [OpenTyphoon Terms and Conditions](https://opentyphoon.ai/tac), which forbid using the output to train or fine-tune models.
 
 ## Chandra OCR 2
 
@@ -130,7 +130,7 @@ Choose a checkpoint by its Hugging Face repository ID. The [VL quick start](../o
 - `ChandraOcr2Task::OcrLayout` on the shared Qwen3.5 engine produces HTML `<div>` blocks with a `data-label` (19 labels) and `data-bbox` on a 0–1000 grid. Content includes tables, `<math>`, form checkboxes, image descriptions and chart data. `ChandraOcr2Task::Ocr` asks for plain HTML.
 - The image path enlarges short edges below 1536 with Pillow Lanczos. Use `with_min_image_dim(None)` and `--dpi 192` to match upstream PDF rendering. A Lanczos fit to a 28-pixel grid within 1792×28 to 3072×2048 pixels precedes torchvision's bicubic resize to the 32-pixel grid. Greedy decoding allows 12,384 tokens. Upstream's vLLM backend also retries repetitive pages with sampling.
 - The `chandra/output.py` and `markdownify` conversions preserve inner HTML and normalize boxes. Blank blocks drop out and unreadable boxes cover the page. Markdown keeps HTML tables and inline/display dollar math. Use `with_include_headers_footers(true)` to retain furniture or `with_include_images(false)` to drop references of the form `![description](<md5>_<n>_img.webp)`. `parse_output` processes raw HTML and `raw_output` retains it.
-- Auto-download includes the modified OpenRAIL-M license. Free use covers research, personal use, and organizations under $2M in both revenue and funding. Datalab competitors are excluded. Use restrictions, attribution and share-alike terms extend to output. [Broader licenses](https://www.datalab.to/pricing)
+- Auto-download includes the modified OpenRAIL-M license. Free use covers research, personal use, and organizations under $2M in both revenue and funding. Datalab competitors are excluded. Use restrictions, attribution, and share-alike terms extend to output; see [Datalab pricing](https://www.datalab.to/pricing) for broader licenses.
 
 ## Youtu-Parsing-Omni
 
@@ -143,14 +143,14 @@ Choose a checkpoint by its Hugging Face repository ID. The [VL quick start](../o
 
 ## WeVisDoc
 
-[tencent/WeVisDoc-2B](https://huggingface.co/tencent/WeVisDoc-2B) · [tencent/WeVisDoc-4B](https://huggingface.co/tencent/WeVisDoc-4B)
+[tencent/WeVisDoc-2B](https://huggingface.co/tencent/WeVisDoc-2B), [tencent/WeVisDoc-4B](https://huggingface.co/tencent/WeVisDoc-4B)
 
 - Both Qwen3-VL sizes inject intermediate vision features into early decoder layers (DeepStack). Generation follows upstream `wevisdoc/local.py` with greedy decoding, the WeDocKit system prompt and `Convert this document image to Markdown.`
 - Qwen2-VL smart resize uses 32-pixel multiples within `256²`–`4096²`. Page and crop `generate` calls emit Markdown with LaTeX delimiters and HTML tables. `PageParser` retains token-limited answers with a diagnostic. The upstream local recipe raises an error before EOS in that case.
 
 ## MonkeyOCRv2
 
-[zenosai/MonkeyOCRv2-B-Parsing](https://huggingface.co/zenosai/MonkeyOCRv2-B-Parsing) · [zenosai/MonkeyOCRv2-S-Parsing](https://huggingface.co/zenosai/MonkeyOCRv2-S-Parsing)
+[zenosai/MonkeyOCRv2-B-Parsing](https://huggingface.co/zenosai/MonkeyOCRv2-B-Parsing), [zenosai/MonkeyOCRv2-S-Parsing](https://huggingface.co/zenosai/MonkeyOCRv2-S-Parsing)
 
 - The S and B checkpoints pair ViT-S or ViT-B with Qwen3-0.6B. The loader reads dimensions from config. `Layout` emits boxes and labels. `EndToEnd` adds content in reading order. `Text`, `Formula` and `Table` also work as region tasks. The image cap is 1,003,520 pixels with Lanczos, with preliminary upscaling for small layout inputs.
 - `PageParser` runs native layout (4096 tokens), then `DocParser` reads rounded crops with label prompts (5000 tokens), both within the caller's cap. Picture boxes remain, failed crops get diagnostics, and `raw_output` holds the layout answer. OTSL handles ragged rows, spans and embedded HTML. Formulas retain equation numbers.
@@ -168,7 +168,7 @@ Choose a checkpoint by its Hugging Face repository ID. The [VL quick start](../o
 
 ## MinerU2.5
 
-[opendatalab/MinerU2.5-2509-1.2B](https://huggingface.co/opendatalab/MinerU2.5-2509-1.2B) · [opendatalab/MinerU2.5-Pro-2605-1.2B](https://huggingface.co/opendatalab/MinerU2.5-Pro-2605-1.2B)
+[opendatalab/MinerU2.5-2509-1.2B](https://huggingface.co/opendatalab/MinerU2.5-2509-1.2B), [opendatalab/MinerU2.5-Pro-2605-1.2B](https://huggingface.co/opendatalab/MinerU2.5-Pro-2605-1.2B)
 
 - Both checkpoints run two-step layout and crop recognition. Post-processing removes near-duplicate regions, captions inside images and text inside tables, accepts extended layout labels, repairs equations and inline math, and merges `txt_contd_tgt` continuations. The shared OTSL dialect pads to the widest row and handles empty `fcel` cells.
 - Image Analysis defaults on for eligible images and charts. Its replies can reclassify a region as a table or equation, retain chart data, caption a natural image or repair a Mermaid flowchart. `raw_output` includes layout and Image Analysis replies. A missing class tag yields an empty image caption and a diagnostic. The 2509 checkpoint often returns untagged chart tables. `MinerU::with_image_analysis(false)` skips the extra decode.
@@ -210,7 +210,7 @@ Choose a checkpoint by its Hugging Face repository ID. The [VL quick start](../o
 [baidu/Unlimited-OCR-2](https://huggingface.co/baidu/Unlimited-OCR-2)
 
 - This MIT model shares jina's SAM ViT-B + CLIP-L DeepEncoder and 12-layer DeepSeek-V2 MoE decoder. DASH block-sparse attention uses a 128-token local window plus up to twelve routed 32-token blocks of the current page's image tokens, with learned routing and two-axis page/token RoPE. Per-step attention cost stays bounded with document length. Dynamic routing uses eager decoding.
-- Direct `generate` with `UnlimitedOcrViewMode::Auto` uses a letterboxed 1024-pixel view plus up to sixteen 640-pixel tiles for one page and global views for several. Multi-page `parse_document` resolves `Auto` to `Tiled`, matching upstream `crop_mode=True`. Choose `Global` explicitly for joint global views. [Evaluation and serving recipe](https://huggingface.co/baidu/Unlimited-OCR-2/blob/c14071b549f4fcab10909f3c4acc6a2edb366947/README.md)
+- Direct `generate` with `UnlimitedOcrViewMode::Auto` uses a letterboxed 1024-pixel view plus up to sixteen 640-pixel tiles for one page and global views for several. Multi-page `parse_document` resolves `Auto` to `Tiled`, matching upstream `crop_mode=True` (see the [evaluation and serving recipe](https://huggingface.co/baidu/Unlimited-OCR-2/blob/c14071b549f4fcab10909f3c4acc6a2edb366947/README.md)). Choose `Global` explicitly for joint global views.
 - The raw protocol uses `<PAGE>` then `<BLOCK>label<LEVELn>[x1,y1,x2,y2]<FORK>content` on a 0–1000 grid. `cross_` and `append_` continue text or tables across pages. `<MERGE>` joins columns. `to_markdown` merges continuations, removes repeated table headers and renders title levels. `keep_image_refs` emits `![](page{N}_x1_y1_x2_y2.jpg)` figure references. Otherwise only captions appear.
 - Greedy decoding forces the next page or end after `max_page_tokens` (20,000) on a page and defers EOS until all pages have started. SGLang bans another page marker once the last page begins. The HF guard instead allows an extra marker then forces EOS. A second guard bans 35-token repeats within 128 generated tokens for one page or 1024 for several (`no_repeat_ngram_size`, `ngram_window`). The whole request's `max_new_tokens` defaults to the remainder of the 131,072-token context.
 - `parse_document` reads ordered images jointly, retaining raw output, normalized page blocks, individual fragments and merged document Markdown. Unparsed pages receive diagnostics at the generation limit. Over-context requests fail. `pages_per_request` gives the CLI ten pages per input window, matching SGLang. Windows share no context, and per-page CLI output keeps cross-page tables split.
@@ -219,21 +219,21 @@ Choose a checkpoint by its Hugging Face repository ID. The [VL quick start](../o
 
 [nvidia/Nemotron-3.5-Parse](https://huggingface.co/nvidia/Nemotron-3.5-Parse)
 
-- A single F32 visual-prefix decoding pass produces the raw stream, ordered blocks with content-normalized boxes, Markdown and table conversion diagnostics. HTML tables preserve row and column spans. The weights use OpenMDW-1.1 with separate MIT tokenizer attribution. [Pinned checkpoint](models.md#openthai-markdown-and-nemotron-35-parse)
+- A single F32 visual-prefix decoding pass produces the raw stream, ordered blocks with content-normalized boxes, Markdown, and table conversion diagnostics. HTML tables preserve row and column spans. The weights use OpenMDW-1.1 with separate MIT tokenizer attribution; see the [pinned checkpoint details](models.md#openthai-markdown-and-nemotron-35-parse).
 - The 89M-parameter DFlash2 draft in `dflash2/` proposes 32 tokens from three target layers. One target pass verifies them with the same repetition penalty as ordinary decoding, keeping only greedy matches. Load it with `NemotronParse::from_dir_with_dflash(model_dir, device)`, or `from_dirs(model_dir, dflash_dir, device)` for a separate draft. The example accepts `--dflash-dir`. Derived checkpoints such as OpenThai 2.2 carry their own draft.
 
 ## OpenThai OCR Markdown
 
-[iapp/OpenThai2.0-OCR-Markdown](https://huggingface.co/iapp/OpenThai2.0-OCR-Markdown) · [iapp/OpenThai2.2-OCR-Markdown-20261127](https://huggingface.co/iapp/OpenThai2.2-OCR-Markdown-20261127)
+[iapp/OpenThai2.0-OCR-Markdown](https://huggingface.co/iapp/OpenThai2.0-OCR-Markdown), [iapp/OpenThai2.2-OCR-Markdown-20261127](https://huggingface.co/iapp/OpenThai2.2-OCR-Markdown-20261127)
 
-- Both fine-tunes use the [Nemotron parser](#nemotron-35-parse) for printed Thai and English. They return ordered blocks and HTML tables. Use local weights or the pinned Hugging Face downloads. Both have OpenMDW-1.1 weights and separately attributed MIT tokenizers. [Snapshot revisions](models.md#openthai-markdown-and-nemotron-35-parse)
+- Both fine-tunes use the [Nemotron parser](#nemotron-35-parse) for printed Thai and English. They return ordered blocks and HTML tables. Use local weights or the pinned Hugging Face downloads (see [snapshot revisions](models.md#openthai-markdown-and-nemotron-35-parse)). Both have OpenMDW-1.1 weights and separately attributed MIT tokenizers.
 - Version 2.2 changes weights and retains the 2.0 prompt, tokenizer and image processor. Its ID selects `NemotronParseOutput::OpenThai`, also available with `NemotronParse::with_output`. Blank pages return empty before inference. Headers and footers stay in blocks and are omitted from Markdown. Formulas use one `$$...$$` pair, sara am uses one character, and unit row and column spans are dropped. The upstream package additionally supports rotating and dewarping photos.
 
 ## DocParser
 
-Pair any `LayoutSource` with a `RecognitionBackend` for ordered crop recognition. PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR and VenusOCR use this path in the unified loader. jina-ocr-v1, MonkeyOCRv2, OvisOCR2/3, WeVisDoc, Xiaomi-OCR-0, HunyuanOCR and both MinerU families also accept externally detected crops and offer native page parsers. HPD-Parsing and Youtu use their native page protocols. [Composition example](../oar-ocr-vl/README.md#document-parsing-pipeline)
+Pair any `LayoutSource` with a `RecognitionBackend` for ordered crop recognition (see the [composition example](../oar-ocr-vl/README.md#document-parsing-pipeline)). PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, and VenusOCR use this path in the unified loader. jina-ocr-v1, MonkeyOCRv2, OvisOCR2/3, WeVisDoc, Xiaomi-OCR-0, HunyuanOCR, and both MinerU families also accept externally detected crops and offer native page parsers. HPD-Parsing and Youtu use their native page protocols.
 
-Settings apply in order from the backend’s `DocParserProfile` through an explicit `DocParserConfig` to `DocParserOptions`. Per-call options override parser options. Use `with_options` on either parser and `LayoutPageParserOptions::with_doc_parser_options` for individual overrides. `StructureResult::to_markdown` uses the shared renderer. `DocParser::render_markdown` and the cached page Markdown use the selected profile.
+Settings apply in order from the backend's `DocParserProfile` through an explicit `DocParserConfig` to `DocParserOptions`. Per-call options override parser options. Use `with_options` on either parser and `LayoutPageParserOptions::with_doc_parser_options` for individual overrides. `StructureResult::to_markdown` uses the shared renderer. `DocParser::render_markdown` and the cached page Markdown use the selected profile.
 
 | Backend | Region budget | Assembly |
 | --- | --- | --- |
