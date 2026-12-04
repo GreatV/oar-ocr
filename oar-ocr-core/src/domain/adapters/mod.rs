@@ -72,3 +72,26 @@ pub use formula_recognition_adapter::{
 
 // Re-export rectification adapters
 pub use document_rectification_adapter::{UVDocRectifierAdapter, UVDocRectifierAdapterBuilder};
+
+/// Defaults an unset CUDA `cudnn_conv_algo_search` to `Heuristic` for fixed-shape
+/// models (layout detection, table cells, table structure, table classification).
+///
+/// The crate's global `Default` choice exists for variable-size OCR inputs, where
+/// every new width re-runs cuDNN 9 plan selection. Fixed-shape models always resize
+/// to one constant spatial shape, so heuristic selection runs once. Explicit
+/// provider settings take precedence.
+pub(super) fn prefer_heuristic_cudnn_search(
+    mut config: crate::core::config::OrtSessionConfig,
+) -> crate::core::config::OrtSessionConfig {
+    use crate::core::config::OrtExecutionProvider;
+    for provider in config.execution_providers.iter_mut().flatten() {
+        if let OrtExecutionProvider::CUDA {
+            cudnn_conv_algo_search: search @ None,
+            ..
+        } = provider
+        {
+            *search = Some("Heuristic".to_string());
+        }
+    }
+    config
+}

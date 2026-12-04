@@ -201,6 +201,13 @@ impl ScaleAwareDetectorModel {
     /// - Original shapes [h, w]
     /// - Resized shapes [h, w]
     pub fn preprocess(&self, images: Vec<RgbImage>) -> ScaleAwareDetectorPreprocessResult {
+        self.preprocess_rgb(images.into_iter().map(std::borrow::Cow::Owned).collect())
+    }
+
+    fn preprocess_rgb(
+        &self,
+        images: Vec<std::borrow::Cow<'_, RgbImage>>,
+    ) -> ScaleAwareDetectorPreprocessResult {
         // Validate input is not empty
         validate_non_empty(&images, "images")?;
 
@@ -214,30 +221,27 @@ impl ScaleAwareDetectorModel {
             .map(|img| [img.height() as f32, img.width() as f32])
             .collect();
 
-        // Convert to DynamicImage
-        let dynamic_images: Vec<DynamicImage> =
-            images.into_iter().map(DynamicImage::ImageRgb8).collect();
-
-        // Resize images
-        let (resized_images, img_shapes) = if self.cv2_cubic_resize {
-            self.resizer.apply_with_cv2_cubic(dynamic_images)
+        let (batch_tensor, img_shapes, resized_shapes) = if self.cv2_cubic_resize {
+            let input = images
+                .into_iter()
+                .map(|img| DynamicImage::ImageRgb8(img.into_owned()))
+                .collect();
+            let (resized, info) = self.resizer.apply_with_cv2_cubic(input);
+            let shapes = resized
+                .iter()
+                .map(|img| [img.height() as f32, img.width() as f32])
+                .collect();
+            (self.normalizer.normalize_batch_to(resized)?, info, shapes)
         } else {
-            self.resizer.apply(
-                dynamic_images,
-                None, // Use configured limit_side_length
-                None, // Use configured limit_type
-                None,
-            )
+            let (resized, info): (Vec<_>, Vec<_>) =
+                self.resizer.apply_rgb(images).into_iter().unzip();
+            let shapes = resized
+                .iter()
+                .map(|img| [img.height() as f32, img.width() as f32])
+                .collect();
+            let refs: Vec<_> = resized.iter().map(AsRef::as_ref).collect();
+            (self.normalizer.normalize_batch_refs(&refs)?, info, shapes)
         };
-
-        // Get resized dimensions
-        let resized_shapes: Vec<[f32; 2]> = resized_images
-            .iter()
-            .map(|img| [img.height() as f32, img.width() as f32])
-            .collect();
-
-        // Normalize and convert to tensor
-        let batch_tensor = self.normalizer.normalize_batch_to(resized_images)?;
 
         Ok((batch_tensor, img_shapes, orig_shapes, resized_shapes))
     }
@@ -249,7 +253,7 @@ impl ScaleAwareDetectorModel {
     /// takes the general path.
     fn preprocess_fused(
         &self,
-        images: &[RgbImage],
+        images: &[impl std::borrow::Borrow<RgbImage> + Sync],
     ) -> Result<Option<ScaleAwareDetectorPreprocessArtifacts>, OCRError> {
         let Some((height, width)) = self.resizer.fixed_output_shape() else {
             return Ok(None);
@@ -261,7 +265,7 @@ impl ScaleAwareDetectorModel {
             || self.normalizer.beta.iter().any(|&beta| beta != 0.0)
             || images
                 .iter()
-                .any(|image| image.width() + image.height() < 64)
+                .any(|image| image.borrow().width() + image.borrow().height() < 64)
         {
             return Ok(None);
         }
@@ -279,7 +283,7 @@ impl ScaleAwareDetectorModel {
             .zip(images.par_iter())
             .map(|(out, image)| {
                 self.resizer
-                    .cv2_cubic_resize_to_chw(image, &lut, src_channels, out)
+                    .cv2_cubic_resize_to_chw(image.borrow(), &lut, src_channels, out)
             })
             .collect();
         let Some(infos) = infos else {
@@ -287,7 +291,12 @@ impl ScaleAwareDetectorModel {
         };
         let orig_shapes = images
             .iter()
-            .map(|image| [image.height() as f32, image.width() as f32])
+            .map(|image| {
+                [
+                    image.borrow().height() as f32,
+                    image.borrow().width() as f32,
+                ]
+            })
             .collect();
         let resized_shapes = vec![[height as f32, width as f32]; images.len()];
         Ok(Some((batch, infos, orig_shapes, resized_shapes)))
@@ -509,7 +518,19 @@ impl ScaleAwareDetectorModel {
         images: Vec<RgbImage>,
         config: &ScaleAwareDetectorPostprocessConfig,
     ) -> Result<(ScaleAwareDetectorModelOutput, Vec<ImageScaleInfo>), OCRError> {
-        let (batch_tensor, img_shapes, orig_shapes, resized_shapes) = self.preprocess(images)?;
+        self.forward_rgb(
+            images.into_iter().map(std::borrow::Cow::Owned).collect(),
+            config,
+        )
+    }
+
+    pub(crate) fn forward_rgb(
+        &self,
+        images: Vec<std::borrow::Cow<'_, RgbImage>>,
+        config: &ScaleAwareDetectorPostprocessConfig,
+    ) -> Result<(ScaleAwareDetectorModelOutput, Vec<ImageScaleInfo>), OCRError> {
+        let (batch_tensor, img_shapes, orig_shapes, resized_shapes) =
+            self.preprocess_rgb(images)?;
         let predictions = self.infer(&batch_tensor, &orig_shapes, &resized_shapes)?;
         let output = self.postprocess(predictions, config)?;
         Ok((output, img_shapes))
@@ -532,10 +553,11 @@ impl ScaleAwareDetectorModel {
     /// reading-order matrices, so every output is passed through, uncopied.
     pub(crate) fn forward_v4_with<R>(
         &self,
-        images: Vec<RgbImage>,
+        images: Vec<std::borrow::Cow<'_, RgbImage>>,
         f: impl FnOnce(&PpDocLayoutV4Outputs<'_>, &[ImageScaleInfo]) -> Result<R, OCRError>,
     ) -> Result<R, OCRError> {
-        let (batch_tensor, img_shapes, orig_shapes, resized_shapes) = self.preprocess(images)?;
+        let (batch_tensor, img_shapes, orig_shapes, resized_shapes) =
+            self.preprocess_rgb(images)?;
         let batch_size = batch_tensor.shape()[0];
         let scale_factor = Self::scale_factor(&orig_shapes, &resized_shapes)?;
         let image_shape = Self::image_shape_input(&resized_shapes)?;

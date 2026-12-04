@@ -68,7 +68,7 @@ impl OrtInfer {
     #[cfg(feature = "cuda")]
     pub(crate) fn infer_cuda_output(
         &self,
-        batch: &ndarray::Array4<f32>,
+        input: &ort::value::Tensor<f32>,
     ) -> Result<Option<ort::value::Tensor<f32>>, OCRError> {
         let Some(device) = self.cuda_device else {
             return Ok(None);
@@ -84,10 +84,7 @@ impl OrtInfer {
             use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
             let name = session.outputs()[0].name().to_owned();
             let mut binding = session.create_binding()?;
-            // rc.15 binds borrowed host data through an identity session that can recursively clone the input.
-            // Give the binding its own input buffer and retain the original batch for a CPU-output retry.
-            let input = ort::value::Tensor::from_array(batch.clone())?;
-            binding.bind_input(self.input_name(), &input)?;
+            binding.bind_input(self.input_name(), input)?;
             let memory = MemoryInfo::new(
                 AllocationDevice::CUDA,
                 device,
@@ -300,7 +297,7 @@ impl OrtInfer {
         inputs: &[(&str, TensorInput)],
         f: impl FnOnce(&[usize], &[f32]) -> Result<R, OCRError>,
     ) -> Result<R, OCRError> {
-        let outputs = self.run_owned_outputs(inputs)?;
+        let outputs = self.run_owned_outputs(inputs, Some(0))?;
         let value = outputs.first().ok_or_else(|| OCRError::InvalidInput {
             message: format!("Model '{}': no output returned", self.model_name),
         })?;
@@ -326,7 +323,7 @@ impl OrtInfer {
         inputs: &[(&str, TensorInput)],
         f: impl FnOnce(&[ort::value::DynValue]) -> Result<R, OCRError>,
     ) -> Result<R, OCRError> {
-        let outputs = self.run_owned_outputs(inputs)?;
+        let outputs = self.run_owned_outputs(inputs, None)?;
         f(&outputs)
     }
 
@@ -335,6 +332,7 @@ impl OrtInfer {
     fn run_owned_outputs(
         &self,
         inputs: &[(&str, TensorInput)],
+        selected: Option<usize>,
     ) -> Result<Vec<ort::value::DynValue>, OCRError> {
         if inputs.is_empty() {
             return Err(OCRError::InvalidInput {
@@ -376,26 +374,91 @@ impl OrtInfer {
         let ort_inputs: SessionInputs<'_, '_, 0> = SessionInputs::ValueMap(tensor_refs);
         // Build the error context lazily: formatting the input names only matters
         // when `run` fails, so keep it out of the happy path's allocations.
-        let outputs = self
-            .run_session(&mut session_guard, ort_inputs)
-            .map_err(|e| {
-                let input_shape = inputs[0].1.shape();
-                let input_names: Vec<&str> = inputs.iter().map(|(name, _)| *name).collect();
-                let context = format!(
-                    "ONNX Runtime inference failed with inputs: {}",
-                    input_names.join(", ")
-                );
-                OCRError::model_inference_error_builder(&self.model_name, "forward_pass")
-                    .input_shape(&input_shape)
-                    .context(&context)
-                    .build(e)
-            })?;
+        let outputs = if let Some(index) = selected
+            && session_guard.outputs().len() > 1
+        {
+            use ort::session::{OutputSelector, RunOptions};
+            let options = (|| -> ort::Result<_> {
+                let mut options = RunOptions::new()?;
+                if let Some(device) = self.shrink_device {
+                    options.set(
+                        "memory.enable_memory_arena_shrinkage",
+                        format!("gpu:{device}"),
+                    )?;
+                }
+                Ok(options.with_outputs(
+                    OutputSelector::no_default().with(session_guard.outputs()[index].name()),
+                ))
+            })();
+            options.and_then(|options| {
+                session_guard
+                    .run_with_options(ort_inputs, &options)
+                    .map(|outputs| outputs.into_iter().map(|(_, v)| v).collect())
+            })
+        } else {
+            self.run_session(&mut session_guard, ort_inputs)
+                .map(|outputs| outputs.into_iter().map(|(_, v)| v).collect())
+        }
+        .map_err(|e| {
+            let input_shape = inputs[0].1.shape();
+            let input_names: Vec<&str> = inputs.iter().map(|(name, _)| *name).collect();
+            let context = format!(
+                "ONNX Runtime inference failed with inputs: {}",
+                input_names.join(", ")
+            );
+            OCRError::model_inference_error_builder(&self.model_name, "forward_pass")
+                .input_shape(&input_shape)
+                .context(&context)
+                .build(e)
+        })?;
 
-        // SessionOutputs borrows the session's output names; its DynValues own
-        // their buffers and retain the session's allocator through an Arc.
-        // Discard the borrowed names before unlocking, keeping only those handles.
-        let values: Vec<_> = outputs.into_iter().map(|(_, value)| value).collect();
-        drop(session_guard);
-        Ok(values)
+        Ok(outputs)
+    }
+
+    /// Retry an owned CUDA recognizer input with an ordinary host output.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn host_logits(
+        &self,
+        input: &ort::value::Tensor<f32>,
+    ) -> Result<ort::value::Tensor<f32>, OCRError> {
+        let mut session = self.get_session(
+            self.next_idx
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        )?;
+        let inputs =
+            SessionInputs::ValueMap(vec![(Cow::Borrowed(self.input_name()), input.into())]);
+        self.run_session(&mut session, inputs)
+            .and_then(|outputs| {
+                outputs
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| ort::Error::new("missing recognizer logits"))?
+                    .1
+                    .downcast()
+            })
+            .map_err(|e| OCRError::tensor_operation("CRNN host logits", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn selected_fetch_drops_siblings_and_preserves_output_order() -> Result<(), OCRError> {
+        let inference = OrtInfer::new(
+            include_bytes!("../../models/recognition/ctc_reduce.onnx").as_slice(),
+            Some("x"),
+        )?;
+        let x = ndarray::array![[[4., 2., 1.]]];
+        let inputs = [("x", TensorInput::Array3(&x))];
+        let full = inference.run_owned_outputs(&inputs, None)?;
+        assert_eq!(full.len(), 3);
+        let selected = inference.run_owned_outputs(&inputs, Some(1))?;
+        assert_eq!(selected.len(), 1);
+        assert_eq!(
+            selected[0].try_extract_tensor::<f32>().unwrap(),
+            full[1].try_extract_tensor::<f32>().unwrap()
+        );
+        Ok(())
     }
 }

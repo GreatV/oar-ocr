@@ -39,9 +39,9 @@ pub struct OrtInfer {
     /// Device with an actually registered CUDA allocator, not merely a requested EP.
     #[cfg(feature = "cuda")]
     pub(crate) cuda_device: Option<i32>,
-    /// Run options applied to every `session.run`; set when CUDA arena
-    /// shrinkage is enabled.
-    pub(self) run_options: Option<ort::session::RunOptions>,
+    shrink_device: Option<i32>,
+    /// Configured shrinkage for the main session and its CUDA logit reducer.
+    run_options: Option<ort::session::RunOptions>,
 }
 
 impl std::fmt::Debug for OrtInfer {

@@ -19,10 +19,18 @@ const GRAPH: &[u8] = include_bytes!("ctc_reduce.onnx");
 // Bound the extra reversed-logits buffer beside the recognizer's allocations.
 const MAX_DEVICE_LOGITS_BYTES: usize = 1280 * 1024 * 1024;
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct CtcReducer {
-    session: Mutex<Option<Session>>,
+    session: Mutex<Option<(Session, ort::session::RunOptions)>>,
     output_shape: Option<[i64; 2]>,
+}
+
+impl std::fmt::Debug for CtcReducer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CtcReducer")
+            .field("output_shape", &self.output_shape)
+            .finish_non_exhaustive()
+    }
 }
 
 fn output_shape(dtype: &ValueType) -> Option<[i64; 2]> {
@@ -96,28 +104,27 @@ impl CtcReducer {
             .lock()
             .map_err(|_| ort::Error::new("CTC reducer lock poisoned"))?;
         if guard.is_none() {
-            *guard = Some(
-                Session::builder(&crate::core::inference::initialize_ort_environment()?)?
-                    .with_intra_threads(1)?
-                    .with_inter_threads(1)?
-                    .with_execution_providers([ep::CUDA::default()
-                        .with_device_id(device)
-                        .build()
-                        .error_on_failure()])?
-                    .with_disable_cpu_fallback()?
-                    .commit_from_memory(GRAPH)?,
-            );
+            let session = Session::builder(&crate::core::inference::initialize_ort_environment()?)?
+                .with_intra_threads(1)?
+                .with_inter_threads(1)?
+                .with_execution_providers([ep::CUDA::default()
+                    .with_device_id(device)
+                    .build()
+                    .error_on_failure()])?
+                .with_disable_cpu_fallback()?
+                .commit_from_memory(GRAPH)?;
+            // The reverse buffer can be hundreds of MB (often multi-GB with
+            // NextPowerOfTwo arena growth). Return its idle arena allocations
+            // after reduction rather than retaining them beside the recognizer.
+            let mut options = ort::session::RunOptions::new()?;
+            options.set(
+                "memory.enable_memory_arena_shrinkage",
+                format!("gpu:{device}"),
+            )?;
+            *guard = Some((session, options));
         }
-        let session = guard.as_mut().expect("initialized reducer");
-        // The reverse buffer can be hundreds of MB. Return its idle arena
-        // allocations after reduction rather than retaining them beside the
-        // structure pipeline's other model sessions.
-        let mut options = ort::session::RunOptions::new()?;
-        options.set(
-            "memory.enable_memory_arena_shrinkage",
-            format!("gpu:{device}"),
-        )?;
-        let outputs = session.run_with_options(ort::inputs![input], &options)?;
+        let (session, options) = guard.as_mut().expect("initialized reducer");
+        let outputs = session.run_with_options(ort::inputs![input], options)?;
         let (_, indices) = outputs["indices"].try_extract_tensor::<i64>()?;
         let (_, probabilities) = outputs["maxima"].try_extract_tensor::<f32>()?;
         let (_, sums) = outputs["sums"].try_extract_tensor::<f32>()?;

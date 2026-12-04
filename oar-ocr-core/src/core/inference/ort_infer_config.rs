@@ -133,13 +133,10 @@ impl OrtInfer {
                         };
                         cuda_provider = cuda_provider.with_arena_extend_strategy(strategy);
                     }
-                    // cuDNN convolution algorithm search strategy.
-                    //
-                    // Keep Default, the fastest setting measured for variable OCR
-                    // shapes. cuDNN 8 uses a fixed algorithm; cuDNN 9 frontend maps
-                    // Default to FALLBACK, Heuristic to A, and Exhaustive to B.
-                    // Frontend B does not run the legacy exhaustive benchmark.
-                    // Callers can opt into heuristic/exhaustive explicitly.
+                    // Keep Default for variable-shape OCR sessions: cuDNN 9 Heuristic
+                    // re-runs plan selection on every distinct dynamic width. Fixed-shape
+                    // models (layout, table structure/cells/classification) opt into
+                    // Heuristic explicitly.
                     let search = match cudnn_conv_algo_search.as_deref() {
                         Some(s) if s.eq_ignore_ascii_case("heuristic") => {
                             ConvAlgorithmSearch::Heuristic

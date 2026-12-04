@@ -173,7 +173,7 @@ impl BoundingBox {
         m
     }
 
-    /// Computes the convex hull of the bounding box using Graham's scan algorithm.
+    /// Computes the convex hull of the bounding box using Andrew's monotone chain algorithm.
     ///
     /// # Returns
     ///
@@ -184,7 +184,7 @@ impl BoundingBox {
         Self::convex_hull_from_points(&self.points)
     }
 
-    /// Computes the convex hull of a slice of points using Graham's scan.
+    /// Computes the convex hull of a slice of points using Andrew's monotone chain.
     ///
     /// Equivalent to `convex_hull` but does not require a `BoundingBox`
     /// wrapper — useful in hot paths that have a `&[Point]` directly.
@@ -195,46 +195,38 @@ impl BoundingBox {
 
         let mut points = src.to_vec();
 
-        // Find the point with the lowest y-coordinate (and leftmost if tied)
-        let mut start_idx = 0;
-        for i in 1..points.len() {
-            if points[i].y < points[start_idx].y
-                || (points[i].y == points[start_idx].y && points[i].x < points[start_idx].x)
-            {
-                start_idx = i;
-            }
+        points.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+        points.dedup();
+        if points.len() <= 2 {
+            return BoundingBox::new(points);
         }
-        points.swap(0, start_idx);
-        let start_point = points[0];
 
-        // Sort points by polar angle with respect to the start point.
-        // Ties (collinear points, equal angle) are broken by squared distance.
-        points[1..].sort_by(|a, b| {
-            let angle_a = (a.y - start_point.y).atan2(a.x - start_point.x);
-            let angle_b = (b.y - start_point.y).atan2(b.x - start_point.x);
-
-            match angle_a.total_cmp(&angle_b) {
-                std::cmp::Ordering::Equal => {
-                    let dist_a = (a.x - start_point.x).powi(2) + (a.y - start_point.y).powi(2);
-                    let dist_b = (b.x - start_point.x).powi(2) + (b.y - start_point.y).powi(2);
-                    dist_a.total_cmp(&dist_b)
-                }
-                ord => ord,
-            }
-        });
-
-        // Build the convex hull using a stack
-        let mut hull = Vec::with_capacity(points.len());
-        for point in points {
-            // Remove points that make clockwise turns
-            while hull.len() > 1
-                && Self::cross_product(&hull[hull.len() - 2], &hull[hull.len() - 1], &point) <= 0.0
+        let mut hull = Vec::with_capacity(points.len() + 1);
+        fn append(hull: &mut Vec<Point>, p: Point, base: usize) {
+            while hull.len() >= base + 2
+                && BoundingBox::cross_product(&hull[hull.len() - 2], &hull[hull.len() - 1], &p)
+                    <= 0.
             {
                 hull.pop();
             }
-            hull.push(point);
+            hull.push(p);
         }
-
+        for &p in &points {
+            append(&mut hull, p, 0);
+        }
+        let base = hull.len() - 1;
+        for &p in points[..points.len() - 1].iter().rev() {
+            append(&mut hull, p, base);
+        }
+        hull.pop(); // repeated leftmost vertex
+        // Preserve the original first-edge tie break for equal-area rectangles.
+        let first = hull
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)))
+            .unwrap()
+            .0;
+        hull.rotate_left(first);
         BoundingBox::new(hull)
     }
 
@@ -318,12 +310,14 @@ impl BoundingBox {
         }
 
         // Find the minimum area rectangle using rotating calipers: for each
-        // hull edge, project all points onto the edge and its perpendicular,
+        // hull edge, track its supporting points along the edge and its perpendicular,
         // and track the orientation that yields the smallest bounding area.
         let mut min_area = f32::MAX;
         let mut min_rect = zero;
 
         let n = hull_points.len();
+        let mut supports = [0; 4];
+        let mut initialized = false;
         for i in 0..n {
             let j = (i + 1) % n;
 
@@ -351,29 +345,35 @@ impl BoundingBox {
             let hix = hull_points[i].x;
             let hiy = hull_points[i].y;
 
-            let mut min_n = f32::MAX;
-            let mut max_n = f32::MIN;
-            let mut min_p = f32::MAX;
-            let mut max_p = f32::MIN;
-
-            for point in hull_points {
-                let dx = point.x - hix;
-                let dy = point.y - hiy;
-                let proj_n = nx * dx + ny * dy;
-                let proj_p = px * dx + py * dy;
-                if proj_n < min_n {
-                    min_n = proj_n;
+            // The four supporting vertices advance around the CCW hull as the
+            // edge rotates. Find them once, then walk only the newly exposed arcs.
+            let directions = [(-nx, -ny), (nx, ny), (-px, -py), (px, py)];
+            let mut extrema = [0.; 4];
+            for ((index, (x, y)), out) in supports.iter_mut().zip(directions).zip(&mut extrema) {
+                let project = |j: usize| {
+                    let p = hull_points[j];
+                    x * (p.x - hix) + y * (p.y - hiy)
+                };
+                if !initialized {
+                    for j in 1..n {
+                        if project(j) > project(*index) {
+                            *index = j;
+                        }
+                    }
+                } else {
+                    for _ in 1..n {
+                        let next = (*index + 1) % n;
+                        if project(next) < project(*index) {
+                            break;
+                        }
+                        *index = next;
+                    }
                 }
-                if proj_n > max_n {
-                    max_n = proj_n;
-                }
-                if proj_p < min_p {
-                    min_p = proj_p;
-                }
-                if proj_p > max_p {
-                    max_p = proj_p;
-                }
+                *out = project(*index);
             }
+            initialized = true;
+            let [neg_min_n, max_n, neg_min_p, max_p] = extrema;
+            let (min_n, min_p) = (-neg_min_n, -neg_min_p);
 
             // Calculate the width, height, and area of the rectangle
             let width = max_n - min_n;

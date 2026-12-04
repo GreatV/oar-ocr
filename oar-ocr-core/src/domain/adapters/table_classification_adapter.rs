@@ -170,6 +170,7 @@ impl_adapter_builder! {
         // Build the PP-LCNet model
         let preprocess_config = super::preprocessing::pp_lcnet_preprocess(builder.input_shape);
 
+        let ort_config = ort_config.map(super::prefer_heuristic_cudnn_search);
         let model = apply_ort_config!(
             PPLCNetModelBuilder::new().preprocess_config(preprocess_config),
             ort_config

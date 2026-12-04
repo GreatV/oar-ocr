@@ -1027,7 +1027,11 @@ impl LayoutDetectionAdapter {
         // Use provided config or fall back to stored config
         let effective_config = config.unwrap_or(&self.config);
         let batch_len = input.images.len();
-        let images = input.into_owned_images();
+        let images = input
+            .images
+            .iter()
+            .map(|img| std::borrow::Cow::Borrowed(img.as_ref()))
+            .collect();
 
         if let LayoutModel::PPDocLayout(model) = &self.model
             && (self.model_config.model_name == "pp-doclayoutv4" || model.is_pp_doclayout_v4())
@@ -1051,51 +1055,55 @@ impl LayoutDetectionAdapter {
         }
 
         // Run model-specific forward pass
-        let (predictions, img_shapes) = match &self.model {
-            LayoutModel::PicoDet(model) => {
-                let postprocess_config = PicoDetPostprocessConfig {
-                    num_classes: self.model_config.num_classes,
-                };
-                let (output, img_shapes) =
-                    model.forward(images, &postprocess_config).map_err(|e| {
-                        OCRError::adapter_execution_error(
-                            "LayoutDetectionAdapter",
-                            format!("PicoDet forward (batch_size={})", batch_len),
-                            e,
-                        )
-                    })?;
-                (output.predictions, img_shapes)
-            }
-            LayoutModel::RTDetr(model) => {
-                let postprocess_config = RTDetrPostprocessConfig {
-                    num_classes: self.model_config.num_classes,
-                };
-                let (output, img_shapes) =
-                    model.forward(images, &postprocess_config).map_err(|e| {
-                        OCRError::adapter_execution_error(
-                            "LayoutDetectionAdapter",
-                            format!("RTDetr forward (batch_size={})", batch_len),
-                            e,
-                        )
-                    })?;
-                (output.predictions, img_shapes)
-            }
-            LayoutModel::PPDocLayout(model) => {
-                let postprocess_config = PPDocLayoutPostprocessConfig {
-                    num_classes: self.model_config.num_classes,
-                };
-                let (output, img_shapes) =
-                    model.forward(images, &postprocess_config).map_err(|e| {
-                        tracing::error!("PPDocLayout forward error: {:?}", e);
-                        OCRError::adapter_execution_error(
-                            "LayoutDetectionAdapter",
-                            format!("PPDocLayout forward (batch_size={})", batch_len),
-                            e,
-                        )
-                    })?;
-                (output.predictions, img_shapes)
-            }
-        };
+        let (predictions, img_shapes) =
+            match &self.model {
+                LayoutModel::PicoDet(model) => {
+                    let postprocess_config = PicoDetPostprocessConfig {
+                        num_classes: self.model_config.num_classes,
+                    };
+                    let (output, img_shapes) = model
+                        .forward_rgb(images, &postprocess_config)
+                        .map_err(|e| {
+                            OCRError::adapter_execution_error(
+                                "LayoutDetectionAdapter",
+                                format!("PicoDet forward (batch_size={})", batch_len),
+                                e,
+                            )
+                        })?;
+                    (output.predictions, img_shapes)
+                }
+                LayoutModel::RTDetr(model) => {
+                    let postprocess_config = RTDetrPostprocessConfig {
+                        num_classes: self.model_config.num_classes,
+                    };
+                    let (output, img_shapes) = model
+                        .forward_rgb(images, &postprocess_config)
+                        .map_err(|e| {
+                            OCRError::adapter_execution_error(
+                                "LayoutDetectionAdapter",
+                                format!("RTDetr forward (batch_size={})", batch_len),
+                                e,
+                            )
+                        })?;
+                    (output.predictions, img_shapes)
+                }
+                LayoutModel::PPDocLayout(model) => {
+                    let postprocess_config = PPDocLayoutPostprocessConfig {
+                        num_classes: self.model_config.num_classes,
+                    };
+                    let (output, img_shapes) = model
+                        .forward_rgb(images, &postprocess_config)
+                        .map_err(|e| {
+                            tracing::error!("PPDocLayout forward error: {:?}", e);
+                            OCRError::adapter_execution_error(
+                                "LayoutDetectionAdapter",
+                                format!("PPDocLayout forward (batch_size={})", batch_len),
+                                e,
+                            )
+                        })?;
+                    (output.predictions, img_shapes)
+                }
+            };
 
         // Check if predictions include reading order info
         // Shape is [batch, num_boxes, 1, N] where:
@@ -1416,30 +1424,6 @@ pub struct LayoutDetectionAdapterBuilder {
     model_config: Option<LayoutModelConfig>,
 }
 
-/// Defaults an unset CUDA `cudnn_conv_algo_search` to `Heuristic` for layout
-/// detectors.
-///
-/// The crate's `Default` choice exists for variable-size OCR inputs, where
-/// every new shape re-runs the algorithm search. Layout detectors always
-/// resize to one fixed square, so the heuristic choice is made once; measured
-/// on an RTX 4090 it is several times faster for PP-DocLayout models, cold
-/// and warm, with matching detections. Explicit settings are kept.
-fn prefer_heuristic_cudnn_search(
-    mut config: crate::core::config::OrtSessionConfig,
-) -> crate::core::config::OrtSessionConfig {
-    use crate::core::config::OrtExecutionProvider;
-    for provider in config.execution_providers.iter_mut().flatten() {
-        if let OrtExecutionProvider::CUDA {
-            cudnn_conv_algo_search: search @ None,
-            ..
-        } = provider
-        {
-            *search = Some("Heuristic".to_string());
-        }
-    }
-    config
-}
-
 impl LayoutDetectionAdapterBuilder {
     /// Creates a new builder.
     pub fn new() -> Self {
@@ -1491,7 +1475,7 @@ impl LayoutDetectionAdapterBuilder {
                 _ => None,
             };
             let common_config = ModelInferenceConfig {
-                ort_session: ort_config.map(prefer_heuristic_cudnn_search),
+                ort_session: ort_config.map(super::prefer_heuristic_cudnn_search),
                 ..Default::default()
             };
             OrtInfer::from_config(&common_config, model_source, input_name)?
@@ -2060,7 +2044,7 @@ mod tests {
             cuda(Some("Exhaustive")),
             OrtExecutionProvider::CPU,
         ]);
-        let searches: Vec<_> = prefer_heuristic_cudnn_search(config)
+        let searches: Vec<_> = super::super::prefer_heuristic_cudnn_search(config)
             .execution_providers
             .unwrap()
             .into_iter()

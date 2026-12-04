@@ -35,10 +35,59 @@ pub struct CRNNModel {
     inference: OrtInfer,
     /// Image resizer for preprocessing
     resizer: OCRResize,
+    align_width: bool,
+    fixed_batch_one: bool,
     /// CTC decoder for postprocessing
     decoder: CTCLabelDecode,
     #[cfg(feature = "cuda")]
     cuda_reducer: super::ctc_cuda::CtcReducer,
+}
+
+#[derive(Clone, Copy)]
+enum Padding {
+    PerCrop,
+    PerBatch,
+    Aligned,
+}
+
+/// Group crops by aspect ratio subject to the model's padding policy.
+fn width_batches(
+    ratios: &[f32],
+    limit: usize,
+    width: impl Fn(f32) -> usize,
+    padding: Padding,
+) -> Vec<Vec<usize>> {
+    let mut order: Vec<_> = (0..ratios.len()).collect();
+    order.sort_by(|&a, &b| ratios[a].total_cmp(&ratios[b]));
+    let chunk_limit = limit.max(1);
+    let mut batches = Vec::new();
+    match padding {
+        Padding::Aligned => {
+            let mut rest = order.as_slice();
+            while let Some(&first) = rest.first() {
+                let first_w = width(ratios[first]);
+                let n = rest
+                    .iter()
+                    .take(chunk_limit)
+                    .take_while(|&&i| {
+                        width(ratios[i]).saturating_mul(10) <= first_w.saturating_mul(13)
+                    })
+                    .count()
+                    .max(1);
+                batches.push(rest[..n].to_vec());
+                rest = &rest[n..];
+            }
+        }
+        Padding::PerCrop => {
+            for group in order.chunk_by(|&a, &b| width(ratios[a]) == width(ratios[b])) {
+                batches.extend(group.chunks(chunk_limit).map(<[usize]>::to_vec));
+            }
+        }
+        Padding::PerBatch => {
+            batches.extend(order.chunks(chunk_limit).map(<[usize]>::to_vec));
+        }
+    }
+    batches
 }
 
 impl CRNNModel {
@@ -46,13 +95,67 @@ impl CRNNModel {
     pub fn new(inference: OrtInfer, resizer: OCRResize, decoder: CTCLabelDecode) -> Self {
         #[cfg(feature = "cuda")]
         let cuda_reducer = super::ctc_cuda::CtcReducer::new(&inference);
+        let fixed_batch_one = inference
+            .primary_input_shape()
+            .is_some_and(|shape| shape.first() == Some(&1));
         Self {
+            fixed_batch_one,
             inference,
             resizer,
             decoder,
+            align_width: false,
             #[cfg(feature = "cuda")]
             cuda_reducer,
         }
+    }
+
+    pub(crate) fn batches(
+        &self,
+        crops: &[std::sync::Arc<RgbImage>],
+        limit: usize,
+        independent: bool,
+    ) -> Vec<Vec<usize>> {
+        let limit = if self.fixed_batch_one { 1 } else { limit };
+        let ratios: Vec<_> = crops
+            .iter()
+            .map(|img| img.width() as f32 / img.height().max(1) as f32)
+            .collect();
+        let padding = if self.align_width {
+            Padding::Aligned
+        } else if independent {
+            Padding::PerCrop
+        } else {
+            Padding::PerBatch
+        };
+        width_batches(
+            &ratios,
+            limit,
+            |ratio| self.padded_width(self.tensor_width(ratio)),
+            padding,
+        )
+    }
+
+    pub(crate) fn padded_ratio(&self, ratio: f32) -> f32 {
+        let [_, h, w] = self.resizer.rec_image_shape;
+        if self.align_width {
+            self.padded_width(self.tensor_width(ratio)) as f32 / h.max(1) as f32
+        } else {
+            ratio.max(w as f32 / h.max(1) as f32)
+        }
+    }
+
+    fn padded_width(&self, width: usize) -> usize {
+        if self.align_width {
+            width.saturating_add(63) / 64 * 64
+        } else {
+            width
+        }
+        .min(self.resizer.max_img_w)
+    }
+
+    fn tensor_width(&self, ratio: f32) -> usize {
+        let [_, h, w] = self.resizer.rec_image_shape;
+        ((h as f32 * ratio.max(w as f32 / h.max(1) as f32)) as usize).min(self.resizer.max_img_w)
     }
 
     /// Preprocesses images for recognition.
@@ -90,7 +193,8 @@ impl CRNNModel {
             .fold(base_ratio, |acc, r| acc.max(r));
 
         // Calculate final tensor width
-        let tensor_width = ((img_h as f32 * max_wh_ratio) as usize).min(self.resizer.max_img_w);
+        let content_width = self.tensor_width(max_wh_ratio);
+        let tensor_width = self.padded_width(content_width);
 
         let batch_size = images.len();
         let plane = img_h * tensor_width;
@@ -106,7 +210,7 @@ impl CRNNModel {
             .for_each(|(tensor, img)| {
                 let (orig_w, orig_h) = (img.width() as f32, img.height() as f32);
                 let ratio = orig_w / orig_h;
-                let resized_w = ((img_h as f32 * ratio).ceil() as usize).min(tensor_width);
+                let resized_w = ((img_h as f32 * ratio).ceil() as usize).min(content_width);
                 let resized = image::imageops::resize(
                     *img,
                     resized_w as u32,
@@ -271,44 +375,52 @@ impl CRNNModel {
         // the `(batch, time, vocab)` logits per call. The callback retains the
         // ORT buffer without holding the session lock; CTC collapse and string
         // construction happen after this call returns.
-        let input_name = self.inference.input_name();
-        let inputs = vec![(input_name, TensorInput::Array4(&batch_tensor))];
+        let decode = |shape: &[usize], data: &[f32]| {
+            if shape.len() != 3 {
+                return Err(OCRError::InvalidInput {
+                    message: format!(
+                        "CRNN: expected 3D output (batch, time, vocab), got shape {shape:?}"
+                    ),
+                });
+            }
+            let view = ndarray::ArrayView3::from_shape((shape[0], shape[1], shape[2]), data)
+                .map_err(|e| OCRError::InvalidInput {
+                    message: format!("CRNN: failed to view output as 3D array: {e}"),
+                })?;
+            Ok(self.decoder.argmax_predictions(&view))
+        };
         #[cfg(feature = "cuda")]
-        if self
-            .cuda_reducer
-            .allows(batch_tensor.shape()[0], batch_tensor.shape()[3])
-            && let Some(predictions) = self.inference.infer_cuda_output(&batch_tensor)?
+        if let Some(device) = self.inference.cuda_device
+            && self
+                .cuda_reducer
+                .allows(batch_tensor.shape()[0], batch_tensor.shape()[3])
         {
-            let reduced = self.cuda_reducer.reduce(
-                &predictions,
-                self.inference.cuda_device.expect("bound CUDA output"),
-            );
-            // Free bound logits before a possible CPU-output rerun.
-            drop(predictions);
-            match reduced {
-                Ok(Some(output)) => return Ok(self.postprocess_argmax(&output, return_positions)),
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "CUDA CTC reduction failed; rerunning with CPU output")
+            // The owned ORT tensor can be rebound for a host retry without copying pixels.
+            let input = ort::value::Tensor::from_array(batch_tensor)
+                .map_err(|e| OCRError::tensor_operation("CRNN input", e))?;
+            if let Some(predictions) = self.inference.infer_cuda_output(&input)? {
+                match self.cuda_reducer.reduce(&predictions, device) {
+                    Ok(Some(output)) => {
+                        return Ok(self.postprocess_argmax(&output, return_positions));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "CUDA CTC reduction failed; rerunning with CPU output")
+                    }
                 }
             }
+            let logits = self.inference.host_logits(&input)?;
+            let (shape, data) = logits
+                .try_extract_tensor()
+                .map_err(|e| OCRError::tensor_operation("CRNN output", e))?;
+            let shape = shape.iter().map(|&d| d as usize).collect::<Vec<_>>();
+            return Ok(self.postprocess_argmax(&decode(&shape, data)?, return_positions));
         }
-        let output = self
-            .inference
-            .infer_first_output_f32(&inputs, |shape, data| {
-                if shape.len() != 3 {
-                    return Err(OCRError::InvalidInput {
-                        message: format!(
-                            "CRNN: expected 3D output (batch, time, vocab), got shape {shape:?}"
-                        ),
-                    });
-                }
-                let view = ndarray::ArrayView3::from_shape((shape[0], shape[1], shape[2]), data)
-                    .map_err(|e| OCRError::InvalidInput {
-                        message: format!("CRNN: failed to view output as 3D array: {e}"),
-                    })?;
-                Ok(self.decoder.argmax_predictions(&view))
-            })?;
+        let inputs = [(
+            self.inference.input_name(),
+            TensorInput::Array4(&batch_tensor),
+        )];
+        let output = self.inference.infer_first_output_f32(&inputs, decode)?;
         let output = self.postprocess_argmax(&output, return_positions);
         tracing::debug!(
             "CRNN postprocess: {} texts, first 3: {:?}",
@@ -339,6 +451,7 @@ impl Default for CRNNPreprocessConfig {
 
 /// Builder for CRNN model.
 pub struct CRNNModelBuilder {
+    align_width: bool,
     /// Preprocessing configuration
     preprocess_config: CRNNPreprocessConfig,
     /// Character dictionary
@@ -351,6 +464,7 @@ impl CRNNModelBuilder {
     /// Creates a new CRNN model builder with default settings.
     pub fn new() -> Self {
         Self {
+            align_width: false,
             preprocess_config: CRNNPreprocessConfig::default(),
             character_dict: None,
             ort_config: None,
@@ -372,6 +486,12 @@ impl CRNNModelBuilder {
     /// Sets the character dictionary.
     pub fn character_dict(mut self, character_dict: Vec<String>) -> Self {
         self.character_dict = Some(character_dict);
+        self
+    }
+
+    /// Bucket dynamic-width tensors to multiples of 64. Extra right padding can change CTC scores and text.
+    pub fn with_width_bucketing(mut self, enable: bool) -> Self {
+        self.align_width = enable;
         self
     }
 
@@ -403,8 +523,17 @@ impl CRNNModelBuilder {
             OrtInfer::new(model_source, None)?
         };
 
+        if self.preprocess_config.max_img_w == Some(0) {
+            return Err(OCRError::InvalidInput {
+                message: "CRNN maximum width must be positive".into(),
+            });
+        }
         // Create resizer
-        let resizer = OCRResize::new(Some(self.preprocess_config.model_input_shape), None);
+        let resizer = OCRResize::with_max_width(
+            Some(self.preprocess_config.model_input_shape),
+            None,
+            self.preprocess_config.max_img_w,
+        );
 
         // Create CTC decoder
         let decoder = if let Some(character_dict) = self.character_dict {
@@ -414,7 +543,13 @@ impl CRNNModelBuilder {
             CTCLabelDecode::new(None, true)
         };
 
-        Ok(CRNNModel::new(inference, resizer, decoder))
+        let align = self.align_width
+            && inference
+                .primary_input_shape()
+                .is_some_and(|dims| matches!(dims.as_slice(), [_,_,_,width] if *width < 0));
+        let mut model = CRNNModel::new(inference, resizer, decoder);
+        model.align_width = align;
+        Ok(model)
     }
 }
 
@@ -428,3 +563,55 @@ impl Default for CRNNModelBuilder {
 mod frames;
 pub use frames::{CtcDecoding, RecognitionPreprocessing};
 pub(crate) use frames::{GRAY_LINE_HEIGHT, gray_line};
+
+#[cfg(test)]
+mod batching_tests {
+    use super::*;
+    #[test]
+    fn width_alignment_pads_without_stretching_and_respects_the_cap() -> Result<(), OCRError> {
+        let session = OrtInfer::new(include_bytes!("ctc_reduce.onnx").as_slice(), None)?;
+        let resizer = OCRResize::with_max_width(Some([3, 48, 320]), None, Some(360));
+        let mut model = CRNNModel::new(session, resizer, CTCLabelDecode::new(None, true));
+        let img = RgbImage::from_fn(339, 48, |x, y| {
+            image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+        });
+        let original = model.preprocess_refs(&[&img])?;
+        assert_eq!(original.dim(), (1, 3, 48, 339));
+        model.align_width = true;
+        let padded = model.preprocess_refs(&[&img])?;
+        assert_eq!(padded.dim(), (1, 3, 48, 360));
+        assert_eq!(
+            padded.slice(ndarray::s![.., .., .., ..339]),
+            original.view()
+        );
+        assert!(
+            padded
+                .slice(ndarray::s![.., .., .., 339..])
+                .iter()
+                .all(|&v| v == 0.)
+        );
+        model.resizer.max_img_w = 512;
+        assert_eq!(model.padded_width(339), 384);
+        Ok(())
+    }
+
+    #[test]
+    fn width_buckets_preserve_padding_and_scatter_order() {
+        let ratios = [10., 2., 2.4, 8., 1., 10., 2.1, 1.1];
+        let width = |r: f32| ((48. * r) as usize).max(320);
+        let groups = width_batches(&ratios, 3, width, Padding::PerCrop);
+        // All ratios <= 6.67 map to the same 320px floor, so they stay packed up to limit=3.
+        assert_eq!(groups, [vec![4, 7, 1], vec![6, 2], vec![3], vec![0, 5]]);
+        let mut scattered = vec![0; ratios.len()];
+        for batch in groups {
+            for &i in &batch {
+                scattered[i] = width(ratios[*batch.last().unwrap()]);
+            }
+        }
+        assert_eq!(scattered, ratios.map(width));
+        let aligned = width_batches(&ratios, 4, width, Padding::Aligned);
+        assert_eq!(aligned, [vec![4, 7, 1, 6], vec![2, 3], vec![0, 5]]);
+        let groups = width_batches(&ratios, 4, width, Padding::PerBatch);
+        assert_eq!(groups, [vec![4, 7, 1, 6], vec![2, 3, 0, 5]]);
+    }
+}

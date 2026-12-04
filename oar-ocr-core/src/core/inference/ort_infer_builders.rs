@@ -24,6 +24,7 @@ impl OrtInfer {
             input_name: input_name.unwrap_or("x").to_string(),
             model_path: source.display_path(),
             model_name,
+            shrink_device: None,
             run_options: None,
             #[cfg(feature = "cuda")]
             cuda_device: None,
@@ -84,6 +85,9 @@ impl OrtInfer {
             input_name: input_name.unwrap_or("x").to_string(),
             model_path: source.display_path(),
             model_name,
+            shrink_device: run_options
+                .as_ref()
+                .and_then(|_| Self::arena_shrinkage_device(common)),
             run_options,
             #[cfg(feature = "cuda")]
             cuda_device,

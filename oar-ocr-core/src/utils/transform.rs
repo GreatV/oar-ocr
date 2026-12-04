@@ -263,21 +263,24 @@ fn warp_perspective(
     let mut dst_image = RgbImage::new(dst_width, dst_height);
     let buffer: &mut [u8] = dst_image.as_mut();
 
-    // Inverse-map each destination row via `warp_row`, which walks the source
-    // coordinate incrementally along the row instead of recomputing the 3x3
-    // homography mat-vec per pixel. Small-image fast path avoids rayon overhead.
-    // Bicubic with border replication (matches cv2.warpPerspective, INTER_CUBIC,
-    // BORDER_REPLICATE).
-    if dst_height <= 1 {
-        let row_buffer = &mut buffer[0..(dst_width * 3) as usize];
-        warp_row(&inv_matrix, src_image, 0, dst_width, row_buffer);
+    if dst_width == 0 {
+        return Ok(dst_image);
+    }
+    let stride = dst_width as usize * 3;
+    let affine = inv_matrix[6] == 0. && inv_matrix[7] == 0. && inv_matrix[8] == 1.;
+    let fill = |(y, row): (usize, &mut [u8])| {
+        if affine {
+            warp_row::<true>(&inv_matrix, src_image, y as u32, dst_width, row);
+        } else {
+            warp_row::<false>(&inv_matrix, src_image, y as u32, dst_width, row);
+        }
+    };
+    if u64::from(dst_width) * u64::from(dst_height) >= 65536
+        && rayon::current_thread_index().is_none()
+    {
+        buffer.par_chunks_mut(stride).enumerate().for_each(fill);
     } else {
-        buffer
-            .par_chunks_mut((dst_width * 3) as usize)
-            .enumerate()
-            .for_each(|(dst_y, row_buffer)| {
-                warp_row(&inv_matrix, src_image, dst_y as u32, dst_width, row_buffer);
-            });
+        buffer.chunks_mut(stride).enumerate().for_each(fill);
     }
 
     Ok(dst_image)
@@ -294,7 +297,7 @@ fn warp_perspective(
 /// mat-vec — so the exact form is kept. This helper exists to share one row
 /// loop between the sequential and rayon paths.
 #[inline]
-fn warp_row(
+fn warp_row<const AFFINE: bool>(
     inv_matrix: &[f64; 9],
     src_image: &RgbImage,
     dst_y: u32,
@@ -307,7 +310,7 @@ fn warp_row(
                 + inv_matrix[i + 1] * f64::from(dst_y)
                 + inv_matrix[i + 2]
         };
-        let z = project(6);
+        let z = if AFFINE { 1. } else { project(6) };
         let final_pixel = if z.abs() > f64::from(f32::EPSILON) {
             let src_x = (project(0) / z) as f32;
             let src_y = (project(3) / z) as f32;

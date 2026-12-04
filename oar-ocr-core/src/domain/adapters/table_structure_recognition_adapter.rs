@@ -77,13 +77,16 @@ impl ModelAdapter for TableStructureRecognitionAdapter {
         tracing::debug!("Processing {} table images", num_images);
 
         // Run model forward pass on all images
-        let model_output = self.model.forward(input.into_owned_images()).map_err(|e| {
-            OCRError::adapter_execution_error(
-                "TableStructureRecognitionAdapter",
-                format!("model forward (batch_size={})", num_images),
-                e,
-            )
-        })?;
+        let model_output = self
+            .model
+            .forward_refs(&input.images.iter().map(AsRef::as_ref).collect::<Vec<_>>())
+            .map_err(|e| {
+                OCRError::adapter_execution_error(
+                    "TableStructureRecognitionAdapter",
+                    format!("model forward (batch_size={})", num_images),
+                    e,
+                )
+            })?;
 
         // Decode structure and bboxes for all images
         let decode_output = self
@@ -255,6 +258,7 @@ impl_adapter_builder! {
             model_builder = model_builder.input_size(input_shape);
         }
 
+        let ort_config = ort_config.map(super::prefer_heuristic_cudnn_search);
         let model = apply_ort_config!(model_builder, ort_config).build(model_source)?;
 
         // Dictionary path is required
@@ -332,6 +336,7 @@ impl_adapter_builder! {
             model_builder = model_builder.input_size(input_shape);
         }
 
+        let ort_config = ort_config.map(super::prefer_heuristic_cudnn_search);
         let model = apply_ort_config!(model_builder, ort_config).build(model_source)?;
 
         // Dictionary path is required
