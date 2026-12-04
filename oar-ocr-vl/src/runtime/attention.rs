@@ -518,6 +518,8 @@ pub fn flash_attention(
     #[cfg(feature = "cuda")]
     if q.device().is_cuda()
         && flash_attention_dtype_supported(q.dtype())
+        && q.dim(3)? <= 256
+        && q.dim(3)?.is_multiple_of(8)
         && k.dtype() == q.dtype()
         && v.dtype() == q.dtype()
     {
@@ -532,6 +534,81 @@ pub fn flash_attention(
 
     let _ = (q, k, v, scale, causal);
     Ok(None)
+}
+
+/// Single-row graph decode uses a device-side cumulative end with FlashAttention.
+/// Only unsupported head widths and dtypes need a full-bucket mask.
+#[cfg(feature = "cuda")]
+pub(crate) fn dynamic_mask_positions(
+    head_dim: usize,
+    dtype: DType,
+    capacity: usize,
+    device: &Device,
+) -> Result<Option<Tensor>> {
+    if head_dim <= 256 && head_dim.is_multiple_of(8) && flash_attention_dtype_supported(dtype) {
+        Ok(None)
+    } else {
+        Ok(Some(
+            Tensor::arange(0u32, capacity as u32, device)?.reshape((1, 1, capacity))?,
+        ))
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn dynamic_decode_mask(
+    positions: Option<&Tensor>,
+    ends: &Tensor,
+    dtype: DType,
+) -> Result<Option<Tensor>> {
+    positions
+        .map(|slots| {
+            let end = ends.narrow(0, 1, 1)?.reshape((1, 1, 1))?;
+            let fill = masked_score(dtype);
+            slots
+                .broadcast_lt(&end)?
+                .to_dtype(dtype)?
+                .affine(-fill, fill)?
+                .unsqueeze(1)
+        })
+        .transpose()
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn dynamic_decode_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    query_lengths: &Tensor,
+    kv_lengths: &Tensor,
+    mask: Option<&Tensor>,
+    scaling: f64,
+) -> Result<Tensor> {
+    if let Some(mask) = mask {
+        return scaled_dot_product_attention_gqa(
+            q,
+            k,
+            v,
+            Some(mask),
+            scaling,
+            false,
+            q.dim(1)? / k.dim(1)?,
+        );
+    }
+    let as_tokens = |x: &Tensor| x.squeeze(0)?.transpose(0, 1);
+    let query_len = q.dim(2)?;
+    candle_flash_attn::flash_attn_varlen(
+        &as_tokens(q)?,
+        &as_tokens(k)?,
+        &as_tokens(v)?,
+        query_lengths,
+        kv_lengths,
+        query_len,
+        k.dim(2)?,
+        scaling as f32,
+        super::decoder_graph::decoder_attention_is_causal(query_len),
+    )?
+    .transpose(0, 1)?
+    .unsqueeze(0)
 }
 
 /// Request-local reuse for HPD's eager verification/decode masks. Entries are

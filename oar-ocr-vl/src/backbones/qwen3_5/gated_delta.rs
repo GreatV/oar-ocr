@@ -7,6 +7,9 @@
 //! `[B, H, D, D]` final recurrent state in F32.
 
 #[cfg(feature = "cuda")]
+pub(super) mod cuda;
+
+#[cfg(feature = "cuda")]
 use crate::runtime::cuda::CUDA_KERNEL_MODULE;
 use candle_core::backend::BackendStorage;
 use candle_core::{CpuStorage, CustomOp3, D, DType, Layout, Result, Shape, Tensor};

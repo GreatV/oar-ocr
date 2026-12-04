@@ -590,13 +590,15 @@ fn build_request_position_ids(
 }
 
 fn text_position_ids(position: i64, device: &Device) -> Result<Tensor, Error> {
-    Tensor::from_vec(vec![position; 3], (3, 1, 1), device).map_err(|e| {
-        candle_to_ocr_processing(
-            crate::error::ProcessingStage::TensorOperation,
-            "OvisOCR2: create decode position ids",
-            e,
-        )
-    })
+    Tensor::new(position, device)
+        .and_then(|value| value.broadcast_as((3, 1, 1)))
+        .map_err(|e| {
+            candle_to_ocr_processing(
+                crate::error::ProcessingStage::TensorOperation,
+                "OvisOCR2: create decode position ids",
+                e,
+            )
+        })
 }
 
 fn select_greedy_token(logits: &Tensor) -> Result<u32, Error> {

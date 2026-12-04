@@ -10,10 +10,12 @@
 //! first `deepstack.len()` decoder layers, prefill only.
 
 use crate::error::Error;
-#[cfg(feature = "cuda")]
-use crate::runtime::attention::masked_score;
 use crate::runtime::attention::{
     RotaryEmbedding, create_causal_mask, flash_attention, scaled_dot_product_attention_gqa,
+};
+#[cfg(feature = "cuda")]
+use crate::runtime::attention::{
+    dynamic_decode_attention, dynamic_decode_mask, dynamic_mask_positions, masked_score,
 };
 use crate::runtime::cache::TrimmableKvCache;
 #[cfg(feature = "cuda")]
@@ -25,6 +27,7 @@ use crate::runtime::decoder_graph::{
     drain_cuda_context_errors, drop_and_drain, next_decode_bucket, prompt_decode_bucket,
 };
 use crate::runtime::errors::candle_to_ocr_inference;
+use crate::runtime::layers::{ParallelLinear, silu_mul};
 use crate::runtime::tensor::rope_partial;
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{
@@ -36,9 +39,7 @@ const MODEL_NAME: &str = "Qwen3-VL";
 
 /// Upper bound for graph-backed decode KV buckets. Captured buckets start
 /// just past the prompt and double as the generation grows; this ceiling
-/// keeps the graph's masked attention from scanning unboundedly, with
-/// longer generations falling back to eager decoding against per-step
-/// scan cost.
+/// bounds its KV allocation. Longer generations continue eagerly.
 #[cfg(feature = "cuda")]
 pub(crate) const WEVISDOC_DECODE_CACHE_LEN: usize = 8_192;
 
@@ -201,9 +202,7 @@ impl Qwen3VlTextConfig {
 
 #[derive(Debug)]
 struct Qwen3Attention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
+    qkv_proj: ParallelLinear<3>,
     o_proj: Linear,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
@@ -228,24 +227,17 @@ impl Qwen3Attention {
                 ),
             });
         }
-        let q_proj = linear_no_bias(
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let qkv_proj = ParallelLinear::load(
             cfg.hidden_size,
-            cfg.num_attention_heads * cfg.head_dim,
-            vb.pp("q_proj"),
+            [
+                ("q_proj", cfg.num_attention_heads * cfg.head_dim),
+                ("k_proj", kv_dim),
+                ("v_proj", kv_dim),
+            ],
+            vb.clone(),
         )
-        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load q_proj", e))?;
-        let k_proj = linear_no_bias(
-            cfg.hidden_size,
-            cfg.num_key_value_heads * cfg.head_dim,
-            vb.pp("k_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load k_proj", e))?;
-        let v_proj = linear_no_bias(
-            cfg.hidden_size,
-            cfg.num_key_value_heads * cfg.head_dim,
-            vb.pp("v_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load v_proj", e))?;
+        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load QKV projection", e))?;
         let o_proj = linear_no_bias(
             cfg.num_attention_heads * cfg.head_dim,
             cfg.hidden_size,
@@ -257,9 +249,7 @@ impl Qwen3Attention {
         let k_norm = rms_norm(cfg.head_dim, cfg.rms_norm_eps, vb.pp("k_norm"))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load k_norm", e))?;
         Ok(Self {
-            q_proj,
-            k_proj,
-            v_proj,
+            qkv_proj,
             o_proj,
             q_norm,
             k_norm,
@@ -312,30 +302,25 @@ impl Qwen3Attention {
         let (batch, seq_len, _) = hidden_states
             .dims3()
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "attention input", e))?;
-        let q = self
-            .q_proj
-            .forward(hidden_states)
-            .and_then(|x| x.reshape((batch, seq_len, self.num_heads, self.head_dim)))
+        let [q, k, v] = self.qkv_proj.forward(hidden_states)?;
+        let q = q
+            .reshape((batch, seq_len, self.num_heads, self.head_dim))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "query projection", e))?;
         let q = self
             .q_norm
-            .forward(&q)?
+            .forward(&q.contiguous()?)?
             .transpose(1, 2)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "query layout", e))?;
-        let k = self
-            .k_proj
-            .forward(hidden_states)
-            .and_then(|x| x.reshape((batch, seq_len, self.num_kv_heads, self.head_dim)))
+        let k = k
+            .reshape((batch, seq_len, self.num_kv_heads, self.head_dim))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "key projection", e))?;
         let k = self
             .k_norm
-            .forward(&k)?
+            .forward(&k.contiguous()?)?
             .transpose(1, 2)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "key layout", e))?;
-        let v = self
-            .v_proj
-            .forward(hidden_states)
-            .and_then(|x| x.reshape((batch, seq_len, self.num_kv_heads, self.head_dim)))
+        let v = v
+            .reshape((batch, seq_len, self.num_kv_heads, self.head_dim))
             .and_then(|x| x.transpose(1, 2))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "value projection", e))?;
         let q = self
@@ -379,12 +364,7 @@ impl Qwen3Attention {
             .dims4()
             .map(|(batch, _, seq_len, _)| (batch, seq_len))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "attention shape", e))?;
-        // Single-row sequences stay on flash, matching the eager reference
-        // implementation's numerics exactly: FA2's accumulation order
-        // differs from the gemm kernels, and swapping them mid-family
-        // flips near-tie argmax decisions on format-heavy pages. The
-        // captured decode graph is unaffected (it runs its own masked
-        // kernel over the fixed-capacity storage).
+        // A single row has no padding; FA2 can attend directly to its live keys.
         let flash = if batch == 1 {
             flash_attention(q, k, v, self.scaling, seq_len > 1)
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "flash attention", e))?
@@ -521,8 +501,8 @@ impl Qwen3Attention {
     ) -> Result<(), Error> {
         let template = Tensor::zeros(
             (batch, kv_heads, query_len, head_dim),
-            self.q_proj.weight().dtype(),
-            self.q_proj.weight().device(),
+            self.qkv_proj.weight().dtype(),
+            self.qkv_proj.weight().device(),
         )
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "dynamic KV template", e))?;
         self.kv_cache
@@ -544,7 +524,7 @@ impl Qwen3Attention {
     /// keeps decoding on the retained prefix).
     #[cfg(feature = "cuda")]
     fn release_dynamic_cache_batch(&self) -> Result<(), Error> {
-        let device = self.q_proj.weight().device().clone();
+        let device = self.qkv_proj.weight().device().clone();
         // Shrink, not take: at the ladder ceiling the live history must
         // survive. A failed shrink (OOM) is a hard error: keeping the
         // graph-referenced bucket would let a later organic append
@@ -585,8 +565,8 @@ impl Qwen3Attention {
     ) -> Result<(), Error> {
         let template = Tensor::zeros(
             (batch, kv_heads, query_len, head_dim),
-            self.q_proj.weight().dtype(),
-            self.q_proj.weight().device(),
+            self.qkv_proj.weight().dtype(),
+            self.qkv_proj.weight().device(),
         )
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "dynamic KV template", e))?;
         let released = self
@@ -652,9 +632,7 @@ impl Qwen3Attention {
         self.project_output(&attn, batch, query_len)
     }
 
-    /// CUDA-graph decode step: appends into fixed-capacity storage and runs
-    /// masked attention over `[0, kv_len]`. The shared attention mask is
-    /// computed once inside the captured model forward.
+    /// Append to fixed KV storage and attend to the device-side live prefix.
     #[cfg(feature = "cuda")]
     fn forward_dynamic(
         &self,
@@ -663,7 +641,7 @@ impl Qwen3Attention {
         sin: &Tensor,
         query_lengths: &Tensor,
         kv_lengths: &Tensor,
-        attention_mask: &Tensor,
+        attention_mask: Option<&Tensor>,
     ) -> Result<Tensor, Error> {
         let (batch, query_len, _) = hidden_states
             .dims3()
@@ -693,17 +671,16 @@ impl Qwen3Attention {
             .inplace_op3(&v, kv_lengths, &append)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "dynamic value cache append", e))?;
 
-        let attn = scaled_dot_product_attention_gqa(
+        let attn = dynamic_decode_attention(
             &q,
             &cache_k,
             &cache_v,
-            Some(attention_mask),
+            query_lengths,
+            kv_lengths,
+            attention_mask,
             self.scaling,
-            false,
-            self.num_kv_groups,
         )
-        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "dynamic masked attention", e))?;
-        let _ = query_lengths;
+        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "dynamic attention", e))?;
         self.project_output(&attn, batch, query_len)
     }
 
@@ -727,23 +704,26 @@ impl Qwen3Attention {
 
 #[derive(Debug)]
 struct Qwen3Mlp {
-    gate_proj: Linear,
-    up_proj: Linear,
+    gate_up_proj: ParallelLinear<2>,
     down_proj: Linear,
     intermediate_size: usize,
 }
 
 impl Qwen3Mlp {
     fn load(cfg: &Qwen3VlTextConfig, vb: VarBuilder) -> Result<Self, Error> {
-        let gate_proj = linear_no_bias(cfg.hidden_size, cfg.intermediate_size, vb.pp("gate_proj"))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load MLP gate_proj", e))?;
-        let up_proj = linear_no_bias(cfg.hidden_size, cfg.intermediate_size, vb.pp("up_proj"))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load MLP up_proj", e))?;
+        let gate_up_proj = ParallelLinear::load(
+            cfg.hidden_size,
+            [
+                ("gate_proj", cfg.intermediate_size),
+                ("up_proj", cfg.intermediate_size),
+            ],
+            vb.clone(),
+        )
+        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load gate/up projection", e))?;
         let down_proj = linear_no_bias(cfg.intermediate_size, cfg.hidden_size, vb.pp("down_proj"))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load MLP down_proj", e))?;
         Ok(Self {
-            gate_proj,
-            up_proj,
+            gate_up_proj,
             down_proj,
             intermediate_size: cfg.intermediate_size,
         })
@@ -760,6 +740,11 @@ impl Qwen3Mlp {
         self.forward_with_budget(xs, BUDGET)
     }
 
+    fn project(&self, xs: &Tensor) -> Result<Tensor, Error> {
+        let [gate, up] = self.gate_up_proj.forward(xs)?;
+        Ok(self.down_proj.forward(&silu_mul(&gate, &up)?)?)
+    }
+
     /// `budget` bounds the F32 intermediate bytes per pass (tests pass a
     /// small value so the chunk path is reachable with tiny tensors).
     fn forward_with_budget(&self, xs: &Tensor, budget: usize) -> Result<Tensor, Error> {
@@ -770,22 +755,7 @@ impl Qwen3Mlp {
             .saturating_mul(self.intermediate_size)
             .saturating_mul(element_size);
         if on_cuda || intermediate_bytes <= budget {
-            let gate = self
-                .gate_proj
-                .forward(xs)
-                .and_then(|gate| candle_nn::ops::silu(&gate))
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MLP gate", e))?;
-            let up = self
-                .up_proj
-                .forward(xs)
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MLP up", e))?;
-            return self
-                .down_proj
-                .forward(
-                    &(&gate * &up)
-                        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MLP gate product", e))?,
-                )
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MLP down", e));
+            return self.project(xs);
         }
         const CHUNK: usize = 8192;
         let mut chunks = Vec::with_capacity(rows.div_ceil(CHUNK));
@@ -793,24 +763,7 @@ impl Qwen3Mlp {
         while start < rows {
             let len = (rows - start).min(CHUNK);
             let chunk = xs.narrow(1, start, len)?;
-            let gate = self
-                .gate_proj
-                .forward(&chunk)
-                .and_then(|gate| candle_nn::ops::silu(&gate))
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MLP gate", e))?;
-            let up = self
-                .up_proj
-                .forward(&chunk)
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MLP up", e))?;
-            chunks.push(
-                self.down_proj
-                    .forward(
-                        &(&gate * &up).map_err(|e| {
-                            candle_to_ocr_inference(MODEL_NAME, "MLP gate product", e)
-                        })?,
-                    )
-                    .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MLP down", e))?,
-            );
+            chunks.push(self.project(&chunk)?);
             start += len;
         }
         #[cfg(test)]
@@ -984,6 +937,19 @@ impl DecoderLayer {
         })
     }
 
+    fn residual_norm(&self, x: &Tensor, delta: &Tensor) -> Result<(Tensor, Tensor), Error> {
+        let norm = &self.post_attention_layernorm;
+        #[cfg(feature = "cuda")]
+        if let Some(pair) =
+            crate::runtime::layers::fused_residual_norm(x, delta, norm.weight(), norm.eps())?
+        {
+            return Ok(pair);
+        }
+        let residual = (x + delta)?;
+        let normalized = norm.forward(&residual)?;
+        Ok((residual, normalized))
+    }
+
     fn forward(
         &self,
         hidden_states: &Tensor,
@@ -997,10 +963,7 @@ impl DecoderLayer {
         let mixed = self
             .attention
             .forward(&normalized, cos, sin, attention_mask, row_spans)?;
-        let hidden_states = (&residual + &mixed)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "attention residual", e))?;
-        let residual = hidden_states.clone();
-        let normalized = self.post_attention_layernorm.forward(&hidden_states)?;
+        let (residual, normalized) = self.residual_norm(&residual, &mixed)?;
         let mlp = self.mlp.forward(&normalized)?;
         (&residual + &mlp).map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MLP residual", e))
     }
@@ -1013,7 +976,7 @@ impl DecoderLayer {
         sin: &Tensor,
         query_lengths: &Tensor,
         kv_lengths: &Tensor,
-        attention_mask: &Tensor,
+        attention_mask: Option<&Tensor>,
     ) -> Result<Tensor, Error> {
         let residual = hidden_states.clone();
         let normalized = self.input_layernorm.forward(hidden_states)?;
@@ -1025,10 +988,7 @@ impl DecoderLayer {
             kv_lengths,
             attention_mask,
         )?;
-        let hidden_states = (&residual + &mixed)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "attention residual", e))?;
-        let residual = hidden_states.clone();
-        let normalized = self.post_attention_layernorm.forward(&hidden_states)?;
+        let (residual, normalized) = self.residual_norm(&residual, &mixed)?;
         let mlp = self.mlp.forward(&normalized)?;
         (&residual + &mlp).map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MLP residual", e))
     }
@@ -1099,10 +1059,7 @@ impl DecoderLayer {
             row_starts,
             attention_mask,
         )?;
-        let hidden_states = (&residual + &mixed)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "attention residual", e))?;
-        let residual = hidden_states.clone();
-        let normalized = self.post_attention_layernorm.forward(&hidden_states)?;
+        let (residual, normalized) = self.residual_norm(&residual, &mixed)?;
         let mlp = self.mlp.forward(&normalized)?;
         (&residual + &mlp).map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MLP residual", e))
     }
@@ -1210,8 +1167,45 @@ impl InterleavedMropeEmbedding {
         position_ids: &Tensor,
         dtype: DType,
     ) -> Result<(Tensor, Tensor), Error> {
+        if position_ids.dims().first() == Some(&3) && position_ids.stride()[0] == 0 {
+            return self.scalar_angles(&position_ids.narrow(0, 0, 1)?, dtype);
+        }
         let (cos, sin) = self.rotary.forward_multi_axis(position_ids, dtype)?;
         Ok((self.select_axes(&cos)?, self.select_axes(&sin)?))
+    }
+
+    /// Generation supplies a broadcast view, so equality of the three axes
+    /// is known from the layout. Dense callers can also replay when all axes
+    /// agree. A genuinely multimodal position needs the eager three-axis path.
+    #[cfg(any(feature = "cuda", test))]
+    pub(crate) fn copy_decode_position(dst: &Tensor, ids: &Tensor) -> candle_core::Result<bool> {
+        if ids.dims() != [3, dst.dim(1)?, 1] {
+            return Ok(false);
+        }
+        if ids.stride()[0] != 0 {
+            let planes = ids.squeeze(2)?.to_vec2::<i64>()?;
+            if planes[0] != planes[1] || planes[0] != planes[2] {
+                return Ok(false);
+            }
+        }
+        dst.slice_set(&ids.narrow(0, 0, 1)?.contiguous()?, 0, 0)?;
+        Ok(true)
+    }
+
+    /// Text generation uses the same position on all three axes for each row.
+    pub(crate) fn scalar_angles(
+        &self,
+        positions: &Tensor,
+        dtype: DType,
+    ) -> Result<(Tensor, Tensor), Error> {
+        let RotaryEmbedding::Dynamic { inv_freq, .. } = &self.rotary;
+        let freqs = positions
+            .squeeze(0)?
+            .to_dtype(DType::F32)?
+            .unsqueeze(2)?
+            .broadcast_mul(inv_freq)?;
+        let emb = Tensor::cat(&[&freqs, &freqs], 2)?;
+        Ok((emb.cos()?.to_dtype(dtype)?, emb.sin()?.to_dtype(dtype)?))
     }
 
     /// Reduce `(3, batch, seq, rotary_dim)` to `(batch, seq, rotary_dim)` by
@@ -1285,7 +1279,7 @@ struct DecodeGraphInputs {
     kv_lengths: CudaGraphKvLengths,
     /// Static [0, cache_len) slot positions; a capture-time constant the
     /// append kernel indexes with, retained here for the graph's lifetime.
-    kv_positions: Tensor,
+    kv_positions: Option<Tensor>,
     /// The LM head read inside the captured region.
     lm_head: candle_nn::Linear,
 }
@@ -1424,7 +1418,7 @@ impl Qwen3VlTextModel {
                             * capacity
                             * attention.num_kv_heads
                             * attention.head_dim
-                            * attention.q_proj.weight().dtype().size_in_bytes()
+                            * attention.qkv_proj.weight().dtype().size_in_bytes()
                     })
             })
             .sum()
@@ -1681,30 +1675,12 @@ impl Qwen3VlTextModel {
         position_ids: &Tensor,
         query_lengths: &Tensor,
         kv_lengths: &Tensor,
-        kv_positions: &Tensor,
+        kv_positions: Option<&Tensor>,
     ) -> Result<Tensor, Error> {
         let (cos, sin) = self
             .rotary_emb
-            .forward(position_ids, inputs_embeds.dtype())?;
-        // Attention over the fixed-capacity storage with a device-side
-        // additive mask derived from `kv_lengths`: FA2's varlen kernel runs
-        // one 128-row query block per head on this shape (a handful of the
-        // GPU's SMs) and reads the cache far below bandwidth, while the
-        // eager gemm kernels stay fast. Masked positions get a very negative
-        // score, so stale storage beyond the live length contributes exactly
-        // zero after the softmax — identical math to the narrowed eager path.
-        let kv_bound = kv_lengths
-            .i(1..)
-            .and_then(|bound| bound.reshape((1, 1, 1)))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "dynamic KV bound", e))?;
-        let live = kv_positions.broadcast_lt(&kv_bound)?;
-        // live -> 0, dead -> -1e9 via a scalar affine (host scalars ride
-        // as kernel parameters, so nothing uploads during graph capture).
-        let fill = masked_score(inputs_embeds.dtype());
-        let mask = live
-            .to_dtype(inputs_embeds.dtype())?
-            .affine(-fill, fill)?
-            .unsqueeze(1)?;
+            .scalar_angles(position_ids, inputs_embeds.dtype())?;
+        let mask = dynamic_decode_mask(kv_positions, kv_lengths, inputs_embeds.dtype())?;
         let mut hidden_states = inputs_embeds.clone();
         for layer in &self.layers {
             hidden_states = layer.forward_dynamic(
@@ -1713,7 +1689,7 @@ impl Qwen3VlTextModel {
                 &sin,
                 query_lengths,
                 kv_lengths,
-                &mask,
+                mask.as_ref(),
             )?;
         }
         self.norm
@@ -1734,7 +1710,7 @@ impl Qwen3VlTextModel {
     ) -> Result<Tensor, Error> {
         let (cos, sin) = self
             .rotary_emb
-            .forward(position_ids, inputs_embeds.dtype())?;
+            .scalar_angles(position_ids, inputs_embeds.dtype())?;
         let (batch, query_len, _) = inputs_embeds
             .dims3()
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "batched dynamic input", e))?;
@@ -1906,7 +1882,7 @@ impl Qwen3VlTextModel {
             &device,
         )
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "batch graph hidden input", e))?;
-        let position_input = Tensor::zeros((3, batch, query_len), DType::I64, &device)
+        let position_input = Tensor::zeros((1, batch, query_len), DType::I64, &device)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "batch graph position input", e))?;
         let row_starts = CudaGraphPerRowU32::new(&[batch], &device)
             .map_err(|e| cuda_graph_error(MODEL_NAME, "batch graph row starts", e))?;
@@ -2060,7 +2036,10 @@ impl Qwen3VlTextModel {
             return Ok(None);
         };
         if inputs_embeds.shape() != captured.graph.inputs.hidden.shape()
-            || position_ids.shape() != captured.graph.inputs.positions.shape()
+            || !InterleavedMropeEmbedding::copy_decode_position(
+                &captured.graph.inputs.positions,
+                position_ids,
+            )?
         {
             return Ok(None);
         }
@@ -2070,12 +2049,6 @@ impl Qwen3VlTextModel {
             .hidden
             .slice_set(inputs_embeds, 0, 0)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy batch graph hidden", e))?;
-        captured
-            .graph
-            .inputs
-            .positions
-            .slice_set(position_ids, 0, 0)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy batch graph positions", e))?;
         captured
             .graph
             .inputs
@@ -2302,7 +2275,7 @@ impl Qwen3VlTextModel {
             &device,
         )
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "graph hidden input", e))?;
-        let position_input = Tensor::zeros((3, 1, query_len), DType::I64, &device)
+        let position_input = Tensor::zeros((1, 1, query_len), DType::I64, &device)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "graph position input", e))?;
         // Warm and captured runs append after the live history: slot
         // `append_slot` (0 for a fresh capture, the preserved length when a
@@ -2313,8 +2286,12 @@ impl Qwen3VlTextModel {
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "graph query lengths", e))?;
         let kv_lengths = CudaGraphKvLengths::new(append_slot + query_len, &device)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "graph KV lengths", e))?;
-        let kv_positions =
-            Tensor::arange(0u32, cache_len as u32, &device)?.reshape((1, 1, cache_len))?;
+        let kv_positions = dynamic_mask_positions(
+            self.layers[0].attention_head_dim(),
+            hidden_input.dtype(),
+            cache_len,
+            &device,
+        )?;
         let inputs = DecodeGraphInputs {
             hidden: hidden_input,
             positions: position_input,
@@ -2345,7 +2322,7 @@ impl Qwen3VlTextModel {
             &inputs.positions,
             &inputs.query_lengths,
             inputs.kv_lengths.tensor(),
-            &inputs.kv_positions,
+            inputs.kv_positions.as_ref(),
         )?;
         let logits = this.project_logits(&hidden, &inputs.lm_head)?;
         Ok(vec![logits])
@@ -2427,7 +2404,10 @@ impl Qwen3VlTextModel {
             return Ok(None);
         };
         if inputs_embeds.shape() != captured.graph.inputs.hidden.shape()
-            || position_ids.shape() != captured.graph.inputs.positions.shape()
+            || !InterleavedMropeEmbedding::copy_decode_position(
+                &captured.graph.inputs.positions,
+                position_ids,
+            )?
         {
             return Ok(None);
         }
@@ -2437,12 +2417,6 @@ impl Qwen3VlTextModel {
             .hidden
             .slice_set(inputs_embeds, 0, 0)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy graph hidden", e))?;
-        captured
-            .graph
-            .inputs
-            .positions
-            .slice_set(position_ids, 0, 0)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy graph positions", e))?;
         captured
             .graph
             .inputs
@@ -3001,6 +2975,10 @@ mod tests {
             .unwrap(),
         );
         let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
+        let gate_proj =
+            linear_no_bias(cfg.hidden_size, cfg.intermediate_size, vb.pp("gate_proj")).unwrap();
+        let up_proj =
+            linear_no_bias(cfg.hidden_size, cfg.intermediate_size, vb.pp("up_proj")).unwrap();
         let mlp = Qwen3Mlp::load(&cfg, vb).unwrap();
         // 200 rows x 32 intermediate x 4B = 25.6 KiB > the 8 KiB test
         // budget, so the chunked path runs on tiny tensors.
@@ -3013,12 +2991,11 @@ mod tests {
         );
 
         // Unchunked reference: same linears, single pass.
-        let gate = mlp
-            .gate_proj
+        let gate = gate_proj
             .forward(&xs)
             .and_then(|gate| candle_nn::ops::silu(&gate))
             .unwrap();
-        let up = mlp.up_proj.forward(&xs).unwrap();
+        let up = up_proj.forward(&xs).unwrap();
         let single = mlp.down_proj.forward(&(&gate * &up).unwrap()).unwrap();
         assert_eq!(
             chunked.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
@@ -4686,6 +4663,38 @@ mod tests {
             attention_bias: false,
             tie_word_embeddings: true,
         }
+    }
+
+    #[test]
+    fn scalar_rope_matches_dense_three_axis_tables() -> Result<(), Error> {
+        let dev = &Device::Cpu;
+        let rope = InterleavedMropeEmbedding::new(12, 10000., &[2, 2, 2], "test", dev)?;
+        let scalar = Tensor::new(&[17i64, 2034], dev)?.reshape((1, 2, 1))?;
+        let shared = scalar.broadcast_as((3, 2, 1))?;
+        let dst = scalar.zeros_like()?;
+        assert!(InterleavedMropeEmbedding::copy_decode_position(
+            &dst, &shared
+        )?);
+        assert!(InterleavedMropeEmbedding::copy_decode_position(
+            &dst,
+            &shared.contiguous()?
+        )?);
+        let different = Tensor::from_vec(vec![1i64, 2, 1, 3, 1, 2], (3, 2, 1), dev)?;
+        assert!(!InterleavedMropeEmbedding::copy_decode_position(
+            &dst, &different
+        )?);
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let (cos, sin) = rope.forward(&shared, dtype)?;
+            let (dense_cos, dense_sin) = rope.forward(&shared.contiguous()?, dtype)?;
+            for (a, b) in [(cos, dense_cos), (sin, dense_sin)] {
+                assert_eq!(a.dims(), &[2, 1, 12]);
+                assert_eq!(
+                    a.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+                    b.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

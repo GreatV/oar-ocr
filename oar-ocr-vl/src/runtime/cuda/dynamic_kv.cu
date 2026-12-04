@@ -697,31 +697,70 @@ extern "C" __global__ void add_rmsnorm_bf16(
     __nv_bfloat16* output,
     uint32_t ncols,
     float eps) {
-  const uint32_t row = blockIdx.x;
-  const uint32_t col = threadIdx.x;
-  const uint32_t row_offset = row * ncols;
-  const uint32_t element_count = gridDim.x * ncols;
-
-  const __nv_bfloat16 residual = __float2bfloat16_rn(__fadd_rn(
-      __bfloat162float(input[row_offset + col]),
-      __bfloat162float(delta[row_offset + col])));
-  output[row_offset + col] = residual;
-  const float value = __bfloat162float(residual);
-  float sum = value * value;
-  sum = warp_sum(sum);
-
-  __shared__ float warp_sums[32];
-  const uint32_t warp = col / 32;
-  const uint32_t lane = col % 32;
-  if (lane == 0) {
-    warp_sums[warp] = sum;
+  const size_t base = size_t(blockIdx.x) * ncols;
+  const size_t count = size_t(gridDim.x) * ncols;
+  float sum = 0.f;
+  for (unsigned col = threadIdx.x; col < ncols; col += blockDim.x) {
+    const auto residual = input[base + col] + delta[base + col];
+    output[base + col] = residual;
+    const float x = float(residual);
+    sum = fmaf(x, x, sum);
   }
-  __syncthreads();
-  sum = warp_sums[lane];
   sum = warp_sum(sum);
-  const float scale = rsqrtf(sum / static_cast<float>(ncols) + eps);
-  output[element_count + row_offset + col] = __float2bfloat16_rn(
-      scale * value * __bfloat162float(weight[col]));
+  if (blockDim.x > 32) {
+    __shared__ float warp_sums[32];
+    const unsigned warps = blockDim.x / 32;
+    if ((threadIdx.x % 32) == 0) warp_sums[threadIdx.x / 32] = sum;
+    __syncthreads();
+    const unsigned lane = threadIdx.x % 32;
+    sum = warp_sum(lane < warps ? warp_sums[lane] : 0.f);
+  }
+  const float scale = rsqrtf(sum / float(ncols) + eps);
+  for (unsigned col = threadIdx.x; col < ncols; col += blockDim.x)
+    output[count + base + col] = __float2bfloat16_rn(scale * float(output[base + col]) * float(weight[col]));
+}
+
+// Qwen3.5 adds one to the checkpoint weight in F32. Casting that sum
+// to BF16 before the multiplication loses small offsets around one.
+// Reproduce Candle's sqr / sum / mean / sqrt / div / mul rounding points.
+template<typename T, bool Add>
+__device__ void additive_rms_body(const T* input, const T* delta, const float* scale,
+                                  T* output, unsigned cols, float eps) {
+  const size_t base = size_t(blockIdx.x) * cols;
+  const unsigned lane = threadIdx.x;
+  __shared__ float partial[1024];
+  float sum = 0.f;
+  for (unsigned col = lane; col < cols; col += blockDim.x) {
+    T x = input[base + col];
+    if (Add) {
+      x = x + delta[base + col];
+      output[base + col] = x;
+    }
+    sum = __fadd_rn(sum, __fmul_rn(float(x), float(x)));
+  }
+  partial[lane] = sum;
+  __syncthreads();
+  for (unsigned stride = blockDim.x / 2; stride; stride /= 2) {
+    if (lane < stride) partial[lane] += partial[lane + stride];
+    __syncthreads();
+  }
+  const float rms = sqrtf(__fadd_rn(__fmul_rn(partial[0], 1.f / float(cols)), eps));
+  const size_t norm_base = base + (Add ? size_t(gridDim.x) * cols : 0);
+  for (unsigned col = lane; col < cols; col += blockDim.x) {
+    const float x = float(Add ? output[base + col] : input[base + col]);
+    output[norm_base + col] = T((x / rms) * scale[col]);
+  }
+}
+
+#define ADDITIVE_NORM(name, T) \
+extern "C" __global__ void additive_rms_##name(const T* x, const float* w, T* out, unsigned cols, float eps) { additive_rms_body<T,false>(x,nullptr,w,out,cols,eps); }
+ADDITIVE_NORM(bf16, __nv_bfloat16)
+ADDITIVE_NORM(f16, half)
+ADDITIVE_NORM(f32, float)
+#undef ADDITIVE_NORM
+
+extern "C" __global__ void add_additive_rms_bf16(const __nv_bfloat16* x, const __nv_bfloat16* delta, const float* w, __nv_bfloat16* out, unsigned cols, float eps) {
+  additive_rms_body<__nv_bfloat16,true>(x,delta,w,out,cols,eps);
 }
 
 template <typename T>
