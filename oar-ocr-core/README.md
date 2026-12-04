@@ -1,120 +1,88 @@
 # oar-ocr-core
 
-Foundational types, model abstractions, and task-specific predictors for the OAR OCR library.
+ONNX Runtime predictors for text, layout, tables, formulas, and document preprocessing. Use a predictor on its own or assemble a pipeline with the higher-level [oar-ocr crate](https://crates.io/crates/oar-ocr).
 
-`oar-ocr-core` is the engine room of the OAR OCR ecosystem. It provides the core traits and implementations for high-performance OCR pipelines, featuring ONNX-based inference, specialized image processing, and a decoupled architecture designed for extensibility and speed.
+Three layers connect the predictor API to inference. **Tasks** define the inputs and results, **adapters** preprocess images and decode outputs, and **models** run tensors through ONNX Runtime sessions.
 
-## Architecture
-
-This crate implements a **three-layer architecture** to ensure modularity and maintainability:
-
-1. **Models**: Low-level wrappers around ONNX Runtime sessions, handling raw tensor input/output.
-2. **Adapters**: Traits and implementations that bridge raw model outputs to domain-specific types, handling pre- and post-processing logic.
-3. **Tasks**: Semantic contracts that define what a predictor does (e.g., "Text Detection"), ensuring consistent APIs across different model implementations.
-
-## Installation
-
-Add `oar-ocr-core` to your project:
+## Installation and features
 
 ```bash
 cargo add oar-ocr-core
 ```
 
-### Feature Flags
+| Feature | Effect |
+|---|---|
+| `simd` (default) | Accelerate CPU image normalization and CTC argmax decoding. |
+| `download-binaries` (default) | Fetch ONNX Runtime binaries at build time. |
+| `auto-download` | Fetch registered model files from ModelScope at runtime. |
+| `cuda`, `tensorrt` | Enable the NVIDIA CUDA or TensorRT execution provider. |
+| `directml`, `coreml` | Enable DirectML on Windows or Core ML on Apple platforms. |
+| `webgpu`, `openvino` | Enable WebGPU on supported targets or Intel OpenVINO. |
 
-| Feature | Description |
-| :--- | :--- |
-| `simd` | Accelerate CPU image normalization and CTC argmax decoding (default) |
-| `cuda` | Enable NVIDIA CUDA execution provider |
-| `tensorrt` | Enable NVIDIA TensorRT execution provider |
-| `directml` | Enable DirectML execution provider (Windows) |
-| `coreml` | Enable Core ML execution provider (macOS/iOS) |
-| `webgpu` | Enable WebGPU execution provider on supported ONNX Runtime targets |
-| `openvino` | Enable Intel OpenVINO execution provider |
-| `download-binaries` | Automatically download ONNX Runtime binaries (default) |
-| `auto-download` | Download registered OCR model files from ModelScope at runtime |
-
-The root `oar-ocr` crate forwards the same feature names. See the [Cargo feature guide](https://github.com/GreatV/oar-ocr/blob/main/docs/features.md) for provider selection, system requirements, default behavior, and recommended combinations.
+The higher-level crate forwards these features. [Provider requirements and feature combinations](https://github.com/GreatV/oar-ocr/blob/main/docs/features.md)
 
 ## Quick Start
 
-### Text Detection
+### Detect text on a page
 
-Detect text regions in an image using a DBNet-based model:
+Use the PP-OCRv6 Tiny detector with its DB post-processing thresholds.
 
 ```rust
-use oar_ocr_core::predictors::TextDetectionPredictor;
-use oar_ocr_core::utils::load_image;
+use oar_ocr_core::{predictors::TextDetectionPredictor, utils::load_image};
 
-// 1. Initialize the predictor
-let predictor = TextDetectionPredictor::builder()
-    .build("pp-ocrv5_mobile_det.onnx")?;
-
-// 2. Load and process
-let image = load_image("document.jpg")?;
-let results = predictor.predict(vec![image])?;
-
-// 3. Access results (detections for the first image)
-for det in &results.detections[0] {
-    println!("Box: {:?}, Score: {:.2}", det.bbox, det.score);
+let detector = TextDetectionPredictor::builder()
+    .score_threshold(0.2)
+    .box_threshold(0.4)
+    .unclip_ratio(1.4)
+    .max_candidates(3000)
+    .build("pp-ocrv6_tiny_det.onnx")?;
+let pages = detector.predict(vec![load_image("page.png")?])?;
+for region in &pages.detections[0] {
+    println!("{:?} ({:.2})", region.bbox, region.score);
 }
 ```
 
-### Text Recognition
-
-Recognize text from cropped image regions:
+### Recognize a cropped line
 
 ```rust
-use oar_ocr_core::predictors::TextRecognitionPredictor;
-use oar_ocr_core::utils::load_image;
+use oar_ocr_core::{predictors::TextRecognitionPredictor, utils::load_image};
 
-let predictor = TextRecognitionPredictor::builder()
-    .dict_path("ppocrv5_dict.txt")
-    .build("pp-ocrv5_mobile_rec.onnx")?;
-
-let image = load_image("text_line.jpg")?;
-let results = predictor.predict(vec![image])?;
-
-// Recognition returns results per input image
-for (text, score) in results.texts.iter().zip(&results.scores) {
-    println!("Text: {}, Confidence: {:.2}", text, score);
+let reader = TextRecognitionPredictor::builder()
+    .dict_path("ppocrv6_tiny_dict.txt")
+    .build("pp-ocrv6_tiny_rec.onnx")?;
+let lines = reader.predict(vec![load_image("line.png")?])?;
+for (text, score) in lines.texts.iter().zip(&lines.scores) {
+    println!("{text} ({score:.2})");
 }
 ```
 
-### Layout Analysis
-
-Analyze the structure of a document to identify titles, tables, and figures:
+### Detect layout in reading order
 
 ```rust
-use oar_ocr_core::predictors::LayoutDetectionPredictor;
-use oar_ocr_core::domain::LayoutDetectionConfig;
-use oar_ocr_core::utils::load_image;
+use oar_ocr_core::{domain::LayoutDetectionConfig, predictors::LayoutDetectionPredictor, utils::load_image};
 
-let predictor = LayoutDetectionPredictor::builder()
-    .model_name("pp-doclayoutv2")
-    .with_config(LayoutDetectionConfig::with_pp_doclayoutv2_defaults())
-    .build("pp-doclayoutv2.onnx")?;
-
-let image = load_image("page.jpg")?;
-let results = predictor.predict(vec![image])?;
-
-for element in &results.elements[0] {
-    println!("Type: {}, Score: {:.2}", element.element_type, element.score);
+let layout = LayoutDetectionPredictor::builder()
+    .model_name("PP-DocLayoutV4")
+    .with_config(LayoutDetectionConfig::with_pp_doclayoutv4_defaults())
+    .build("pp-doclayoutv4.onnx")?;
+let pages = layout.predict(vec![load_image("page.png")?])?;
+for block in &pages.elements[0] {
+    println!("{} ({:.2})", block.element_type, block.score);
 }
 ```
 
-## Available Predictors
+## Available predictors
 
-| Predictor | Description |
-| :--- | :--- |
-| `TextDetectionPredictor` | Locates text regions (polygons) in images. |
-| `TextRecognitionPredictor` | Converts text regions into strings. |
-| `TextLineOrientationPredictor` | Classifies the orientation of individual text lines. |
-| `LayoutDetectionPredictor` | Identifies semantic elements (Title, Table, Figure). |
-| `TableClassificationPredictor` | Classifies tables as wired or wireless. |
-| `TableStructureRecognitionPredictor` | Produces HTML structure tokens and cell bounding boxes. |
-| `TableCellDetectionPredictor` | Locates individual cells within a table. |
-| `FormulaRecognitionPredictor` | Converts math formulas to LaTeX. |
-| `DocumentOrientationPredictor` | Classifies document rotation. |
-| `DocumentRectificationPredictor` | Unwarps perspective or curved document images. |
-| `SealTextDetectionPredictor` | Specialized detection for curved official stamps. |
+| Predictor | Output |
+|---|---|
+| `TextDetectionPredictor` | Text polygons and scores |
+| `TextRecognitionPredictor` | Transcribed lines and confidence |
+| `TextLineOrientationPredictor` | Line orientation |
+| `LayoutDetectionPredictor` | Semantic regions such as titles, tables, and figures |
+| `TableClassificationPredictor` | Wired or wireless table class |
+| `TableStructureRecognitionPredictor` | HTML structure tokens and cell boxes |
+| `TableCellDetectionPredictor` | Individual table cells |
+| `FormulaRecognitionPredictor` | LaTeX formulas |
+| `DocumentOrientationPredictor` | Page rotation |
+| `DocumentRectificationPredictor` | Perspective- or curvature-corrected image |
+| `SealTextDetectionPredictor` | Text regions on curved stamps |

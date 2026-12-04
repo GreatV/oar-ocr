@@ -25,7 +25,7 @@ CUDA_COMPUTE_CAP=89 NVCC=/usr/local/cuda/bin/nvcc \
 
 ## `CUDA_LAUNCH_BLOCKING`
 
-Standard CUDA variable, listed here because the classic (ONNX Runtime) pipeline sets it to `1` at startup when it is not already set, to work around [onnxruntime#4829](https://github.com/microsoft/onnxruntime/issues/4829) (PP-FormulaNet's autoregressive `Loop` corrupting CUDA-EP arena buffers). Preset any value (e.g. `0`) to keep your own setting. Note this serializes CUDA kernel launches process-wide.
+The classic ONNX Runtime pipeline sets this to `1` at startup when unset. Serializing CUDA kernel launches process-wide avoids arena-buffer corruption in PP-FormulaNet’s autoregressive `Loop`. Set it explicitly (for example to `0`) to retain your chosen value. [Implementation of the workaround](../oar-ocr-core/src/core/inference/ort_infer_builders.rs)
 
 ## `RUST_LOG`
 

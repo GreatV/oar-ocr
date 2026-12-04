@@ -377,7 +377,7 @@ This functionality is available in the separate `oar-ocr-vl` crate, using [Candl
 
 PaddleOCR-VL-1.5, PaddleOCR-VL-1.6 and PaddleOCR-VL-1.8 are drop-in replacements via `PaddleOcrVl::from_dir`. All three add **text spotting** and **seal recognition** to the original model's task set. PaddleOCR-VL-1.8 keeps the 1.5/1.6 recognition architecture with new weights; its page pipeline pairs it with PP-DocLayoutV4.
 
-Chart-region recognition in `DocParser` is opt-in through `PaddleOcrVl::with_chart_recognition(true)`. See the [PaddleOCR-VL guide](../oar-ocr-vl/README.md#paddleocr-vl) for region processing and standalone tasks.
+Chart-region recognition in `DocParser` is opt-in through `PaddleOcrVl::with_chart_recognition(true)`. See the [PaddleOCR-VL guide](vl-models.md#paddleocr-vl) for region processing and standalone tasks.
 
 ### Installation
 
@@ -577,9 +577,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Structured boxes refer to the image supplied to the model, including cropped inputs. Structured mode recovers complete objects from truncated JSON, uses full-page boxes for invalid coordinates, and records diagnostics. See the [crate guide](../oar-ocr-vl/README.md#ovisocr3) for coordinate conversion, task mappings, prompt constants, and post-processing options.
+Structured boxes refer to the image supplied to the model, including cropped inputs. Structured mode recovers complete objects from truncated JSON, uses full-page boxes for invalid coordinates, and records diagnostics. See the [crate guide](vl-models.md#ovisocr3) for coordinate conversion, task mappings, prompt constants, and post-processing options.
 
-`OvisOcr3::generate_joint_with_prompt` generates one response from several images. `reconstruct_tables` rebuilds tables across two adjacent pages; see the [joint-generation guide](../oar-ocr-vl/README.md#unified-page-parsing) for page-number handling and multi-page reconstruction.
+`OvisOcr3::generate_joint_with_prompt` generates one response from several images. `reconstruct_tables` rebuilds tables across two adjacent pages; see the [joint-generation guide](vl-models.md#ovisocr3) for page-number handling and multi-page reconstruction.
 
 ## MiniCPM-OCR 1.0
 
@@ -604,7 +604,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-From the command line: `oar parse --model openbmb/MiniCPM-OCR-1.0 document.png`. See the [crate guide](../oar-ocr-vl/README.md#minicpm-ocr-10) for region tasks, slicing, and generation options.
+From the command line: `oar parse --model openbmb/MiniCPM-OCR-1.0 document.png`. See the [crate guide](vl-models.md#minicpm-ocr-10) for region tasks, slicing, and generation options.
 
 ## OXR-1.0
 
@@ -631,7 +631,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The weights are under [SoMark's OXR License](https://huggingface.co/SoMarkAI/OXR-1.0/blob/main/LICENSE), Apache 2.0 plus commercial thresholds, an attribution duty, and a ban on competing hosted APIs; users must accept these terms before using the weights.
 
-See the [crate guide](../oar-ocr-vl/README.md#oxr-10) for OXR tasks, PP-DocLayout integration, and generation options.
+See the [crate guide](vl-models.md#oxr-10) for OXR tasks, PP-DocLayout integration, and generation options.
 
 ## Unlimited-OCR-2
 
@@ -650,13 +650,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-From the command line: `oar parse --model baidu/Unlimited-OCR-2 document.png`. The page's layout blocks, with boxes, are in `page.blocks`. Multi-page `parse_document` uses one joint request and resolves `Auto` views to `Tiled`; explicit `Global` selects global views. Direct `generate` keeps its own `Auto` policy. See the [crate guide](../oar-ocr-vl/README.md#unlimited-ocr-2) for view modes, cross-page Markdown and decoding guards.
+From the command line: `oar parse --model baidu/Unlimited-OCR-2 document.png`. The page's layout blocks, with boxes, are in `page.blocks`. Multi-page `parse_document` uses one joint request and resolves `Auto` views to `Tiled`; explicit `Global` selects global views. Direct `generate` keeps its own `Auto` policy. See the [crate guide](vl-models.md#unlimited-ocr-2) for view modes, cross-page Markdown and decoding guards.
 
 ## MonkeyOCRv2-S/B-Parsing
 
 [MonkeyOCRv2-S-Parsing](https://huggingface.co/zenosai/MonkeyOCRv2-S-Parsing) and [MonkeyOCRv2-B-Parsing](https://huggingface.co/zenosai/MonkeyOCRv2-B-Parsing) are 0.6B and 0.7B document parsers. They pair Monkey ViT-S and ViT-B vision encoders, respectively, with the same Qwen3-0.6B decoder. The native Candle implementation reads either checkpoint's dimensions from its configuration and supports the five official tasks: `Layout`, `EndToEnd`, `Text`, `Formula`, and `Table`.
 
-`PageParser` defaults to a native layout pass followed by crop recognition through the shared `DocParser`. `with_two_stage_parsing(false)` selects one-pass page parsing; explicit `generate` calls run the requested task. `from_dir` enables full-page dewarp when both `preprocessor1.pth` and `preprocessor2.pth` are present. `with_dewarp(false)` releases the dewarp networks, and `with_dewarp(true)` loads both files. See the [MonkeyOCRv2 guide](../oar-ocr-vl/README.md#monkeyocrv2-sb-parsing) for the default page API, budgets and standalone rectification.
+`PageParser` defaults to a native layout pass followed by crop recognition through the shared `DocParser`. `with_two_stage_parsing(false)` selects one-pass page parsing; explicit `generate` calls run the requested task. `from_dir` enables full-page dewarp when both `preprocessor1.pth` and `preprocessor2.pth` are present. `with_dewarp(false)` releases the dewarp networks, and `with_dewarp(true)` loads both files. See the [MonkeyOCRv2 guide](vl-models.md#monkeyocrv2) for the default page API, budgets and standalone rectification.
 
 ### Downloading the Model
 
@@ -783,9 +783,9 @@ cargo run -p oar-ocr-vl --features cuda --example hunyuanocr -- \
 
 ### Prompts and Joint Requests
 
-`PageParser` selects the loaded version's official document prompt when `HunyuanOcrParseOptions::prompt` is empty. Version 1.5 uses the official Chinese task prompts and an empty system turn; region OCR requests plain text. Explicit `generate` calls use the supplied instructions. See the [HunyuanOCR guide](../oar-ocr-vl/README.md#hunyuanocr-15-direct-inference) for prompts and defaults.
+`PageParser` selects the loaded version's official document prompt when `HunyuanOcrParseOptions::prompt` is empty. Version 1.5 uses the official Chinese task prompts and an empty system turn; region OCR requests plain text. Explicit `generate` calls use the supplied instructions. See the [HunyuanOCR guide](vl-models.md#hunyuanocr) for prompts and defaults.
 
-`HunyuanOcr::generate_joint` generates one response from several images with version 1.5. The batch API answers each image separately; see the [joint-generation guide](../oar-ocr-vl/README.md#unified-page-parsing).
+`HunyuanOcr::generate_joint` generates one response from several images with version 1.5. The batch API answers each image separately; see the [joint-generation guide](vl-models.md#hunyuanocr).
 
 Prompts from the upstream HunyuanOCR README:
 
@@ -800,7 +800,7 @@ Prompts from the upstream HunyuanOCR README:
 
 [GLM-OCR](https://huggingface.co/zai-org/GLM-OCR) is an OCR expert VLM in the `oar-ocr-vl` crate. It uses prompt-driven image-to-text generation and can be used directly or as a `DocParser` backend.
 
-Generation defaults to the SDK's repetition penalty of 1.1 over prompt and generated tokens. `GlmOcr::with_repetition_penalty` sets the penalty; see the [GLM-OCR guide](../oar-ocr-vl/README.md#glm-ocr-direct-inference) for generation and region-processing defaults.
+Generation defaults to the SDK's repetition penalty of 1.1 over prompt and generated tokens. `GlmOcr::with_repetition_penalty` sets the penalty; see the [GLM-OCR guide](vl-models.md#glm-ocr) for generation and region-processing defaults.
 
 ### Downloading the Model
 
@@ -953,7 +953,7 @@ Settings resolve from the backend's `DocParserProfile`, then an explicitly suppl
 
 Profiles select token budgets, crop merging, label actions, error handling and Markdown styles. `LayoutPostprocessOptions` controls NMS, containment and mask geometry. A `PagePreprocessor` transforms each page once before layout; region boxes refer to that prepared canvas.
 
-Use `parser.render_markdown(&result)` for the selected profile's formatting. See the [crate guide](../oar-ocr-vl/README.md#docparser) for configuration and API examples, and the [runnable DocParser example](../oar-ocr-vl/examples/doc_parser.rs) for CLI usage.
+Use `parser.render_markdown(&result)` for the selected profile's formatting. See the [crate guide](vl-models.md#docparser) for backend profiles and Markdown assembly, and the [runnable DocParser example](../oar-ocr-vl/examples/doc_parser.rs) for CLI usage.
 
 ### Basic Usage
 
@@ -1174,7 +1174,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Pages above 4.1 megapixels are downscaled to that budget, and `OcriaParseOptions::with_max_pixels` changes it. The weights are under the OCRia-1 Model and Code License, which restricts commercial use. See the [crate guide](../oar-ocr-vl/README.md#ocria-1) for the protocol and the license terms.
+Pages above 4.1 megapixels are downscaled to that budget, and `OcriaParseOptions::with_max_pixels` changes it. The weights are under the OCRia-1 Model and Code License, which restricts commercial use. See the [crate guide](vl-models.md#ocria-1) for the protocol and the license terms.
 
 ## LightOnOCR-3
 
@@ -1201,7 +1201,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Pages are scaled down to the variant's training size (2048 pixels on the longest edge, 1540 for the 1B) before generation, and block boxes are normalized to `[0, 1]`. See the [crate guide](../oar-ocr-vl/README.md#lightonocr-3) for the decoding and post-processing details.
+Pages are scaled down to the variant's training size (2048 pixels on the longest edge, 1540 for the 1B) before generation, and block boxes are normalized to `[0, 1]`. See the [crate guide](vl-models.md#lightonocr-3) for the decoding and post-processing details.
 
 ## Infinity-Parser2-Flash
 
@@ -1225,7 +1225,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Pages keep about their own size (32-pixel multiples, at most 16.7 megapixels), and block boxes are normalized to `[0, 1]`. See the [crate guide](../oar-ocr-vl/README.md#infinity-parser2-flash) for the decoding and post-processing details.
+Pages keep about their own size (32-pixel multiples, at most 16.7 megapixels), and block boxes are normalized to `[0, 1]`. See the [crate guide](vl-models.md#infinity-parser2-flash) for the decoding and post-processing details.
 
 ## Typhoon OCR V2
 
@@ -1250,7 +1250,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Pages whose long side is under 1,600 pixels are enlarged to it first, as the model card requires, and pages are read at up to 16.7 megapixels; block boxes are normalized to `[0, 1]`. The weights are Apache-2.0 and also subject to the [OpenTyphoon Terms and Conditions](https://opentyphoon.ai/tac). See the [crate guide](../oar-ocr-vl/README.md#typhoon-ocr-v2) for the decoding and post-processing details.
+Pages whose long side is under 1,600 pixels are enlarged to it first, as the model card requires, and pages are read at up to 16.7 megapixels; block boxes are normalized to `[0, 1]`. The weights are Apache-2.0 and also subject to the [OpenTyphoon Terms and Conditions](https://opentyphoon.ai/tac). See the [crate guide](vl-models.md#typhoon-ocr-v2) for the decoding and post-processing details.
 
 ## Granite Docling v2 and DocLang export
 
@@ -1287,7 +1287,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Pages whose short side is under 1,536 pixels are enlarged to it first, as the package does for image files, and every page is fitted to at most 3072×2048 pixels; block boxes are normalized to `[0, 1]`. See the [crate guide](../oar-ocr-vl/README.md#chandra-ocr-2) for the decoding and post-processing details.
+Pages whose short side is under 1,536 pixels are enlarged to it first, as the package does for image files, and every page is fitted to at most 3072×2048 pixels; block boxes are normalized to `[0, 1]`. See the [crate guide](vl-models.md#chandra-ocr-2) for the decoding and post-processing details.
 
 ## VenusOCR 2.0
 
@@ -1309,7 +1309,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`AnyPageParser` loads the model without the draft, and auto-download fetches only the files it reads. See the [crate guide](../oar-ocr-vl/README.md#venusocr-20) for the decoding details.
+`AnyPageParser` loads the model without the draft, and auto-download fetches only the files it reads. See the [crate guide](vl-models.md#venusocr-20) for the decoding details.
 
 ## OpenThai Markdown and Nemotron Parse
 
