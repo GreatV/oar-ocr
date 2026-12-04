@@ -2,41 +2,41 @@
 
 Parse document images in Rust with [Candle](https://github.com/huggingface/candle). Choose a model that reads whole pages or combine a layout detector with a crop recognizer. The crate runs independently of ONNX Runtime and `oar-ocr-core`.
 
-## Supported models
+## Supported Models
 
-Each family links to its checkpoint IDs, prompts, generation options and weight terms in the [model reference](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md).
+Each family links to its checkpoint IDs, prompts, generation options, and weight terms in the [model reference](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md).
 
 | Model | Params | Highlights |
 |---|---:|---|
-| [PaddleOCR-VL v1 / 1.5 / 1.6 / 1.8](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#paddleocr-vl) | 0.9B | Text, tables, formulas and charts. Spotting and seals from 1.5. |
-| [PP-DocLayout V2 / V3 / V4](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#pp-doclayout) | 54M / 33M / 34M | Layout and reading order. V4 adds quadrilaterals and deformation. |
-| [GLM-OCR](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#glm-ocr) | 0.9B | Layout-guided text, table and formula recognition. |
+| [PaddleOCR-VL v1 / 1.5 / 1.6 / 1.8](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#paddleocr-vl) | 0.9B | Text, tables, formulas, and charts. Spotting and seals from 1.5. |
+| [PP-DocLayoutV2/V3/V4](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#pp-doclayout) | 54M / 33M / 34M | Layout and reading order. V4 adds quadrilaterals and deformation. |
+| [GLM-OCR](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#glm-ocr) | 0.9B | Layout-guided text, table, and formula recognition. |
 | [HunyuanOCR 1.0 / 1.5](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#hunyuanocr) | 1B | Prompt-driven parsing and spotting. Optional DFlash in 1.5. |
 | [Granite Docling v2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#granite-docling-v2) | 2B | Native DocLang XML with locations and picture descriptions. |
-| [OvisOCR2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#ovisocr2) | 0.8B | Page Markdown with LaTeX, HTML tables and image references. |
-| [OvisOCR3](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#ovisocr3) | 0.8B | Markdown, structured blocks and cross-page table reconstruction. |
-| [MiniCPM-OCR 1.0](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#minicpm-ocr-10) | 1.3B | Layout-guided text, tables, formulas, charts and seals. |
-| [OXR-1.0](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#oxr-10) | 1.4B | Region reading order, code and chemical structures. |
-| [Xiaomi-OCR-0](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#xiaomi-ocr-0) | 0.8B | Page Markdown, crop recognition and key-information extraction. |
-| [OCRia-1](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#ocria-1) | 4B | Markdown with HTML tables, chart data and Mermaid diagrams. |
+| [OvisOCR2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#ovisocr2) | 0.8B | Page Markdown with LaTeX, HTML tables, and image references. |
+| [OvisOCR3](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#ovisocr3) | 0.8B | Markdown, structured blocks, and cross-page table reconstruction. |
+| [MiniCPM-OCR 1.0](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#minicpm-ocr-10) | 1.3B | Layout-guided text, tables, formulas, charts, and seals. |
+| [OXR-1.0](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#oxr-10) | 1.4B | Region reading order, code, and chemical structures. |
+| [Xiaomi-OCR-0](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#xiaomi-ocr-0) | 0.8B | Page Markdown, crop recognition, and key-information extraction. |
+| [OCRia-1](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#ocria-1) | 4B | Markdown with HTML tables, chart data, and Mermaid diagrams. |
 | [LightOnOCR-3](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#lightonocr-3) | 0.8B / 1B / 4B | Page transcription or labeled blocks with boxes. |
 | [Infinity-Parser2-Flash](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#infinity-parser2-flash) | 2B | Layout JSON in reading order or direct Markdown. |
 | [Typhoon OCR V2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#typhoon-ocr-v2) | 0.8B / 2B | Thai and English layout JSON. Extraction and questions on 2B. |
-| [Chandra OCR 2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#chandra-ocr-2) | 5B | Labeled HTML blocks, forms, charts and Markdown. |
-| [Youtu-Parsing-Omni](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#youtu-parsing-omni) | 5B | OmniSchema JSON, layout blocks and Markdown. |
+| [Chandra OCR 2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#chandra-ocr-2) | 5B | Labeled HTML blocks, forms, charts, and Markdown. |
+| [Youtu-Parsing-Omni](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#youtu-parsing-omni) | 5B | OmniSchema JSON, layout blocks, and Markdown. |
 | [WeVisDoc](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#wevisdoc) | 2B / 4B | Full-page Markdown with LaTeX and HTML tables. |
-| [MonkeyOCRv2 S / B](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#monkeyocrv2) | 0.6B / 0.7B | Dewarping, layout and recognition or one-pass parsing. |
+| [MonkeyOCRv2 S / B](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#monkeyocrv2) | 0.6B / 0.7B | Dewarping, layout, and recognition, or one-pass parsing. |
 | [HPD-Parsing](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#hpd-parsing) | 1B | Hierarchical layout and content decoding with P-MTP. |
 | [MinerU2.5 / Pro](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#mineru25) | 1.2B | Two-step layout detection and crop recognition. |
-| [MinerU-Diffusion V1](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#mineru-diffusion) | 2.5B | Block-diffusion layout and recognition or single-pass OCR. |
-| [TeleOCR (formerly NaviDC-OCR)](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#teleocr) | 1.2B | Layout, text, OTSL tables, formulas and code. |
+| [MinerU-Diffusion V1](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#mineru-diffusion) | 2.5B | Block-diffusion layout and recognition, or single-pass OCR. |
+| [TeleOCR (formerly NaviDC-OCR)](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#teleocr) | 1.2B | Layout, text, OTSL tables, formulas, and code. |
 | [VenusOCR 2.0](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#venusocr-20) | 1B | Layout-guided recognition with optional PTPv2. |
 | [jina-ocr-v1](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#jina-ocr-v1) | 3B (570M active) | Page Markdown with optional FastMTP. |
 | [Unlimited-OCR-2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#unlimited-ocr-2) | 3B (570M active) | Joint multi-page parsing with text and table continuation. |
 | [Nemotron-3.5-Parse](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#nemotron-35-parse) | 0.63B | Page blocks with content-normalized boxes and optional DFlash2. |
 | [OpenThai OCR Markdown 2.0 / 2.2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#openthai-ocr-markdown) | 0.63B | Printed Thai and English pages with ordered blocks and HTML tables. |
 
-## Installation and features
+## Installation and Features
 
 ```bash
 cargo add oar-ocr-vl --features auto-download
@@ -74,13 +74,13 @@ println!("{}", page.markdown.as_deref().unwrap_or_default());
 println!("{}", page.to_json(image.width(), image.height()));
 ```
 
-`parse_page` returns normalized blocks, Markdown and diagnostics. `parse_document(&images, &options)` returns a `DocumentOutput` with the ordered pages and document Markdown. Most models process pages independently. Unlimited-OCR-2 reads a joint request and can merge content across page breaks. HunyuanOCR 1.5 and OvisOCR3 also expose explicit joint-generation APIs. [HunyuanOCR prompts](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#hunyuanocr) · [OvisOCR3 table reconstruction](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#ovisocr3)
+`parse_page` returns normalized blocks, Markdown, and diagnostics. `parse_document(&images, &options)` returns a `DocumentOutput` with the ordered pages and document Markdown. Most models process pages independently. Unlimited-OCR-2 reads a joint request and can merge content across page breaks. HunyuanOCR 1.5 and OvisOCR3 also expose explicit joint-generation APIs; see [HunyuanOCR prompts](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#hunyuanocr) and [OvisOCR3 table reconstruction](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#ovisocr3).
 
 `AnyPageParserOptions::with_max_new_tokens` sets the generation budget, including MinerU-Diffusion's generation length. `with_region_batch_size` applies to backends that batch crops, including MinerU. Unset options retain model defaults. Use an already-loaded native parser or supported `LayoutPageParser` composition via `AnyPageParser::from(parser)`.
 
 ### Local checkpoints
 
-The loader takes an explicit `AnyPageParserModel` or a case-insensitive Hugging Face ID parsed into that type. Fine-tunes often share the base model's config. For native page parsers use `AnyPageParser::from_dir`. For PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR and VenusOCR, also supply a layout directory.
+The loader takes an explicit `AnyPageParserModel` or a case-insensitive Hugging Face ID parsed into that type. Fine-tunes often share the base model's config. For native page parsers use `AnyPageParser::from_dir`. For PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, and VenusOCR, also supply a layout directory.
 
 ```rust
 use oar_ocr_vl::{AnyPageParser, AnyPageParserLoadOptions, AnyPageParserModel, auto_device};
@@ -123,21 +123,21 @@ let structure = parser.parse(&layout, image)?;
 println!("{}", parser.render_markdown(&structure));
 ```
 
-`LayoutPageParser::parse_structure` retains pixel coordinates, confidence, reading order, source metadata, tables and formulas. Use `LayoutPageParserOptions::with_doc_parser_options` or `with_region_batch_size` for one page. `DocParserOptions::with_region_errors` can propagate a failed crop or keep the region with a diagnostic. [Backend profiles and rendering](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#docparser)
+`LayoutPageParser::parse_structure` retains pixel coordinates, confidence, reading order, source metadata, tables, and formulas. Use `LayoutPageParserOptions::with_doc_parser_options` or `with_region_batch_size` for one page. `DocParserOptions::with_region_errors` can propagate a failed crop or keep the region with a diagnostic. See [DocParser backend profiles and rendering](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#docparser).
 
-### JSON, DocLang and DPP export
+### JSON, DocLang, and DPP export
 
-`PageDocument::to_json(width, height)` converts normalized boxes to pixels in the shared page schema. `to_doclang()` exports a page or document as DocLang XML. [Page format and export rules](https://github.com/GreatV/oar-ocr/blob/main/docs/page-format.md)
+`PageDocument::to_json(width, height)` converts normalized boxes to pixels in the shared page schema. `to_doclang()` exports a page or document as DocLang XML. See the [page format and export rules](https://github.com/GreatV/oar-ocr/blob/main/docs/page-format.md).
 
-`PageDocument::to_dpp(&context, &options)` and `DocumentOutput::to_dpp(&contexts, &options)` implement Document Parsing Protocol draft `a9c49e2`. `DppOutput` contains Markdown, a JSON sidecar (one page object or an array), and a report of unmet rules. [Protocol guide](https://www.parseprotocol.com/guide)
+`PageDocument::to_dpp(&context, &options)` and `DocumentOutput::to_dpp(&contexts, &options)` implement Document Parsing Protocol draft `a9c49e2` (see the [protocol guide](https://www.parseprotocol.com/guide)). `DppOutput` contains Markdown, a JSON sidecar (one page object or an array), and a report of unmet rules.
 
 Supply the prepared canvas dimensions via `DppPageContext::default().with_dimensions(width, height)`. The default coordinate space is input pixels. Select `document::dpp::DppCoordinateSpace::PdfPoints` with `with_coordinate_space` when supplying PDF-point dimensions. Set table continuation flags with `DppBlockOptions` in the page context.
 
-To retain headers, footers and footnotes, pass `DocParserOptions::default().with_skip_auxiliary_regions(false).with_auxiliary_labels(Vec::new()).with_markdown_ignore_labels(Vec::new())` through `AnyPageParserOptions::with_doc_parser_options`.
+To retain headers, footers, and footnotes, pass `DocParserOptions::default().with_skip_auxiliary_regions(false).with_auxiliary_labels(Vec::new()).with_markdown_ignore_labels(Vec::new())` through `AnyPageParserOptions::with_doc_parser_options`.
 
-## Running examples
+## Running Examples
 
-From the repository root, substitute an example name and its arguments. Use `--help` for the flags, omit `--features cuda` for CPU, or select `--features metal` on macOS. [Example sources](https://github.com/GreatV/oar-ocr/tree/main/oar-ocr-vl/examples)
+From the repository root, substitute an example name from [`oar-ocr-vl/examples`](https://github.com/GreatV/oar-ocr/tree/main/oar-ocr-vl/examples) and its arguments. Use `--help` for the flags, omit `--features cuda` for CPU, or select `--features metal` on macOS.
 
 ```text
 cargo run --release --features cuda -p oar-ocr-vl --example <name> -- ...

@@ -23,51 +23,51 @@ oar parse --model ibm-granite/granite-docling-v2-2b --format doclang report.pdf
 oar indra report.pdf --device cpu --workers 4 --batch-size 16
 ```
 
-## Commands and presets
+## Commands and Presets
 
 | Command | What it reads and returns |
 |---|---|
 | `ocr` | PP-OCRv6 Tiny by default. Choose `--size small` or `medium` for a larger detector and recognizer. |
 | `structure` | PP-StructureV3 with PP-DocLayoutV4, PP-OCRv6 Tiny, and wired and wireless table models. |
 | `parse` | PaddleOCR-VL-1.8 with PP-DocLayoutV4 by default. List the supported checkpoint IDs with `oar parse --list-models`. |
-| `indra` | Multilingual OCR with reading order, tables and optional math. Text joins lines in reading order. |
+| `indra` | Multilingual OCR with reading order, tables, and optional math. Text joins lines in reading order. |
 | `ocr --preset openthai` or `openthai22` | Thai and English in reading order. JSON adds confidence and original-image line and word boxes. |
-| `ocr --preset ocria-nano` or `structure --preset ocria-nano` | Multiscript text lines. Structure adds LayoutNet headings, paragraphs, lists and tables. |
+| `ocr --preset ocria-nano` or `structure --preset ocria-nano` | Multiscript text lines. Structure adds LayoutNet headings, paragraphs, lists, and tables. |
 
-For a custom OCR pair, pass `--det`, `--rec` and `--dict` together to `ocr` or `structure`, using paths or registered names (e.g. `--det pp-ocrv5_mobile_det.onnx --rec pp-ocrv5_mobile_rec.onnx --dict ppocrv5_dict.txt`). This selects generic PaddleX v4/v5 thresholds, excludes `--size` and presets, and retains the structure command's layout and table models.
+For a custom OCR pair, pass `--det`, `--rec`, and `--dict` together to `ocr` or `structure`, using paths or registered names (e.g. `--det pp-ocrv5_mobile_det.onnx --rec pp-ocrv5_mobile_rec.onnx --dict ppocrv5_dict.txt`). This selects generic PaddleX v4/v5 thresholds, excludes `--size` and presets, and retains the structure command's layout and table models.
 
-## Key flags and output formats
+## Key Flags and Output Formats
 
 | Flag | Behavior |
 |---|---|
 | `--device` | A comma-separated list such as `cuda:0,cuda:1` runs one replica per entry and preserves input order. Repeating an entry loads another copy on that device, including VL weights. |
 | `--pages`, `--dpi` | Select 1-based PDF pages in document order (e.g. `1-3,5`), at 144 DPI by default. Duplicates collapse and out-of-range pages are errors. Selection applies to each PDF. |
-| `--format` | OCR supports `text` (default) and `json`. Structure and parse support `markdown` (default), `json` and `doclang`. Indra also accepts `text`. |
+| `--format` | OCR supports `text` (default) and `json`. Structure and parse support `markdown` (default), `json`, and `doclang`. Indra also accepts `text`. |
 | `-o DIR`, `--output DIR` | Write one file per image or selected page. Existing files are protected. Without this option, results go to stdout and warn-level logs to stderr. Add `-v` for progress. |
 | `--model`, `--model-dir`, `--source` | Select a VL repo ID, local checkpoint, or download source. ModelScope is the usual default. Use `--source huggingface` to select Hugging Face. |
-| `--layout-dir`, `--max-tokens` | Local PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR and VenusOCR also require a V2/V3/V4 layout directory. Downloads default to V4. A token limit can yield partial output with warnings. |
+| `--layout-dir`, `--max-tokens` | Local PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, and VenusOCR also require a V2/V3/V4 layout directory. Downloads default to V4. A token limit can yield partial output with warnings. |
 | `--workers`, `--batch-size` | Indra CPU workers and pages per batch, per replica. The default batch is max(8, 4 × workers). Smaller batches can leave workers idle. Accelerators require one worker. |
 
 ### Images and PDFs
 
-Pass individual files. All commands recognize PDFs by the `%PDF-` signature and render selected pages on white as needed. Images keep their original resolution. Directory recursion and service modes are unsupported. For model-specific rendering sizes, weight terms and multi-page context, see the [VL model reference](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md).
+Pass individual files. All commands recognize PDFs by the `%PDF-` signature and render selected pages on white as needed. Images keep their original resolution. Directory recursion and service modes are unsupported. For model-specific rendering sizes, weight terms, and multi-page context, see the [VL model reference](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md).
 
-- **Files.** An image produces `<stem>.md`, `.json` or `.doclang`. A PDF uses `<stem>_p<N>` with the original 1-based page number. Plain text also uses `.md`. Writes are incremental, so earlier output can survive a later error.
+- **Files.** An image produces `<stem>.md`, `.json`, or `.doclang`. A PDF uses `<stem>_p<N>` with the original 1-based page number. Plain text also uses `.md`. Writes are incremental, so earlier output can survive a later error.
 - **Stdout.** Image text has no header. PDF text and Markdown include `<!-- filename: page N -->`. DocLang is one document with `<page_break/>` between pages. Granite preserves its native single-page XML. Other parsers convert blocks or Markdown.
-- **JSON.** One image produces an object. Multiple images or any PDF produce an array, even for one selected PDF page. Structure, Indra and parse add `source` to the [page schema](https://github.com/GreatV/oar-ocr/blob/main/docs/page-format.md). Dimensions are rendered pixels and `page.index` is the original zero-based page (0 for an image). Indra uses the upright page. OCR uses pixel regions and confidence, with `page_number` and `input_path` for PDFs.
-- **Batching.** PP-OCR, OpenThai and PP-Structure process up to eight pages across inputs. Ordered dispatch bounds rendered-image memory across replicas. VL processes one page at a time except for Unlimited-OCR-2, which groups up to ten pages from one input. Each page still gets its own output.
-- **Threads.** Classic PP-OCR and structure use up to eight available cores on CPU and four threads on accelerators. Versus four CPU threads, confidences can differ by about `1e-6` with the same text, boxes and order. Parse uses up to eight available cores by default and honors `RAYON_NUM_THREADS`.
+- **JSON.** One image produces an object. Multiple images or any PDF produce an array, even for one selected PDF page. Structure, Indra, and parse add `source` to the [page schema](https://github.com/GreatV/oar-ocr/blob/main/docs/page-format.md). Dimensions are rendered pixels and `page.index` is the original zero-based page (0 for an image). Indra uses the upright page. OCR uses pixel regions and confidence, with `page_number` and `input_path` for PDFs.
+- **Batching.** PP-OCR, OpenThai, and PP-Structure process up to eight pages across inputs. Ordered dispatch bounds rendered-image memory across replicas. VL processes one page at a time except for Unlimited-OCR-2, which groups up to ten pages from one input. Each page still gets its own output.
+- **Threads.** Classic PP-OCR and structure use up to eight available cores on CPU and four threads on accelerators. Versus four CPU threads, confidences can differ by about `1e-6` with the same text, boxes, and order. Parse uses up to eight available cores by default and honors `RAYON_NUM_THREADS`.
 
 ### OpenThai Text and OCRia-nano-1
 
-`openthai` resolves the four v2.1 files through the model registry. `openthai22` downloads the pinned Hugging Face snapshot for runtime 2.2.1, adding `judge9.onnx` to distinguish ๕ and ๙. Both OpenThai Text releases use Apache-2.0. OCRia-nano-1 downloads a pinned snapshot from LlamaIndex on Hugging Face under the OCRia-nano-1 Model License, which restricts commercial use. Pass `--model-dir DIR` to read the upstream files locally. [Files, licenses and revisions](https://github.com/GreatV/oar-ocr/blob/main/docs/models.md)
+`openthai` resolves the four v2.1 files through the model registry. `openthai22` downloads the pinned Hugging Face snapshot for runtime 2.2.1, adding `judge9.onnx` to distinguish ๕ and ๙. Both OpenThai Text releases use Apache-2.0. OCRia-nano-1 downloads a pinned snapshot from LlamaIndex on Hugging Face under the OCRia-nano-1 Model License, which restricts commercial use. Pass `--model-dir DIR` to read the upstream files locally. See the [pre-trained model guide](https://github.com/GreatV/oar-ocr/blob/main/docs/models.md) for files, licenses, and revisions.
 
 ### Indra OCR
 
-The CLI requests pinned revision `5993a956` from Hugging Face for its immutable cache. If that revision is unavailable, supply a compatible checkpoint with `--model-dir DIR`. This option uses the directory as supplied and is required without auto-download. The weights use a modified OpenRAIL-M license. [Publisher’s repository](https://huggingface.co/datalab-to/indra-ocr)
+The CLI requests pinned revision `5993a956` from the [publisher's Hugging Face repository](https://huggingface.co/datalab-to/indra-ocr) for its immutable cache. If that revision is unavailable, supply a compatible checkpoint with `--model-dir DIR`. This option uses the directory as supplied and is required without auto-download. The weights use a modified OpenRAIL-M license.
 
-A local checkpoint must contain `meta.json`, `det.onnx`, `rec.onnx` and `order.onnx`. Optional orientation, script recognizers and language models load when present.
+A local checkpoint must contain `meta.json`, `det.onnx`, `rec.onnx`, and `order.onnx`. Optional orientation, script recognizers, and language models load when present.
 
 - `--keep-furniture` includes headers and footers in Markdown. `--table-heads` enables the optional reading-order table heads. Indra JSON identifies the pipeline as `"indra"`.
-- `--math` reads math lines as inline LaTeX and requires `math_meta.json`, `mathcls.onnx`, `math_enc.onnx`, `math_dec_init.onnx` and `math_dec_step.onnx`.
-- CPU workers own model sessions and share language models within each replica. Multiple workers default to one intra- and inter-op thread each. Duplicate CPU entries multiply workers and memory. CPU and CUDA text matched in testing, with occasional near-tie reading-order or table-column differences. [Indra throughput and memory](https://github.com/GreatV/oar-ocr/blob/main/docs/usage.md#indraocrbuilder---indra-ocr)
+- `--math` reads math lines as inline LaTeX and requires `math_meta.json`, `mathcls.onnx`, `math_enc.onnx`, `math_dec_init.onnx`, and `math_dec_step.onnx`.
+- CPU workers own model sessions and share language models within each replica. Multiple workers default to one intra- and inter-op thread each. Duplicate CPU entries multiply workers and memory. CPU and CUDA text matched in testing, with occasional near-tie reading-order or table-column differences. See the [Indra usage guide](https://github.com/GreatV/oar-ocr/blob/main/docs/usage.md#indraocrbuilder---indra-ocr) for measured throughput and memory use.

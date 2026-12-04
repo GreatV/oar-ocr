@@ -17,7 +17,7 @@ A Rust toolkit for text recognition, document layout analysis, and vision-langua
 
 ### Command line
 
-Install with `cargo install oar-ocr-cli`. Models download on first use, and `auto` selects an available compiled device. [CLI installation, presets and output formats](https://github.com/GreatV/oar-ocr/blob/main/oar-ocr-cli/README.md)
+Install with `cargo install oar-ocr-cli`. Models download on first use, and `auto` selects an available compiled device. See the [CLI guide](https://github.com/GreatV/oar-ocr/blob/main/oar-ocr-cli/README.md) for installation, presets, and output formats.
 
 ```bash
 oar ocr page.png
@@ -37,7 +37,7 @@ let pages = ocr.predict(vec![load_image("page.png")?])?;
 println!("{}", pages[0].concatenated_text("\n"));
 ```
 
-Choose `Tiny` for the fastest pair, reduced dictionary and 0.4 box threshold, or `Small` or `Medium` for the larger dictionary and 0.45 threshold. Seal detection and explicit detection settings can override the preset.
+Choose `Tiny` for the fastest pair, reduced dictionary, and 0.4 box threshold, or `Small` or `Medium` for the larger dictionary and 0.45 threshold. Seal detection and explicit detection settings can override the preset.
 
 ```rust
 use oar_ocr::prelude::*;
@@ -71,36 +71,36 @@ Both pipelines provide `to_json(width, height)`. Use `page.to_doclang()` on a VL
 | Formula recognition | PP-FormulaNet, PP-FormulaNet Plus, and UniMERNet |
 | Seal text detection | PP-OCRv4 mobile and server seal detectors |
 
-OpenThai Text handles printed Thai and English, OCRia-nano-1 adds multilingual OCR and LayoutNet, and Indra reads 80+ languages with optional inline math. [Usage](https://github.com/GreatV/oar-ocr/blob/main/docs/usage.md) · [Checkpoints, dictionaries and licenses](https://github.com/GreatV/oar-ocr/blob/main/docs/models.md)
+OpenThai Text handles printed Thai and English, OCRia-nano-1 adds multilingual OCR and LayoutNet, and Indra reads 80+ languages with optional inline math. See the [usage guide](https://github.com/GreatV/oar-ocr/blob/main/docs/usage.md) and [pre-trained model guide](https://github.com/GreatV/oar-ocr/blob/main/docs/models.md) for checkpoints, dictionaries, and licenses.
 
-Choose a full-page parser or pair a layout detector with a region recognizer. [VL quick start](https://github.com/GreatV/oar-ocr/blob/main/oar-ocr-vl/README.md) · [Model options and licenses](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md)
+Choose a full-page parser or pair a layout detector with a region recognizer. See the [VL quick start](https://github.com/GreatV/oar-ocr/blob/main/oar-ocr-vl/README.md) and [VL model reference](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md) for model options and licenses.
 
 <details><summary>Supported Vision-Language Models (30+)</summary>
 
 | Model | Params | Highlights |
 |---|---:|---|
-| [PaddleOCR-VL v1 / 1.5 / 1.6 / 1.8](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#paddleocr-vl) | 0.9B | Text, tables, formulas and charts. Spotting and seals from 1.5. |
-| [PP-DocLayout V2 / V3 / V4](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#pp-doclayout) | 54M / 33M / 34M | Layout and reading order. V4 adds quadrilaterals and deformation. |
-| [GLM-OCR](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#glm-ocr) | 0.9B | Layout-guided text, table and formula recognition. |
+| [PaddleOCR-VL v1 / 1.5 / 1.6 / 1.8](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#paddleocr-vl) | 0.9B | Text, tables, formulas, and charts. Spotting and seals from 1.5. |
+| [PP-DocLayoutV2/V3/V4](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#pp-doclayout) | 54M / 33M / 34M | Layout and reading order. V4 adds quadrilaterals and deformation. |
+| [GLM-OCR](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#glm-ocr) | 0.9B | Layout-guided text, table, and formula recognition. |
 | [HunyuanOCR 1.0 / 1.5](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#hunyuanocr) | 1B | Prompt-driven parsing and spotting. Optional DFlash in 1.5. |
 | [Granite Docling v2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#granite-docling-v2) | 2B | Native DocLang XML with locations and picture descriptions. |
-| [OvisOCR2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#ovisocr2) | 0.8B | Page Markdown with LaTeX, HTML tables and image references. |
-| [OvisOCR3](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#ovisocr3) | 0.8B | Markdown, structured blocks and cross-page table reconstruction. |
-| [MiniCPM-OCR 1.0](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#minicpm-ocr-10) | 1.3B | Layout-guided text, tables, formulas, charts and seals. |
-| [OXR-1.0](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#oxr-10) | 1.4B | Region reading order, code and chemical structures. |
-| [Xiaomi-OCR-0](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#xiaomi-ocr-0) | 0.8B | Page Markdown, crop recognition and key-information extraction. |
-| [OCRia-1](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#ocria-1) | 4B | Markdown with HTML tables, chart data and Mermaid diagrams. |
+| [OvisOCR2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#ovisocr2) | 0.8B | Page Markdown with LaTeX, HTML tables, and image references. |
+| [OvisOCR3](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#ovisocr3) | 0.8B | Markdown, structured blocks, and cross-page table reconstruction. |
+| [MiniCPM-OCR 1.0](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#minicpm-ocr-10) | 1.3B | Layout-guided text, tables, formulas, charts, and seals. |
+| [OXR-1.0](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#oxr-10) | 1.4B | Region reading order, code, and chemical structures. |
+| [Xiaomi-OCR-0](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#xiaomi-ocr-0) | 0.8B | Page Markdown, crop recognition, and key-information extraction. |
+| [OCRia-1](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#ocria-1) | 4B | Markdown with HTML tables, chart data, and Mermaid diagrams. |
 | [LightOnOCR-3](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#lightonocr-3) | 0.8B / 1B / 4B | Page transcription or labeled blocks with boxes. |
 | [Infinity-Parser2-Flash](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#infinity-parser2-flash) | 2B | Layout JSON in reading order or direct Markdown. |
 | [Typhoon OCR V2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#typhoon-ocr-v2) | 0.8B / 2B | Thai and English layout JSON. Extraction and questions on 2B. |
-| [Chandra OCR 2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#chandra-ocr-2) | 5B | Labeled HTML blocks, forms, charts and Markdown. |
-| [Youtu-Parsing-Omni](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#youtu-parsing-omni) | 5B | OmniSchema JSON, layout blocks and Markdown. |
+| [Chandra OCR 2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#chandra-ocr-2) | 5B | Labeled HTML blocks, forms, charts, and Markdown. |
+| [Youtu-Parsing-Omni](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#youtu-parsing-omni) | 5B | OmniSchema JSON, layout blocks, and Markdown. |
 | [WeVisDoc](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#wevisdoc) | 2B / 4B | Full-page Markdown with LaTeX and HTML tables. |
-| [MonkeyOCRv2 S / B](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#monkeyocrv2) | 0.6B / 0.7B | Dewarping, layout and recognition or one-pass parsing. |
+| [MonkeyOCRv2 S / B](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#monkeyocrv2) | 0.6B / 0.7B | Dewarping, layout, and recognition, or one-pass parsing. |
 | [HPD-Parsing](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#hpd-parsing) | 1B | Hierarchical layout and content decoding with P-MTP. |
 | [MinerU2.5 / Pro](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#mineru25) | 1.2B | Two-step layout detection and crop recognition. |
-| [MinerU-Diffusion V1](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#mineru-diffusion) | 2.5B | Block-diffusion layout and recognition or single-pass OCR. |
-| [TeleOCR (formerly NaviDC-OCR)](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#teleocr) | 1.2B | Layout, text, OTSL tables, formulas and code. |
+| [MinerU-Diffusion V1](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#mineru-diffusion) | 2.5B | Block-diffusion layout and recognition, or single-pass OCR. |
+| [TeleOCR (formerly NaviDC-OCR)](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#teleocr) | 1.2B | Layout, text, OTSL tables, formulas, and code. |
 | [VenusOCR 2.0](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#venusocr-20) | 1B | Layout-guided recognition with optional PTPv2. |
 | [jina-ocr-v1](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#jina-ocr-v1) | 3B (570M active) | Page Markdown with optional FastMTP. |
 | [Unlimited-OCR-2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#unlimited-ocr-2) | 3B (570M active) | Joint multi-page parsing with text and table continuation. |

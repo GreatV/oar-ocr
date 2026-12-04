@@ -269,7 +269,7 @@ Boxes are in the upright page: `page.rotation` is the quarter turn that was undo
 
 ### Automatic Device Selection
 
-Examples default to `--device auto` (case-insensitive). Classic pipelines try compiled CUDA(0), CoreML on Apple platforms, and DirectML(0) on Windows, then CPU. Library callers opt in with `OrtSessionConfig::auto()`; existing defaults remain CPU, and `resolve_auto()` explicitly queries the resolved configuration. Failed registrations are omitted during construction, before choosing CPU batch defaults. TensorRT, OpenVINO, and WebGPU remain explicit choices because of initialization cost and compatibility. When CUDA is compiled but no GPU is available, ONNX Runtime prints an ERROR log during probing: `CUDA failure 100: no CUDA-capable device is detected`. This is expected; execution then falls back to CPU.
+Examples default to `--device auto` (case-insensitive). Classic pipelines try compiled CUDA(0), Core ML on Apple platforms, and DirectML(0) on Windows, then CPU. Library callers opt in with `OrtSessionConfig::auto()`; existing defaults remain CPU, and `resolve_auto()` explicitly queries the resolved configuration. Failed registrations are omitted during construction, before choosing CPU batch defaults. TensorRT, OpenVINO, and WebGPU remain explicit choices because of initialization cost and compatibility. When CUDA is compiled but no GPU is available, ONNX Runtime prints an ERROR log during probing: `CUDA failure 100: no CUDA-capable device is detected`. This is expected; execution then falls back to CPU.
 
 VL tries compiled CUDA(0), then Metal(0), then CPU. Use `oar_ocr_vl::auto_device()` or `oar_ocr_vl::utils::parse_device("auto")` in library code. Device creation failures fall back automatically. For models that use automatic dtype selection, the probe selects F32 on CPU and on accelerators without BF16 support, BF16 when the device supports it and a BF16 probe succeeds, or F16 when that probe fails. Use `--device cpu` to require CPU execution in either pipeline.
 
@@ -1121,7 +1121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Use `predict` for ordinary `OAROCRResult` pages. Use `predict_with_rows` to get the row IDs needed to join neighboring cells with spaces and distinct rows with newlines. With automatic model downloads enabled, use `OAROCRBuilder::openthai()` to resolve the registered filenames. [Model files](models.md#openthai-text)
+Use `predict` for ordinary `OAROCRResult` pages. Use `predict_with_rows` to get the row IDs needed to join neighboring cells with spaces and distinct rows with newlines. With automatic model downloads enabled, use `OAROCRBuilder::openthai()` to resolve the registered [model files](models.md#openthai-text).
 
 `OAROCRBuilder::openthai_2_2_from_dir` loads a snapshot of OpenThai2.2-OCR-Text-20261127 and follows runtime 2.2.1. It keeps a lone Latin letter at line height, such as a timetable day code, writes a decimal point in an amount whose last comma has exactly two digits after it, and checks every ๕ in a kept line with `judge9.onnx`. That classifier reads the long-tailed ๙ of typewriters and old letterpress as ๙. The same steps are available on any builder as `text_postprocessing(TextPostprocessing::ThaiPrinted2_2)` and `thai_nine_classifier(model)`. The runtime's optional phone-photo dewarping is not included. On the command line, `oar ocr --preset openthai22` downloads the pinned snapshot from Hugging Face unless `--model-dir` is given.
 
