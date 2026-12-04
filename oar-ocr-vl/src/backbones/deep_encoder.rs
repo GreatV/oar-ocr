@@ -304,84 +304,88 @@ impl SamAttention {
         })
     }
 
-    /// `hidden_states`: `(H, W, width)` for one image (or window); attention
-    /// with the decomposed rel-pos bias. Scores run per head in query chunks
-    /// so the `S×S` bias is never materialized whole.
-    fn forward(&self, hidden_states: &Tensor, grid: (usize, usize)) -> Result<Tensor, Error> {
-        let (side_h, side_w, width) = hidden_states
-            .dims3()
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM attention input", e))?;
-        let seq = side_h * side_w;
-        let flat = hidden_states
-            .reshape((seq, width))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM attention flatten", e))?;
+    /// Batched global grids or windows, in raster order.
+    fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
+        self.attend(x, 64 * 1024 * 1024 / size_of::<f32>())
+    }
+
+    fn attend(&self, x: &Tensor, score_budget: usize) -> Result<Tensor, Error> {
+        let (batch, h, w, width) = x.dims4()?;
+        let seq = h * w;
+        let nh = batch * self.heads;
+        let d = self.head_dim;
         let qkv = self
             .qkv
-            .forward(&flat)
-            .and_then(|qkv| qkv.reshape((seq, 3, self.heads, self.head_dim)))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM qkv projection", e))?;
-        let q = qkv.i((.., 0, .., ..))?;
-        let k = qkv.i((.., 1, .., ..))?;
-        let v = qkv.i((.., 2, .., ..))?;
-        let scale = 1.0 / (self.head_dim as f64).sqrt();
-        let tables = self.relative_tables.get_or_create(
-            grid,
-            DType::F32,
-            self.rel_pos_h.device(),
-            || self.prepare_relative_tables(grid),
-        )?;
+            .forward(&x.reshape((batch * seq, width))?)?
+            .reshape((batch, seq, 3, self.heads, d))?;
+        let project = |part| {
+            qkv.narrow(2, part, 1)?
+                .squeeze(2)?
+                .transpose(1, 2)?
+                .contiguous()?
+                .reshape((nh, seq, d))
+        };
+        let q = project(0)?;
+        let kt = project(1)?.transpose(1, 2)?;
+        let v = project(2)?;
+        let (rh, rw) =
+            self.relative_tables
+                .get_or_create((h, w), DType::F32, x.device(), || {
+                    self.prepare_relative_tables((h, w))
+                })?;
+        // Each row (column) shares its relative table across all heads and columns (rows).
+        let q32 = q.to_dtype(DType::F32)?.reshape((nh, h, w, d))?;
+        let height_bias = q32
+            .permute((1, 0, 2, 3))?
+            .reshape((h, nh * w, d))?
+            .matmul(&rh.transpose(1, 2)?)?
+            .reshape((h, nh, w, h))?
+            .transpose(0, 1)?
+            .reshape((nh, seq, h, 1))?;
+        let width_bias = q32
+            .permute((2, 0, 1, 3))?
+            .reshape((w, nh * h, d))?
+            .matmul(&rw.transpose(1, 2)?)?
+            .reshape((w, nh, h, w))?
+            .permute((1, 2, 0, 3))?
+            .reshape((nh, seq, 1, w))?;
 
-        // Lay out every head once. Keep the GEMMs per head and per chunk so
-        // their accumulation order is unchanged.
-        let q = q.transpose(0, 1)?.contiguous()?;
-        let q32 = q.to_dtype(DType::F32)?;
-        let k_t = k.transpose(0, 1)?.transpose(1, 2)?.contiguous()?;
-        let v = v.transpose(0, 1)?.contiguous()?;
-        let mut out_rows: Vec<Vec<Tensor>> = (0..self.heads)
-            .map(|_| Vec::with_capacity(seq.div_ceil(REL_POS_ATTN_CHUNK)))
-            .collect();
-        for start in (0..seq).step_by(REL_POS_ATTN_CHUNK) {
-            let len = (seq - start).min(REL_POS_ATTN_CHUNK);
-            // Coordinates and gathered tables depend on the grid/chunk, not
-            // the head. Retain only this chunk's gathers, even on large grids.
-            let rows: Vec<u32> = (start..start + len).map(|i| (i / grid.1) as u32).collect();
-            let cols: Vec<u32> = (start..start + len).map(|i| (i % grid.1) as u32).collect();
-            let rel_h = tables
-                .0
-                .index_select(&Tensor::from_vec(rows, len, q.device())?, 0)?
-                .transpose(1, 2)?;
-            let rel_w = tables
-                .1
-                .index_select(&Tensor::from_vec(cols, len, q.device())?, 0)?
-                .transpose(1, 2)?;
-            for (head, out_rows) in out_rows.iter_mut().enumerate() {
-                let q_chunk = q.i(head)?.narrow(0, start, len)?;
-                let bias = Self::rel_pos_bias_chunk(
-                    &q32.i(head)?.narrow(0, start, len)?,
-                    grid,
-                    &rel_h,
-                    &rel_w,
-                )?;
-                let scores = q_chunk
-                    .matmul(&k_t.i(head)?)?
-                    .affine(scale, 0.0)?
-                    .to_dtype(DType::F32)?
-                    .broadcast_add(&bias)?;
-                let weights = candle_nn::ops::softmax_last_dim(&scores)?.to_dtype(q.dtype())?;
-                out_rows.push(weights.matmul(&v.i(head)?)?);
+        // Limit each F32 score/bias tensor to 64 MiB. Short windows share whole
+        // GEMMs; long grids share a strip of query rows across multiple heads.
+        let min_queries = if seq <= 256 { seq } else { w };
+        let head_chunk = (score_budget / seq / min_queries).clamp(1, 256);
+        let mut groups = Vec::new();
+        for first in (0..nh).step_by(head_chunk) {
+            let count = head_chunk.min(nh - first);
+            let queries = (score_budget / seq / count / w).max(1) * w;
+            let k = kt.narrow(0, first, count)?;
+            let v = v.narrow(0, first, count)?;
+            let q = q.narrow(0, first, count)?;
+            let bh = height_bias.narrow(0, first, count)?;
+            let bw = width_bias.narrow(0, first, count)?;
+            let mut chunks = Vec::new();
+            for start in (0..seq).step_by(queries) {
+                let len = queries.min(seq - start);
+                let bias = bh
+                    .narrow(1, start, len)?
+                    .broadcast_add(&bw.narrow(1, start, len)?)?
+                    .reshape((count, len, seq))?;
+                let scores = q
+                    .narrow(1, start, len)?
+                    .matmul(&k)?
+                    .affine(1.0 / (d as f64).sqrt(), 0.)?
+                    .to_dtype(DType::F32)?;
+                let weights =
+                    candle_nn::ops::softmax_last_dim(&(scores + bias)?)?.to_dtype(q.dtype())?;
+                chunks.push(weights.matmul(&v)?);
             }
+            groups.push(Tensor::cat(&chunks, 1)?);
         }
-        let outputs = out_rows
-            .into_iter()
-            .map(|rows| Tensor::cat(&rows, 0))
-            .collect::<candle_core::Result<Vec<_>>>()?;
-        let refs: Vec<&Tensor> = outputs.iter().collect();
-        let attn = Tensor::cat(&refs, 1)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM heads cat", e))?;
-        self.proj
-            .forward(&attn)
-            .and_then(|out| out.reshape((side_h, side_w, width)))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM proj", e))
+        let output = Tensor::cat(&groups, 0)?
+            .reshape((batch, self.heads, seq, d))?
+            .transpose(1, 2)?
+            .reshape((batch, h, w, width))?;
+        Ok(self.proj.forward(&output)?)
     }
 
     fn prepare_relative_tables(&self, grid: (usize, usize)) -> Result<(Tensor, Tensor), Error> {
@@ -404,28 +408,7 @@ impl SamAttention {
         let table_w = gather_rel_table(&rel_w.to_dtype(DType::F32)?, (query_w, query_w))?;
         Ok((table_h, table_w))
     }
-
-    /// Decomposed bias for a query chunk, using shared `(len, dim, side)`
-    /// relative-position gathers. Both dot products still accumulate in f32.
-    fn rel_pos_bias_chunk(
-        q32: &Tensor,
-        (query_h, query_w): (usize, usize),
-        rel_h: &Tensor,
-        rel_w: &Tensor,
-    ) -> Result<Tensor, Error> {
-        let len = q32.dim(0)?;
-        let q32 = q32.unsqueeze(1)?;
-        let rel_h_q = q32.matmul(rel_h)?.squeeze(1)?;
-        let rel_w_q = q32.matmul(rel_w)?.squeeze(1)?;
-        rel_h_q
-            .unsqueeze(2)?
-            .broadcast_add(&rel_w_q.unsqueeze(1)?)?
-            .reshape((len, query_h * query_w))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "rel pos bias", e))
-    }
 }
-
-const REL_POS_ATTN_CHUNK: usize = 256;
 
 struct SamBlock {
     norm1: LayerNorm,
@@ -458,40 +441,20 @@ impl SamBlock {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
-        let (side_h, side_w, _) = x
-            .dims3()
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM block input", e))?;
-        let normed = self
-            .norm1
-            .forward(x)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM norm1", e))?;
-        let (attended, padded) = if self.window_size > 0 {
-            let (windows, padded) = window_partition(&normed, side_h, side_w, self.window_size)?;
-            let num_windows = windows.dim(0)?;
-            let channels = windows.dim(3)?;
-            let mut outs = Vec::with_capacity(num_windows);
-            for w in 0..num_windows {
-                let window = windows.i(w..w + 1)?.squeeze(0)?;
-                outs.push(
-                    self.attention
-                        .forward(&window, (self.window_size, self.window_size))?,
-                );
-            }
-            let refs: Vec<&Tensor> = outs.iter().collect();
-            let stacked = Tensor::cat(&refs, 0)
-                .and_then(|t| {
-                    t.reshape((num_windows, self.window_size, self.window_size, channels))
-                })
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM windows cat", e))?;
-            (stacked, Some(padded))
+        let (_, side_h, side_w, _) = x.dims4()?;
+        let normed = self.norm1.forward(x)?;
+        let attended = if self.window_size > 0 {
+            let (windows, (ph, pw)) = window_partition(&normed, side_h, side_w, self.window_size)?;
+            window_unpartition(
+                &self.attention.forward(&windows)?,
+                self.window_size,
+                ph,
+                pw,
+                side_h,
+                side_w,
+            )?
         } else {
-            (self.attention.forward(&normed, (side_h, side_w))?, None)
-        };
-        let attended = match padded {
-            Some((pad_h, pad_w)) => {
-                window_unpartition(&attended, self.window_size, pad_h, pad_w, side_h, side_w)?
-            }
-            None => attended,
+            self.attention.forward(&normed)?
         };
         let x = (x + attended).map_err(|e| {
             candle_to_ocr_processing(
@@ -523,7 +486,7 @@ impl SamBlock {
     }
 }
 
-/// Partition `(H, W, C)` into windows of `size`, zero-padding as needed.
+/// Partition `(B, H, W, C)` into windows of `size`, zero-padding as needed.
 /// Returns the windows plus the padded side lengths.
 fn window_partition(
     x: &Tensor,
@@ -534,13 +497,13 @@ fn window_partition(
     let pad_h = (size - side_h % size) % size;
     let pad_w = (size - side_w % size) % size;
     let x = if pad_h > 0 {
-        x.pad_with_zeros(0, 0, pad_h)
+        x.pad_with_zeros(1, 0, pad_h)
     } else {
         Ok(x.clone())
     }
     .and_then(|x| {
         if pad_w > 0 {
-            x.pad_with_zeros(1, 0, pad_w)
+            x.pad_with_zeros(2, 0, pad_w)
         } else {
             Ok(x)
         }
@@ -548,11 +511,24 @@ fn window_partition(
     .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM window pad", e))?;
     let padded_h = side_h + pad_h;
     let padded_w = side_w + pad_w;
-    let channels = x.dim(2)?;
+    let (batch, _, _, channels) = x.dims4()?;
     let windows = x
-        .reshape((padded_h / size, size, padded_w / size, size, channels))
+        .reshape((
+            batch * (padded_h / size),
+            size,
+            padded_w / size,
+            size,
+            channels,
+        ))
         .and_then(|x| x.permute((0, 2, 1, 3, 4)))
-        .and_then(|x| x.reshape(((padded_h / size) * (padded_w / size), size, size, x.dim(4)?)))
+        .and_then(|x| {
+            x.reshape((
+                batch * (padded_h / size) * (padded_w / size),
+                size,
+                size,
+                channels,
+            ))
+        })
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM window partition", e))?;
     Ok((windows, (padded_h, padded_w)))
 }
@@ -566,14 +542,21 @@ fn window_unpartition(
     side_h: usize,
     side_w: usize,
 ) -> Result<Tensor, Error> {
-    let channels = windows.dim(3)?;
+    let (n, _, _, channels) = windows.dims4()?;
+    let batch = n / ((padded_h / size) * (padded_w / size));
     let x = windows
-        .reshape((padded_h / size, padded_w / size, size, size, channels))
+        .reshape((
+            batch * (padded_h / size),
+            padded_w / size,
+            size,
+            size,
+            channels,
+        ))
         .and_then(|x| x.permute((0, 2, 1, 3, 4)))
-        .and_then(|x| x.reshape((padded_h, padded_w, channels)))
+        .and_then(|x| x.reshape((batch, padded_h, padded_w, channels)))
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM window unpartition", e))?;
     if padded_h != side_h || padded_w != side_w {
-        x.i((0..side_h, 0..side_w))
+        x.i((.., 0..side_h, 0..side_w))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM window crop", e))
     } else {
         Ok(x)
@@ -708,29 +691,27 @@ impl SamVisionModel {
         })
     }
 
-    /// `(1, 3, H, W)` -> `(1, out_channels, H/4/patch, W/4/patch)` SAM
-    /// features, the `ImageEncoderViT` output layout. The windowed blocks
-    /// operate on one image at a time.
+    /// Encode a batch of same-size tiles into NCHW features.
     pub fn forward(&self, pixel_values: &Tensor) -> Result<Tensor, Error> {
         let (batch, _, height, width) = pixel_values
             .dims4()
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM input shape", e))?;
-        if batch != 1 {
+        let grid_h = height / self.patch_size;
+        let grid_w = width / self.patch_size;
+        if batch == 0 || grid_h == 0 || grid_w == 0 {
             return Err(Error::InvalidInput {
                 message: format!(
-                    "{MODEL_NAME} SAM tower processes one image at a time, got batch {batch}"
+                    "{MODEL_NAME} requires at least one tile with a nonempty patch grid"
                 ),
             });
         }
-        let grid_h = height / self.patch_size;
-        let grid_w = width / self.patch_size;
         let patches = conv_patchify(pixel_values, self.patch_size)?;
         let width_out = self.patch_embed_weight.dim(0)?;
         let x = patches
             .flatten(0, 1)?
             .matmul(&self.patch_embed_weight.t()?.to_dtype(patches.dtype())?)?
             .broadcast_add(&self.patch_embed_bias)?;
-        let x = x.reshape((grid_h, grid_w, width_out))?;
+        let x = x.reshape((batch, grid_h, grid_w, width_out))?;
 
         let pos_embed = self.positions((grid_h, grid_w), x.dtype())?;
         let x = x.broadcast_add(&pos_embed)?;
@@ -741,7 +722,7 @@ impl SamVisionModel {
         }
 
         // Neck + downsampling convs: (B, C, H, W) layout.
-        let x = x.permute((2, 0, 1))?.unsqueeze(0)?.contiguous()?;
+        let x = x.permute((0, 3, 1, 2))?.contiguous()?;
         let x = self.neck_conv1.forward(&x)?;
         let x = layer_norm_2d(&x, &self.neck_norm1.0, &self.neck_norm1.1, 1e-6)?;
         let x = self.neck_conv2.forward(&x)?;
@@ -887,11 +868,19 @@ fn clip_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor, Error> {
     let (batch, seq, heads, head_dim) = q
         .dims4()
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "CLIP attention shape", e))?;
-    let q4 = q.permute((0, 2, 1, 3))?.contiguous()?;
-    let k4 = k.permute((0, 2, 1, 3))?.contiguous()?;
-    let v4 = v.permute((0, 2, 1, 3))?.contiguous()?;
-    let out =
-        scaled_dot_product_attention(&q4, &k4, &v4, None, 1.0 / (head_dim as f64).sqrt(), false)?;
+    let scale = 1.0 / (head_dim as f64).sqrt();
+    let (q, k, v) = (q.transpose(1, 2)?, k.transpose(1, 2)?, v.transpose(1, 2)?);
+    let out = match crate::runtime::attention::flash_attention(&q, &k, &v, scale, false)? {
+        Some(output) => output,
+        None => scaled_dot_product_attention(
+            &q.contiguous()?,
+            &k.contiguous()?,
+            &v.contiguous()?,
+            None,
+            scale,
+            false,
+        )?,
+    };
     out.permute((0, 2, 1, 3))?
         .reshape((batch, seq, heads * head_dim))
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "CLIP attention", e))
@@ -1049,34 +1038,14 @@ impl DeepEncoder {
     }
 
     /// `(B, 3, H, W)` -> `(B, (H/4/p) * (W/4/p), n_embed)` visual features.
-    /// The windowed SAM tower runs one image at a time (the reference batches
-    /// same-size views instead, which is numerically equivalent).
     pub fn forward(&self, pixel_values: &Tensor) -> Result<Tensor, Error> {
-        let batch = pixel_values
-            .dims4()
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "encoder input shape", e))?
-            .0;
-        let mut outputs = Vec::with_capacity(batch);
-        for index in 0..batch {
-            let image = pixel_values
-                .i(index..index + 1)
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "slice encoder input", e))?;
-            outputs.push(self.forward_one(&image)?);
-        }
-        let refs: Vec<&Tensor> = outputs.iter().collect();
-        Tensor::cat(&refs, 0)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "encoder batch cat", e))
-    }
-
-    /// One image: `(1, 3, H, W)` -> `(1, (H/4/p) * (W/4/p), n_embed)`.
-    fn forward_one(&self, pixel_values: &Tensor) -> Result<Tensor, Error> {
         let sam_e = self.sam.forward(pixel_values)?;
         let vision_e = self.clip.forward(&sam_e)?;
         // Drop the class token, flatten SAM channels-last, concat [CLIP | SAM]
         // and project.
         let vision_e = vision_e.i((.., 1.., ..))?;
         let sam_e = sam_e.flatten(2, 3)?.transpose(1, 2)?.contiguous()?;
-        let concat = Tensor::cat(&[&vision_e, &sam_e], 2)?;
+        let concat = Tensor::cat(&[&vision_e, &sam_e], 2)?.contiguous()?;
         self.projector
             .forward(&concat)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision projector", e))
@@ -1088,7 +1057,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sam_chunk_gathers_preserve_vision_output_bits() -> Result<(), Error> {
+    fn batched_sam_attention_matches_per_head_reference() -> Result<(), Error> {
         // Original per-head/per-chunk path, including its repeated gathers
         // and f32 casts. Nonzero projections/relative positions exercise both
         // dot products and the final head concatenation/projection.
@@ -1112,8 +1081,8 @@ mod tests {
                 let k = qkv.i((.., 1, head, ..))?.contiguous()?.t()?.contiguous()?;
                 let v = qkv.i((.., 2, head, ..))?.contiguous()?;
                 let mut chunks = Vec::new();
-                for start in (0..seq).step_by(REL_POS_ATTN_CHUNK) {
-                    let len = (seq - start).min(REL_POS_ATTN_CHUNK);
+                for start in (0..seq).step_by(256) {
+                    let len = (seq - start).min(256);
                     let q = q.narrow(0, start, len)?;
                     let q32 = q.to_dtype(DType::F32)?.unsqueeze(1)?;
                     let gather = |table: &Tensor, coords: Vec<u32>| -> Result<Tensor, Error> {
@@ -1163,24 +1132,108 @@ mod tests {
             head_dim: 4,
         };
         for grid in [(5, 7), (17, 19)] {
-            let input = tensor(&[grid.0, grid.1, 12], 59)?;
-            let actual = attention
-                .forward(&input, grid)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
-            let expected = original(&attention, &input, grid)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
-            assert_eq!(actual.len(), expected.len());
-            assert!(
-                actual
-                    .iter()
-                    .zip(expected)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "grid {grid:?}"
-            );
+            let input = tensor(&[2, grid.0, grid.1, 12], 59)?;
+            let expected = Tensor::stack(
+                &[
+                    original(&attention, &input.get(0)?, grid)?,
+                    original(&attention, &input.get(1)?, grid)?,
+                ],
+                0,
+            )?;
+            assert_close(&attention.forward(&input)?, &expected, 1e-7)?;
+            // Force multiple head groups and raster strips on the small CPU fixture.
+            assert_close(
+                &attention.attend(&input, grid.0 * grid.1 * grid.1 * 2)?,
+                &expected,
+                1e-7,
+            )?;
         }
         Ok(())
+    }
+
+    fn assert_close(a: &Tensor, b: &Tensor, tolerance: f32) -> candle_core::Result<()> {
+        assert_eq!(a.dims(), b.dims());
+        let delta = (a - b)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            delta <= tolerance,
+            "maximum absolute error {delta} exceeds {tolerance}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn padded_windows_and_batched_towers_match_individual_tiles() -> Result<(), Error> {
+        let dev = &Device::Cpu;
+        let sam = SamConfig {
+            depth: 2,
+            width: 8,
+            heads: 2,
+            patch_size: 2,
+            global_attn_indexes: vec![1],
+            window_size: 3,
+            pretrained_grid_side: 4,
+            out_channels: 8,
+        };
+        let clip = ClipConfig {
+            depth: 1,
+            width: 8,
+            heads: 2,
+            ffn_hidden_size: 12,
+            layer_norm_eps: 1e-5,
+            pretrained_grid_side: 2,
+        };
+        // Fill every checkpoint tensor, including the bias-free neck convolutions.
+        let vars = candle_nn::VarMap::new();
+        let _ = DeepEncoder::load(
+            &sam,
+            &clip,
+            6,
+            VarBuilder::from_varmap(&vars, DType::F32, dev),
+        )?;
+        let mut weights = std::collections::HashMap::new();
+        for (name, var) in vars.data().lock().unwrap().iter() {
+            let mut rng = name
+                .bytes()
+                .fold(7u32, |s, b| s.wrapping_mul(31).wrapping_add(b.into()));
+            let scale = if var.rank() == 1 { 0.5 } else { 0.02 };
+            let data = (0..var.elem_count())
+                .map(|_| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (rng as f32 / u32::MAX as f32 - 0.5) * scale
+                })
+                .collect::<Vec<_>>();
+            weights.insert(name.clone(), Tensor::from_vec(data, var.shape(), dev)?);
+        }
+        let encoder = DeepEncoder::load(
+            &sam,
+            &clip,
+            6,
+            VarBuilder::from_tensors(weights, DType::F32, dev),
+        )?;
+        let pixels = Tensor::arange(0f32, 480., dev)?
+            .sin()?
+            .reshape((2, 3, 8, 10))?;
+        let check = |forward: &dyn Fn(&Tensor) -> Result<Tensor, Error>| -> Result<(), Error> {
+            let actual = forward(&pixels)?;
+            let expected = Tensor::cat(
+                &[
+                    forward(&pixels.narrow(0, 0, 1)?)?,
+                    forward(&pixels.narrow(0, 1, 1)?)?,
+                ],
+                0,
+            )?;
+            assert_close(&actual, &expected, 2e-6)?;
+            assert!(
+                (actual.get(0)? - actual.get(1)?)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?
+                    > 1e-7
+            );
+            Ok(())
+        };
+        check(&|x| encoder.sam.forward(x))?;
+        check(&|x| encoder.forward(x))
     }
 
     #[test]

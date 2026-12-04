@@ -478,9 +478,7 @@ impl Default for LayerCache {
 }
 
 struct Attention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
+    qkv: crate::runtime::layers::ParallelLinear<3>,
     o_proj: Linear,
     router: Router,
     heads: usize,
@@ -496,9 +494,12 @@ impl Attention {
         let width = heads * head_dim;
         let proj = |name: &str, i, o| linear_no_bias(i, o, vb.pp(name)).map_err(infer);
         Ok(Self {
-            q_proj: proj("q_proj", text.hidden_size, width)?,
-            k_proj: proj("k_proj", text.hidden_size, width)?,
-            v_proj: proj("v_proj", text.hidden_size, width)?,
+            qkv: crate::runtime::layers::ParallelLinear::load(
+                text.hidden_size,
+                [("q_proj", width), ("k_proj", width), ("v_proj", width)],
+                vb.clone(),
+            )
+            .map_err(infer)?,
             o_proj: proj("o_proj", width, text.hidden_size)?,
             router: Router::load(config, layer, vb.pp("dash_router")).map_err(infer)?,
             heads,
@@ -507,22 +508,23 @@ impl Attention {
         })
     }
 
-    /// `(1, len, hidden)` -> `(1, heads, len, head_dim)` with RoPE.
-    fn heads(
+    fn project_qkv(
         &self,
-        proj: &Linear,
         hidden: &Tensor,
-        rope: Option<(&Tensor, &Tensor)>,
-    ) -> candle_core::Result<Tensor> {
-        let (_, len, _) = hidden.dims3()?;
-        let x = proj
-            .forward(hidden)?
-            .reshape((1, len, self.heads, self.head_dim))?
-            .transpose(1, 2)?;
-        match rope {
-            Some((cos, sin)) => apply_rope(&x, cos, sin),
-            None => x.contiguous(),
-        }
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> candle_core::Result<(Tensor, Tensor, Tensor)> {
+        let len = hidden.dim(1)?;
+        let heads = |x: Tensor| {
+            x.reshape((1, len, self.heads, self.head_dim))?
+                .transpose(1, 2)
+        };
+        let [q, k, v] = self.qkv.forward(hidden)?;
+        Ok((
+            apply_rope(&heads(q)?, cos, sin)?,
+            apply_rope(&heads(k)?, cos, sin)?,
+            heads(v)?.contiguous()?,
+        ))
     }
 
     /// Prefill: dense attention with the routed block-bias mask.
@@ -536,13 +538,7 @@ impl Attention {
     ) -> Result<Tensor, Error> {
         let len = hidden.dim(1).map_err(infer)?;
         let device = hidden.device();
-        let q = self
-            .heads(&self.q_proj, hidden, Some((cos, sin)))
-            .map_err(infer)?;
-        let k = self
-            .heads(&self.k_proj, hidden, Some((cos, sin)))
-            .map_err(infer)?;
-        let v = self.heads(&self.v_proj, hidden, None).map_err(infer)?;
+        let (q, k, v) = self.project_qkv(hidden, cos, sin).map_err(infer)?;
         let (router_q, router_k) = self.router.qk(hidden, cos, sin).map_err(infer)?;
         let block_size = params.block_size;
         let blocks = len.div_ceil(block_size);
@@ -659,13 +655,7 @@ impl Attention {
         params: &RouterParams,
     ) -> Result<Tensor, Error> {
         let device = hidden.device();
-        let q = self
-            .heads(&self.q_proj, hidden, Some((cos, sin)))
-            .map_err(infer)?;
-        let k = self
-            .heads(&self.k_proj, hidden, Some((cos, sin)))
-            .map_err(infer)?;
-        let v = self.heads(&self.v_proj, hidden, None).map_err(infer)?;
+        let (q, k, v) = self.project_qkv(hidden, cos, sin).map_err(infer)?;
         let (router_q, router_k) = self.router.qk(hidden, cos, sin).map_err(infer)?;
         let mut cache = self.cache.borrow_mut();
         cache.kv.append(&k, &v).map_err(infer)?;
@@ -845,11 +835,13 @@ impl DashDecoder {
         attend: impl FnOnce(&Attention, &Tensor) -> Result<Tensor, Error>,
     ) -> Result<Tensor, Error> {
         let normed = layer.input_layernorm.forward(hidden).map_err(infer)?;
-        let hidden = (hidden + attend(&layer.attention, &normed)?).map_err(infer)?;
-        let normed = layer
-            .post_attention_layernorm
-            .forward(&hidden)
-            .map_err(infer)?;
+        let delta = attend(&layer.attention, &normed)?;
+        let (hidden, normed) = crate::runtime::layers::residual_rms_norm(
+            hidden,
+            &delta,
+            &layer.post_attention_layernorm,
+        )
+        .map_err(infer)?;
         (&hidden + layer.mlp.forward(&normed)?).map_err(infer)
     }
 

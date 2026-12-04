@@ -3,6 +3,7 @@
 // `oar_vl_kernels.ptx` while model-specific implementations remain colocated
 // with their Rust modules.
 #include "runtime/cuda/dynamic_kv.cu"
+#include "runtime/cuda/moe.cu"
 
 #include "backbones/qwen3_5/gated_delta.cu"
 

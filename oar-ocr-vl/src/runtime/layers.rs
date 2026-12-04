@@ -148,6 +148,20 @@ pub(crate) fn fused_residual_norm(
     Ok(Some((out.get(0)?, out.get(1)?)))
 }
 
+pub(crate) fn residual_rms_norm(
+    x: &Tensor,
+    delta: &Tensor,
+    norm: &candle_nn::RmsNorm,
+) -> Result<(Tensor, Tensor)> {
+    #[cfg(feature = "cuda")]
+    if let Some(pair) = fused_residual_norm(x, delta, norm.weight(), norm.eps())? {
+        return Ok(pair);
+    }
+    let sum = (x + delta)?;
+    let normalized = norm.forward(&sum)?;
+    Ok((sum, normalized))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
