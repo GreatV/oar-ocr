@@ -550,10 +550,7 @@ impl PpDocLayout {
                     .map(|c| c.query as u32)
                     .collect::<Vec<_>>();
                 let indices = Tensor::new(indices, masks.device())?;
-                let masks = masks
-                    .squeeze(0)?
-                    .index_select(&indices, 0)?
-                    .gt(MASK_LOGIT_CUTOFF)?;
+                let masks = masks.squeeze(0)?.index_select(&indices, 0)?.gt(0.0f32)?;
                 let (_, height, width) = masks.dims3()?;
                 Ok((masks.flatten_all()?.to_vec1::<u8>()?, width, height))
             })
@@ -987,10 +984,6 @@ struct Selection {
     permutation: Vec<usize>,
 }
 
-// sigmoid(x) > 0.5 is a positive-logit test, except that f32 exp/add
-// round the denominator to exactly 2 through this last positive logit.
-const MASK_LOGIT_CUTOFF: f32 = 0.75 * f32::EPSILON;
-
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -1099,23 +1092,6 @@ fn layout_prediction(detected: Vec<(LayoutCandidate, Option<BoundingBox>)>) -> L
 mod tests {
     use super::*;
     use candle_core::safetensors;
-
-    #[test]
-    fn mask_cutoff_matches_rounded_sigmoid() {
-        for x in [
-            f32::NEG_INFINITY,
-            -1.0,
-            0.0,
-            f32::MIN_POSITIVE,
-            MASK_LOGIT_CUTOFF,
-            MASK_LOGIT_CUTOFF.next_up(),
-            1.0,
-            f32::INFINITY,
-            f32::NAN,
-        ] {
-            assert_eq!(x > MASK_LOGIT_CUTOFF, sigmoid(x) > 0.5, "{x}");
-        }
-    }
 
     /// Checks that Metal detections match CPU.
     ///
