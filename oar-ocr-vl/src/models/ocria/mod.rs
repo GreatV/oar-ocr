@@ -12,9 +12,9 @@ use crate::xiaomi_ocr::{XiaomiOcr, XiaomiOcrConfig, XiaomiOcrProcessorConfig};
 use crate::{BatchResult, Error, RuntimeConfig};
 use candle_core::Device;
 use image::RgbImage;
-use once_cell::sync::Lazy;
 use regex::Regex;
 use std::path::Path;
+use std::sync::LazyLock;
 use tokenizers::Tokenizer;
 
 pub use crate::xiaomi_ocr::GenerationTrace;
@@ -40,8 +40,8 @@ pub(crate) const INFERENCE_FILES: &[&str] = &[
     "LICENSE",
 ];
 
-static FENCE_OPEN_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^```(?:markdown)?\s*\n").expect("static regex"));
+static FENCE_OPEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^```(?:markdown)?\s*\n").expect("static regex"));
 
 /// OCRia-1 over the shared Qwen3.5 inference engine.
 pub struct Ocria {

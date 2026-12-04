@@ -5,8 +5,8 @@ use super::{
     text,
 };
 use image::RgbImage;
-use nalgebra::Vector2;
 use oar_ocr_core::core::OCRError;
+use oar_ocr_core::processors::Vector2;
 
 #[derive(Clone, Copy)]
 struct Frame {
@@ -18,8 +18,8 @@ struct Frame {
 }
 impl Frame {
     fn project(self, b: &Quad) -> [f64; 4] {
-        let s = b.map(|p| (p.cast::<f64>() - self.origin).dot(&self.along));
-        let t = b.map(|p| (p.cast::<f64>() - self.origin).dot(&self.across));
+        let s = b.map(|p| (p.map(f64::from) - self.origin).dot(self.along));
+        let t = b.map(|p| (p.map(f64::from) - self.origin).dot(self.across));
         [
             s.into_iter().fold(f64::INFINITY, f64::min),
             s.into_iter().fold(f64::NEG_INFINITY, f64::max),
@@ -99,7 +99,7 @@ impl OAROCR {
             .iter()
             .enumerate()
             .filter_map(|(i, b)| {
-                let b = b.map(|p| p.cast::<f64>());
+                let b = b.map(|p| p.map(f64::from));
                 let w = (b[1] - b[0]).norm();
                 let h = (b[3] - b[0]).norm();
                 (!junk[i] && w >= 1. && h >= 0.5 * f64::from(height)).then(|| {
@@ -192,7 +192,8 @@ impl OAROCR {
             ids.push(i);
             let mut b = boxes[i];
             for (k, p) in b.iter_mut().enumerate() {
-                *p = (p.cast::<f64>() + f.across * if k < 2 { -up } else { down }).cast();
+                *p = (p.map(f64::from) + f.across * if k < 2 { -up } else { down })
+                    .map(|v| v as f32);
                 p.x = p.x.clamp(0., (img.width() - 1) as f32);
                 p.y = p.y.clamp(0., (img.height() - 1) as f32);
             }

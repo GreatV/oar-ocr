@@ -284,14 +284,77 @@ pub fn perspective_transform(src: &[[f32; 2]; 4], dst: &[[f32; 2]; 4]) -> [f64; 
     m
 }
 
-fn invert3(m: &[f64; 9]) -> [f64; 9] {
+/// Four-point homography with Point2f products and a pivoted double-precision solve.
+/// Returns None when the correspondences do not determine a unique transform.
+pub fn try_quad_transform(src: &[[f32; 2]; 4], dst: &[[f32; 2]; 4]) -> Option<[f64; 9]> {
+    let mut equations = [[0_f64; 9]; 8];
+    for (i, (&[sx, sy], &[u, v])) in src.iter().zip(dst).enumerate() {
+        let (x, y) = (f64::from(sx), f64::from(sy));
+        // getPerspectiveTransform multiplies its Point2f coordinates before widening.
+        equations[i] = [
+            x,
+            y,
+            1.,
+            0.,
+            0.,
+            0.,
+            f64::from(-sx * u),
+            f64::from(-sy * u),
+            f64::from(u),
+        ];
+        equations[i + 4] = [
+            0.,
+            0.,
+            0.,
+            x,
+            y,
+            1.,
+            f64::from(-sx * v),
+            f64::from(-sy * v),
+            f64::from(v),
+        ];
+    }
+    for i in 0..8 {
+        let mut pivot = i;
+        for j in i + 1..8 {
+            if equations[j][i].abs() > equations[pivot][i].abs() {
+                pivot = j;
+            }
+        }
+        if equations[pivot][i].abs() < 100. * f64::EPSILON {
+            return None;
+        }
+        equations.swap(i, pivot);
+        let pivot_row = equations[i];
+        let inv = -1. / pivot_row[i];
+        for row in &mut equations[i + 1..] {
+            let factor = row[i] * inv;
+            for k in i + 1..9 {
+                row[k] += factor * pivot_row[k];
+            }
+        }
+    }
+    let mut coefficients = [0.; 8];
+    for i in (0..8).rev() {
+        let mut value = equations[i][8];
+        for (k, &coefficient) in coefficients.iter().enumerate().skip(i + 1) {
+            value -= equations[i][k] * coefficient;
+        }
+        coefficients[i] = value / equations[i][i];
+    }
+    let [a, b, c, d, e, f, g, h] = coefficients;
+    Some([a, b, c, d, e, f, g, h, 1.])
+}
+
+/// Invert a row-major 3×3 homography.
+pub fn invert_homography(m: &[f64; 9]) -> Option<[f64; 9]> {
     let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
         + m[2] * (m[3] * m[7] - m[4] * m[6]);
-    if det == 0.0 {
-        return [0.0; 9];
+    if det == 0.0 || !det.is_finite() {
+        return None;
     }
     let d = 1.0 / det;
-    [
+    Some([
         (m[4] * m[8] - m[5] * m[7]) * d,
         (m[2] * m[7] - m[1] * m[8]) * d,
         (m[1] * m[5] - m[2] * m[4]) * d,
@@ -301,7 +364,7 @@ fn invert3(m: &[f64; 9]) -> [f64; 9] {
         (m[3] * m[7] - m[4] * m[6]) * d,
         (m[1] * m[6] - m[0] * m[7]) * d,
         (m[0] * m[4] - m[1] * m[3]) * d,
-    ]
+    ])
 }
 
 const INTER_BITS: i64 = 5;
@@ -347,7 +410,7 @@ static CUBIC: LazyLock<Vec<[i32; 16]>> = LazyLock::new(|| {
 
 /// `cv2.warpPerspective(img, m, (w, h), flags=INTER_CUBIC, borderMode=BORDER_REPLICATE)`.
 pub fn warp_perspective_cubic(img: &RgbImage, m: &[f64; 9], w: u32, h: u32) -> RgbImage {
-    let inv = invert3(m);
+    let inv = invert_homography(m).unwrap_or([0.; 9]);
     let (sw, sh) = (img.width() as i64, img.height() as i64);
     let src = img.as_raw();
     RgbImage::from_fn(w, h, |x, y| {

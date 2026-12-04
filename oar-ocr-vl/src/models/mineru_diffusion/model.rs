@@ -18,13 +18,10 @@ use crate::backbones::qwen2_vl::Qwen2VlVisionModel;
 use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::cuda::SampleWithConfidence;
+use crate::runtime::sampling::Sampler;
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
 use candle_core::{DType, Device, Tensor};
 use image::RgbImage;
-use rand::SeedableRng;
-use rand::distr::weighted::WeightedIndex;
-use rand::prelude::*;
-use rand::rngs::StdRng;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
@@ -286,7 +283,7 @@ impl MinerUDiffusion {
         let inputs_embeds = self.embed_with_image(&input_ids, &image_features, num_image_tokens)?;
 
         // 4) Block-diffusion decode.
-        let mut rng = StdRng::seed_from_u64(gen_cfg.seed);
+        let mut rng = Sampler::new(gen_cfg.seed);
         let generated = self.run_diffusion(&inputs_embeds, prompt_len, gen_cfg, &mut rng)?;
 
         // 5) Truncate at the first stop token.
@@ -364,7 +361,7 @@ impl MinerUDiffusion {
         inputs_embeds: &Tensor,
         prompt_len: usize,
         gen_cfg: &DiffusionGenerationConfig,
-        rng: &mut StdRng,
+        rng: &mut Sampler,
     ) -> Result<Vec<u32>, Error> {
         let block = gen_cfg.block_length;
         let gen_blocks = gen_cfg.gen_length / block;
@@ -524,7 +521,7 @@ fn sample_tokens_and_conf(
     temperature: f32,
     top_k: usize,
     top_p: f32,
-    rng: &mut StdRng,
+    rng: &mut Sampler,
 ) -> Result<(Vec<u32>, Vec<f32>), Error> {
     #[cfg(feature = "cuda")]
     if matches!(logits.device(), Device::Cuda(_))
@@ -571,11 +568,9 @@ fn sample_tokens_and_conf(
             apply_top_p(&mut row, top_p);
         }
         let probs = softmax(&row);
-        let idx = match WeightedIndex::new(&probs) {
-            Ok(dist) => dist.sample(rng),
-            // Degenerate distribution (all zero / NaN) -> fall back to argmax.
-            Err(_) => argmax_index(&probs),
-        };
+        let idx = rng
+            .weighted_index(&probs)
+            .unwrap_or_else(|| argmax_index(&probs));
         tokens.push(idx as u32);
         confs.push(probs[idx]);
     }
@@ -590,7 +585,7 @@ fn sample_tokens_and_conf(
 fn sample_tokens_and_conf_cuda(
     logits: &Tensor,
     temperature: f32,
-    rng: &mut StdRng,
+    rng: &mut Sampler,
 ) -> Result<(Vec<u32>, Vec<f32>), Error> {
     let logits = logits
         .squeeze(0)
@@ -603,7 +598,7 @@ fn sample_tokens_and_conf_cuda(
     let uniforms = if greedy {
         vec![0.0f32; rows]
     } else {
-        (0..rows).map(|_| rng.random::<f32>()).collect()
+        (0..rows).map(|_| rng.uniform_f32()).collect()
     };
     let uniforms = Tensor::from_vec(uniforms, rows, logits.device())
         .map_err(|e| proc_err("CUDA sampling uniforms", e))?;
@@ -902,7 +897,7 @@ mod tests {
         // temperature <= 0 -> deterministic argmax with the softmax prob as
         // confidence (matches the old greedy decode path).
         let logits = Tensor::from_vec(vec![2.0f32, 1.0, 0.0], (1, 1, 3), &Device::Cpu).unwrap();
-        let mut rng = StdRng::seed_from_u64(0);
+        let mut rng = Sampler::new(0);
         let (toks, confs) = sample_tokens_and_conf(&logits, 0.0, 0, 1.0, &mut rng).unwrap();
         assert_eq!(toks, vec![0]);
         assert!((confs[0] - 0.665240).abs() < 1e-4);
@@ -915,7 +910,7 @@ mod tests {
         let logits =
             Tensor::from_vec(vec![1.0f32, 1.0, 1.0, 1.0], (1, 2, 2), &Device::Cpu).unwrap();
         let run = || {
-            let mut rng = StdRng::seed_from_u64(42);
+            let mut rng = Sampler::new(42);
             sample_tokens_and_conf(&logits, 1.0, 0, 1.0, &mut rng)
                 .unwrap()
                 .0

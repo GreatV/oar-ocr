@@ -4,7 +4,6 @@
 //! For example, cropping and perspective transformation between detection and recognition.
 
 use image::{Rgb, RgbImage};
-use imageproc::geometric_transformations::{Border, Interpolation, rotate_about_center};
 use oar_ocr_core::core::OCRError;
 use oar_ocr_core::processors::BoundingBox;
 use oar_ocr_core::utils::{BBoxCrop, get_rotate_crop_image};
@@ -12,6 +11,35 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 use std::sync::Arc;
+
+/// Clockwise rotation on the original canvas. Each out-of-bounds sample is white.
+fn rotate_about_center(image: &RgbImage, radians: f32) -> RgbImage {
+    let (width, height) = image.dimensions();
+    let (cx, cy) = (width as f32 * 0.5, height as f32 * 0.5);
+    let (sin, cos) = radians.sin_cos();
+    let tx = cx - (cos * cx + sin * cy);
+    let ty = cy - (-sin * cx + cos * cy);
+    let sample = |x: i64, y: i64| {
+        if x >= 0 && y >= 0 && x < i64::from(width) && y < i64::from(height) {
+            image[(x as u32, y as u32)]
+        } else {
+            Rgb([255; 3])
+        }
+    };
+    RgbImage::from_fn(width, height, |x, y| {
+        let (x, y) = (x as f32, y as f32);
+        let (sx, sy) = (cos * x + sin * y + tx, -sin * x + cos * y + ty);
+        let (left, top) = (sx.floor() as i64, sy.floor() as i64);
+        let (dx, dy) = (sx - left as f32, sy - top as f32);
+        let (tl, tr) = (sample(left, top), sample(left + 1, top));
+        let (bl, br) = (sample(left, top + 1), sample(left + 1, top + 1));
+        // Quantize both horizontal blends to u8 before the vertical blend.
+        let blend = |a: u8, b: u8, t: f32| ((1. - t) * f32::from(a) + t * f32::from(b)) as u8;
+        Rgb(std::array::from_fn(|c| {
+            blend(blend(tl[c], tr[c], dx), blend(bl[c], br[c], dx), dy)
+        }))
+    })
+}
 
 /// Trait for processors that transform data between task nodes.
 pub trait EdgeProcessor: Debug + Send + Sync {
@@ -161,27 +189,12 @@ impl EdgeProcessor for ImageRotationProcessor {
         let rotated_images: Vec<Option<Arc<RgbImage>>> = images
             .into_iter()
             .zip(angles.iter())
-            .map(|(img_opt, angle_opt)| {
-                match (img_opt, angle_opt) {
-                    (Some(img), Some(angle)) if angle.abs() > 0.1 => {
-                        // Rotate image by the detected angle
-                        // Convert angle from degrees to radians (imageproc expects radians)
-                        let angle_radians = -angle.to_radians(); // Negative for clockwise rotation
-
-                        // Use bilinear interpolation for smooth rotation
-                        let rotated = rotate_about_center(
-                            &img,
-                            angle_radians,
-                            Interpolation::Bilinear,
-                            // imageproc 0.27 takes a `Border` for out-of-bounds fill;
-                            // `Constant` reproduces the prior raw-pixel behavior.
-                            Border::Constant(Rgb([255u8, 255u8, 255u8])), // White background for padding
-                        );
-
-                        Some(Arc::new(rotated))
-                    }
-                    (img_opt, _) => img_opt,
+            .map(|(img_opt, angle_opt)| match (img_opt, angle_opt) {
+                (Some(img), Some(angle)) if angle.abs() > 0.1 => {
+                    let rotated = rotate_about_center(&img, -angle.to_radians());
+                    Some(Arc::new(rotated))
                 }
+                (img_opt, _) => img_opt,
             })
             .collect();
 
@@ -272,6 +285,33 @@ impl EdgeProcessorFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bilinear_rotation_matches_imageproc() {
+        use imageproc::geometric_transformations::{Border, Interpolation};
+        for (w, h) in [(0, 3), (1, 1), (8, 7), (9, 14)] {
+            let input = RgbImage::from_fn(w, h, |x, y| {
+                Rgb([(x * 21) as u8, (y * 37) as u8, ((x + y) * 65) as u8])
+            });
+            for angle in [0., 0.17, -0.63, std::f32::consts::FRAC_PI_2] {
+                let actual = rotate_about_center(&input, angle);
+                let reference = imageproc::geometric_transformations::rotate_about_center(
+                    &input,
+                    angle,
+                    Interpolation::Bilinear,
+                    Border::Constant(Rgb([255; 3])),
+                );
+                assert_eq!(actual.dimensions(), reference.dimensions());
+                assert!(
+                    actual
+                        .iter()
+                        .zip(reference.iter())
+                        .all(|(a, b)| a.abs_diff(*b) <= 1),
+                    "size {w}x{h} angle {angle}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_text_cropping_processor_creation() {

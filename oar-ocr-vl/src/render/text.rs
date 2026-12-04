@@ -17,22 +17,25 @@ pub(crate) use repetition::{
     RepeatAlgorithm, RepetitionOptions, clean_repetition, has_repeated_lines,
 };
 
-use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::LazyLock;
 
 // Shared regex patterns
-pub static UNDERSCORE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"_{4,}").expect("static regex"));
-pub static DOTS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\.{4,}").expect("static regex"));
-pub static LATEX_BRACKETS_RE: Lazy<Regex> = Lazy::new(|| {
+pub static UNDERSCORE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"_{4,}").expect("static regex"));
+pub static DOTS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\.{4,}").expect("static regex"));
+pub static LATEX_BRACKETS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"\\(big|Big|bigg|Bigg|bigl|bigr|Bigl|Bigr|biggr|biggl|Biggl|Biggr)\{(\\?[{{}}\[\]()|])\}",
     )
     .expect("static regex")
 });
-pub static TABLE_TAG_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"</?(table|tr|th|td|thead|tbody|tfoot)[^>]*>").expect("static regex"));
-pub static TAG_NEWLINES_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r">\s*\n+\s*").expect("static regex"));
+pub static TABLE_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"</?(table|tr|th|td|thead|tbody|tfoot)[^>]*>").expect("static regex")
+});
+pub static TAG_NEWLINES_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r">\s*\n+\s*").expect("static regex"));
 
 /// Clean special tokens from text.
 pub fn clean_special_tokens(text: &str) -> String {

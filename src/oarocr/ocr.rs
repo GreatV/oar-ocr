@@ -1083,7 +1083,7 @@ impl OAROCR {
                 .into_iter()
                 .zip(&inputs)
                 .map(|(page, (image, _))| {
-                    self.finish_page(image, page, &nalgebra::Matrix3::identity())
+                    self.finish_page(image, page, &reading::IDENTITY)
                         .map(|(regions, rows)| (regions, rows, 0))
                 })
                 .collect::<Result<Vec<_>, _>>()?

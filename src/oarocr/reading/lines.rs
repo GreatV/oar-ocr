@@ -31,15 +31,20 @@ pub(super) fn crop(img: &RgbImage, q: &Quad) -> RgbImage {
 
 /// Left, top, right and bottom of a quad.
 fn extent(q: &Quad) -> [f64; 4] {
-    let fold = |axis: usize, init: f64, f: fn(f64, f64) -> f64| {
-        q.iter().map(|p| f64::from(p[axis])).fold(init, f)
-    };
-    [
-        fold(0, f64::INFINITY, f64::min),
-        fold(1, f64::INFINITY, f64::min),
-        fold(0, f64::NEG_INFINITY, f64::max),
-        fold(1, f64::NEG_INFINITY, f64::max),
-    ]
+    let mut bounds = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for p in q {
+        let (x, y) = (f64::from(p.x), f64::from(p.y));
+        bounds[0] = bounds[0].min(x);
+        bounds[1] = bounds[1].min(y);
+        bounds[2] = bounds[2].max(x);
+        bounds[3] = bounds[3].max(y);
+    }
+    bounds
 }
 
 /// Boxes that are clearly horizontal text lines: at least 30 px wide and three times wider than tall.

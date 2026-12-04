@@ -225,7 +225,7 @@ pub(super) fn split(img: &RgbImage, q: &Quad) -> Option<Vec<Quad>> {
 }
 
 pub(super) fn words(read: &Reading, q: &Quad, back: &Transform, thai: bool) -> Vec<BoundingBox> {
-    let quad = q.map(|p| p.cast::<f64>());
+    let quad = q.map(|p| p.map(f64::from));
     let whole = || vec![super::box_from_pixels(geometry::back_quad(quad, back))];
     let Some(frames) = &read.frames else {
         return whole();

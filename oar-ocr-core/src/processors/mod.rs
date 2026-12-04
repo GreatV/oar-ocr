@@ -37,6 +37,11 @@ pub mod table_structure_decode;
 pub mod types;
 pub mod unimernet_preprocess;
 pub mod uvdoc_postprocess;
+mod vector;
+
+// Shared implementation detail of DB geometry and the high-level reading pipeline.
+#[doc(hidden)]
+pub use vector::Vector2;
 
 pub use crate::utils::{Crop, Topk, TopkResult};
 pub use aspect_ratio_bucketing::*;
@@ -72,6 +77,7 @@ pub use types::*;
 pub use unimernet_preprocess::{UniMERNetPreprocessParams, UniMERNetPreprocessor};
 pub use uvdoc_postprocess::*;
 
+mod contours;
 mod ctc_frames;
 mod db_opencv;
 pub(crate) mod line_kernels;

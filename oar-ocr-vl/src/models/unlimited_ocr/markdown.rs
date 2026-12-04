@@ -13,12 +13,13 @@
 //! continue a block across pages and `<MERGE>` joins same-page columns; the
 //! converter groups them and concatenates each group in reading order.
 
-use once_cell::sync::Lazy;
 use regex::{Captures, Regex};
+use std::sync::LazyLock;
 
-pub(super) static PAGE_SPLIT_RE: Lazy<Regex> = Lazy::new(|| re(r"(?i)<\s*/?\s*PAGE\s*\d*\s*>"));
-static MERGE_RE: Lazy<Regex> = Lazy::new(|| re(r"(?i)<\s*/?\s*MERGE\s*>"));
-static STRAY_TOKEN_RE: Lazy<Regex> = Lazy::new(|| {
+pub(super) static PAGE_SPLIT_RE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)<\s*/?\s*PAGE\s*\d*\s*>"));
+static MERGE_RE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)<\s*/?\s*MERGE\s*>"));
+static STRAY_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
         r"(?i)<[|｜]/?[a-zA-Z_]+[|｜]>|<image>",
         r"|<\s*/?\s*PAGE\s*\d*\s*>|<\s*/?\s*BLOCK\s*>|<\s*/?\s*FORK\s*>",
@@ -26,7 +27,7 @@ static STRAY_TOKEN_RE: Lazy<Regex> = Lazy::new(|| {
     ))
 });
 // <BLOCK>label [<LEVELn>|[bbox]] [<LEVELn>|[bbox]] [<FORK>]; LEVEL-first or bbox-first.
-static BLOCK_RE: Lazy<Regex> = Lazy::new(|| {
+static BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
         r"(?i)<\s*BLOCK\s*>\s*([a-zA-Z_]+)",
         r"(?:",
@@ -41,26 +42,27 @@ static BLOCK_RE: Lazy<Regex> = Lazy::new(|| {
 });
 // The official pattern's `(?<=<FORK>)|(?<=<PAGE>)|(?<=\n)|^` lookbehind is
 // replaced by anchored matches at those positions (see `fix_bare_blocks`).
-static BARE_BLOCK_RE: Lazy<Regex> = Lazy::new(|| {
+static BARE_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
         r"(?i)^(?:<[|｜]\s*det\s*[|｜]>)?",
         r"((?:[a-zA-Z_][a-zA-Z_0-9]*)(?:\s*<\s*/?\s*LEVEL\s*\d*\s*[>}]?)?\s*",
         r"\[\s*-?\d+(?:\s*[,，]\s*-?\d+){3,}[^\]]*\])",
     ))
 });
-static BARE_ANCHOR_RE: Lazy<Regex> = Lazy::new(|| re(r"(?i)<FORK>|<PAGE>|\n"));
-static FORK_BEFORE_BLOCK_RE: Lazy<Regex> = Lazy::new(|| re(r"(?i)\n\s*<FORK>\s*(<BLOCK>)"));
-static TR_RE: Lazy<Regex> = Lazy::new(|| re(r"(?is)<tr\b[^>]*>.*?</tr>"));
-static TABLE_OPEN_RE: Lazy<Regex> = Lazy::new(|| re(r"(?i)<table\b[^>]*>"));
-static SPAN_ATTR_RE: Lazy<Regex> = Lazy::new(|| re(r#"(?i)\b(colspan|rowspan)\s*=\s*"([^"]*)""#));
-static TAG_RE: Lazy<Regex> = Lazy::new(|| re(r"<[^>]+>"));
-static CELL_RE: Lazy<Regex> = Lazy::new(|| re(r"(?i)<t[hd]\b"));
-static DIGITS_RE: Lazy<Regex> = Lazy::new(|| re(r"\d+"));
-static WHITESPACE_RE: Lazy<Regex> = Lazy::new(|| re(r"\s+"));
-static BARE_BOX_LINE_RE: Lazy<Regex> =
-    Lazy::new(|| re(r"(?m)^\s*\[\s*-?\d+\s*,\s*-?\d+\s*,\s*-?\d+\s*,\s*-?\d+\s*\]\s*$"));
-static TRAILING_SPACE_RE: Lazy<Regex> = Lazy::new(|| re(r"[ \t]+\n"));
-static BLANK_LINES_RE: Lazy<Regex> = Lazy::new(|| re(r"\n{3,}"));
+static BARE_ANCHOR_RE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)<FORK>|<PAGE>|\n"));
+static FORK_BEFORE_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\n\s*<FORK>\s*(<BLOCK>)"));
+static TR_RE: LazyLock<Regex> = LazyLock::new(|| re(r"(?is)<tr\b[^>]*>.*?</tr>"));
+static TABLE_OPEN_RE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)<table\b[^>]*>"));
+static SPAN_ATTR_RE: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"(?i)\b(colspan|rowspan)\s*=\s*"([^"]*)""#));
+static TAG_RE: LazyLock<Regex> = LazyLock::new(|| re(r"<[^>]+>"));
+static CELL_RE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)<t[hd]\b"));
+static DIGITS_RE: LazyLock<Regex> = LazyLock::new(|| re(r"\d+"));
+static WHITESPACE_RE: LazyLock<Regex> = LazyLock::new(|| re(r"\s+"));
+static BARE_BOX_LINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?m)^\s*\[\s*-?\d+\s*,\s*-?\d+\s*,\s*-?\d+\s*,\s*-?\d+\s*\]\s*$"));
+static TRAILING_SPACE_RE: LazyLock<Regex> = LazyLock::new(|| re(r"[ \t]+\n"));
+static BLANK_LINES_RE: LazyLock<Regex> = LazyLock::new(|| re(r"\n{3,}"));
 
 fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("static regex")

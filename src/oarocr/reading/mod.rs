@@ -20,6 +20,9 @@ use oar_ocr_core::{
     processors::{BoundingBox, CtcFrame, Point as BoxPoint},
 };
 use std::{collections::HashMap, sync::Arc};
+
+pub(super) const IDENTITY: Transform = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+
 /// Label of a region read from a faint short-token candidate.
 pub(in crate::oarocr) const FAINT_LABEL: &str = "faint";
 
@@ -154,13 +157,13 @@ impl OAROCR {
         } else {
             0
         };
-        let mut forward = Transform::identity();
+        let mut forward = IDENTITY;
         if rotation != 0 {
             if rotation == 90 {
-                forward = Transform::new(0., -1., (height - 1) as f64, 1., 0., 0., 0., 0., 1.);
+                forward = [0., -1., (height - 1) as f64, 1., 0., 0., 0., 0., 1.];
                 img = Arc::new(imageops::rotate90(img.as_ref()));
             } else {
-                forward = Transform::new(0., 1., 0., -1., 0., (width - 1) as f64, 0., 0., 1.);
+                forward = [0., 1., 0., -1., 0., (width - 1) as f64, 0., 0., 1.];
                 img = Arc::new(imageops::rotate270(img.as_ref()));
             }
             boxes = self.detect_text_boxes(&img)?;
@@ -174,7 +177,7 @@ impl OAROCR {
             let turned_boxes = self.detect_text_boxes(&turned)?;
             if lines::long_lines(&quads(&turned_boxes)) > 2 * lines::long_lines(&quads(&boxes)) + 5
             {
-                forward = Transform::new(0., 1., 0., -1., 0., (width - 1) as f64, 0., 0., 1.);
+                forward = [0., 1., 0., -1., 0., (width - 1) as f64, 0., 0., 1.];
                 img = turned;
                 boxes = turned_boxes;
                 faint.clear();
@@ -189,7 +192,7 @@ impl OAROCR {
         {
             let (upright, m) = geometry::deskew(&img, skew);
             img = Arc::new(upright);
-            forward = m * forward;
+            forward = geometry::compose(m, forward);
             boxes = self.detect_text_boxes(&img)?;
             faint.clear();
         }
@@ -216,23 +219,25 @@ impl OAROCR {
             self.read_page(&img, boxes)?
         };
         if vote && rotation == 0 && self.upside_down(&img, &page)? {
-            forward = Transform::new(
-                -1.,
-                0.,
-                (img.width() - 1) as f64,
-                0.,
-                -1.,
-                (img.height() - 1) as f64,
-                0.,
-                0.,
-                1.,
-            ) * forward;
+            forward = geometry::compose(
+                [
+                    -1.,
+                    0.,
+                    (img.width() - 1) as f64,
+                    0.,
+                    -1.,
+                    (img.height() - 1) as f64,
+                    0.,
+                    0.,
+                    1.,
+                ],
+                forward,
+            );
             img = Arc::new(imageops::rotate180(img.as_ref()));
             rotation = 180;
             page = self.read_page(&img, self.detect_text_boxes(&img)?)?;
         }
-        let back = forward
-            .try_inverse()
+        let back = oar_ocr_core::processors::raster::scalar::invert_homography(&forward)
             .expect("page rotations are invertible");
         let (regions, rows) = self.finish_page(&img, page, &back)?;
         Ok((regions, rows, rotation))
@@ -310,7 +315,7 @@ impl OAROCR {
                 let bbox = if polygon.points.len() == 4
                     && (self.stages.db_geometry == DbGeometry::OpenCv || self.stages.reattach_marks)
                 {
-                    box_from_pixels(geometry::back_quad(q.map(|p| p.cast()), back))
+                    box_from_pixels(geometry::back_quad(q.map(|p| p.map(f64::from)), back))
                 } else {
                     map_polygon(polygon, back)
                 };
@@ -427,15 +432,15 @@ fn oriented(line: RgbImage, orientation: Option<f32>) -> Option<RgbImage> {
 const NINE_THRESHOLD: f64 = 0.95;
 
 fn map_polygon(bbox: &BoundingBox, back: &Transform) -> BoundingBox {
-    if *back == Transform::identity() {
+    if *back == IDENTITY {
         return bbox.clone();
     }
     BoundingBox::new(
         bbox.points
             .iter()
             .map(|p| {
-                let v = back * nalgebra::Vector3::new(f64::from(p.x), f64::from(p.y), 1.);
-                BoxPoint::new(v.x as f32, v.y as f32)
+                let [x, y] = geometry::affine_point(back, f64::from(p.x), f64::from(p.y));
+                BoxPoint::new(x as f32, y as f32)
             })
             .collect(),
     )

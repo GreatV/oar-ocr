@@ -9,8 +9,8 @@ pub(crate) use otsl::{
     convert_otsl_to_html_with_options,
 };
 
-use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::LazyLock;
 
 pub(crate) const TABLE_FIGURE_LABEL: &str = "__table_figure";
 
@@ -19,10 +19,12 @@ pub(crate) fn table_figure_image(index: usize) -> String {
 }
 
 // Shared regex patterns
-pub static TABLE_TAG_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"</?(table|tr|th|td|thead|tbody|tfoot)[^>]*>").expect("static regex"));
-static OTSL_TOKEN_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(<fcel>|<lcel>|<ucel>|<xcel>|<ecel>|<nl>)").expect("static regex"));
+pub static TABLE_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"</?(table|tr|th|td|thead|tbody|tfoot)[^>]*>").expect("static regex")
+});
+static OTSL_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(<fcel>|<lcel>|<ucel>|<xcel>|<ecel>|<nl>)").expect("static regex")
+});
 
 const OTSL_NL: &str = "<nl>";
 const OTSL_FCEL: &str = "<fcel>";
@@ -39,10 +41,10 @@ pub(crate) enum TableWrapper {
 }
 
 pub(crate) fn table_span(input: &str, wrapper: TableWrapper) -> Option<&str> {
-    static FRAGMENT: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?is)<table\b[^>]*>.*?</table\s*>").unwrap());
-    static DOCUMENT: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?is)\A<table\b[^>]*>.*?</table\s*>\z").unwrap());
+    static FRAGMENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<table\b[^>]*>.*?</table\s*>").unwrap());
+    static DOCUMENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)\A<table\b[^>]*>.*?</table\s*>\z").unwrap());
     match wrapper {
         TableWrapper::Literal => {
             let start = input.find("<table>")?;
@@ -182,22 +184,22 @@ pub fn convert_html_to_otsl(input: &str) -> Option<String> {
     Some(out)
 }
 
-static TR_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?is)<tr[^>]*>(.*?)</tr>").expect("static regex: <tr>...</tr>"));
-static TR_OPEN_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)<tr[\s>]").expect("static regex: <tr opening"));
-static CELL_RE: Lazy<Regex> = Lazy::new(|| {
+static TR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<tr[^>]*>(.*?)</tr>").expect("static regex: <tr>...</tr>"));
+static TR_OPEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<tr[\s>]").expect("static regex: <tr opening"));
+static CELL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)<t[dh]([^>]*)>(.*?)</t[dh]>").expect("static regex: <td|th>...</td|th>")
 });
-static STRIP_TAG_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"<[^>]*>").expect("static regex: html tag stripper"));
+static STRIP_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<[^>]*>").expect("static regex: html tag stripper"));
 // `colspan` / `rowspan` attribute scanners. The leading `(?:^|\s)` anchors
 // the match so substrings like `data-colspan=` or `class="mycolspan"` don't
 // trip the parser (mis-extracting a span from an unrelated attribute).
-static COLSPAN_RE: Lazy<Regex> = Lazy::new(|| {
+static COLSPAN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(?:^|\s)colspan\s*=\s*"?(\d+)"?"#).expect("static regex: colspan attr")
 });
-static ROWSPAN_RE: Lazy<Regex> = Lazy::new(|| {
+static ROWSPAN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(?:^|\s)rowspan\s*=\s*"?(\d+)"?"#).expect("static regex: rowspan attr")
 });
 

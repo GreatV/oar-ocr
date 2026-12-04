@@ -352,7 +352,7 @@ fn cache_root() -> PathBuf {
             return dir;
         }
     }
-    dirs::home_dir()
+    std::env::home_dir()
         .map(|home| home.join(".oar"))
         .unwrap_or_else(|| PathBuf::from(".oar"))
 }

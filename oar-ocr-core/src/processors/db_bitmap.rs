@@ -1,3 +1,4 @@
+use crate::processors::contours::{Contour, find_contours};
 use crate::processors::geometry::{BoundingBox, MinAreaRect, Point};
 use crate::processors::types::ScoreMode;
 use clipper2_rust::{
@@ -6,7 +7,6 @@ use clipper2_rust::{
     offset::{EndType, JoinType},
 };
 use image::GrayImage;
-use imageproc::contours::{Contour, find_contours};
 use std::cmp::Ordering;
 use std::f32::consts::PI;
 
@@ -29,7 +29,7 @@ impl DBPostProcess {
         let dest_w_f = dest_width as f32;
         let dest_h_f = dest_height as f32;
 
-        let contours = find_contours::<u32>(bitmap);
+        let contours = find_contours(bitmap);
         let max_candidates = self.max_candidates;
         let mut boxes: Vec<BoundingBox> = Vec::with_capacity(contours.len().min(max_candidates));
         let mut scores: Vec<f32> = Vec::with_capacity(boxes.capacity());
@@ -39,7 +39,7 @@ impl DBPostProcess {
                 continue;
             }
 
-            let bbox = BoundingBox::from_contour(&contour);
+            let bbox = BoundingBox::from_contour_points(&contour.points);
             let epsilon = 0.002 * bbox.perimeter();
             let approx = bbox.approx_poly_dp(epsilon);
 
@@ -97,7 +97,7 @@ impl DBPostProcess {
         let dest_w_f = dest_width as f32;
         let dest_h_f = dest_height as f32;
 
-        let contours = find_contours::<u32>(bitmap);
+        let contours = find_contours(bitmap);
         let max_candidates = self.max_candidates;
         let mut boxes: Vec<BoundingBox> = Vec::with_capacity(contours.len().min(max_candidates));
         let mut scores: Vec<f32> = Vec::with_capacity(boxes.capacity());
@@ -150,11 +150,11 @@ impl DBPostProcess {
     }
 
     /// PaddleX `get_mini_boxes(contour)` equivalent.
-    fn get_mini_boxes_from_contour(&self, contour: &Contour<u32>) -> Option<(Vec<Point>, f32)> {
+    fn get_mini_boxes_from_contour(&self, contour: &Contour) -> Option<(Vec<Point>, f32)> {
         let points = contour
             .points
             .iter()
-            .map(|p| Point::new(p.x as f32, p.y as f32))
+            .map(|&[x, y]| Point::new(x as f32, y as f32))
             .collect::<Vec<_>>();
         let simplified = Self::simplify_chain_points(&points);
         if simplified.len() >= 3 {

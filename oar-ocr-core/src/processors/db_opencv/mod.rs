@@ -1,10 +1,11 @@
 //! OpenCV accumulation and integer offsets reproduce DB models trained and evaluated with truncation before polygon expansion.
 mod calipers;
+use super::Vector2;
+use super::contours::find_contours;
 use super::{BoundingBox, DBPostProcess, DBPostProcessConfig};
 use calipers::mini_box;
 use image::{GrayImage, Luma};
-use imageproc::contours::find_contours;
-type Point = nalgebra::Vector2<f32>;
+type Point = Vector2<f32>;
 type Quad = [Point; 4];
 
 impl DBPostProcess {
@@ -28,7 +29,7 @@ impl DBPostProcess {
             }
         }
         let mut boxes = Vec::new();
-        for contour in find_contours::<i32>(&bitmap)
+        for contour in find_contours(&bitmap)
             .into_iter()
             .rev()
             .take(self.max_candidates)
@@ -36,7 +37,7 @@ impl DBPostProcess {
             let points = contour
                 .points
                 .iter()
-                .map(|p| Point::new((p.x - 1) as f32, (p.y - 1) as f32))
+                .map(|&[x, y]| Point::new((x - 1) as f32, (y - 1) as f32))
                 .collect::<Vec<_>>();
             let (q, side) = mini_box(&points);
             if side < self.min_size {
@@ -54,11 +55,9 @@ impl DBPostProcess {
                 p.x = (p.x * (padded_w as f32 / pw as f32) - pad as f32).clamp(0., (w - 1) as f32);
                 p.y = (p.y * (padded_h as f32 / ph as f32) - pad as f32).clamp(0., (h - 1) as f32);
             }
-            let span = |a: usize| {
-                q.iter().map(|p| p[a]).fold(f32::NEG_INFINITY, f32::max)
-                    - q.iter().map(|p| p[a]).fold(f32::INFINITY, f32::min)
-            };
-            if span(0) >= 2. && span(1) >= 2. {
+            let (left, right) = range(q.map(|p| p.x));
+            let (top, bottom) = range(q.map(|p| p.y));
+            if right - left >= 2. && bottom - top >= 2. {
                 boxes.push(BoundingBox::new(
                     q.map(|p| super::Point::new(p.x, p.y)).to_vec(),
                 ));
@@ -68,24 +67,25 @@ impl DBPostProcess {
         (boxes, scores)
     }
 }
+fn range(coords: [f32; 4]) -> (f32, f32) {
+    coords
+        .into_iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), p| {
+            (min.min(p), max.max(p))
+        })
+}
+
 fn score(q: &Quad, prob: &[f32], w: usize, h: usize) -> f64 {
-    let bound = |axis: usize, n: usize| {
-        let lo = q
-            .iter()
-            .map(|p| p[axis])
-            .fold(f32::INFINITY, f32::min)
-            .floor()
-            .clamp(0., (n - 1) as f32) as u32;
-        let hi = q
-            .iter()
-            .map(|p| p[axis])
-            .fold(f32::NEG_INFINITY, f32::max)
-            .ceil()
-            .clamp(0., (n - 1) as f32) as u32;
-        (lo, hi)
+    let bound = |coords, n: usize| {
+        let (lo, hi) = range(coords);
+        let last = (n - 1) as f32;
+        (
+            lo.floor().clamp(0., last) as u32,
+            hi.ceil().clamp(0., last) as u32,
+        )
     };
-    let (x0, x1) = bound(0, w);
-    let (y0, y1) = bound(1, h);
+    let (x0, x1) = bound(q.map(|p| p.x), w);
+    let (y0, y1) = bound(q.map(|p| p.y), h);
     // A convex polygon covers a single inclusive run on each scanline. Trace the
     // integer LINE_8 boundary used by fillPoly, including its half-step tie rule.
     let mut spans = vec![(i32::MAX, i32::MIN); (y1 - y0 + 1) as usize];
@@ -200,7 +200,7 @@ fn clip_edge(a: &mut (i32, i32), b: &mut (i32, i32), xmax: i32, ymax: i32) -> bo
 }
 // The reference computes the offset from the float rectangle, then passes integer-truncated vertices to Clipper's round join.
 fn unclip(q: &Quad, ratio: f32) -> Vec<Point> {
-    let vertices = q.map(|p| p.cast::<f64>());
+    let vertices = q.map(|p| p.map(f64::from));
     let mut area = 0.;
     let mut perimeter = 0.;
     for i in 0..4 {
@@ -223,9 +223,9 @@ fn unclip(q: &Quad, ratio: f32) -> Vec<Point> {
     let normals: [_; 4] = std::array::from_fn(|i| {
         let d = vertices[(i + 1) % 4] - vertices[i];
         if d.x == 0. && d.y == 0. {
-            nalgebra::Vector2::zeros()
+            Vector2::default()
         } else {
-            nalgebra::Vector2::new(d.y, -d.x) * (1. / d.norm())
+            Vector2::new(d.y, -d.x) * (1. / d.norm())
         }
     });
     let steps = (std::f64::consts::PI / (1. - 0.25_f64.min(delta * 0.25) / delta).acos())
@@ -235,17 +235,17 @@ fn unclip(q: &Quad, ratio: f32) -> Vec<Point> {
     for i in 0..4 {
         let mut n = normals[(i + 3) % 4];
         let last = normals[i];
-        let angle = (n.x * last.y - n.y * last.x).atan2(n.dot(&last));
+        let angle = (n.x * last.y - n.y * last.x).atan2(n.dot(last));
         let count = ((steps / std::f64::consts::TAU) * angle.abs())
             .round()
             .max(1.) as usize;
-        let mut push = |v: nalgebra::Vector2<f64>| {
-            let p = vertices[i] + delta * v;
+        let mut push = |v: Vector2<f64>| {
+            let p = vertices[i] + v * delta;
             out.push(Point::new(p.x.round() as f32, p.y.round() as f32));
         };
         for _ in 0..count {
             push(n);
-            n = nalgebra::Vector2::new(n.x * cos - n.y * sin, n.x * sin + n.y * cos);
+            n = Vector2::new(n.x * cos - n.y * sin, n.x * sin + n.y * cos);
         }
         push(last);
     }
