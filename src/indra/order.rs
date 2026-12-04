@@ -2,6 +2,8 @@
 //! pairwise logits, and the XY-cut and top-down baselines it falls back on
 //! inside blocks.
 
+use super::argmax;
+
 /// Block classes of the order model's layout head.
 pub(super) const BLOCK_CLASSES: [&str; 10] = [
     "Text",
@@ -188,17 +190,8 @@ fn display_len(chars: &[char]) -> usize {
         .iter()
         .map(|&c| {
             let c = c as u32;
-            let wide = WIDE
-                .binary_search_by(|&(lo, hi)| {
-                    if hi < c {
-                        std::cmp::Ordering::Less
-                    } else if lo > c {
-                        std::cmp::Ordering::Greater
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
-                })
-                .is_ok();
+            let i = WIDE.partition_point(|&(_, end)| end < c);
+            let wide = WIDE.get(i).is_some_and(|&(start, _)| start <= c);
             1 + wide as usize
         })
         .sum()
@@ -261,16 +254,6 @@ fn log1p_exp(x: f32) -> f32 {
     }
 }
 
-fn argmax(values: &[f32]) -> usize {
-    let mut best = 0;
-    for (i, v) in values.iter().enumerate() {
-        if *v > values[best] {
-            best = i;
-        }
-    }
-    best
-}
-
 /// Order from a pairwise logit matrix (`a[i][j] > 0`: i before j): the
 /// row-sum ranking, then up to `sweeps` rounds of insertion moves that each
 /// put one line where it most raises the summed log-probability.
@@ -331,8 +314,7 @@ pub(super) fn order_top_down(boxes: &[[f32; 4]]) -> Vec<usize> {
     if boxes.is_empty() {
         return Vec::new();
     }
-    let mut heights: Vec<f32> = boxes.iter().map(|b| b[3] - b[1]).collect();
-    let h = median_f32(&mut heights);
+    let h = median_height(boxes);
     let unit = (h * 0.5).max(1e-3);
     let key = |b: &[f32; 4]| (((b[1] + b[3]) / 2.0 / unit).round_ties_even() as i64, b[0]);
     let mut idx: Vec<usize> = (0..boxes.len()).collect();
@@ -344,92 +326,65 @@ pub(super) fn order_top_down(boxes: &[[f32; 4]]) -> Vec<usize> {
     idx
 }
 
-/// Recursive XY-cut: split at the widest whitespace gap on either axis (upper
-/// or left part first); without a gap, top-down order.
-pub(super) fn order_xycut(boxes: &[[f32; 4]]) -> Vec<usize> {
-    fn best_cut(boxes: &[[f32; 4]], ids: &[usize], axis_y: bool) -> (f32, usize, Vec<usize>) {
-        let (lo, hi) = if axis_y { (1, 3) } else { (0, 2) };
-        let mut o: Vec<usize> = (0..ids.len()).collect();
-        o.sort_by(|&i, &j| boxes[ids[i]][lo].total_cmp(&boxes[ids[j]][lo]));
-        let mut end = boxes[ids[o[0]]][hi];
-        let (mut best_gap, mut best_k) = (0f32, 0usize);
-        for k in 1..o.len() {
-            let gap = boxes[ids[o[k]]][lo] - end;
-            if gap > best_gap {
-                best_gap = gap;
-                best_k = k;
-            }
-            end = end.max(boxes[ids[o[k]]][hi]);
+fn best_cut(boxes: &[[f32; 4]], ids: &[usize], axis_y: bool) -> (f32, usize, Vec<usize>) {
+    let (lo, hi) = if axis_y { (1, 3) } else { (0, 2) };
+    let mut o = ids.to_vec();
+    o.sort_by(|&i, &j| boxes[i][lo].total_cmp(&boxes[j][lo]));
+    let mut end = boxes[o[0]][hi];
+    let (mut best_gap, mut best_k) = (0f32, 0usize);
+    for k in 1..o.len() {
+        let gap = boxes[o[k]][lo] - end;
+        if gap > best_gap {
+            best_gap = gap;
+            best_k = k;
         }
-        (best_gap, best_k, o)
+        end = end.max(boxes[o[k]][hi]);
     }
-    fn rec(boxes: &[[f32; 4]], ids: Vec<usize>) -> Vec<usize> {
-        if ids.len() <= 1 {
-            return ids;
-        }
-        let (gy, ky, oy) = best_cut(boxes, &ids, true);
-        let (gx, kx, ox) = best_cut(boxes, &ids, false);
-        if ky == 0 && kx == 0 {
-            let sub: Vec<[f32; 4]> = ids.iter().map(|&i| boxes[i]).collect();
-            return order_top_down(&sub).into_iter().map(|k| ids[k]).collect();
-        }
-        let (k, o) = if gy >= gx { (ky, oy) } else { (kx, ox) };
-        let mut out = rec(boxes, o[..k].iter().map(|&i| ids[i]).collect());
-        out.extend(rec(boxes, o[k..].iter().map(|&i| ids[i]).collect()));
-        out
-    }
-    rec(boxes, (0..boxes.len()).collect())
+    (best_gap, best_k, o)
 }
 
-/// Blocks in reading order by recursive XY-cut, for pages the order model
-/// does not know (vertical pages, read turned): a cut needs a whitespace gap
-/// of at least one median line height, the widest gap cuts first, the upper
-/// or left part first. Lines inside a block go by [`order_xycut`].
+/// Split at the widest gap, visiting the upper or left group first.
+fn xycut(boxes: &[[f32; 4]], ids: Vec<usize>, min_gap: f32, leaf: &mut impl FnMut(Vec<usize>)) {
+    if ids.len() > 1 {
+        let y = best_cut(boxes, &ids, true);
+        let x = best_cut(boxes, &ids, false);
+        let (gap, k, mut sorted) = if y.0 >= x.0 { y } else { x };
+        if k != 0 && gap >= min_gap {
+            let right = sorted.split_off(k);
+            xycut(boxes, sorted, min_gap, leaf);
+            xycut(boxes, right, min_gap, leaf);
+            return;
+        }
+    }
+    leaf(ids);
+}
+
+/// With no whitespace gap left, read the remaining lines top down.
+fn ordered_lines(boxes: &[[f32; 4]], ids: Vec<usize>) -> Vec<usize> {
+    let mut lines = Vec::with_capacity(ids.len());
+    xycut(boxes, ids, 0.0, &mut |ids| {
+        let sub: Vec<_> = ids.iter().map(|&i| boxes[i]).collect();
+        lines.extend(order_top_down(&sub).into_iter().map(|k| ids[k]));
+    });
+    lines
+}
+
+/// Vertical pages use gaps of at least one median line height as block boundaries.
 pub(super) fn xycut_blocks(boxes: &[[f32; 4]]) -> Vec<Vec<usize>> {
-    if boxes.is_empty() {
-        return Vec::new();
+    let mut blocks = Vec::new();
+    if !boxes.is_empty() {
+        xycut(
+            boxes,
+            (0..boxes.len()).collect(),
+            median_height(boxes),
+            &mut |ids| blocks.push(ordered_lines(boxes, ids)),
+        );
     }
-    let mut heights: Vec<f32> = boxes.iter().map(|b| b[3] - b[1]).collect();
-    let h = median_f32(&mut heights);
-    fn best_cut(
-        boxes: &[[f32; 4]],
-        ids: &[usize],
-        axis_y: bool,
-    ) -> (f32, Option<usize>, Vec<usize>) {
-        let (lo, hi) = if axis_y { (1, 3) } else { (0, 2) };
-        let mut o: Vec<usize> = (0..ids.len()).collect();
-        o.sort_by(|&i, &j| boxes[ids[i]][lo].total_cmp(&boxes[ids[j]][lo]));
-        let mut end = boxes[ids[o[0]]][hi];
-        let (mut best_gap, mut best_k) = (0f32, None);
-        for k in 1..o.len() {
-            let gap = boxes[ids[o[k]]][lo] - end;
-            if gap > best_gap {
-                best_gap = gap;
-                best_k = Some(k);
-            }
-            end = end.max(boxes[ids[o[k]]][hi]);
-        }
-        (best_gap, best_k, o)
-    }
-    fn rec(boxes: &[[f32; 4]], ids: Vec<usize>, h: f32, out: &mut Vec<Vec<usize>>) {
-        if ids.len() > 1 {
-            let (gy, ky, oy) = best_cut(boxes, &ids, true);
-            let (gx, kx, ox) = best_cut(boxes, &ids, false);
-            let (gap, k, o) = if gy >= gx { (gy, ky, oy) } else { (gx, kx, ox) };
-            if let Some(k) = k
-                && gap >= h
-            {
-                rec(boxes, o[..k].iter().map(|&i| ids[i]).collect(), h, out);
-                rec(boxes, o[k..].iter().map(|&i| ids[i]).collect(), h, out);
-                return;
-            }
-        }
-        let sub: Vec<[f32; 4]> = ids.iter().map(|&i| boxes[i]).collect();
-        out.push(order_xycut(&sub).into_iter().map(|k| ids[k]).collect());
-    }
-    let mut out = Vec::new();
-    rec(boxes, (0..boxes.len()).collect(), h, &mut out);
-    out
+    blocks
+}
+
+pub(super) fn median_height(boxes: &[[f32; 4]]) -> f32 {
+    median_f32(&mut boxes.iter().map(|b| b[3] - b[1]).collect::<Vec<_>>())
 }
 
 /// Average-linkage clustering of pairwise "same group" logits: merge the two
@@ -450,25 +405,11 @@ pub(super) fn cluster(logits: &Square) -> Vec<Vec<usize>> {
     for i in 0..n {
         m[i * n + i] = f64::NEG_INFINITY;
     }
-    let row_argmax = |m: &[f64], i: usize| -> usize {
-        let row = &m[i * n..(i + 1) * n];
-        let mut best = 0;
-        for (j, v) in row.iter().enumerate() {
-            if *v > row[best] {
-                best = j;
-            }
-        }
-        best
-    };
+    let row_argmax = |m: &[f64], i: usize| argmax(&m[i * n..(i + 1) * n]);
     let mut best: Vec<usize> = (0..n).map(|i| row_argmax(&m, i)).collect();
     let mut best_v: Vec<f64> = (0..n).map(|i| m[i * n + best[i]]).collect();
     for _ in 0..n.saturating_sub(1) {
-        let mut a = 0;
-        for (i, v) in best_v.iter().enumerate() {
-            if *v > best_v[a] {
-                a = i;
-            }
-        }
+        let a = argmax(&best_v);
         let b = best[a];
         if best_v[a] <= 0.0 {
             break;
@@ -559,7 +500,7 @@ pub(super) fn decode_blocks_order(
             let local = if GRID_CLASSES.contains(&group_class(cls, b)) {
                 order_top_down(&bx)
             } else {
-                order_xycut(&bx)
+                ordered_lines(&bx, (0..bx.len()).collect())
             };
             local.into_iter().map(|k| b[k]).collect()
         })

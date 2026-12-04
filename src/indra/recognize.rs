@@ -3,7 +3,11 @@
 
 use super::cv::{Interp, resize};
 use super::rtl::{flip, has_rtl};
+use super::{Inputs, input_error};
 use image::GrayImage;
+use oar_ocr_core::core::OCRError;
+use ort::value::Tensor;
+use rayon::prelude::*;
 use regex::Regex;
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
@@ -14,11 +18,11 @@ pub(super) const PAD_X: f64 = 0.3;
 const WIDTH_MULTIPLE: usize = 8;
 const MAX_WIDTH: usize = 4096;
 
-/// A recognizer input: an ink map (0 = paper, 1 = ink), `height` rows of
-/// `width` values.
+/// Resized grayscale pixels and the polarity used when packing a model batch.
 pub(super) struct Crop {
     pub width: usize,
-    pub data: Vec<f32>,
+    pixels: Vec<u8>,
+    pub dark: bool,
 }
 
 /// The 2nd, 50th and 98th percentiles (numpy's linear interpolation) of
@@ -122,30 +126,40 @@ pub(super) fn crop_line(
     let resized = resize(&crop, out_w as u32, height as u32, interp);
     Crop {
         width: out_w,
-        data: resized
-            .as_raw()
-            .iter()
-            .map(|&v| {
-                let ink = v as f32 / 255.0;
-                if dark { ink } else { 1.0 - ink }
-            })
-            .collect(),
+        pixels: resized.into_raw(),
+        dark,
     }
 }
 
-/// Right-pads crops to one width (a multiple of 8): the `[B, 1, H, W]` data,
-/// `W`, and each crop's own width.
-pub(super) fn pad_batch(crops: &[&Crop], height: usize) -> (Vec<f32>, usize, Vec<i64>) {
+/// Pack the right-padded grayscale crops as ink tensors for the model. Return the padded
+/// width as well, so CTC timesteps can be mapped to page coordinates.
+pub(super) fn batch_inputs(
+    crops: &[&Crop],
+    height: usize,
+) -> Result<(usize, Inputs<'static>), OCRError> {
     let max = crops.iter().map(|c| c.width).max().unwrap_or(0);
     let wm = max.div_ceil(WIDTH_MULTIPLE) * WIDTH_MULTIPLE;
     let mut out = vec![0f32; crops.len() * height * wm];
-    for (i, c) in crops.iter().enumerate() {
-        for y in 0..height {
-            let d = (i * height + y) * wm;
-            out[d..d + c.width].copy_from_slice(&c.data[y * c.width..(y + 1) * c.width]);
-        }
-    }
-    (out, wm, crops.iter().map(|c| c.width as i64).collect())
+    out.par_chunks_mut((height * wm).max(1))
+        .zip(crops)
+        .for_each(|(plane, c)| {
+            for (row, pixels) in plane
+                .chunks_exact_mut(wm)
+                .zip(c.pixels.chunks_exact(c.width))
+            {
+                for (dst, &v) in row.iter_mut().zip(pixels) {
+                    let ink = v as f32 / 255.0;
+                    *dst = if c.dark { ink } else { 1.0 - ink };
+                }
+            }
+        });
+    let b = crops.len();
+    let widths: Vec<_> = crops.iter().map(|c| c.width as i64).collect();
+    let inputs = ort::inputs![
+        "x" => Tensor::from_array(([b, 1, height, wm], out)).map_err(input_error)?,
+        "widths" => Tensor::from_array(([b], widths)).map_err(input_error)?,
+    ];
+    Ok((wm, inputs))
 }
 
 /// Groups line indices into batches of similar width, narrowest first. A
@@ -247,54 +261,54 @@ fn is_space(t: &Token) -> bool {
 }
 
 /// Cuts a line where neighbouring characters are more than `gap` line heights
-/// apart, or across one of the gutter positions `at`. Returns
-/// `(box, text, tokens)` per piece; one item when nothing is cut.
+/// apart, or across one of the gutter positions `at`. Uncut lines keep their box.
 pub(super) fn split_line(
     b: [f32; 4],
     line: &LineText,
     gap: f64,
     at: &[f64],
     page_rtl: bool,
-) -> Vec<([f32; 4], String, Vec<Token>)> {
-    let h = ((b[3] - b[1]) as f64).max(1.0);
-    let mut segs: Vec<Vec<Token>> = vec![Vec::new()];
-    let mut prev: Option<f64> = None;
-    for tk in &line.tokens {
-        if !is_space(tk) {
-            let x = tk.x;
-            if let Some(p) = prev
-                && (x - p > gap * h || at.iter().any(|&c| p < c && c < x))
-            {
-                segs.push(Vec::new());
+) -> Vec<([f32; 4], LineText)> {
+    let h = f64::from(b[3] - b[1]).max(1.0);
+    let mut cuts = vec![0];
+    let mut previous = None;
+    for (i, t) in line.tokens.iter().enumerate().filter(|(_, t)| !is_space(t)) {
+        if let Some(x) = previous
+            && (t.x - x > gap * h || at.iter().any(|&c| x < c && c < t.x))
+        {
+            cuts.push(i);
+        }
+        previous = Some(t.x);
+    }
+    let split = cuts.len() > 1;
+    cuts.push(line.tokens.len());
+    cuts.windows(2)
+        .filter_map(|range| {
+            let tokens = &line.tokens[range[0]..range[1]];
+            let mut text = decode(tokens, line.char_tokens, page_rtl);
+            let mut bbox = b;
+            if split {
+                text = text.trim().to_owned();
+                if text.is_empty() {
+                    return None;
+                }
+                let xs = tokens.iter().filter(|t| !is_space(t)).map(|t| t.x);
+                let lo = xs.clone().fold(f64::INFINITY, f64::min);
+                let hi = xs.fold(f64::NEG_INFINITY, f64::max);
+                bbox[0] = f64::from(b[0]).max(lo - 0.35 * h) as f32;
+                bbox[2] = f64::from(b[2]).min(hi + 0.35 * h) as f32;
             }
-            prev = Some(x);
-        }
-        segs.last_mut().expect("segs is non-empty").push(tk.clone());
-    }
-    if segs.len() == 1 {
-        return vec![(
-            b,
-            decode(&line.tokens, line.char_tokens, page_rtl),
-            line.tokens.clone(),
-        )];
-    }
-    let mut out = Vec::new();
-    for sg in segs {
-        let text = decode(&sg, line.char_tokens, page_rtl).trim().to_string();
-        let xs: Vec<f64> = sg.iter().filter(|t| !is_space(t)).map(|t| t.x).collect();
-        if !text.is_empty() && !xs.is_empty() {
-            let lo = xs.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let bx = [
-                (b[0] as f64).max(lo - 0.35 * h) as f32,
-                b[1],
-                (b[2] as f64).min(hi + 0.35 * h) as f32,
-                b[3],
-            ];
-            out.push((bx, text, sg));
-        }
-    }
-    out
+            Some((
+                bbox,
+                LineText {
+                    text,
+                    tokens: tokens.to_vec(),
+                    char_tokens: line.char_tokens,
+                    conf: line.conf,
+                },
+            ))
+        })
+        .collect()
 }
 
 /// A gap over this many line heights may be a column gutter.

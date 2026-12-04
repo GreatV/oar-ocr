@@ -5,9 +5,6 @@ use super::Interp;
 use image::{GrayImage, ImageBuffer, Luma, Pixel, RgbImage};
 use std::sync::LazyLock;
 
-/// OpenCV's `INTER_RESIZE_COEF_BITS`.
-const RESIZE_ONE: i32 = 1 << 11;
-
 /// `cvRound` clamped to a `short`.
 fn sat_short(v: f32) -> i32 {
     (v as f64)
@@ -33,208 +30,14 @@ pub fn resize<P>(
 where
     P: Pixel<Subpixel = u8>,
 {
-    if src.dimensions() == (w, h) {
-        return src.clone();
-    }
-    let ch = P::CHANNEL_COUNT as usize;
-    let (sw, sh) = (src.width() as usize, src.height() as usize);
-    let (w, h) = (w as usize, h as usize);
-    let (scale_x, scale_y) = (sw as f64 / w as f64, sh as f64 / h as f64);
-    let data = if interp == Interp::Linear || scale_x < 1.0 || scale_y < 1.0 {
-        resize_linear(src.as_raw(), (sw, sh), (w, h), ch, interp == Interp::Area)
-    } else {
-        let (kx, ky) = (scale_x.round(), scale_y.round());
-        if (scale_x - kx).abs() < f64::EPSILON && (scale_y - ky).abs() < f64::EPSILON {
-            resize_area_fast(src.as_raw(), sw, (w, h), ch, (kx as usize, ky as usize))
-        } else {
-            resize_area(src.as_raw(), (sw, sh), (w, h), ch, (scale_x, scale_y))
-        }
-    };
-    ImageBuffer::from_raw(w as u32, h as u32, data).expect("buffer matches dimensions")
-}
-
-/// Two-tap source index and fixed-point weights per output index; `area` selects the coefficients OpenCV uses to emulate `INTER_AREA` when upscaling.
-fn linear_taps(src: usize, dst: usize, area: bool) -> Vec<(usize, i32, i32)> {
-    let inv_scale = dst as f64 / src as f64;
-    let scale = 1.0 / inv_scale;
-    (0..dst)
-        .map(|d| {
-            let (mut sx, mut f) = if area {
-                let sx = (d as f64 * scale).floor() as i64;
-                let f = ((d + 1) as f64 - (sx + 1) as f64 * inv_scale) as f32;
-                (sx, if f <= 0.0 { 0.0 } else { f - f.floor() })
-            } else {
-                let fx = ((d as f64 + 0.5) * scale - 0.5) as f32;
-                let sx = fx.floor();
-                (sx as i64, fx - sx)
-            };
-            if sx < 0 {
-                sx = 0;
-                f = 0.0;
-            }
-            if sx >= src as i64 - 1 {
-                sx = src as i64 - 1;
-                f = 0.0;
-            }
-            (
-                sx as usize,
-                sat_short((1.0 - f) * RESIZE_ONE as f32),
-                sat_short(f * RESIZE_ONE as f32),
-            )
-        })
-        .collect()
-}
-
-fn resize_linear(
-    src: &[u8],
-    (sw, sh): (usize, usize),
-    (w, h): (usize, usize),
-    ch: usize,
-    area: bool,
-) -> Vec<u8> {
-    let xt = linear_taps(sw, w, area);
-    let yt = linear_taps(sh, h, area);
-    let hresize = |row: usize, dst: &mut [i32]| {
-        let line = &src[row * sw * ch..(row + 1) * sw * ch];
-        for (dx, &(sx, a0, a1)) in xt.iter().enumerate() {
-            for c in 0..ch {
-                let s0 = line[sx * ch + c] as i32;
-                dst[dx * ch + c] = if sx + 1 < sw {
-                    s0 * a0 + line[(sx + 1) * ch + c] as i32 * a1
-                } else {
-                    s0 * RESIZE_ONE
-                };
-            }
-        }
-    };
-    let mut out = vec![0u8; w * h * ch];
-    let (mut r0, mut r1) = (vec![0i32; w * ch], vec![0i32; w * ch]);
-    let (mut row0, mut row1) = (usize::MAX, usize::MAX);
-    for (dy, &(sy, b0, b1)) in yt.iter().enumerate() {
-        let sy1 = (sy + 1).min(sh - 1);
-        if row0 != sy {
-            if row1 == sy {
-                std::mem::swap(&mut r0, &mut r1);
-                row1 = usize::MAX;
-            } else {
-                hresize(sy, &mut r0);
-            }
-            row0 = sy;
-        }
-        if row1 != sy1 {
-            hresize(sy1, &mut r1);
-            row1 = sy1;
-        }
-        for (o, (&a, &b)) in out[dy * w * ch..(dy + 1) * w * ch]
-            .iter_mut()
-            .zip(r0.iter().zip(&r1))
-        {
-            let v = (a as i64 * b0 as i64 + b as i64 * b1 as i64 + (1 << 21)) >> 22;
-            *o = v.clamp(0, 255) as u8;
-        }
-    }
-    out
-}
-
-/// Block mean for integer downscale factors.
-fn resize_area_fast(
-    src: &[u8],
-    sw: usize,
-    (w, h): (usize, usize),
-    ch: usize,
-    (kx, ky): (usize, usize),
-) -> Vec<u8> {
-    let area = (kx * ky) as u32;
-    let mut out = vec![0u8; w * h * ch];
-    for dy in 0..h {
-        for dx in 0..w {
-            for c in 0..ch {
-                let mut sum = 0u32;
-                for y in dy * ky..(dy + 1) * ky {
-                    for x in dx * kx..(dx + 1) * kx {
-                        sum += src[(y * sw + x) * ch + c] as u32;
-                    }
-                }
-                let v = if area == 4 {
-                    (sum + 2) >> 2
-                } else {
-                    (sum as f64 * (1.0f32 / area as f32) as f64).round_ties_even() as u32
-                };
-                out[(dy * w + dx) * ch + c] = v.min(255) as u8;
-            }
-        }
-    }
-    out
-}
-
-/// `computeResizeAreaTab`: (source index, weight) runs per output index.
-fn area_tab(src: usize, dst: usize, scale: f64) -> Vec<Vec<(usize, f32)>> {
-    (0..dst)
-        .map(|d| {
-            let fs1 = d as f64 * scale;
-            let fs2 = fs1 + scale;
-            let cell = scale.min(src as f64 - fs1);
-            let s2 = (fs2.floor() as i64).min(src as i64 - 1);
-            let s1 = (fs1.ceil() as i64).min(s2);
-            let mut taps = Vec::new();
-            if s1 as f64 - fs1 > 1e-3 {
-                taps.push(((s1 - 1) as usize, ((s1 as f64 - fs1) / cell) as f32));
-            }
-            for s in s1..s2 {
-                taps.push((s as usize, (1.0 / cell) as f32));
-            }
-            if fs2 - s2 as f64 > 1e-3 {
-                taps.push((
-                    s2 as usize,
-                    ((fs2 - s2 as f64).min(1.0).min(cell) / cell) as f32,
-                ));
-            }
-            taps
-        })
-        .collect()
-}
-
-/// Area-weighted downscale for non-integer factors.
-fn resize_area(
-    src: &[u8],
-    (sw, sh): (usize, usize),
-    (w, h): (usize, usize),
-    ch: usize,
-    (scale_x, scale_y): (f64, f64),
-) -> Vec<u8> {
-    let xt: Vec<(usize, usize, f32)> = area_tab(sw, w, scale_x)
-        .into_iter()
-        .enumerate()
-        .flat_map(|(dx, taps)| taps.into_iter().map(move |(sx, a)| (dx * ch, sx * ch, a)))
-        .collect();
-    let yt = area_tab(sh, h, scale_y);
-    let row_len = sw * ch;
-    let mut out = vec![0u8; w * h * ch];
-    // Adjacent output rows share a boundary source row, so its horizontal sums are kept.
-    let (mut buf, mut buf_row) = (vec![0f32; w * ch], usize::MAX);
-    let mut sum = vec![0f32; w * ch];
-    for (dy, taps) in yt.iter().enumerate() {
-        sum.fill(0.0);
-        for &(sy, beta) in taps {
-            if buf_row != sy {
-                buf.fill(0.0);
-                let row = &src[sy * row_len..(sy + 1) * row_len];
-                for &(d, s, alpha) in &xt {
-                    for c in 0..ch {
-                        buf[d + c] += row[s + c] as f32 * alpha;
-                    }
-                }
-                buf_row = sy;
-            }
-            for (s, b) in sum.iter_mut().zip(&buf) {
-                *s += b * beta;
-            }
-        }
-        for (o, s) in out[dy * w * ch..(dy + 1) * w * ch].iter_mut().zip(&sum) {
-            *o = (*s as f64).round_ties_even().clamp(0.0, 255.0) as u8;
-        }
-    }
-    out
+    let data = super::resize_bytes::<true>(
+        src.as_raw(),
+        src.dimensions(),
+        (w, h),
+        P::CHANNEL_COUNT as usize,
+        interp,
+    );
+    ImageBuffer::from_raw(w, h, data).expect("buffer matches dimensions")
 }
 
 /// `cv2.getPerspectiveTransform(src, dst)`: the row-major homography taking `src` corners to `dst`.
@@ -412,8 +215,11 @@ static CUBIC: LazyLock<Vec<[i32; 16]>> = LazyLock::new(|| {
 pub fn warp_perspective_cubic(img: &RgbImage, m: &[f64; 9], w: u32, h: u32) -> RgbImage {
     let inv = invert_homography(m).unwrap_or([0.; 9]);
     let (sw, sh) = (img.width() as i64, img.height() as i64);
-    let src = img.as_raw();
-    RgbImage::from_fn(w, h, |x, y| {
+    if w == 0 || h == 0 {
+        return RgbImage::new(w, h);
+    }
+    let src = img.as_raw().as_chunks::<3>().0;
+    let sample = |x: usize, y: usize| {
         let (xf, yf) = (x as f64, y as f64);
         let x0 = inv[0] * xf + inv[1] * yf + inv[2];
         let y0 = inv[3] * xf + inv[4] * yf + inv[5];
@@ -430,18 +236,32 @@ pub fn warp_perspective_cubic(img: &RgbImage, m: &[f64; 9], w: u32, h: u32) -> R
         };
         let (xi, yi) = (fixed(x0), fixed(y0));
         let (sx, sy) = (xi >> INTER_BITS, yi >> INTER_BITS);
-        let weights =
-            &CUBIC[((yi & (INTER_TAB - 1)) * INTER_TAB + (xi & (INTER_TAB - 1))) as usize];
-        let mut sum = [0i64; 3];
-        for (k, &weight) in weights.iter().enumerate() {
-            // The 4 x 4 source window is clamped to the image.
-            let xx = (sx - 1 + (k % 4) as i64).clamp(0, sw - 1);
-            let yy = (sy - 1 + (k / 4) as i64).clamp(0, sh - 1);
-            let p = ((yy * sw + xx) * 3) as usize;
-            for c in 0..3 {
-                sum[c] += src[p + c] as i64 * weight as i64;
+        let phase = ((yi & (INTER_TAB - 1)) * INTER_TAB + (xi & (INTER_TAB - 1))) as usize;
+        let at = |x: i64, y: i64| src[(y.clamp(0, sh - 1) * sw + x.clamp(0, sw - 1)) as usize];
+        if phase == 0 {
+            // At an integer sample the 15-bit weight correction is smaller than half a gray level.
+            return at(sx, sy);
+        }
+        let weights = &CUBIC[phase];
+        let mut sum = [0i32; 3];
+        for (dy, row) in weights.as_chunks::<4>().0.iter().enumerate() {
+            for (dx, &weight) in row.iter().enumerate() {
+                let rgb = at(sx - 1 + dx as i64, sy - 1 + dy as i64);
+                for c in 0..3 {
+                    sum[c] += i32::from(rgb[c]) * weight;
+                }
             }
         }
-        image::Rgb(sum.map(|s| ((s + (1 << 14)) >> 15).clamp(0, 255) as u8))
-    })
+        sum.map(|s| ((s + (1 << 14)) >> 15).clamp(0, 255) as u8)
+    };
+    let mut out = RgbImage::new(w, h);
+    let stride = w as usize * 3;
+    super::row_bands(&mut out, stride, |first, band| {
+        for (dy, row) in band.chunks_exact_mut(stride).enumerate() {
+            for (x, rgb) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                *rgb = sample(x, first + dy);
+            }
+        }
+    });
+    out
 }

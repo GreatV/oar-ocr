@@ -1,5 +1,6 @@
 //! OpenCV-compatible image operations for OCR preprocessing.
-use image::{GrayImage, Luma, Rgb, RgbImage};
+use image::{GrayImage, Luma, RgbImage};
+use rayon::prelude::*;
 
 #[path = "raster_scalar.rs"]
 pub mod scalar;
@@ -20,48 +21,73 @@ fn sat_u8(v: f32) -> u8 {
 
 /// `cv2.resize` of an 8-bit plane to `w` x `h`.
 pub fn resize(src: &GrayImage, w: u32, h: u32, interp: Interp) -> GrayImage {
-    let (sw, sh) = src.dimensions();
+    let data = resize_bytes::<false>(src.as_raw(), src.dimensions(), (w, h), 1, interp);
+    GrayImage::from_raw(w, h, data).expect("buffer matches dimensions")
+}
+
+// Keep OpenCV's scalar and SIMD rounding rules while sharing filtering and row caches.
+fn resize_bytes<const SCALAR: bool>(
+    src: &[u8],
+    (sw, sh): (u32, u32),
+    (w, h): (u32, u32),
+    ch: usize,
+    interp: Interp,
+) -> Vec<u8> {
     if (sw, sh) == (w, h) {
-        return src.clone();
+        return src.to_vec();
     }
-    // OpenCV derives the scale from its inverse, which can differ in the
-    // last bit from `sw / w`.
-    let scale_x = 1.0 / (w as f64 / sw as f64);
-    let scale_y = 1.0 / (h as f64 / sh as f64);
-    let iscale_x = scale_x.round_ties_even() as u32;
-    let iscale_y = scale_y.round_ties_even() as u32;
-    let area_fast = (scale_x - iscale_x as f64).abs() < f64::EPSILON
-        && (scale_y - iscale_y as f64).abs() < f64::EPSILON;
-    let mut interp = interp;
-    // OpenCV turns an exact 2x linear downscale into an area average.
-    if interp == Interp::Linear && area_fast && iscale_x == 2 && iscale_y == 2 {
-        interp = Interp::Area;
+    if w == 0 || h == 0 {
+        return Vec::new();
     }
-    let data = if interp == Interp::Area && scale_x >= 1.0 && scale_y >= 1.0 {
-        if area_fast {
-            resize_area_fast(
-                src,
-                w as usize,
-                h as usize,
-                iscale_x as usize,
-                iscale_y as usize,
-            )
+    let scale = |src: u32, dst: u32| {
+        if SCALAR {
+            src as f64 / dst as f64
         } else {
-            resize_area(src, w as usize, h as usize, scale_x, scale_y)
+            1.0 / (dst as f64 / src as f64)
+        }
+    };
+    let (scale_x, scale_y) = (scale(sw, w), scale(sh, h));
+    let (kx, ky) = (scale_x.round() as usize, scale_y.round() as usize);
+    let integer =
+        (scale_x - kx as f64).abs() < f64::EPSILON && (scale_y - ky as f64).abs() < f64::EPSILON;
+    let (sw, sh, w, h) = (sw as usize, sh as usize, w as usize, h as usize);
+    if scale_x >= 1.0
+        && scale_y >= 1.0
+        && (interp == Interp::Area || (!SCALAR && integer && (kx, ky) == (2, 2)))
+    {
+        if integer {
+            resize_area_fast::<SCALAR>(src, sw, (w, h), ch, (kx, ky))
+        } else {
+            resize_area(src, (sw, sh), (w, h), ch, (scale_x, scale_y))
         }
     } else {
-        resize_linear(src, w as usize, h as usize, interp == Interp::Area)
-    };
-    GrayImage::from_raw(w, h, data).expect("buffer matches dimensions")
+        resize_linear::<SCALAR>(src, (sw, sh), (w, h), ch, interp == Interp::Area)
+    }
+}
+
+/// Adjacent rows in a band share horizontal scratch. Small crops stay serial.
+fn row_bands(out: &mut [u8], stride: usize, render: impl Fn(usize, &mut [u8]) + Sync) {
+    if out.len() < 32_768 {
+        render(0, out);
+    } else {
+        let rows = (8192usize.div_ceil(stride)).max(4);
+        out.par_chunks_mut(stride * rows)
+            .enumerate()
+            .for_each(|(band, dst)| render(band * rows, dst));
+    }
 }
 
 /// Fixed-point bilinear resize (`INTER_RESIZE_COEF_BITS` = 11); with
 /// `area_mode`, the coefficients OpenCV uses to emulate `INTER_AREA` when
 /// upscaling.
-fn resize_linear(src: &GrayImage, w: usize, h: usize, area_mode: bool) -> Vec<u8> {
+fn resize_linear<const SCALAR: bool>(
+    s: &[u8],
+    (sw, sh): (usize, usize),
+    (w, h): (usize, usize),
+    ch: usize,
+    area_mode: bool,
+) -> Vec<u8> {
     const SCALE: f32 = 2048.0;
-    let (sw, sh) = (src.width() as usize, src.height() as usize);
-    let s = src.as_raw();
     let (inv_x, inv_y) = (w as f64 / sw as f64, h as f64 / sh as f64);
     let coef = |d: usize, inv: f64, size: usize, clamp: bool| -> (i64, i32, i32) {
         let scale = 1.0 / inv;
@@ -88,59 +114,109 @@ fn resize_linear(src: &GrayImage, w: usize, h: usize, area_mode: bool) -> Vec<u8
         let a1 = (f * SCALE).round_ties_even() as i32;
         (sx, a0, a1)
     };
-    let xs: Vec<_> = (0..w).map(|dx| coef(dx, inv_x, sw, true)).collect();
-    let mut out = vec![0u8; w * h];
-    let mut r0 = vec![0i32; w];
-    let mut r1 = vec![0i32; w];
-    let hresize = |row: usize, dst: &mut [i32]| {
-        let line = &s[row * sw..(row + 1) * sw];
-        for (d, &(sx, a0, a1)) in dst.iter_mut().zip(&xs) {
-            let sx = sx as usize;
-            *d = if sx + 1 < sw {
-                line[sx] as i32 * a0 + line[sx + 1] as i32 * a1
-            } else {
-                line[sx] as i32 * 2048
-            };
+    let xs: Vec<_> = (0..w)
+        .map(|x| {
+            let (sx, a, b) = coef(x, inv_x, sw, true);
+            let x = sx as usize;
+            (x * ch, (x + 1).min(sw - 1) * ch, a, b)
+        })
+        .collect();
+    let stride = w * ch;
+    let horizontal = |y: usize, dst: &mut [i32]| {
+        let row = &s[y * sw * ch..(y + 1) * sw * ch];
+        if ch == 1 {
+            for (p, &(x, z, a, b)) in dst.iter_mut().zip(&xs) {
+                *p = i32::from(row[x]) * a + i32::from(row[z]) * b;
+            }
+        } else {
+            for (pixel, &(x, z, a, b)) in dst.chunks_exact_mut(ch).zip(&xs) {
+                for (c, p) in pixel.iter_mut().enumerate() {
+                    *p = i32::from(row[x + c]) * a + i32::from(row[z + c]) * b;
+                }
+            }
         }
     };
-    for dy in 0..h {
-        // Rows are clamped to the image instead of zeroing the weight.
-        let (sy, b0, b1) = coef(dy, inv_y, sh, false);
-        let y0 = sy.clamp(0, sh as i64 - 1) as usize;
-        let y1 = (sy + 1).clamp(0, sh as i64 - 1) as usize;
-        hresize(y0, &mut r0);
-        hresize(y1, &mut r1);
-        let dst = &mut out[dy * w..(dy + 1) * w];
-        for x in 0..w {
-            // OpenCV's SIMD rows keep 16 bits: (S >> 4) * b >> 16, then >> 2.
-            let v = (((r0[x] >> 4) * b0) >> 16) + (((r1[x] >> 4) * b1) >> 16);
-            dst[x] = ((v + 2) >> 2).clamp(0, 255) as u8;
+    let mut out = vec![0; stride * h];
+    row_bands(&mut out, stride, |first, band| {
+        let (mut top, mut bottom) = (vec![0; stride], vec![0; stride]);
+        let (mut top_id, mut bottom_id) = (usize::MAX, usize::MAX);
+        for (dy, dst) in band.chunks_exact_mut(stride).enumerate() {
+            let (sy, b0, b1) = coef(first + dy, inv_y, sh, SCALAR);
+            let y0 = sy.clamp(0, sh as i64 - 1) as usize;
+            let y1 = (sy + 1).clamp(0, sh as i64 - 1) as usize;
+            if top_id != y0 {
+                if bottom_id == y0 {
+                    std::mem::swap(&mut top, &mut bottom);
+                    bottom_id = top_id;
+                } else {
+                    horizontal(y0, &mut top);
+                }
+                top_id = y0;
+            }
+            if bottom_id != y1 && y1 != y0 {
+                horizontal(y1, &mut bottom);
+                bottom_id = y1;
+            }
+            let other = if y1 == y0 { &top } else { &bottom };
+            for ((p, &a), &b) in dst.iter_mut().zip(&top).zip(other) {
+                // Both sums fit i32: the coefficients sum to 2048 and pixels are u8.
+                let v = if SCALAR {
+                    (a * b0 + b * b1 + (1 << 21)) >> 22
+                } else {
+                    ((((a >> 4) * b0) >> 16) + (((b >> 4) * b1) >> 16) + 2) >> 2
+                };
+                *p = v as u8;
+            }
         }
-    }
+    });
     out
 }
 
-/// Block average for integer downscale factors.
-fn resize_area_fast(src: &GrayImage, w: usize, h: usize, kx: usize, ky: usize) -> Vec<u8> {
-    let sw = src.width() as usize;
-    let s = src.as_raw();
-    let scale = 1.0f32 / (kx * ky) as f32;
-    let mut out = vec![0u8; w * h];
-    for dy in 0..h {
-        for dx in 0..w {
-            let mut sum = 0u32;
-            for y in dy * ky..(dy + 1) * ky {
-                for x in dx * kx..(dx + 1) * kx {
-                    sum += s[y * sw + x] as u32;
+fn resize_area_fast<const SCALAR: bool>(
+    src: &[u8],
+    sw: usize,
+    (w, h): (usize, usize),
+    ch: usize,
+    (kx, ky): (usize, usize),
+) -> Vec<u8> {
+    let area = kx * ky;
+    let scale = 1.0f32 / area as f32;
+    let stride = w * ch;
+    let mut out = vec![0; h * stride];
+    row_bands(&mut out, stride, |first, band| {
+        for (dy, dst) in band.chunks_exact_mut(stride).enumerate() {
+            let base = (first + dy) * ky * sw * ch;
+            if (kx, ky, ch) == (2, 2, 1) {
+                let (top, bottom) = src[base..base + 2 * sw].split_at(sw);
+                for ((p, &[a, b]), &[c, d]) in dst
+                    .iter_mut()
+                    .zip(top.as_chunks::<2>().0)
+                    .zip(bottom.as_chunks::<2>().0)
+                {
+                    *p = ((a as u16 + b as u16 + c as u16 + d as u16 + 2) >> 2) as u8;
+                }
+                continue;
+            }
+            for (x, pixel) in dst.chunks_exact_mut(ch).enumerate() {
+                for (c, p) in pixel.iter_mut().enumerate() {
+                    let mut sum = 0u32;
+                    for y in 0..ky {
+                        let start = base + (y * sw + x * kx) * ch + c;
+                        for dx in 0..kx {
+                            sum += src[start + dx * ch] as u32;
+                        }
+                    }
+                    *p = if (kx, ky) == (2, 2) || (SCALAR && area == 4) {
+                        ((sum + 2) >> 2) as u8
+                    } else if SCALAR {
+                        (sum as f64 * scale as f64).round_ties_even() as u8
+                    } else {
+                        sat_u8(sum as f32 * scale)
+                    };
                 }
             }
-            out[dy * w + dx] = if kx == 2 && ky == 2 {
-                ((sum + 2) >> 2) as u8
-            } else {
-                sat_u8(sum as f32 * scale)
-            };
         }
-    }
+    });
     out
 }
 
@@ -171,43 +247,54 @@ fn area_tab(ssize: usize, dsize: usize, scale: f64) -> Vec<(usize, usize, f32)> 
     tab
 }
 
-/// Area-weighted downscale for non-integer factors.
-fn resize_area(src: &GrayImage, w: usize, h: usize, scale_x: f64, scale_y: f64) -> Vec<u8> {
-    let (sw, sh) = (src.width() as usize, src.height() as usize);
-    let s = src.as_raw();
-    let xtab = area_tab(sw, w, scale_x);
-    let ytab = area_tab(sh, h, scale_y);
-    let mut out = vec![0u8; w * h];
-    let mut buf = vec![0f32; w];
-    let mut sum = vec![0f32; w];
-    let mut prev_dy: Option<usize> = None;
-    for &(dy, sy, beta) in &ytab {
-        buf.fill(0.0);
-        let line = &s[sy * sw..(sy + 1) * sw];
-        for &(dx, sx, alpha) in &xtab {
-            buf[dx] += line[sx] as f32 * alpha;
-        }
-        if prev_dy != Some(dy) {
-            if let Some(p) = prev_dy {
-                for (o, v) in out[p * w..(p + 1) * w].iter_mut().zip(&sum) {
-                    *o = sat_u8(*v);
+fn resize_area(
+    src: &[u8],
+    (sw, sh): (usize, usize),
+    (w, h): (usize, usize),
+    ch: usize,
+    (scale_x, scale_y): (f64, f64),
+) -> Vec<u8> {
+    let mut xt = area_tab(sw, w, scale_x);
+    for (dx, sx, _) in &mut xt {
+        *dx *= ch;
+        *sx *= ch;
+    }
+    let yt = area_tab(sh, h, scale_y);
+    let rows: Vec<_> = yt.chunk_by(|a, b| a.0 == b.0).collect();
+    let stride = w * ch;
+    let mut out = vec![0; h * stride];
+    row_bands(&mut out, stride, |first, band| {
+        let mut buf = vec![0.; stride];
+        let mut sum = vec![0.; stride];
+        let mut cached = usize::MAX;
+        for (dst, taps) in band.chunks_exact_mut(stride).zip(&rows[first..]) {
+            sum.fill(0.);
+            for &(_, sy, beta) in *taps {
+                if cached != sy {
+                    buf.fill(0.);
+                    let row = &src[sy * sw * ch..(sy + 1) * sw * ch];
+                    if ch == 1 {
+                        for &(dx, sx, a) in &xt {
+                            buf[dx] += row[sx] as f32 * a;
+                        }
+                    } else {
+                        for &(dx, sx, a) in &xt {
+                            for c in 0..ch {
+                                buf[dx + c] += row[sx + c] as f32 * a;
+                            }
+                        }
+                    }
+                    cached = sy;
+                }
+                for (v, b) in sum.iter_mut().zip(&buf) {
+                    *v += beta * b;
                 }
             }
-            for (v, b) in sum.iter_mut().zip(&buf) {
-                *v = beta * b;
-            }
-            prev_dy = Some(dy);
-        } else {
-            for (v, b) in sum.iter_mut().zip(&buf) {
-                *v += beta * b;
+            for (p, v) in dst.iter_mut().zip(&sum) {
+                *p = sat_u8(*v);
             }
         }
-    }
-    if let Some(p) = prev_dy {
-        for (o, v) in out[p * w..(p + 1) * w].iter_mut().zip(&sum) {
-            *o = sat_u8(*v);
-        }
-    }
+    });
     out
 }
 
@@ -226,16 +313,8 @@ pub fn rotation_matrix(cx: f64, cy: f64, degrees: f64) -> [f64; 6] {
 }
 /// Resize an RGB image using the same fixed-point interpolation on each plane.
 pub fn resize_rgb(img: &RgbImage, w: u32, h: u32) -> RgbImage {
-    if img.dimensions() == (w, h) {
-        return img.clone();
-    }
-    let planes: [_; 3] = std::array::from_fn(|c| {
-        let plane = GrayImage::from_fn(img.width(), img.height(), |x, y| Luma([img[(x, y)][c]]));
-        resize(&plane, w, h, Interp::Linear)
-    });
-    RgbImage::from_fn(w, h, |x, y| {
-        Rgb(std::array::from_fn(|c| planes[c][(x, y)][0]))
-    })
+    let data = resize_bytes::<false>(img.as_raw(), img.dimensions(), (w, h), 3, Interp::Linear);
+    RgbImage::from_raw(w, h, data).expect("buffer matches dimensions")
 }
 
 /// RGB to grayscale with the rounded fixed-point coefficients used by cvtColor.
@@ -294,4 +373,58 @@ pub fn flatten(gray: &GrayImage) -> GrayImage {
         *pixel = (255. - (*pixel as f32 * scale).min(255.)) as u8;
     }
     d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgb;
+
+    #[test]
+    fn banded_resize_matches_serial_pixels() {
+        // FNV-1a fingerprints of the original serial grayscale and scalar RGB outputs.
+        let hash = |s: &[u8]| {
+            s.iter().fold(0xcbf29ce484222325u64, |h, &v| {
+                (h ^ u64::from(v)).wrapping_mul(0x100000001b3)
+            })
+        };
+        let sample = |x: u32, y: u32| (x * 29 + y * 61 + x * y * 7) as u8;
+        for (src, dst, mode, gray_hash, rgb_hash) in [
+            (
+                (103, 69),
+                (301, 207),
+                Interp::Linear,
+                0x83d27739935247e9,
+                0xaac66da5c29b4e62,
+            ),
+            (
+                (383, 317),
+                (213, 167),
+                Interp::Area,
+                0x212ac91761f69ede,
+                0xfd4d91897d44f100,
+            ),
+            (
+                (482, 322),
+                (241, 161),
+                Interp::Linear,
+                0x1b51291bea75845e,
+                0xb879da1209c690d4,
+            ),
+            (
+                (1, 79),
+                (227, 181),
+                Interp::Area,
+                0x2279d9dda0335782,
+                0xd101a51deed779fd,
+            ),
+        ] {
+            let gray = GrayImage::from_fn(src.0, src.1, |x, y| Luma([sample(x, y)]));
+            let rgb = RgbImage::from_fn(src.0, src.1, |x, y| {
+                Rgb([sample(x, y), sample(x + 1, y), sample(x, y + 1)])
+            });
+            assert_eq!(hash(&resize(&gray, dst.0, dst.1, mode)), gray_hash);
+            assert_eq!(hash(&scalar::resize(&rgb, dst.0, dst.1, mode)), rgb_hash);
+        }
+    }
 }

@@ -3,13 +3,14 @@
 //! (`we have $x _ { i } \leq 1$`), one token per step with cached keys and
 //! values.
 
-use super::recognize::{Crop, crop_line, is_dark_line, line_batches, pad_batch, width_batches};
-use super::{input_error, model, reload_model, run};
+use super::recognize::{Crop, batch_inputs, crop_line, is_dark_line, line_batches, width_batches};
+use super::{argmax, input_error, model, outputs, reload_model, run};
 use image::GrayImage;
 use oar_ocr_core::core::OCRError;
 use oar_ocr_core::core::config::ModelInferenceConfig;
 use oar_ocr_core::core::inference::OrtInfer;
 use ort::value::{Tensor, TensorRef};
+use rayon::prelude::*;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -102,16 +103,10 @@ impl MathReader {
         let mut out = vec![false; crops.len()];
         for idx in line_batches(crops) {
             let batch: Vec<&Crop> = idx.iter().map(|&j| &crops[j]).collect();
-            let (data, wm, widths) = pad_batch(&batch, height);
-            let b = batch.len();
-            let p = run(
-                &self.cls,
-                ort::inputs![
-                    "x" => Tensor::from_array(([b, 1, height, wm], data)).map_err(input_error)?,
-                    "widths" => Tensor::from_array(([b], widths)).map_err(input_error)?,
-                ],
-                |o| Ok(o["p"].try_extract_tensor::<f32>()?.1.to_vec()),
-            )?;
+            let (_, inputs) = batch_inputs(&batch, height)?;
+            let p = run(&self.cls, inputs, |o| {
+                Ok(o["p"].try_extract_tensor::<f32>()?.1.to_vec())
+            })?;
             for (k, &j) in idx.iter().enumerate() {
                 out[j] = p[k] > MATH_MIN;
             }
@@ -126,7 +121,7 @@ impl MathReader {
         boxes: &[[f32; 4]],
     ) -> Result<Vec<(String, f64)>, OCRError> {
         let crops: Vec<Crop> = boxes
-            .iter()
+            .par_iter()
             .map(|&b| crop_line(gray, b, self.height, 1, is_dark_line(gray, b)))
             .collect();
         let mut out = vec![(String::new(), 0.0); crops.len()];
@@ -144,60 +139,41 @@ impl MathReader {
 
     fn decode_batch(&self, batch: &[&Crop]) -> Result<Vec<(String, f64)>, OCRError> {
         let b = batch.len();
-        let (data, wm, widths) = pad_batch(batch, self.height);
-        let (memory, mem_shape, mask, mask_shape) = run(
-            &self.enc,
-            ort::inputs![
-                "x" => Tensor::from_array(([b, 1, self.height, wm], data)).map_err(input_error)?,
-                "widths" => Tensor::from_array(([b], widths)).map_err(input_error)?,
-            ],
-            |o| {
-                let (ms, m) = o["memory"].try_extract_tensor::<f32>()?;
-                let (ks, k) = o["mask"].try_extract_tensor::<f32>()?;
-                Ok((m.to_vec(), ms.to_vec(), k.to_vec(), ks.to_vec()))
-            },
-        )?;
-        let (ck, cv, cross_shape) = run(
-            &self.init,
-            ort::inputs!["memory" => TensorRef::from_array_view((mem_shape, memory.as_slice())).map_err(input_error)?],
-            |o| {
-                let (s, k) = o["cross_k"].try_extract_tensor::<f32>()?;
-                let (_, v) = o["cross_v"].try_extract_tensor::<f32>()?;
-                Ok((k.to_vec(), v.to_vec(), s.to_vec()))
-            },
-        )?;
-        let mut self_shape = vec![
-            self.layers as i64,
-            b as i64,
-            self.heads as i64,
-            0,
-            self.head_dim as i64,
-        ];
-        let (mut sk, mut sv) = (Vec::<f32>::new(), Vec::<f32>::new());
+        let (_, inputs) = batch_inputs(batch, self.height)?;
+        let [memory, mask] = run(&self.enc, inputs, |mut o| {
+            outputs(&mut o, ["memory", "mask"])
+        })?;
+        let [ck, cv] = run(&self.init, ort::inputs!["memory" => memory], |mut o| {
+            outputs(&mut o, ["cross_k", "cross_v"])
+        })?;
+        let empty_cache = || {
+            Tensor::from_array((
+                [self.layers, b, self.heads, 0, self.head_dim],
+                Vec::<f32>::new(),
+            ))
+            .map(|v| v.into_dyn())
+            .map_err(input_error)
+        };
+        let (mut sk, mut sv) = (empty_cache()?, empty_cache()?);
         let mut tok = vec![BOS; b];
         let mut seqs: Vec<Vec<i64>> = vec![Vec::new(); b];
-        let mut probs: Vec<Vec<f64>> = vec![Vec::new(); b];
+        let mut probs = vec![(0.0, 0usize); b];
         let mut done = vec![false; b];
         for t in 0..self.max_tokens.saturating_sub(1) {
-            let (logits, nk, nv, nshape) = run(
+            let [logits, nk, nv] = run(
                 &self.step,
                 ort::inputs![
-                    "token" => Tensor::from_array(([b], tok.clone())).map_err(input_error)?,
+                    "token" => TensorRef::from_array_view(([b], tok.as_slice())).map_err(input_error)?,
                     "pos" => Tensor::from_array(((), vec![t as i64])).map_err(input_error)?,
-                    "self_k" => TensorRef::from_array_view((self_shape.clone(), sk.as_slice())).map_err(input_error)?,
-                    "self_v" => TensorRef::from_array_view((self_shape.clone(), sv.as_slice())).map_err(input_error)?,
-                    "cross_k" => TensorRef::from_array_view((cross_shape.clone(), ck.as_slice())).map_err(input_error)?,
-                    "cross_v" => TensorRef::from_array_view((cross_shape.clone(), cv.as_slice())).map_err(input_error)?,
-                    "mask" => TensorRef::from_array_view((mask_shape.clone(), mask.as_slice())).map_err(input_error)?,
+                    "self_k" => &sk, "self_v" => &sv,
+                    "cross_k" => &ck, "cross_v" => &cv, "mask" => &mask,
                 ],
-                |o| {
-                    let (_, l) = o["logits"].try_extract_tensor::<f32>()?;
-                    let (s, k) = o["new_k"].try_extract_tensor::<f32>()?;
-                    let (_, v) = o["new_v"].try_extract_tensor::<f32>()?;
-                    Ok((l.to_vec(), k.to_vec(), v.to_vec(), s.to_vec()))
-                },
+                |mut o| outputs(&mut o, ["logits", "new_k", "new_v"]),
             )?;
-            (sk, sv, self_shape) = (nk, nv, nshape);
+            (sk, sv) = (nk, nv);
+            let (_, logits) = logits.try_extract_tensor::<f32>().map_err(|e| {
+                OCRError::inference_error(self.step.model_name(), "reading logits", e)
+            })?;
             let n_vocab = logits.len() / b;
             if n_vocab != self.itos.len() {
                 return Err(OCRError::config_error(format!(
@@ -207,12 +183,7 @@ impl MathReader {
             }
             for i in 0..b {
                 let row = &logits[i * n_vocab..(i + 1) * n_vocab];
-                let mut arg = 0;
-                for (j, v) in row.iter().enumerate() {
-                    if *v > row[arg] {
-                        arg = j;
-                    }
-                }
+                let arg = argmax(row);
                 tok[i] = arg as i64;
                 if done[i] {
                     continue;
@@ -220,11 +191,11 @@ impl MathReader {
                 // Softmax probability of the argmax token.
                 let max = row[arg];
                 let top = 1.0 / row.iter().map(|v| (v - max).exp()).sum::<f32>();
-                probs[i].push(top as f64);
-                let mean = probs[i].iter().sum::<f64>() / probs[i].len() as f64;
-                if tok[i] == EOS
-                    || (probs[i].len() >= 8 && mean < MATH_MIN_CONF - EARLY_STOP_MARGIN)
-                {
+                let (sum, count) = &mut probs[i];
+                *sum += f64::from(top);
+                *count += 1;
+                let mean = *sum / *count as f64;
+                if tok[i] == EOS || (*count >= 8 && mean < MATH_MIN_CONF - EARLY_STOP_MARGIN) {
                     done[i] = true;
                 } else if tok[i] >= N_SPECIAL {
                     seqs[i].push(tok[i]);
@@ -237,16 +208,12 @@ impl MathReader {
         Ok(seqs
             .iter()
             .zip(&probs)
-            .map(|(seq, p)| {
+            .map(|(seq, &(sum, count))| {
                 let tokens: Vec<&str> = seq
                     .iter()
                     .map(|&i| self.itos[i as usize].as_str())
                     .collect();
-                let conf = if p.is_empty() {
-                    0.0
-                } else {
-                    p.iter().sum::<f64>() / p.len() as f64
-                };
+                let conf = sum / count.max(1) as f64;
                 (detokenize(&tokens), conf)
             })
             .collect())
