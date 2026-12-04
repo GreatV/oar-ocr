@@ -21,7 +21,7 @@ pub(crate) mod table_analyzer;
 mod text_layout;
 
 pub use ocr::*;
-pub use processors::*;
+pub use processors::{EdgeProcessor, TextCroppingProcessor};
 pub use result::*;
 pub use stitching::*;
 pub use structure::*;

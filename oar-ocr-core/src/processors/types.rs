@@ -2,47 +2,6 @@
 //!
 //! This module defines various enums that represent different options and configurations
 //! for image processing operations in the OCR pipeline.
-use std::str::FromStr;
-
-use crate::core::errors::ImageProcessError;
-
-/// Specifies how to crop an image when the aspect ratios don't match
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum CropMode {
-    /// Crop from the center of the image
-    Center,
-    /// Crop from the top-left corner of the image
-    TopLeft,
-    /// Crop from the top-right corner of the image
-    TopRight,
-    /// Crop from the bottom-left corner of the image
-    BottomLeft,
-    /// Crop from the bottom-right corner of the image
-    BottomRight,
-    /// Crop from custom coordinates
-    Custom { x: u32, y: u32 },
-}
-
-/// Implementation of FromStr trait for CropMode to parse crop mode from string
-impl FromStr for CropMode {
-    type Err = ImageProcessError;
-
-    /// Parses a string into a CropMode variant
-    ///
-    /// # Arguments
-    /// * `mode` - A string slice that should contain either "C" for Center or "TL" for TopLeft
-    ///
-    /// # Returns
-    /// * `Ok(CropMode)` - If the string matches a valid crop mode
-    /// * `Err(ImageProcessError::UnsupportedMode)` - If the string doesn't match any valid crop mode
-    fn from_str(mode: &str) -> Result<Self, Self::Err> {
-        match mode {
-            "C" => Ok(CropMode::Center),
-            "TL" => Ok(CropMode::TopLeft),
-            _ => Err(ImageProcessError::UnsupportedMode),
-        }
-    }
-}
 
 /// Specifies how to limit the size of an image during resizing operations
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

@@ -42,18 +42,9 @@ pub enum ImageProcessError {
         /// The requested crop size.
         crop_size: (u32, u32),
     },
-    /// The requested interpolation mode is not supported.
-    #[error("Unsupported interpolation method")]
-    UnsupportedMode,
     /// The input data is invalid.
     #[error("Invalid input")]
     InvalidInput,
-    /// The crop size is too large for the image.
-    #[error("Crop size is too large for the image")]
-    CropSizeTooLarge,
-    /// The crop coordinates are out of bounds.
-    #[error("Crop coordinates are out of bounds")]
-    CropOutOfBounds,
     /// The crop coordinates are invalid.
     #[error("Invalid crop coordinates")]
     InvalidCropCoordinates,
@@ -65,20 +56,8 @@ pub enum ImageProcessError {
 /// providing context for debugging and error handling.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ProcessingStage {
-    /// Error occurred during tensor operations.
-    TensorOperation,
-    /// Error occurred during image normalization.
-    Normalization,
-    /// Error occurred during image resizing.
-    Resize,
     /// Error occurred during image processing operations.
     ImageProcessing,
-    /// Error occurred during batch processing.
-    BatchProcessing,
-    /// Error occurred during post-processing.
-    PostProcessing,
-    /// Error occurred during pipeline execution.
-    PipelineExecution,
     /// Error occurred during adapter execution.
     AdapterExecution,
     /// Generic processing error.
@@ -88,13 +67,7 @@ pub enum ProcessingStage {
 impl std::fmt::Display for ProcessingStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ProcessingStage::TensorOperation => write!(f, "tensor operation"),
-            ProcessingStage::Normalization => write!(f, "normalization"),
-            ProcessingStage::Resize => write!(f, "resize"),
             ProcessingStage::ImageProcessing => write!(f, "image processing"),
-            ProcessingStage::BatchProcessing => write!(f, "batch processing"),
-            ProcessingStage::PostProcessing => write!(f, "post-processing"),
-            ProcessingStage::PipelineExecution => write!(f, "pipeline execution"),
             ProcessingStage::AdapterExecution => write!(f, "adapter execution"),
             ProcessingStage::Generic => write!(f, "processing"),
         }
@@ -281,44 +254,6 @@ impl OCRError {
         }
     }
 
-    /// Creates a configuration error with a suggestion for recovery.
-    ///
-    /// # Arguments
-    ///
-    /// * `context` - High-level description of what was being configured
-    /// * `details` - Specific details about what went wrong
-    /// * `suggestion` - Suggestion for how to fix the issue
-    ///
-    /// # Returns
-    ///
-    /// A new ConfigError with enhanced context and suggestion
-    ///
-    /// # Example
-    ///
-    /// ```rust,no_run
-    /// # use oar_ocr_core::core::errors::OCRError;
-    /// let err = OCRError::config_error_with_suggestion(
-    ///     "model loading",
-    ///     "model file not found at 'detection.onnx'",
-    ///     "ensure the model has been downloaded and the path is correct"
-    /// );
-    /// assert!(matches!(err, OCRError::ConfigError { .. }));
-    /// ```
-    pub fn config_error_with_suggestion(
-        context: impl Into<String>,
-        details: impl Into<String>,
-        suggestion: impl Into<String>,
-    ) -> Self {
-        Self::ConfigError {
-            message: format!(
-                "{}: {}; suggestion: {}",
-                context.into(),
-                details.into(),
-                suggestion.into()
-            ),
-        }
-    }
-
     /// Creates a configuration error for missing required fields.
     ///
     /// # Arguments
@@ -335,32 +270,6 @@ impl OCRError {
                 "missing required field '{}' in {}",
                 field.into(),
                 context.into()
-            ),
-        }
-    }
-
-    /// Creates a configuration error for invalid field values.
-    ///
-    /// # Arguments
-    ///
-    /// * `field` - The name of the field with an invalid value
-    /// * `expected` - Description of what was expected
-    /// * `actual` - Description of what was actually provided
-    ///
-    /// # Returns
-    ///
-    /// A new ConfigError for invalid field values
-    pub fn invalid_field(
-        field: impl Into<String>,
-        expected: impl Into<String>,
-        actual: impl Into<String>,
-    ) -> Self {
-        Self::ConfigError {
-            message: format!(
-                "invalid value for field '{}': expected {}, got {}",
-                field.into(),
-                expected.into(),
-                actual.into()
             ),
         }
     }

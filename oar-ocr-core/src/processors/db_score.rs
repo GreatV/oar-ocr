@@ -50,28 +50,14 @@ impl DBPostProcess {
         let start_x = min_x as usize;
         let end_x = max_x as usize + 1;
 
-        self.box_score_fast_contour(pred, bbox, start_y, end_y, start_x, end_x)
+        self.box_score_fast_contour(pred, bbox, Region::new(start_y, end_y, start_x, end_x))
     }
 
     fn box_score_fast_contour(
         &self,
         pred: &ndarray::ArrayView2<f32>,
         bbox: &BoundingBox,
-        start_y: usize,
-        end_y: usize,
-        start_x: usize,
-        end_x: usize,
-    ) -> f32 {
-        let region = Region::new(start_y, end_y, start_x, end_x);
-        self.box_score_fast_contour_with_policy(pred, bbox, region, None)
-    }
-
-    fn box_score_fast_contour_with_policy(
-        &self,
-        pred: &ndarray::ArrayView2<f32>,
-        bbox: &BoundingBox,
         region: Region,
-        policy: Option<&crate::core::config::ParallelPolicy>,
     ) -> f32 {
         let region_height = region.height();
         let region_width = region.width();
@@ -79,11 +65,8 @@ impl DBPostProcess {
         let max_polygon_points = bbox.points.len();
         let mut scanline_buffer = ScanlineBuffer::new(max_polygon_points);
 
-        let pixel_threshold = policy
-            .map(|p| p.postprocess_pixel_threshold)
-            .unwrap_or(8_000);
-
-        if region_height * region_width < pixel_threshold {
+        const PARALLEL_PIXEL_THRESHOLD: usize = 8_000;
+        if region_height * region_width < PARALLEL_PIXEL_THRESHOLD {
             let mut total_score = 0.0;
             let mut total_pixels = 0;
 
@@ -165,6 +148,6 @@ impl DBPostProcess {
         let end_x = max_x.ceil().max(0.0).min(width as f32 - 1.0) as usize + 1;
 
         let region = Region::new(start_y, end_y, start_x, end_x);
-        self.box_score_fast_contour_with_policy(pred, &bbox, region, None)
+        self.box_score_fast_contour(pred, &bbox, region)
     }
 }

@@ -105,7 +105,7 @@ pub fn db_preprocess_for_text_type(text_type: Option<&str>) -> DBPreprocessConfi
 /// # Example
 ///
 /// ```text
-/// // let rgb_images: Vec<RgbImage> = load_images();
+/// // let rgb_images: Vec<RgbImage> = vec![RgbImage::new(32, 32)];
 /// // let dynamic_images = rgb_to_dynamic(rgb_images);
 /// ```
 #[inline]

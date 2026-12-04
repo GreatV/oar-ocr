@@ -37,17 +37,6 @@ impl ModelInferenceConfig {
         }
     }
 
-    /// Creates a config with the given model name and batch size, logging enabled.
-    pub fn with_defaults(model_name: Option<String>, batch_size: Option<usize>) -> Self {
-        Self {
-            model_path: None,
-            model_name,
-            batch_size,
-            enable_logging: Some(true),
-            ort_session: None,
-        }
-    }
-
     /// Creates a config with the given model path, logging enabled.
     pub fn with_model_path(model_path: PathBuf) -> Self {
         Self {

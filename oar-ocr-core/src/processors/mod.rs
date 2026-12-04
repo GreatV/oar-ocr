@@ -7,7 +7,6 @@
 //!
 //! # Modules
 //!
-//! * `aspect_ratio_bucketing` - Aspect ratio bucketing for efficient batch processing
 //! * `decode` - Text decoding utilities for converting model predictions to readable text
 //! * `geometry` - Geometric primitives and algorithms for OCR processing
 //! * `normalization` - Image normalization utilities for preparing images for OCR models
@@ -19,7 +18,6 @@
 //! * `resize_recognition` - Resizing for recognition models
 //! * `types` - Type definitions used across the processors module
 
-mod aspect_ratio_bucketing;
 pub mod db_postprocess;
 mod decode;
 pub mod formula_preprocess;
@@ -43,27 +41,19 @@ mod vector;
 #[doc(hidden)]
 pub use vector::Vector2;
 
-pub use crate::utils::{Crop, Topk, TopkResult};
-pub use aspect_ratio_bucketing::*;
+pub use crate::utils::{Topk, TopkResult};
 pub use db_postprocess::*;
 pub(crate) use decode::CTCArgmaxOutput;
 pub use decode::*;
 pub use formula_preprocess::{FormulaPreprocessParams, FormulaPreprocessor, normalize_latex};
 pub use geometry::*;
 pub use layout_postprocess::*;
-pub use layout_utils::{
-    LayoutBox, LayoutOCRAssociation, OverlapRemovalResult, associate_ocr_with_layout,
-    get_overlap_boxes_idx, get_overlap_removal_indices, reconcile_table_cells,
-    remove_overlap_blocks, reprocess_table_cells_with_ocr, sort_layout_boxes,
-};
+pub use layout_utils::get_overlap_removal_indices;
 pub use normalization::*;
 pub use resize_detection::*;
 pub use resize_recognition::*;
 pub use sorting::{
-    SortDirection, SortableRegion, assign_elements_to_regions, calculate_iou,
-    calculate_overlap_ratio, quad_box_order, sort_boxes_xycut, sort_by_xycut,
-    sort_elements_with_regions, sort_poly_boxes, sort_quad_boxes, sort_regions,
-    sort_with_region_hierarchy,
+    SortDirection, calculate_overlap_ratio, quad_box_order, sort_by_xycut, sort_quad_boxes,
 };
 pub use table_ocr_split::{
     CrossCellDetection, SplitConfig, SplitOcrResult, SplitSegment, create_expanded_ocr_for_table,

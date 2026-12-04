@@ -11,8 +11,8 @@
 //!
 //! ## Modules
 //!
-//! * [`core`] - Core traits, error handling, and batch processing
-//! * [`domain`] - Domain types like orientation helpers and prediction models
+//! * [`core`] - Core traits, error handling, and inference
+//! * [`domain`] - OCR tasks, model adapters, text regions, and document structure
 //! * [`models`] - Model adapters for different OCR tasks
 //! * [`processors`] - Image processing utilities
 //! * [`utils`] - Utility functions for images and tensors

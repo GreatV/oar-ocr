@@ -1,55 +1,32 @@
 //! The core module of the OCR pipeline.
 //!
 //! This module contains the fundamental components of the OCR pipeline, including:
-//! - Batch processing utilities
 //! - Configuration management
 //! - Constants used throughout the pipeline
 //! - Error handling
 //! - Inference engine integration
-//! - Prediction result types
 //! - Traits defining interfaces for various components
 //!
 //! It also provides re-exports of commonly used types and functions for convenience.
 
-pub mod batch;
 pub mod config;
 pub mod constants;
 #[cfg(feature = "auto-download")]
 pub mod download;
 pub mod errors;
-pub mod image_reader;
 pub mod inference;
 #[macro_use]
 pub mod macros;
 pub mod traits;
 pub mod validation;
 
-pub use crate::domain::{
-    IntoOwnedPrediction, IntoPrediction, OrientationResult, OwnedPredictionResult,
-    PredictionResult, apply_document_orientation, apply_text_line_orientation,
-    format_orientation_label, get_document_orientation_labels, get_text_line_orientation_labels,
-    parse_document_orientation, parse_orientation_angle, parse_text_line_orientation,
-};
-pub use batch::dynamic::{
-    BatchPerformanceMetrics, CompatibleBatch, CrossImageBatch, CrossImageItem,
-    DefaultDynamicBatcher, DynamicBatchConfig, DynamicBatchResult, DynamicBatcher, PaddingStrategy,
-    ShapeCompatibilityStrategy,
-};
-pub use batch::{BatchData, BatchSampler, ToBatch};
-pub use config::{
-    ConfigError, ConfigValidator, ConfigValidatorExt, ModelInferenceConfig, TransformConfig,
-    TransformRegistry, TransformType,
-};
+pub use config::{ConfigError, ConfigValidator, ConfigValidatorExt, ModelInferenceConfig};
 pub use constants::*;
 pub use errors::{OCRError, OcrResult, OpaqueError, ProcessingStage};
-pub use image_reader::DefaultImageReader;
 pub use inference::{
     ModelSource, OrtGlobalThreadPoolOptions, OrtInfer, TensorInput, TensorOutput, load_session,
 };
-pub use traits::{
-    AdapterBuilder, AdapterInfo, GranularImageReader, ImageReader, ImageTaskInput, ModelAdapter,
-    Postprocessor, Preprocessor, Sampler, Task, TaskType,
-};
+pub use traits::{AdapterBuilder, AdapterInfo, ImageTaskInput, ModelAdapter, Task, TaskType};
 
 pub use validation::{
     validate_batch_size, validate_division, validate_finite, validate_image_dimensions,
