@@ -2,6 +2,7 @@ use candle_core::backend::BackendStorage;
 use candle_core::{CpuStorage, CustomOp1, CustomOp2, InplaceOp2, Layout, Result, Shape};
 
 pub(crate) mod dynamic_kv;
+pub(crate) mod moe;
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/oar_vl_kernels.ptx"));
 pub(crate) const CUDA_KERNEL_MODULE: &str = "oar_vl_kernels";
