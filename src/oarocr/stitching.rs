@@ -15,9 +15,7 @@ use crate::oarocr::TextRegion;
 use oar_ocr_core::domain::structure::{
     FormulaResult, LayoutElement, LayoutElementType, StructureResult, TableCell, TableResult,
 };
-use oar_ocr_core::processors::{
-    BoundingBox, SplitConfig as OcrSplitConfig, create_expanded_ocr_for_table, parse_cell_grid_info,
-};
+use oar_ocr_core::processors::{BoundingBox, create_expanded_ocr_for_table, parse_cell_grid_info};
 use std::cmp::Ordering;
 
 /// Source of an OCR region reference, distinguishing between regions that were
@@ -75,6 +73,43 @@ impl Default for StitchConfig {
 /// Stitcher for combining results from different OCR tasks.
 pub struct ResultStitcher;
 
+/// Intersection bounds when both signed dimensions exceed the pixel threshold.
+pub(super) fn overlap_bounds(
+    a: &BoundingBox,
+    b: &BoundingBox,
+    min_pixels: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let (ax, ay, ar, ab) = a.aabb();
+    let (bx, by, br, bb) = b.aabb();
+    let (x, y, right, bottom) = (ax.max(bx), ay.max(by), ar.min(br), ab.min(bb));
+    (right - x > min_pixels && bottom - y > min_pixels).then_some((x, y, right, bottom))
+}
+
+/// Assign to the first region with the largest positive overlap. Layout matching
+/// normalizes by element area; orphan assignment ranks raw intersection area.
+pub(super) fn assign_to_region(
+    regions: &mut [crate::domain::structure::RegionBlock],
+    index: usize,
+    bbox: &BoundingBox,
+    area: f32,
+    threshold: f32,
+) {
+    let mut best = None;
+    let mut highest = 0.0;
+    for region in regions {
+        let overlap = bbox.intersection_area(&region.bbox) / area;
+        if overlap > highest {
+            highest = overlap;
+            best = Some(region);
+        }
+    }
+    if let Some(region) = best
+        && highest >= threshold
+    {
+        region.element_indices.push(index);
+    }
+}
+
 impl ResultStitcher {
     /// Stitches text regions into layout elements and tables within the structure result.
     ///
@@ -98,10 +133,7 @@ impl ResultStitcher {
 
         tracing::debug!("Stitching: {} text regions", regions.len());
 
-        // 1. Stitch text into tables
-        // For tables, we also want recognized formulas to participate in cell content
-        // matching, similar to how formulas are injected into the OCR results used
-        // for table recognition.
+        // Formulas also participate in table cell matching.
         Self::stitch_tables(
             &mut result.tables,
             &regions,
@@ -115,20 +147,11 @@ impl ResultStitcher {
             used_region_indices.len()
         );
 
-        // 1.5. Fill formula elements with LaTeX content FIRST
-        // This must happen before inject_inline_formulas so formulas have text content
-        Self::fill_formula_elements(&mut result.layout_elements, &result.formulas, cfg);
+        // Fill LaTeX before injecting inline spans into the OCR stream.
+        Self::fill_formula_elements(&mut result.layout_elements, &result.formulas);
 
-        // 1.6. Inject inline formulas into text regions
-        // PaddleX: Small formula elements that overlap with text elements should be
-        // absorbed into the text flow, not kept as separate layout elements.
-        // This creates TextRegion entries with label="formula" that will be wrapped
-        // with $...$ delimiters during text joining.
         Self::inject_inline_formulas(&mut result.layout_elements, &mut regions, cfg);
 
-        // 2. Stitch text into layout elements (excluding special types)
-        // Note: after inject_inline_formulas, some formula elements have had their text cleared
-        // These won't be rendered separately in to_markdown
         Self::stitch_layout_elements(
             &mut result.layout_elements,
             &regions,
@@ -142,16 +165,7 @@ impl ResultStitcher {
             used_region_indices.len()
         );
 
-        // Note: fill_formula_elements was already called before inject_inline_formulas
-        // Do NOT call it again here, as it would re-fill formulas that were injected and cleared
-
-        // 3. Mark text regions that overlap with Seal elements as used
-        // to prevent them from becoming orphans.
-        // - Seals: content comes from specialized seal OCR.
-        // - Tables: content comes from OCR stitching. We do NOT suppress tables here because
-        //   text inside a table that wasn't assigned to a cell (in step 1) should be preserved
-        //   as an orphan (e.g. caption, header, or matching failure).
-        // - Formulas: now handled through normal OCR matching (step 2), already marked used.
+        // Seal OCR is specialized. Mark its spans as used before collecting orphans.
         for element in &result.layout_elements {
             if element.element_type == LayoutElementType::Seal {
                 for (idx, region) in regions.iter().enumerate() {
@@ -162,162 +176,62 @@ impl ResultStitcher {
             }
         }
 
-        // 5. Handle unmatched text regions (create new layout elements)
-        // PP-StructureV3 alignment: Filter out orphan text regions that significantly overlap
-        // with table regions, as these are likely table cell text that failed to match cells.
-        // These shouldn't become separate layout elements.
-        let table_bboxes: Vec<&BoundingBox> = result
-            .layout_elements
-            .iter()
-            .filter(|e| e.element_type == LayoutElementType::Table)
-            .map(|e| &e.bbox)
-            .collect();
+        use LayoutElementType::*;
+        let boxes_for = |accept: fn(LayoutElementType) -> bool| {
+            result
+                .layout_elements
+                .iter()
+                .filter(|e| accept(e.element_type))
+                .map(|e| &e.bbox)
+                .collect::<Vec<_>>()
+        };
+        let table_bboxes = boxes_for(|t| t == Table);
+        let image_chart_bboxes = boxes_for(|t| t.is_visual());
+        let figure_caption_bboxes =
+            boxes_for(|t| matches!(t, FigureTitle | ChartTitle | FigureTableChartTitle));
+        let content_element_bboxes =
+            boxes_for(|t| matches!(t, Text | DocTitle | ParagraphTitle | Abstract));
 
-        let image_chart_bboxes: Vec<&BoundingBox> = result
-            .layout_elements
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e.element_type,
-                    LayoutElementType::Image | LayoutElementType::Chart
-                )
-            })
-            .map(|e| &e.bbox)
-            .collect();
-
-        // Collect figure/chart caption bboxes to infer undetected figure regions.
-        // When the layout model detects a caption (e.g. "Figure 3...") but misses
-        // the figure image itself, OCR text from the figure diagram becomes orphans.
-        // We infer the figure area as the region above each caption within its x-range.
-        let figure_caption_bboxes: Vec<&BoundingBox> = result
-            .layout_elements
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e.element_type,
-                    LayoutElementType::FigureTitle
-                        | LayoutElementType::ChartTitle
-                        | LayoutElementType::FigureTableChartTitle
-                )
-            })
-            .map(|e| &e.bbox)
-            .collect();
-
-        // Collect text/title element bboxes to check if an orphan is already
-        // covered by a known content element (avoid filtering legitimate text)
-        let content_element_bboxes: Vec<&BoundingBox> = result
-            .layout_elements
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e.element_type,
-                    LayoutElementType::Text
-                        | LayoutElementType::DocTitle
-                        | LayoutElementType::ParagraphTitle
-                        | LayoutElementType::Abstract
-                )
-            })
-            .map(|e| &e.bbox)
-            .collect();
-
-        let original_element_count = result.layout_elements.len();
         let mut new_elements = Vec::new();
         for (idx, region) in regions.iter().enumerate() {
-            if !used_region_indices.contains(&idx)
-                && let Some(text) = &region.text
+            let Some(text) = &region.text else {
+                continue;
+            };
+            let bbox = &region.bounding_box;
+            let inside =
+                |boxes: &[&BoundingBox], threshold| boxes.iter().any(|b| bbox.ioa(b) > threshold);
+            if used_region_indices.contains(&idx)
+                || inside(&table_bboxes, 0.3)
+                || inside(&image_chart_bboxes, 0.5)
             {
-                // Filter out text that overlaps significantly with tables
-                // These are likely table cell text that didn't match any cell
-                let overlaps_table = table_bboxes
-                    .iter()
-                    .any(|table_bbox| region.bounding_box.ioa(table_bbox) > 0.3);
-
-                if overlaps_table {
-                    // Skip - this text is inside a table and should not be a separate element
-                    continue;
-                }
-
-                // Filter out text inside Image/Chart regions
-                let overlaps_image_chart = image_chart_bboxes
-                    .iter()
-                    .any(|bbox| region.bounding_box.ioa(bbox) > 0.5);
-
-                if overlaps_image_chart {
-                    continue;
-                }
-
-                // Filter out text in inferred figure regions (above figure/chart captions).
-                // When the layout model detects a caption but not the figure itself,
-                // OCR'd annotations from the figure diagram leak as orphan text.
-                // Check: orphan is above a caption, within its x-range, and not inside
-                // any existing text/title element.
-                let in_inferred_figure_region = figure_caption_bboxes.iter().any(|cap| {
-                    let orphan_bb = &region.bounding_box;
-                    // Orphan must be above or overlapping with the caption's top
-                    let above_caption = orphan_bb.y_max() < cap.y_max();
-                    // Orphan must be within the caption's horizontal range (with margin)
-                    let x_margin = (cap.x_max() - cap.x_min()) * 0.1;
-                    let in_x_range = orphan_bb.x_min() >= (cap.x_min() - x_margin)
-                        && orphan_bb.x_max() <= (cap.x_max() + x_margin);
-                    above_caption && in_x_range
-                });
-
-                if in_inferred_figure_region {
-                    // Verify the orphan is NOT inside any existing text/title element
-                    let inside_content_element = content_element_bboxes
-                        .iter()
-                        .any(|bbox| region.bounding_box.ioa(bbox) > 0.5);
-                    if !inside_content_element {
-                        continue;
-                    }
-                }
-
-                // Check if this orphan region is a formula
-                // Create a new layout element for this orphan text
-                // If it's a formula (label="formula"), create a Formula element, otherwise Text
-                let element_type = if region.is_formula() {
-                    LayoutElementType::Formula
-                } else {
-                    LayoutElementType::Text
-                };
-
-                let element = LayoutElement::new(
-                    region.bounding_box.clone(),
-                    element_type,
-                    region.confidence.unwrap_or(0.0),
-                )
-                .with_text(text.as_ref().to_string());
-
-                new_elements.push(element);
+                continue;
             }
-        }
 
-        // If region_blocks exist, assign orphan elements to their containing regions
-        // and update element_indices to maintain proper grouping
-        if let Some(ref mut region_blocks) = result.region_blocks {
-            for (new_idx, new_element) in new_elements.iter().enumerate() {
-                let element_index = original_element_count + new_idx;
-
-                // Find the region that best contains this orphan element
-                let mut best_region_idx: Option<usize> = None;
-                let mut best_overlap = 0.0f32;
-
-                for (region_idx, region) in region_blocks.iter().enumerate() {
-                    // Check if this element overlaps with the region bbox
-                    let overlap = new_element.bbox.intersection_area(&region.bbox);
-                    if overlap > best_overlap {
-                        best_overlap = overlap;
-                        best_region_idx = Some(region_idx);
-                    }
-                }
-
-                // Add to the best matching region, or leave unassigned if no overlap
-                if let Some(region_idx) = best_region_idx {
-                    region_blocks[region_idx]
-                        .element_indices
-                        .push(element_index);
-                }
+            // A caption can identify a missing figure: suppress annotations above
+            // it, within its horizontal span, unless a text block also claims them.
+            let (left, _, right, bottom) = bbox.aabb();
+            let above_caption = figure_caption_bboxes.iter().any(|cap| {
+                let (x1, _, x2, y2) = cap.aabb();
+                let margin = (x2 - x1) * 0.1;
+                bottom < y2 && left >= x1 - margin && right <= x2 + margin
+            });
+            if above_caption && !inside(&content_element_bboxes, 0.5) {
+                continue;
             }
+
+            let kind = if region.is_formula() { Formula } else { Text };
+            let element = LayoutElement::new(bbox.clone(), kind, region.confidence.unwrap_or(0.0))
+                .with_text(text.as_ref());
+            if let Some(blocks) = &mut result.region_blocks {
+                assign_to_region(
+                    blocks,
+                    result.layout_elements.len() + new_elements.len(),
+                    bbox,
+                    1.0,
+                    0.0,
+                );
+            }
+            new_elements.push(element);
         }
 
         result.layout_elements.extend(new_elements);
@@ -325,32 +239,19 @@ impl ResultStitcher {
         // 6. Sort all layout elements spatially and assign order indices
         // PP-StructureV3: When region_blocks is present, elements are already sorted
         // by hierarchical region order - skip re-sorting to preserve the structure
-        let width = if let Some(img) = &result.rectified_img {
-            img.width() as f32
-        } else {
-            // Estimate width from max x coordinate
-            result
-                .layout_elements
-                .iter()
-                .map(|e| e.bbox.x_max())
-                .fold(0.0f32, f32::max)
-                .max(1000.0) // default fallback
-        };
-
-        // When region_blocks exist, layout_elements are already sorted correctly
-        // by XY-cut with region hierarchy in structure.rs - do NOT re-sort here.
-        // Only sort when region_blocks is NOT present.
         if result.region_blocks.is_none() {
-            let height = if let Some(img) = &result.rectified_img {
-                img.height() as f32
-            } else {
-                result
-                    .layout_elements
-                    .iter()
-                    .map(|e| e.bbox.y_max())
-                    .fold(0.0f32, f32::max)
-                    .max(1000.0)
-            };
+            let (width, height) = result
+                .rectified_img
+                .as_ref()
+                .map(|img| (img.width() as f32, img.height() as f32))
+                .unwrap_or_else(|| {
+                    result
+                        .layout_elements
+                        .iter()
+                        .fold((1000.0f32, 1000.0f32), |(w, h), e| {
+                            (w.max(e.bbox.x_max()), h.max(e.bbox.y_max()))
+                        })
+                });
             Self::sort_layout_elements_enhanced(&mut result.layout_elements, width, height);
         }
 
@@ -378,26 +279,21 @@ impl ResultStitcher {
     ///
     /// Based on PP-StructureV3's `visualize_index_labels`.
     fn should_have_order_index(element_type: LayoutElementType) -> bool {
-        matches!(
-            element_type,
-            LayoutElementType::Text
-                | LayoutElementType::Content
-                | LayoutElementType::Abstract
-                | LayoutElementType::DocTitle
-                | LayoutElementType::ParagraphTitle
-                | LayoutElementType::Table
-                | LayoutElementType::Image
-                | LayoutElementType::Chart
-                | LayoutElementType::Formula
-                | LayoutElementType::Seal
-                | LayoutElementType::Reference
-                | LayoutElementType::ReferenceContent
-                | LayoutElementType::List
-                | LayoutElementType::FigureTitle
-                | LayoutElementType::TableTitle
-                | LayoutElementType::ChartTitle
-                | LayoutElementType::FigureTableChartTitle
-        )
+        use LayoutElementType::*;
+        element_type.is_title()
+            || element_type.is_caption()
+            || element_type.is_visual()
+            || matches!(
+                element_type,
+                Text | Content
+                    | Abstract
+                    | Table
+                    | Formula
+                    | Seal
+                    | Reference
+                    | ReferenceContent
+                    | List
+            )
     }
 
     fn stitch_tables(
@@ -417,69 +313,46 @@ impl ResultStitcher {
             let e2e_like_cells = table.is_e2e && !has_detected_cells;
 
             // 1. Filter relevant text regions (those overlapping the table area)
-            let table_bbox = table.bbox.clone(); // Use table bbox
+            let table_bbox = &table.bbox;
             let relevant_indices: Vec<usize> = text_regions
                 .iter()
                 .enumerate()
                 .filter(|(idx, region)| {
                     !used_indices.contains(idx)
-                        && Self::is_overlapping(&table_bbox, &region.bounding_box, cfg)
+                        && Self::is_overlapping(table_bbox, &region.bounding_box, cfg)
                 })
                 .map(|(idx, _)| idx)
                 .collect();
 
-            // 1.5. Cross-cell OCR splitting (new step)
-            // Detect OCR boxes that span multiple cells and split them at cell boundaries.
-            // This improves accuracy for complex tables with rowspan/colspan.
-            let (split_regions, split_ocr_indices, _split_cell_assignments) =
-                if cfg.enable_cross_cell_split && !e2e_like_cells {
-                    Self::split_cross_cell_ocr_boxes(text_regions, &relevant_indices, &table.cells)
-                } else {
-                    (
-                        Vec::new(),
-                        std::collections::HashSet::new(),
-                        std::collections::HashMap::new(),
-                    )
-                };
-
-            // Build OCR candidate pool (split regions + unsplit original regions).
-            let mut ocr_candidates: Vec<(OcrSource, TextRegion)> = Vec::new();
-
-            for region in &split_regions {
-                let mut normalized_region = region.clone();
-                Self::normalize_tiny_symbol_for_paddlex(&mut normalized_region);
-
-                if normalized_region
-                    .text
-                    .as_ref()
-                    .map(|t| !t.trim().is_empty())
-                    .unwrap_or(false)
-                {
-                    ocr_candidates.push((OcrSource::Split, normalized_region));
-                }
-            }
-
-            // Mark split original indices as used and keep only unsplit originals in candidate pool.
-            for &ocr_idx in &relevant_indices {
-                if split_ocr_indices.contains(&ocr_idx) {
-                    used_indices.insert(ocr_idx);
-                    continue;
-                }
-
-                if let Some(region) = text_regions.get(ocr_idx) {
-                    let mut normalized_region = region.clone();
-                    Self::normalize_tiny_symbol_for_paddlex(&mut normalized_region);
-
-                    if normalized_region
+            // Work in table-local indices while splitting, then mark the original regions as used.
+            let (split, processed) = if cfg.enable_cross_cell_split && !e2e_like_cells {
+                let local: Vec<_> = relevant_indices
+                    .iter()
+                    .map(|&i| text_regions[i].clone())
+                    .collect();
+                create_expanded_ocr_for_table(&local, &table.cells, None)
+            } else {
+                Default::default()
+            };
+            used_indices.extend(processed.iter().map(|&i| relevant_indices[i]));
+            let originals = relevant_indices
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !processed.contains(i))
+                .map(|(_, &i)| (OcrSource::Original(i), text_regions[i].clone()));
+            let mut ocr_candidates: Vec<_> = split
+                .into_iter()
+                .map(|r| (OcrSource::Split, r))
+                .chain(originals)
+                .filter_map(|(source, mut region)| {
+                    Self::normalize_tiny_symbol_for_paddlex(&mut region);
+                    region
                         .text
                         .as_ref()
-                        .map(|t| !t.trim().is_empty())
-                        .unwrap_or(false)
-                    {
-                        ocr_candidates.push((OcrSource::Original(ocr_idx), normalized_region));
-                    }
-                }
-            }
+                        .is_some_and(|t| !t.trim().is_empty())
+                        .then_some((source, region))
+                })
+                .collect();
 
             // PaddleX: inject formula results into table OCR candidate pool with $...$
             // wrapping (table_contents_for_img). This lets formulas participate in normal
@@ -490,7 +363,7 @@ impl ResultStitcher {
                 if w <= 1.0 || h <= 1.0 {
                     continue;
                 }
-                if !Self::is_overlapping(&table_bbox, &formula.bbox, cfg) {
+                if !Self::is_overlapping(table_bbox, &formula.bbox, cfg) {
                     continue;
                 }
                 let latex = &formula.latex;
@@ -505,15 +378,10 @@ impl ResultStitcher {
                 ocr_candidates.push((OcrSource::Split, formula_region));
             }
 
-            let structure_tokens = table.structure_tokens.clone();
-
-            // Prefer PaddleX-style row-aware matching when structure tokens are available.
-            // Use row-aware matching when cell detection was used (non-E2E mode).
-            let mut td_to_cell_mapping: Option<Vec<Option<usize>>> = None;
-            if !e2e_like_cells
-                && let Some(tokens) = structure_tokens.as_deref()
-                && !ocr_candidates.is_empty()
-                && let Some((mapping, matched_candidate_indices)) =
+            let structure_tokens = table.structure_tokens.as_deref();
+            let row_matches = structure_tokens
+                .filter(|_| !e2e_like_cells)
+                .and_then(|tokens| {
                     Self::match_table_cells_with_structure_rows(
                         &mut table.cells,
                         tokens,
@@ -521,35 +389,17 @@ impl ResultStitcher {
                         cfg.same_line_y_tolerance,
                         table.detected_cell_bboxes.as_deref(),
                     )
-            {
-                td_to_cell_mapping = Some(mapping);
-                for matched_idx in matched_candidate_indices {
-                    if let Some((OcrSource::Original(region_idx), _)) =
-                        ocr_candidates.get(matched_idx)
-                    {
-                        used_indices.insert(*region_idx);
-                    }
-                }
-            }
-
-            // Fallback matcher: assign each OCR box to the best-overlapping cell.
-            if td_to_cell_mapping.is_none() {
-                let (cell_to_ocr, matched_candidate_indices) =
-                    Self::match_table_and_ocr_by_iou_distance(
-                        &table.cells,
-                        &ocr_candidates,
-                        !e2e_like_cells, // E2E parity: allow nearest-cell assignment even when IoU=0.
-                        e2e_like_cells,  // E2E parity: use PaddleX distance metric.
-                    );
-
-                for matched_idx in matched_candidate_indices {
-                    if let Some((OcrSource::Original(region_idx), _)) =
-                        ocr_candidates.get(matched_idx)
-                    {
-                        used_indices.insert(*region_idx);
-                    }
-                }
-
+                });
+            let (td_to_cell_mapping, matched) = if let Some((mapping, matched)) = row_matches {
+                (Some(mapping), matched)
+            } else {
+                // E2E uses the PaddleX distance metric and accepts the nearest cell even at zero IoU.
+                let (cell_to_ocr, matched) = Self::match_table_and_ocr_by_iou_distance(
+                    &table.cells,
+                    &ocr_candidates,
+                    !e2e_like_cells,
+                    e2e_like_cells,
+                );
                 for (cell_idx, cell) in table.cells.iter_mut().enumerate() {
                     let has_text = cell
                         .text
@@ -592,18 +442,19 @@ impl ResultStitcher {
                         }
                     }
                 }
+
+                (None, matched)
+            };
+            for i in matched {
+                if let OcrSource::Original(idx) = ocr_candidates[i].0 {
+                    used_indices.insert(idx);
+                }
             }
 
-            // Formulas are now injected into the OCR candidate pool above,
-            // so they participate in normal cell matching — no separate attach step needed.
-
-            // Optional postprocess for checkbox-style tables:
-            // normalize common OCR confusions like ü/L/X into ✓/✗ when the table
-            // clearly exhibits both positive and negative marker patterns.
             Self::normalize_checkbox_symbols_in_table(&mut table.cells);
 
             // Regenerate HTML from structure tokens and stitched cell text.
-            if let Some(tokens) = structure_tokens.as_deref() {
+            if let Some(tokens) = structure_tokens {
                 let cell_texts: Vec<Option<String>> =
                     if let Some(ref td_mapping) = td_to_cell_mapping {
                         // Use the mapping from row-aware matching
@@ -683,16 +534,13 @@ impl ResultStitcher {
             let mut candidate_costs: Vec<(usize, (f32, f32))> = Vec::new();
 
             for (cell_idx, cell) in cells.iter().enumerate() {
-                let iou = Self::calculate_iou(&region.bounding_box, &cell.bbox);
+                let iou = region.bounding_box.iou(&cell.bbox);
                 if require_positive_iou && iou <= 0.0 {
                     continue;
                 }
 
-                let dist = if use_paddlex_distance {
-                    Self::paddlex_distance(&cell.bbox, &region.bounding_box)
-                } else {
-                    Self::l1_distance(&region.bounding_box, &cell.bbox)
-                };
+                let dist =
+                    Self::match_distance(&cell.bbox, &region.bounding_box, use_paddlex_distance);
                 let cost = (1.0 - iou, dist);
                 candidate_costs.push((cell_idx, cost));
                 if Self::is_better_paddlex_match_cost(cost, min_cost, cell_idx, best_cell_idx) {
@@ -798,11 +646,11 @@ impl ResultStitcher {
             return best_cell_idx;
         }
 
-        let best_inter = Self::compute_inter(&best_cell.bbox, ocr_box);
+        let best_inter = ocr_box.ioa(&best_cell.bbox);
         let Some(upper_cell) = cells.get(upper_cell_idx) else {
             return best_cell_idx;
         };
-        let upper_inter = Self::compute_inter(&upper_cell.bbox, ocr_box);
+        let upper_inter = ocr_box.ioa(&upper_cell.bbox);
         if best_inter < BOUNDARY_OVERLAP_MIN || upper_inter < BOUNDARY_OVERLAP_MIN {
             return best_cell_idx;
         }
@@ -917,28 +765,19 @@ impl ResultStitcher {
                 continue;
             };
 
-            let mut content = text.to_string();
-            if candidate_indices.len() > 1 {
-                if content.is_empty() {
-                    continue;
-                }
-                if content.starts_with(' ') {
-                    content = content[1..].to_string();
-                }
-                if content.starts_with("<b>") {
-                    content = content[3..].to_string();
-                }
-                if content.ends_with("</b>") {
-                    content.truncate(content.len().saturating_sub(4));
-                }
-                if content.is_empty() {
-                    continue;
-                }
-                if i != candidate_indices.len() - 1 && !content.ends_with(' ') {
-                    content.push_str("<br/>");
+            if candidate_indices.len() == 1 {
+                joined.push_str(text);
+                continue;
+            }
+            let content = text.strip_prefix(' ').unwrap_or(text);
+            let content = content.strip_prefix("<b>").unwrap_or(content);
+            let content = content.strip_suffix("</b>").unwrap_or(content);
+            if !content.is_empty() {
+                joined.push_str(content);
+                if i + 1 < candidate_indices.len() && !content.ends_with(' ') {
+                    joined.push_str("<br/>");
                 }
             }
-            joined.push_str(&content);
         }
 
         joined
@@ -1129,39 +968,22 @@ impl ResultStitcher {
             return Vec::new();
         }
 
-        // Parse grid positions for each <td> token
-        let token_grid = parse_cell_grid_info(tokens);
-        let td_count = token_grid.len();
-
-        // Build a lookup from (row, col) -> cell index for cells that have grid info
-        let mut grid_to_cell: std::collections::HashMap<(usize, usize), usize> =
-            std::collections::HashMap::new();
-        let mut has_grid_info = false;
-
-        for (cell_idx, cell) in cells.iter().enumerate() {
-            if let (Some(row), Some(col)) = (cell.row, cell.col) {
-                grid_to_cell.insert((row, col), cell_idx);
-                has_grid_info = true;
-            }
-        }
-
-        if has_grid_info {
-            // Grid-based matching: match tokens to cells by (row, col) position
-            token_grid
-                .iter()
-                .map(|gi| {
-                    grid_to_cell
-                        .get(&(gi.row, gi.col))
-                        .and_then(|&idx| cells.get(idx))
-                        .and_then(|cell| cell.text.clone())
-                })
-                .collect()
-        } else {
-            // Fallback: cells don't have grid info, use index-based matching
-            (0..td_count)
-                .map(|i| cells.get(i).and_then(|cell| cell.text.clone()))
-                .collect()
-        }
+        let by_grid: std::collections::HashMap<_, _> = cells
+            .iter()
+            .filter_map(|cell| Some(((cell.row?, cell.col?), cell)))
+            .collect();
+        parse_cell_grid_info(tokens)
+            .iter()
+            .enumerate()
+            .map(|(i, grid)| {
+                let cell = if by_grid.is_empty() {
+                    cells.get(i)
+                } else {
+                    by_grid.get(&(grid.row, grid.col)).copied()
+                };
+                cell.and_then(|c| c.text.clone())
+            })
+            .collect()
     }
 
     /// Sort table cells row-by-row (top-to-bottom, left-to-right) and return row flags.
@@ -1184,57 +1006,27 @@ impl ResultStitcher {
                 .unwrap_or(Ordering::Equal)
         });
 
-        let mut rows: Vec<Vec<usize>> = Vec::new();
-        let mut current_row: Vec<usize> = Vec::new();
-        let mut current_y: Option<f32> = None;
-
-        for idx in by_y {
-            let y = cells[idx].bbox.y_min();
-            match current_y {
-                None => {
-                    current_row.push(idx);
-                    current_y = Some(y);
-                }
-                Some(row_y) if (y - row_y).abs() <= row_y_tolerance => {
-                    current_row.push(idx);
-                }
-                Some(_) => {
-                    current_row.sort_by(|&a, &b| {
-                        cells[a]
-                            .bbox
-                            .x_min()
-                            .partial_cmp(&cells[b].bbox.x_min())
-                            .unwrap_or(Ordering::Equal)
-                    });
-                    rows.push(current_row);
-                    current_row = vec![idx];
-                    current_y = Some(y);
-                }
-            }
-        }
-
-        if !current_row.is_empty() {
-            current_row.sort_by(|&a, &b| {
+        let mut flags = vec![0];
+        let mut start = 0;
+        while start < by_y.len() {
+            let row_y = cells[by_y[start]].bbox.y_min();
+            let end = start
+                + 1
+                + by_y[start + 1..]
+                    .iter()
+                    .take_while(|&&idx| (cells[idx].bbox.y_min() - row_y).abs() <= row_y_tolerance)
+                    .count();
+            by_y[start..end].sort_by(|&a, &b| {
                 cells[a]
                     .bbox
                     .x_min()
                     .partial_cmp(&cells[b].bbox.x_min())
                     .unwrap_or(Ordering::Equal)
             });
-            rows.push(current_row);
+            flags.push(end);
+            start = end;
         }
-
-        let mut sorted = Vec::with_capacity(cells.len());
-        let mut flags = Vec::with_capacity(rows.len() + 1);
-        flags.push(0);
-
-        for row in rows {
-            sorted.extend(row.iter().copied());
-            let next = flags.last().copied().unwrap_or(0) + row.len();
-            flags.push(next);
-        }
-
-        (sorted, flags)
+        (by_y, flags)
     }
 
     /// Find the first table-cell index for each row in structure tokens.
@@ -1331,162 +1123,18 @@ impl ResultStitcher {
         }
     }
 
-    /// Intersection over OCR area (`inter / rec2_area`), matching PaddleX `compute_inter`.
-    fn compute_inter(rec1: &BoundingBox, rec2: &BoundingBox) -> f32 {
-        let x_left = rec1.x_min().max(rec2.x_min());
-        let y_top = rec1.y_min().max(rec2.y_min());
-        let x_right = rec1.x_max().min(rec2.x_max());
-        let y_bottom = rec1.y_max().min(rec2.y_max());
-
-        let inter_width = (x_right - x_left).max(0.0);
-        let inter_height = (y_bottom - y_top).max(0.0);
-        let inter_area = inter_width * inter_height;
-
-        let rec2_area = (rec2.x_max() - rec2.x_min()) * (rec2.y_max() - rec2.y_min());
-        if rec2_area <= 0.0 {
-            0.0
+    fn match_distance(a: &BoundingBox, b: &BoundingBox, paddlex: bool) -> f32 {
+        let (x1, y1, x2, y2) = a.aabb();
+        let (x3, y3, x4, y4) = b.aabb();
+        let start = (x3 - x1).abs() + (y3 - y1).abs();
+        let dx = (x4 - x2).abs();
+        let dy = (y4 - y2).abs();
+        let distance = start + dx + dy;
+        if paddlex {
+            distance + start.min(dx + dy)
         } else {
-            inter_area / rec2_area
+            distance
         }
-    }
-
-    /// Detects and splits OCR boxes that span multiple table cells.
-    ///
-    /// Returns:
-    /// - Vec<TextRegion>: New text regions created from split OCR boxes
-    /// - HashSet<usize>: Indices of original regions that were split
-    /// - HashMap<usize, Vec<usize>>: Mapping from cell_idx -> indices in the new split_regions vec
-    fn split_cross_cell_ocr_boxes(
-        text_regions: &[TextRegion],
-        relevant_indices: &[usize],
-        cells: &[oar_ocr_core::domain::structure::TableCell],
-    ) -> (
-        Vec<TextRegion>,
-        std::collections::HashSet<usize>,
-        std::collections::HashMap<usize, Vec<usize>>,
-    ) {
-        let mut split_regions: Vec<TextRegion> = Vec::new();
-        let mut split_ocr_indices: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
-        let mut cell_assignments: std::collections::HashMap<usize, Vec<usize>> =
-            std::collections::HashMap::new();
-
-        // Build a subset of text regions for the table
-        let table_regions: Vec<TextRegion> = relevant_indices
-            .iter()
-            .map(|&idx| text_regions[idx].clone())
-            .collect();
-
-        if table_regions.is_empty() || cells.is_empty() {
-            return (split_regions, split_ocr_indices, cell_assignments);
-        }
-
-        // Use the cross-cell splitting utility
-        let split_config = OcrSplitConfig::default();
-        let (expanded, processed_local_indices) =
-            create_expanded_ocr_for_table(&table_regions, cells, Some(&split_config));
-
-        // Map local indices back to original indices
-        for local_idx in processed_local_indices {
-            if local_idx < relevant_indices.len() {
-                split_ocr_indices.insert(relevant_indices[local_idx]);
-            }
-        }
-
-        // Add expanded regions and track cell assignments
-        for region in expanded {
-            let region_idx = split_regions.len();
-
-            // Find the best matching cell for this expanded region
-            let mut best_cell_idx = None;
-            let mut best_iou = 0.0f32;
-
-            for (cell_idx, cell) in cells.iter().enumerate() {
-                let iou = region.bounding_box.iou(&cell.bbox);
-                if iou > best_iou {
-                    best_iou = iou;
-                    best_cell_idx = Some(cell_idx);
-                }
-            }
-
-            // Only assign to a cell if there's actual overlap
-            if let Some(cell_idx) = best_cell_idx {
-                cell_assignments
-                    .entry(cell_idx)
-                    .or_default()
-                    .push(region_idx);
-            }
-
-            split_regions.push(region);
-        }
-
-        tracing::debug!(
-            "Cross-cell OCR splitting: {} original regions processed, {} new regions created",
-            split_ocr_indices.len(),
-            split_regions.len()
-        );
-
-        (split_regions, split_ocr_indices, cell_assignments)
-    }
-
-    /// Calculates the Intersection over Union (IoU) between two bounding boxes.
-    fn calculate_iou(bbox1: &BoundingBox, bbox2: &BoundingBox) -> f32 {
-        let x1_min = bbox1.x_min();
-        let y1_min = bbox1.y_min();
-        let x1_max = bbox1.x_max();
-        let y1_max = bbox1.y_max();
-
-        let x2_min = bbox2.x_min();
-        let y2_min = bbox2.y_min();
-        let x2_max = bbox2.x_max();
-        let y2_max = bbox2.y_max();
-
-        let inter_x_min = x1_min.max(x2_min);
-        let inter_y_min = y1_min.max(y2_min);
-        let inter_x_max = x1_max.min(x2_max);
-        let inter_y_max = y1_max.min(y2_max);
-
-        let inter_w = (inter_x_max - inter_x_min).max(0.0);
-        let inter_h = (inter_y_max - inter_y_min).max(0.0);
-        let inter_area = inter_w * inter_h;
-
-        let area1 = (x1_max - x1_min) * (y1_max - y1_min);
-        let area2 = (x2_max - x2_min) * (y2_max - y2_min);
-        let union_area = area1 + area2 - inter_area;
-
-        if union_area > 0.0 {
-            inter_area / union_area
-        } else {
-            0.0
-        }
-    }
-
-    /// Calculates the L1 distance between two axis-aligned boxes.
-    fn l1_distance(bbox1: &BoundingBox, bbox2: &BoundingBox) -> f32 {
-        let b1 = [bbox1.x_min(), bbox1.y_min(), bbox1.x_max(), bbox1.y_max()];
-        let b2 = [bbox2.x_min(), bbox2.y_min(), bbox2.x_max(), bbox2.y_max()];
-
-        (b2[0] - b1[0]).abs()
-            + (b2[1] - b1[1]).abs()
-            + (b2[2] - b1[2]).abs()
-            + (b2[3] - b1[3]).abs()
-    }
-
-    /// PaddleX table matcher distance (used in E2E path).
-    fn paddlex_distance(table_box: &BoundingBox, ocr_box: &BoundingBox) -> f32 {
-        let x1 = table_box.x_min();
-        let y1 = table_box.y_min();
-        let x2 = table_box.x_max();
-        let y2 = table_box.y_max();
-        let x3 = ocr_box.x_min();
-        let y3 = ocr_box.y_min();
-        let x4 = ocr_box.x_max();
-        let y4 = ocr_box.y_max();
-
-        let dis = (x3 - x1).abs() + (y3 - y1).abs() + (x4 - x2).abs() + (y4 - y2).abs();
-        let dis_2 = (x3 - x1).abs() + (y3 - y1).abs();
-        let dis_3 = (x4 - x2).abs() + (y4 - y2).abs();
-        dis + dis_2.min(dis_3)
     }
 
     /// Marks small inline formulas to be absorbed into the text flow.
@@ -1617,64 +1265,22 @@ impl ResultStitcher {
                     tracing::debug!("  - region with label={:?}, text={:?}", region.label, text);
                 }
 
-                // Compute seg metadata (seg_start_x, seg_end_x, num_lines) for get_seg_flag.
-                // Sort a copy to find first/last spans and count lines.
-                let mut sorted_for_meta = element_texts.clone();
-                sorted_for_meta.sort_by(|(r1, _), (r2, _)| {
-                    r1.bounding_box
-                        .center()
-                        .y
-                        .partial_cmp(&r2.bounding_box.center().y)
-                        .unwrap_or(Ordering::Equal)
+                Self::sort_and_join_texts(&mut element_texts, Some(&element.bbox), cfg, |joined| {
+                    element.text = Some(joined);
                 });
-                let mut lines = Vec::new();
-                let mut current_line = Vec::new();
-                for item in std::mem::take(&mut sorted_for_meta) {
-                    if current_line.is_empty() {
-                        current_line.push(item);
-                    } else {
-                        let first_in_line = &current_line[0].0.bounding_box;
-                        if Self::is_same_text_line_bbox(first_in_line, &item.0.bounding_box, cfg) {
-                            current_line.push(item);
-                        } else {
-                            current_line.sort_by(|(r1, _), (r2, _)| {
-                                r1.bounding_box
-                                    .center()
-                                    .x
-                                    .partial_cmp(&r2.bounding_box.center().x)
-                                    .unwrap_or(Ordering::Equal)
-                            });
-                            lines.push(current_line);
-                            current_line = vec![item];
-                        }
-                    }
-                }
-                if !current_line.is_empty() {
-                    current_line.sort_by(|(r1, _), (r2, _)| {
-                        r1.bounding_box
-                            .center()
-                            .x
-                            .partial_cmp(&r2.bounding_box.center().x)
-                            .unwrap_or(Ordering::Equal)
-                    });
-                    lines.push(current_line);
-                }
-                for mut line in lines {
-                    sorted_for_meta.append(&mut line);
-                }
-
-                if let Some((first_region, _)) = sorted_for_meta.first() {
+                // The joined spans are now in visual order.
+                if let Some((first_region, _)) = element_texts.first() {
                     // seg_start_x: first span's left edge (PaddleX: line[0].spans[0].box[0])
                     element.seg_start_x = Some(first_region.bounding_box.x_min());
                     // seg_end_x: last span's right edge (PaddleX: line[-1].spans[-1].box[2])
-                    element.seg_end_x = sorted_for_meta
+                    element.seg_end_x = element_texts
                         .last()
                         .map(|(region, _)| region.bounding_box.x_max());
 
                     // Count distinct lines (Y-groups)
                     let mut num_lines = 1u32;
                     let mut prev_bbox = &first_region.bounding_box;
-                    for (region, _) in &sorted_for_meta[1..] {
+                    for (region, _) in &element_texts[1..] {
                         if !Self::is_same_text_line_bbox(prev_bbox, &region.bounding_box, cfg) {
                             num_lines += 1;
                             prev_bbox = &region.bounding_box;
@@ -1683,10 +1289,6 @@ impl ResultStitcher {
                     element.num_lines = Some(num_lines);
                 }
             }
-
-            Self::sort_and_join_texts(&mut element_texts, Some(&element.bbox), cfg, |joined| {
-                element.text = Some(joined);
-            });
         }
     }
 
@@ -1694,11 +1296,7 @@ impl ResultStitcher {
     ///
     /// This ensures formula elements have correct content even if OCR matching
     /// thresholds prevented proper association.
-    fn fill_formula_elements(
-        elements: &mut [LayoutElement],
-        formulas: &[FormulaResult],
-        _cfg: &StitchConfig,
-    ) {
+    fn fill_formula_elements(elements: &mut [LayoutElement], formulas: &[FormulaResult]) {
         for element in elements.iter_mut() {
             if element.element_type != LayoutElementType::Formula {
                 continue;
@@ -1765,25 +1363,7 @@ impl ResultStitcher {
 
     /// Checks if two bounding boxes overlap significantly (intersection dimensions > 3px).
     fn is_overlapping(bbox1: &BoundingBox, bbox2: &BoundingBox, cfg: &StitchConfig) -> bool {
-        let x1_min = bbox1.x_min();
-        let y1_min = bbox1.y_min();
-        let x1_max = bbox1.x_max();
-        let y1_max = bbox1.y_max();
-
-        let x2_min = bbox2.x_min();
-        let y2_min = bbox2.y_min();
-        let x2_max = bbox2.x_max();
-        let y2_max = bbox2.y_max();
-
-        let inter_x_min = x1_min.max(x2_min);
-        let inter_y_min = y1_min.max(y2_min);
-        let inter_x_max = x1_max.min(x2_max);
-        let inter_y_max = y1_max.min(y2_max);
-
-        let inter_w = inter_x_max - inter_x_min;
-        let inter_h = inter_y_max - inter_y_min;
-
-        inter_w > cfg.overlap_min_pixels && inter_h > cfg.overlap_min_pixels
+        overlap_bounds(bbox1, bbox2, cfg.overlap_min_pixels).is_some()
     }
 
     /// Checks whether two OCR spans should be grouped into the same visual line.
@@ -1811,7 +1391,7 @@ impl ResultStitcher {
     }
 
     fn sort_and_join_texts<F>(
-        texts: &mut Vec<(&TextRegion, &str)>,
+        texts: &mut [(&TextRegion, &str)],
         container_bbox: Option<&BoundingBox>,
         cfg: &StitchConfig,
         update_fn: F,
@@ -1830,40 +1410,23 @@ impl ResultStitcher {
                 .partial_cmp(&r2.bounding_box.center().y)
                 .unwrap_or(Ordering::Equal)
         });
-        let mut lines = Vec::new();
-        let mut current_line = Vec::new();
-        for item in std::mem::take(texts) {
-            if current_line.is_empty() {
-                current_line.push(item);
-            } else {
-                let first_in_line = &current_line[0].0.bounding_box;
-                if Self::is_same_text_line_bbox(first_in_line, &item.0.bounding_box, cfg) {
-                    current_line.push(item);
-                } else {
-                    current_line.sort_by(|(r1, _), (r2, _)| {
-                        r1.bounding_box
-                            .center()
-                            .x
-                            .partial_cmp(&r2.bounding_box.center().x)
-                            .unwrap_or(Ordering::Equal)
-                    });
-                    lines.push(current_line);
-                    current_line = vec![item];
-                }
-            }
-        }
-        if !current_line.is_empty() {
-            current_line.sort_by(|(r1, _), (r2, _)| {
-                r1.bounding_box
+        let mut remaining = &mut *texts;
+        while let Some(&(first, _)) = remaining.first() {
+            let count = 1 + remaining[1..]
+                .iter()
+                .take_while(|(r, _)| {
+                    Self::is_same_text_line_bbox(&first.bounding_box, &r.bounding_box, cfg)
+                })
+                .count();
+            let (line, rest) = remaining.split_at_mut(count);
+            line.sort_by(|(a, _), (b, _)| {
+                a.bounding_box
                     .center()
                     .x
-                    .partial_cmp(&r2.bounding_box.center().x)
+                    .partial_cmp(&b.bounding_box.center().x)
                     .unwrap_or(Ordering::Equal)
             });
-            lines.push(current_line);
-        }
-        for mut line in lines {
-            texts.append(&mut line);
+            remaining = rest;
         }
 
         // Smart text joining following format_line logic:
@@ -1884,112 +1447,50 @@ impl ResultStitcher {
             }
 
             if let Some(last_region) = prev_region {
-                if !Self::is_same_text_line_bbox(
+                let same_line = Self::is_same_text_line_bbox(
                     &last_region.bounding_box,
                     &region.bounding_box,
                     cfg,
-                ) {
-                    // New visual line detected.
-                    // Decide whether to insert '\n' (hard break) or ' ' (soft break/wrap).
-                    let mut add_newline = false;
-                    let mut is_line_wrap = false;
-
-                    if let Some(container) = container_bbox {
-                        let container_width = container.x_max() - container.x_min();
-                        let right_gap = container.x_max() - last_region.bounding_box.x_max();
-                        let tail_char = last_non_whitespace_char(&result);
-                        let ends_with_non_break_punct =
-                            tail_char.is_some_and(is_non_break_line_end_punctuation);
-                        // PaddleX: English lines use a larger right-gap threshold.
-                        let paragraph_gap_ratio =
-                            if tail_char.is_some_and(|c| c.is_ascii_alphabetic()) {
-                                0.5
-                            } else {
-                                0.3
-                            };
-
-                        if !ends_with_non_break_punct
-                            && right_gap > container_width * paragraph_gap_ratio
-                        {
-                            // A previous line ending far from the right edge starts a paragraph break.
-                            add_newline = true;
+                );
+                let paragraph_break = !same_line
+                    && container_bbox.is_some_and(|container| {
+                        let (left, _, right, _) = container.aabb();
+                        let tail = last_non_whitespace_char(&result);
+                        let ratio = if tail.is_some_and(|c| c.is_ascii_alphabetic()) {
+                            0.5
                         } else {
-                            // A previous line extending close to the right edge indicates a line wrap.
-                            is_line_wrap = true;
-                        }
+                            0.3
+                        };
+                        !tail.is_some_and(is_non_break_line_end_punctuation)
+                            && right - last_region.bounding_box.x_max() > (right - left) * ratio
+                    });
+                if paragraph_break {
+                    if !result.ends_with('\n') {
+                        result.push('\n');
                     }
-
-                    // Dehyphenation: only strip trailing hyphen when the previous line
-                    // is a wrapped line (extends close to container right edge).
-                    // This preserves hyphens in compound words like "real-time",
-                    // "end-to-end", "one-to-many" that end short lines.
-                    // Matches PaddleX format_line behavior where hyphens are stripped
-                    // at line-wrap boundaries.
-                    let prev_ends_hyphen = result.ends_with('-');
-                    if prev_ends_hyphen && is_line_wrap {
-                        // Remove a word-break hyphen when the line wraps at that hyphen.
-                        result.pop();
-                        // Don't add any separator - words should be joined
-                    } else if add_newline {
-                        if !result.ends_with('\n') {
-                            result.push('\n');
-                        }
-                    } else {
-                        // Soft wrap - treat as space if needed (English) or join (CJK)
-                        if let Some(last_char) = result.chars().last()
-                            && last_char != '\n'
-                            && needs_space_after(last_char)
-                        {
-                            result.push(' ');
-                        }
-                    }
-                } else {
-                    // Same visual line - join with smart spacing
-                    // PaddleX format_line: add space after English letters OR after formulas
-                    let needs_spacing = if let Some(last_char) = result.chars().last()
-                        && last_char != '\n'
-                        && needs_space_after(last_char)
-                    {
-                        true
-                    } else {
-                        // PaddleX: add space after formula when next content is on same line
-                        last_region.is_formula()
-                    };
-
-                    if needs_spacing {
-                        result.push(' ');
-                    }
+                } else if !same_line && container_bbox.is_some() && result.ends_with('-') {
+                    result.pop();
+                } else if result.chars().next_back().is_some_and(needs_space_after)
+                    || (same_line && last_region.is_formula())
+                {
+                    result.push(' ');
                 }
             }
 
-            // PaddleX: formula spans are wrapped with $...$ delimiters
-            // Inline formulas (mixed with text on same line): $formula$
-            // Display formulas (standalone line): $$formula$$ (display math)
-            let is_formula = region.is_formula();
-            let text_to_add = if is_formula {
-                // Don't double-wrap if formula model already added delimiters
-                let already_wrapped =
-                    text.starts_with('$') || text.starts_with("\\(") || text.starts_with("\\[");
-                if already_wrapped {
-                    text.to_string()
-                } else {
-                    // Check if this is a display formula (starts a new line with no other content yet on this line)
-                    // Display formulas typically appear at the start of a line after a newline
-                    let is_display = result.is_empty() || result.ends_with('\n');
-
-                    if is_display {
-                        // Display formula: $$...$$
-                        format!("$${}$$", text)
-                    } else {
-                        // Inline formula: $...$
-                        format!("${}$", text)
-                    }
-                }
+            let wrap = region.is_formula()
+                && !text.starts_with('$')
+                && !text.starts_with("\\(")
+                && !text.starts_with("\\[");
+            let delimiter = if !wrap {
+                ""
+            } else if result.is_empty() || result.ends_with('\n') {
+                "$$"
             } else {
-                text.to_string()
+                "$"
             };
-
-            result.push_str(&text_to_add);
+            result.push_str(delimiter);
+            result.push_str(text);
+            result.push_str(delimiter);
             prev_region = Some(region);
         }
 
@@ -2002,7 +1503,7 @@ impl ResultStitcher {
     ///
     /// Uses cross-layout detection, direction-aware XY-cut, overlapping box shrinking,
     /// weighted distance insertion, and child block association for accurate reading order.
-    fn sort_layout_elements_enhanced(
+    pub(super) fn sort_layout_elements_enhanced(
         elements: &mut Vec<LayoutElement>,
         page_width: f32,
         page_height: f32,
@@ -2032,33 +1533,6 @@ impl ResultStitcher {
             .map(|idx| elements[idx].clone())
             .collect();
         *elements = sorted_elements;
-    }
-
-    /// Sorts layout elements using the XY-cut algorithm (legacy fallback).
-    #[allow(dead_code)]
-    fn sort_layout_elements(elements: &mut Vec<LayoutElement>, _width: f32, _cfg: &StitchConfig) {
-        if elements.len() <= 1 {
-            return;
-        }
-
-        // Use shared XY-cut implementation from processors module.
-        let bboxes: Vec<BoundingBox> = elements.iter().map(|e| e.bbox.clone()).collect();
-        let order = crate::processors::sort_by_xycut(
-            &bboxes,
-            crate::processors::SortDirection::Vertical,
-            1,
-        );
-
-        if order.len() != elements.len() {
-            return;
-        }
-
-        let mut reordered = Vec::with_capacity(elements.len());
-        for idx in order {
-            reordered.push(elements[idx].clone());
-        }
-
-        *elements = reordered;
     }
 }
 
@@ -2137,26 +1611,8 @@ mod tests {
     fn test_sort_and_join_texts_tolerance() {
         let b1 = BoundingBox::from_coords(0.0, 0.0, 10.0, 10.0);
         let b2 = BoundingBox::from_coords(12.0, 1.0, 20.0, 11.0);
-        let r1 = TextRegion {
-            bounding_box: b1.clone(),
-            dt_poly: Some(b1.clone()),
-            rec_poly: Some(b1),
-            text: Some("A".into()),
-            confidence: Some(0.9),
-            orientation_angle: None,
-            word_boxes: None,
-            label: None,
-        };
-        let r2 = TextRegion {
-            bounding_box: b2.clone(),
-            dt_poly: Some(b2.clone()),
-            rec_poly: Some(b2),
-            text: Some("B".into()),
-            confidence: Some(0.9),
-            orientation_angle: None,
-            word_boxes: None,
-            label: None,
-        };
+        let r1 = make_region(b1, "A");
+        let r2 = make_region(b2, "B");
         let mut texts = vec![(&r1, "A"), (&r2, "B")];
         let cfg = StitchConfig::default();
         let mut joined = String::new();
@@ -2167,39 +1623,21 @@ mod tests {
     }
 
     #[test]
-    fn test_sort_and_join_texts_english_line_uses_larger_paragraph_gap_threshold() {
-        let r1 = make_region(BoundingBox::from_coords(0.0, 0.0, 60.0, 10.0), "Line");
-        let r2 = make_region(BoundingBox::from_coords(0.0, 20.0, 40.0, 30.0), "next");
-        let mut texts = vec![(&r1, "Line"), (&r2, "next")];
+    fn paragraph_break_depends_on_line_end_and_right_gap() {
         let cfg = StitchConfig::default();
-        let container = BoundingBox::from_coords(0.0, 0.0, 100.0, 40.0);
-        let mut joined = String::new();
-        ResultStitcher::sort_and_join_texts(&mut texts, Some(&container), &cfg, |j| joined = j);
-        assert_eq!(joined, "Line next");
-    }
-
-    #[test]
-    fn test_sort_and_join_texts_non_english_tail_keeps_original_paragraph_gap_threshold() {
-        let r1 = make_region(BoundingBox::from_coords(0.0, 0.0, 60.0, 10.0), "2024");
-        let r2 = make_region(BoundingBox::from_coords(0.0, 20.0, 40.0, 30.0), "next");
-        let mut texts = vec![(&r1, "2024"), (&r2, "next")];
-        let cfg = StitchConfig::default();
-        let container = BoundingBox::from_coords(0.0, 0.0, 100.0, 40.0);
-        let mut joined = String::new();
-        ResultStitcher::sort_and_join_texts(&mut texts, Some(&container), &cfg, |j| joined = j);
-        assert_eq!(joined, "2024\nnext");
-    }
-
-    #[test]
-    fn test_sort_and_join_texts_non_break_punctuation_suppresses_newline() {
-        let r1 = make_region(BoundingBox::from_coords(0.0, 0.0, 20.0, 10.0), "Note:");
-        let r2 = make_region(BoundingBox::from_coords(0.0, 20.0, 40.0, 30.0), "next");
-        let mut texts = vec![(&r1, "Note:"), (&r2, "next")];
-        let cfg = StitchConfig::default();
-        let container = BoundingBox::from_coords(0.0, 0.0, 100.0, 40.0);
-        let mut joined = String::new();
-        ResultStitcher::sort_and_join_texts(&mut texts, Some(&container), &cfg, |j| joined = j);
-        assert_eq!(joined, "Note:next");
+        let container = BoundingBox::from_coords(0., 0., 100., 40.);
+        let next = make_region(BoundingBox::from_coords(0., 20., 40., 30.), "next");
+        for (tail, width, expected) in [
+            ("Line", 60., "Line next"),
+            ("2024", 60., "2024\nnext"),
+            ("Note:", 20., "Note:next"),
+        ] {
+            let first = make_region(BoundingBox::from_coords(0., 0., width, 10.), tail);
+            let mut texts = [(&first, tail), (&next, "next")];
+            ResultStitcher::sort_and_join_texts(&mut texts, Some(&container), &cfg, |joined| {
+                assert_eq!(joined, expected)
+            });
+        }
     }
 
     #[test]
