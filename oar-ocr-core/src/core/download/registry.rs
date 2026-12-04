@@ -57,6 +57,7 @@ pub static REGISTRY: &[Entry] = &[
     Entry { name: "pp-doclayout_plus-l.onnx", sha256: "b06cedc7ab3cca7da4ed66cf16024732149d2c29e6adcbfc69b9bb6ef94b4a48", size: 129714689 },
     Entry { name: "pp-doclayoutv2.onnx", sha256: "a325532df1c7530538ef4e8254695c091adc6afd3366c0851425491f0816d1d1", size: 213969379 },
     Entry { name: "pp-doclayoutv3.onnx", sha256: "1a7ec3812d239ad14debb87e38273012558fea27ac10b44b61260e3a88358e39", size: 129955811 },
+    Entry { name: "pp-doclayoutv4.onnx", sha256: "88729081d05408c7435a0c8766dc62f03d655767cca220bae00742e7a0cdf49a", size: 136864450 },
     Entry { name: "pp-formulanet-l.onnx", sha256: "e408f1d4e6d67c694a2c8f75dfd17d2e2668b1191c3c68d029d445b133be4bb5", size: 730379948 },
     Entry { name: "pp-formulanet-s.onnx", sha256: "0ee32c7bfbd9e586364f89f71860476ccb5334e35674a61f3df5e0553d6a6dcc", size: 231878904 },
     Entry { name: "pp-formulanet-tokenizer.json", sha256: "2811d82701ec97c192fa256aa2b4516929373870ae660326cc5b1dc879b95ff2", size: 2140014 },

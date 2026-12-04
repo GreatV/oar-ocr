@@ -328,8 +328,8 @@ impl OARStructureBuilder {
 
     /// Creates a PP-StructureV3-style document analysis pipeline.
     ///
-    /// This is the stack the benchmark tool's `structure-v3` case runs:
-    /// PP-DocLayoutV3 layout detection, PP-OCRv6 Tiny text detection and
+    /// The preset combines the following models:
+    /// PP-DocLayoutV4 layout detection, PP-OCRv6 Tiny text detection and
     /// recognition (the structure pipeline OCRs many small region crops, where
     /// the tiny recognizer's throughput wins and the larger layout and table
     /// models already dominate memory), PP-LCNet table classification,
@@ -352,8 +352,8 @@ impl OARStructureBuilder {
     pub fn pp_structurev3() -> Self {
         use super::ocr::PpOcrV6Size;
         let size = PpOcrV6Size::Tiny;
-        Self::new("pp-doclayoutv3.onnx")
-            .layout_model_name("PP-DocLayoutV3")
+        Self::new("pp-doclayoutv4.onnx")
+            .layout_model_name("PP-DocLayoutV4")
             .with_ocr(
                 size.detection_model(),
                 size.recognition_model(),
@@ -3829,13 +3829,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pp_structurev3_preset_sets_the_benchmark_stack() {
+    fn pp_structurev3_preset_selects_layout_ocr_and_tables() {
         let builder = OARStructureBuilder::pp_structurev3();
         assert_eq!(
             builder.layout_detection_model.as_path(),
-            Some(std::path::Path::new("pp-doclayoutv3.onnx"))
+            Some(std::path::Path::new("pp-doclayoutv4.onnx"))
         );
-        assert_eq!(builder.layout_model_name.as_deref(), Some("PP-DocLayoutV3"));
+        assert_eq!(builder.layout_model_name.as_deref(), Some("PP-DocLayoutV4"));
         assert_eq!(
             builder
                 .text_detection_model

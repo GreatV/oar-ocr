@@ -24,7 +24,7 @@
 //!
 //! ```bash
 //! cargo run --example layout_detection -- \
-//!     -m pp-doclayout_plus-l.onnx \
+//!     -m pp-doclayoutv4.onnx \
 //!     -o output/ --vis \
 //!     document1.jpg document2.jpg
 //! ```

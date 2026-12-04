@@ -10,25 +10,25 @@
 //! # Usage
 //!
 //! ```bash
-//! # Using PaddleOCR-VL model
+//! # Default PaddleOCR-VL-1.8 model
 //! cargo run -p oar-ocr-vl --example doc_parser -- \
-//!     --model-name paddleocr-vl \
-//!     --model-dir PaddlePaddle/PaddleOCR-VL \
-//!     --layout-dir PaddlePaddle/PP-DocLayoutV3_safetensors \
+//!     --model-name paddleocr-vl-1.8 \
+//!     --model-dir PaddlePaddle/PaddleOCR-VL-1.8 \
+//!     --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors \
 //!     document.jpg
 //!
 //! # Using PaddleOCR-VL-1.5 model
 //! cargo run -p oar-ocr-vl --example doc_parser -- \
 //!     --model-name paddleocr-vl-1.5 \
 //!     --model-dir PaddlePaddle/PaddleOCR-VL-1.5 \
-//!     --layout-dir PaddlePaddle/PP-DocLayoutV3_safetensors \
+//!     --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors \
 //!     document.jpg
 //!
 //! # Using PaddleOCR-VL-1.6 model
 //! cargo run -p oar-ocr-vl --example doc_parser -- \
 //!     --model-name paddleocr-vl-1.6 \
 //!     --model-dir PaddlePaddle/PaddleOCR-VL-1.6 \
-//!     --layout-dir PaddlePaddle/PP-DocLayoutV3_safetensors \
+//!     --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors \
 //!     document.jpg
 //!
 //! # Using PaddleOCR-VL-1.8 with PP-DocLayoutV4, rectifying crops of
@@ -44,34 +44,32 @@
 //! cargo run -p oar-ocr-vl --example doc_parser -- \
 //!     --model-name glmocr \
 //!     --model-dir zai-org/GLM-OCR \
-//!     --layout-dir PaddlePaddle/PP-DocLayoutV3_safetensors \
+//!     --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors \
 //!     document.jpg
 //!
 //! # Using TeleOCR model
 //! cargo run -p oar-ocr-vl --example doc_parser -- \
 //!     --model-name teleocr \
 //!     --model-dir XingChen-AGI/TeleOCR \
-//!     --layout-dir PaddlePaddle/PP-DocLayoutV3_safetensors \
+//!     --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors \
 //!     document.jpg
 //!
 //! # Using WeVisDoc model
 //! cargo run -p oar-ocr-vl --example doc_parser -- \
 //!     --model-name wevisdoc \
 //!     --model-dir Tencent/WeVisDoc-2B \
-//!     --layout-dir PaddlePaddle/PP-DocLayoutV3_safetensors \
+//!     --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors \
 //!     document.jpg
 //!
 //! # Using jina-ocr-v1 model
 //! cargo run -p oar-ocr-vl --example doc_parser -- \
 //!     --model-name jina-ocr \
 //!     --model-dir jinaai/jina-ocr-v1 \
-//!     --layout-dir PaddlePaddle/PP-DocLayoutV3_safetensors \
+//!     --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors \
 //!     document.jpg
 //! ```
 //!
-//! The layout directory's `config.json` selects the detector: a
-//! `pp_doclayout_v4` checkpoint loads `PpDocLayoutV4`, any other
-//! `PpDocLayout`.
+//! Each layout checkpoint identifies its detector in `config.json`.
 
 mod utils;
 
@@ -84,8 +82,8 @@ use tracing::{error, info};
 use oar_ocr_vl::utils::image::load_image;
 use oar_ocr_vl::utils::parse_device;
 use oar_ocr_vl::{
-    DocParserOptions, LayoutDeformOptions, LayoutPageParser, LayoutSource, PageParser, PpDocLayout,
-    PpDocLayoutV4, RecognitionBackend,
+    DocParserOptions, LayoutDeformOptions, LayoutPageParser, LayoutSource, PageParser,
+    PpDocLayoutSource, RecognitionBackend,
 };
 
 /// Recognition model type
@@ -129,7 +127,7 @@ enum ModelName {
 )]
 struct Args {
     /// Recognition model to use
-    #[arg(short = 'n', long, value_enum, default_value = "paddleocr-vl-1.5")]
+    #[arg(short = 'n', long, value_enum, default_value = "paddleocr-vl-1.8")]
     model_name: ModelName,
 
     /// Path to the model directory
@@ -218,15 +216,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     info!("Loading PP-DocLayout...");
-    if oar_ocr_vl::pp_doclayout::checkpoint_model_type(&args.layout_dir)? == "pp_doclayout_v4" {
-        info!("Layout model: PP-DocLayoutV4");
-        let layout = PpDocLayoutV4::from_dir(&args.layout_dir, device.clone())?;
-        run_model(layout, device, options, &existing_images, &args)
-    } else {
-        let layout = PpDocLayout::from_dir(&args.layout_dir, device.clone())?;
-        info!("Layout model: {:?}", layout.version());
-        run_model(layout, device, options, &existing_images, &args)
-    }
+    let layout = PpDocLayoutSource::from_dir(&args.layout_dir, device.clone())?;
+    run_model(layout, device, options, &existing_images, &args)
 }
 
 fn run_model<L: LayoutSource>(

@@ -8,7 +8,7 @@
 //! - table recognition (OTSL, converted to HTML in document parsing)
 //!
 //! The checkpoint ships an optional PTPv2 parallel draft under `ptp2/`; [`VenusOcr::from_dir_with_ptp2`] loads it
-//! for lossless speculative decoding. Full pages are parsed by pairing the model with PP-DocLayoutV3 in a
+//! for lossless speculative decoding. Full pages are parsed by pairing the model with PP-DocLayout in a
 //! [`LayoutPageParser`](crate::LayoutPageParser), following the VenusOCR SDK: chart and seal regions are kept
 //! as images.
 

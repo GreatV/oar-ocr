@@ -388,14 +388,15 @@ fn run(cli: Cli) -> Result<()> {
             )
         }
         Command::Parse(args) => {
-            let batch_size = args.model.context("missing --model")?.pages_per_request();
+            let model = args.model.unwrap_or(AnyPageParserModel::PaddleOcrVl1_8);
+            let batch_size = model.pages_per_request();
             let mut options = AnyPageParserOptions::default();
             if let Some(tokens) = args.max_tokens {
                 options = options.with_max_new_tokens(tokens);
             }
             if multi {
                 let make_replica =
-                    replica_factory(&devices, |device: &str| load_parser(args, device));
+                    replica_factory(&devices, |device: &str| load_parser(args, model, device));
                 tracing::info!(
                     "Page parsers loading on {} device(s); parsing {total_pages} page(s)",
                     devices.len()
@@ -416,7 +417,7 @@ fn run(cli: Cli) -> Result<()> {
                     },
                 );
             }
-            let parser = load_parser(args, &devices[0])?;
+            let parser = load_parser(args, model, &devices[0])?;
             tracing::info!("Page parser loaded; parsing {total_pages} page(s)");
             process_inputs(
                 inputs,
@@ -579,7 +580,11 @@ fn probe_classic_device(device: &str) -> Result<()> {
     Ok(())
 }
 
-fn load_parser(args: &args::Parse, device: &str) -> Result<AnyPageParser> {
+fn load_parser(
+    args: &args::Parse,
+    model: AnyPageParserModel,
+    device: &str,
+) -> Result<AnyPageParser> {
     if device.starts_with("cuda:") {
         ensure!(
             cfg!(feature = "cuda"),
@@ -592,9 +597,6 @@ fn load_parser(args: &args::Parse, device: &str) -> Result<AnyPageParser> {
             "Metal requires macOS and a build with --features metal; use --device cpu instead"
         );
     }
-    let model = args
-        .model
-        .context("specify --model, or use --list-models")?;
     if let Some(dir) = &args.layout_dir {
         ensure!(
             dir.is_dir(),
@@ -615,7 +617,7 @@ fn load_parser(args: &args::Parse, device: &str) -> Result<AnyPageParser> {
             options = options.with_layout_dir(layout);
         }
         return AnyPageParser::from_dir_with_options(model, dir, device, &options)
-            .context("could not load the local parser; check that the checkpoint matches --model, and provide --layout-dir for PaddleOCR-VL, GLM-OCR, or TeleOCR");
+            .context("could not load the local parser; check that the checkpoint matches --model, and provide --layout-dir for layout-composed models");
     }
     #[cfg(feature = "auto-download")]
     {

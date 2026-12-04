@@ -31,7 +31,7 @@
 //! - `ovisocr2` - OvisOCR2 end-to-end page-to-Markdown parser (Qwen3.5)
 //! - `ovisocr3` - OvisOCR3 Markdown, structured-page, and region recognition (Qwen3.5)
 //! - `oxr` - SoMark OXR-1.0 region recognition and PP-DocLayout page parsing
-//! - `venusocr` - VenusOCR 2.0 region recognition with optional PTPv2 speculative decoding, and PP-DocLayoutV3 page
+//! - `venusocr` - VenusOCR 2.0 region recognition with optional PTPv2 speculative decoding, and PP-DocLayout page
 //!   parsing (SigLIP NaViT vision + Qwen3)
 //! - `unlimited_ocr` - Unlimited-OCR-2 single- and multi-page parsing
 //!   (DeepEncoder + DeepSeek-V2 MoE with DASH block-sparse attention)
@@ -59,6 +59,9 @@
 //! Everything here runs on Candle, including layout detection via
 //! [`PpDocLayout`] and [`PpDocLayoutV4`], so `ort` never enters the dependency tree. To source layout
 //! from somewhere else, implement [`LayoutSource`].
+//!
+//! The default CLI parser pairs [`AnyPageParserModel::PaddleOcrVl1_8`] with
+//! `PaddlePaddle/PP-DocLayoutV4_safetensors`.
 //!
 //! GPU acceleration is gated behind the `cuda` feature. Parse device strings
 //! with [`utils::parse_device`]:
@@ -206,6 +209,8 @@ pub use layout::{
 };
 pub use pipeline::page_parser::{LayoutPageParser, LayoutPageParserOptions};
 pub use pipeline::page_preprocessing::PagePreprocessor;
-pub use pp_doclayout::{PpDocLayout, PpDocLayoutV4, PpDocLayoutV4Config, PpDocLayoutVersion};
+pub use pp_doclayout::{
+    PpDocLayout, PpDocLayoutSource, PpDocLayoutV4, PpDocLayoutV4Config, PpDocLayoutVersion,
+};
 pub use runtime::device::auto_device;
 pub use structure::{LayoutElement, LayoutElementType, StructureResult, TableResult, TableType};
