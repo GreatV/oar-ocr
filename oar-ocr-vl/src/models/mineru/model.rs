@@ -79,6 +79,9 @@ impl MinerUTaskPrompt {
     }
 }
 
+#[cfg(feature = "cuda")]
+const MAX_REGION_SLOTS: usize = 8;
+
 pub struct MinerU {
     pub(super) image_analysis: bool,
     device: Device,
@@ -452,15 +455,31 @@ impl MinerU {
             });
         };
 
+        #[cfg(feature = "cuda")]
+        let graph = if batch_size > 1 && step_top.is_none() && self.preferred_batch_size() > 1 {
+            self.text.batch_graph(
+                batch_size.min(MAX_REGION_SLOTS).next_power_of_two(),
+                max_seq_len,
+                max_new_tokens,
+                &self.lm_head,
+            )?
+        } else {
+            None
+        };
+        #[cfg(feature = "cuda")]
+        let ragged = graph.is_some();
+        #[cfg(not(feature = "cuda"))]
+        let ragged = false;
+
         let mut batch_embeds: Vec<Tensor> = Vec::with_capacity(batch_size);
         let mut rope_deltas: Vec<i64> = Vec::with_capacity(batch_size);
         let mut batch_position_ids: Vec<Tensor> = Vec::with_capacity(batch_size);
         let mut embed_offset = 0usize;
-        let mut history_tokens: Vec<Vec<u32>> = all_input_ids.clone();
+        let mut history_tokens = all_input_ids;
 
-        for (i, input_ids) in all_input_ids.iter().enumerate() {
+        for (i, input_ids) in history_tokens.iter().enumerate() {
             let seq_len = input_ids.len();
-            let pad_len = max_seq_len - seq_len;
+            let pad_len = if ragged { 0 } else { max_seq_len - seq_len };
             let image_token_count = image_token_counts[i];
 
             let image_embeds = image_embeds_all
@@ -543,6 +562,26 @@ impl MinerU {
                 pos_ids
             };
             batch_position_ids.push(pos_ids);
+        }
+
+        #[cfg(feature = "cuda")]
+        if let Some(graph) = graph {
+            let prompts = batch_embeds
+                .into_iter()
+                .zip(batch_position_ids)
+                .zip(rope_deltas)
+                .zip(history_tokens)
+                .map(|(((embeds, positions), delta), history)| {
+                    let next_position = history.len() as i64 + delta;
+                    RegionPrompt {
+                        embeds,
+                        positions,
+                        next_position,
+                        history,
+                    }
+                })
+                .collect::<Vec<_>>();
+            return self.generate_regions(&graph, prompts, max_new_tokens);
         }
 
         let batch_refs: Vec<&Tensor> = batch_embeds.iter().collect();
@@ -715,6 +754,18 @@ impl MinerU {
         &self.tokenizer
     }
 
+    pub(super) fn preferred_batch_size(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if self.text.supports_batch_graph()
+            && self.gpu_greedy_sampling
+            && self.sampling_params().is_greedy()
+            && self.repetition_penalty <= 1.
+        {
+            return MAX_REGION_SLOTS;
+        }
+        1
+    }
+
     fn sampling_params(&self) -> SamplingParams {
         SamplingParams {
             repetition_penalty: self.repetition_penalty,
@@ -761,6 +812,11 @@ fn load_generation_config(path: impl AsRef<Path>) -> Result<Option<MinerUGenerat
         "generation_config.json",
     )
 }
+
+#[cfg(feature = "cuda")]
+mod batch;
+#[cfg(feature = "cuda")]
+use batch::RegionPrompt;
 
 struct SamplingParams {
     repetition_penalty: f32,
@@ -856,14 +912,7 @@ fn select_greedy_token_cuda(
         .reshape((1, vocab_size))
         .and_then(|logits| logits.contiguous())
         .map_err(|e| candle_to_ocr_inference("MinerU2.5", "reshape GPU logits", e))?;
-    let banned = no_repeat_ngram_banned_tokens(history, no_repeat_ngram_size);
-    if !banned.is_empty() {
-        let banned = Tensor::new(banned, logits.device())
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "upload banned token ids", e))?;
-        logits.inplace_op2(&banned, &MaskTokenIds).map_err(|e| {
-            candle_to_ocr_inference("MinerU2.5", "apply GPU no-repeat-ngram mask", e)
-        })?;
-    }
+    mask_repeated_ngrams(&logits, history, no_repeat_ngram_size)?;
     let tokens = match logits.dtype() {
         DType::BF16 => logits.apply_op1_no_bwd(&ArgmaxFirstBf16),
         DType::F32 => logits.apply_op1_no_bwd(&ArgmaxFirstF32),
@@ -878,6 +927,23 @@ fn select_greedy_token_cuda(
         .i(0)
         .and_then(|token| token.to_scalar::<u32>())
         .map_err(|e| candle_to_ocr_inference("MinerU2.5", "copy selected token", e))
+}
+
+#[cfg(feature = "cuda")]
+fn mask_repeated_ngrams(
+    logits: &Tensor,
+    history: &[u32],
+    no_repeat_ngram_size: usize,
+) -> Result<(), Error> {
+    let banned = no_repeat_ngram_banned_tokens(history, no_repeat_ngram_size);
+    if !banned.is_empty() {
+        let banned = Tensor::new(banned, logits.device())
+            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "upload banned token ids", e))?;
+        logits.inplace_op2(&banned, &MaskTokenIds).map_err(|e| {
+            candle_to_ocr_inference("MinerU2.5", "apply GPU no-repeat-ngram mask", e)
+        })?;
+    }
+    Ok(())
 }
 
 fn apply_sampling_processors(logits: &mut [f32], history: &[u32], params: &SamplingParams) {

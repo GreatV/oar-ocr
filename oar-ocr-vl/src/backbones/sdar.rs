@@ -22,10 +22,11 @@ use crate::error::Error;
 use crate::runtime::attention::CausalMaskCache;
 use crate::runtime::cache::TrimmableKvCache;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
-use crate::runtime::tensor::rope_native;
+use crate::runtime::layers::{ParallelLinear, residual_rms_norm, silu_mul};
+use crate::runtime::tensor::{RotaryTables, rope_native};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::{
-    Embedding, Linear, Module, RmsNorm, VarBuilder, embedding, linear, linear_no_bias, rms_norm,
+    Embedding, Linear, Module, RmsNorm, VarBuilder, embedding, linear_no_bias, rms_norm,
 };
 use serde::Deserialize;
 
@@ -348,9 +349,7 @@ impl SdarKvCache {
 
 #[derive(Debug)]
 struct SdarAttention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
+    qkv: ParallelLinear<3>,
     o_proj: Linear,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
@@ -376,26 +375,20 @@ impl SdarAttention {
         let head_dim = cfg.head_dim()?;
         let q_dim = cfg.num_attention_heads * head_dim;
         let kv_dim = cfg.num_key_value_heads * head_dim;
-        let mk = |i: usize, o: usize, name: &str, vb: VarBuilder| -> Result<Linear, Error> {
-            if cfg.attention_bias {
-                linear(i, o, vb)
-            } else {
-                linear_no_bias(i, o, vb)
-            }
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", name, e))
-        };
-        let q_proj = mk(cfg.hidden_size, q_dim, "load q_proj", vb.pp("q_proj"))?;
-        let k_proj = mk(cfg.hidden_size, kv_dim, "load k_proj", vb.pp("k_proj"))?;
-        let v_proj = mk(cfg.hidden_size, kv_dim, "load v_proj", vb.pp("v_proj"))?;
-        let o_proj = mk(q_dim, cfg.hidden_size, "load o_proj", vb.pp("o_proj"))?;
+        let qkv = ParallelLinear::load_with_bias(
+            cfg.hidden_size,
+            [("q_proj", q_dim), ("k_proj", kv_dim), ("v_proj", kv_dim)],
+            cfg.attention_bias,
+            vb.clone(),
+        )?;
+        let o_proj =
+            candle_nn::linear_b(q_dim, cfg.hidden_size, cfg.attention_bias, vb.pp("o_proj"))?;
         let q_norm = rms_norm(head_dim, cfg.rms_norm_eps, vb.pp("q_norm"))
             .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load q_norm", e))?;
         let k_norm = rms_norm(head_dim, cfg.rms_norm_eps, vb.pp("k_norm"))
             .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load k_norm", e))?;
         Ok(Self {
-            q_proj,
-            k_proj,
-            v_proj,
+            qkv,
             o_proj,
             q_norm,
             k_norm,
@@ -406,11 +399,61 @@ impl SdarAttention {
         })
     }
 
+    fn project_qkv(
+        &self,
+        hidden: &Tensor,
+        rope: &RotaryTables,
+    ) -> Result<(Tensor, Tensor, Tensor), Error> {
+        let (b, s, _) = hidden.dims3()?;
+        #[cfg(feature = "cuda")]
+        if b == 1
+            && self.head_dim == 128
+            && let Some(table) = &rope.packed
+        {
+            use crate::runtime::cuda::dynamic_kv::FusedRmsNormRopeBf16;
+            let packed = self.qkv.forward_packed(hidden)?;
+            let q_width = self.num_heads * self.head_dim;
+            let apply = |norm: &RmsNorm, num_heads, projection_offset, include_v| {
+                packed.apply_op3_no_bwd(
+                    table,
+                    norm.weight(),
+                    &FusedRmsNormRopeBf16 {
+                        projection_width: q_width + 2 * self.num_kv_heads * self.head_dim,
+                        projection_offset,
+                        num_heads,
+                        query_len: s,
+                        head_dim: self.head_dim,
+                        eps: norm.eps() as f32,
+                        include_v,
+                    },
+                )
+            };
+            let q = apply(&self.q_norm, self.num_heads, 0, false)?;
+            let kv = apply(&self.k_norm, self.num_kv_heads, q_width, true)?;
+            return Ok((q, kv.get(0)?, kv.get(1)?));
+        }
+        let [q, k, v] = self.qkv.forward(hidden)?;
+        let heads = |x: Tensor, n, norm: Option<&RmsNorm>| -> candle_core::Result<Tensor> {
+            let x = x.reshape((b, s, n, self.head_dim))?;
+            let x = match norm {
+                Some(norm) => norm.forward(&x.contiguous()?)?,
+                None => x,
+            };
+            x.transpose(1, 2)?.contiguous()
+        };
+        let q = heads(q, self.num_heads, Some(&self.q_norm))?;
+        let k = heads(k, self.num_kv_heads, Some(&self.k_norm))?;
+        Ok((
+            rope_native(&q, &rope.cos, &rope.sin, "SDAR")?,
+            rope_native(&k, &rope.cos, &rope.sin, "SDAR")?,
+            heads(v, self.num_kv_heads, None)?,
+        ))
+    }
+
     fn forward(
         &self,
         hidden: &Tensor,
-        cos: &Tensor,
-        sin: &Tensor,
+        rope: &RotaryTables,
         mask: Option<&Tensor>,
         cache: &mut LayerKvCache,
         mode: AttentionMode,
@@ -419,32 +462,7 @@ impl SdarAttention {
             .dims3()
             .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "attn dims", e))?;
 
-        let project =
-            |proj: &Linear, heads: usize, norm: Option<&RmsNorm>| -> Result<Tensor, Error> {
-                let x = proj
-                    .forward(hidden)
-                    .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "attn proj", e))?;
-                let x = x
-                    .reshape((b, s, heads, self.head_dim))
-                    .map_err(|e| proc_err("SDAR attn reshape", e))?;
-                let x = match norm {
-                    Some(n) => n.forward(&x).map_err(|e| {
-                        candle_to_ocr_inference("MinerU-Diffusion", "attn qk-norm", e)
-                    })?,
-                    None => x,
-                };
-                x.transpose(1, 2)
-                    .map_err(|e| proc_err("SDAR attn transpose", e))?
-                    .contiguous()
-                    .map_err(|e| proc_err("SDAR attn contiguous", e))
-            };
-
-        let q = project(&self.q_proj, self.num_heads, Some(&self.q_norm))?;
-        let k = project(&self.k_proj, self.num_kv_heads, Some(&self.k_norm))?;
-        let v = project(&self.v_proj, self.num_kv_heads, None)?;
-
-        let q = rope_native(&q, cos, sin, "SDAR")?;
-        let k = rope_native(&k, cos, sin, "SDAR")?;
+        let (q, k, v) = self.project_qkv(hidden, rope)?;
 
         // Committed causal/decode KV uses appendable backing storage. SDAR's
         // in-flight block overwrites private contiguous scratch; the committed
@@ -493,6 +511,10 @@ impl SdarAttention {
                 .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "segmented GQA", e))?
             }
         };
+        self.project_attention_output(&attn, b, s)
+    }
+
+    fn project_attention_output(&self, attn: &Tensor, b: usize, s: usize) -> Result<Tensor, Error> {
         let attn = attn
             .transpose(1, 2)
             .map_err(|e| proc_err("SDAR attn out transpose", e))?
@@ -506,8 +528,7 @@ impl SdarAttention {
     fn forward_batch(
         &self,
         hidden: &Tensor,
-        cos: &Tensor,
-        sin: &Tensor,
+        rope: &RotaryTables,
         caches: &mut [&mut LayerKvCache],
         mode: AttentionMode,
         masks: &mut CausalMaskCache,
@@ -523,39 +544,7 @@ impl SdarAttention {
                 ),
             });
         }
-        let project =
-            |proj: &Linear, heads: usize, norm: Option<&RmsNorm>| -> Result<Tensor, Error> {
-                let x = proj
-                    .forward(hidden)
-                    .map_err(|e| candle_to_ocr_inference("Qwen3", "batched attn proj", e))?;
-                let x = x
-                    .reshape((b, s, heads, self.head_dim))
-                    .map_err(|e| proc_err("batched Qwen3 attn reshape", e))?;
-                let x = match norm {
-                    Some(n) => n
-                        .forward(&x)
-                        .map_err(|e| candle_to_ocr_inference("Qwen3", "batched attn qk-norm", e))?,
-                    None => x,
-                };
-                x.transpose(1, 2)
-                    .and_then(|x| x.contiguous())
-                    .map_err(|e| proc_err("batched Qwen3 attn transpose", e))
-            };
-        let q = project(&self.q_proj, self.num_heads, Some(&self.q_norm))?;
-        let k = project(&self.k_proj, self.num_kv_heads, Some(&self.k_norm))?;
-        let v = project(&self.v_proj, self.num_kv_heads, None)?;
-        let cos = cos
-            .narrow(0, 0, 1)
-            .and_then(|x| x.squeeze(0))
-            .and_then(|x| x.unsqueeze(1))
-            .map_err(|e| proc_err("batched Qwen3 rope cos shape", e))?;
-        let sin = sin
-            .narrow(0, 0, 1)
-            .and_then(|x| x.squeeze(0))
-            .and_then(|x| x.unsqueeze(1))
-            .map_err(|e| proc_err("batched Qwen3 rope sin shape", e))?;
-        let q = rope_native(&q, &cos, &sin, "SDAR")?;
-        let k = rope_native(&k, &cos, &sin, "SDAR")?;
+        let (q, k, v) = self.project_qkv(hidden, rope)?;
         let n_rep = self.num_heads / self.num_kv_heads;
         let mut rows = Vec::with_capacity(b);
         // Projection and MLP work stay batched, but variable-length forked KV
@@ -600,46 +589,35 @@ impl SdarAttention {
                 .map_err(|e| candle_to_ocr_inference("Qwen3", "batched segmented GQA", e))?,
             );
         }
-        let row_refs = rows.iter().collect::<Vec<_>>();
-        let attn = Tensor::cat(&row_refs, 0)
-            .and_then(|x| x.transpose(1, 2))
-            .and_then(|x| x.reshape((b, s, self.num_heads * self.head_dim)))
-            .map_err(|e| proc_err("batched Qwen3 attention output", e))?;
-        self.o_proj
-            .forward(&attn)
-            .map_err(|e| candle_to_ocr_inference("Qwen3", "batched o_proj", e))
+        let attn = Tensor::cat(&rows, 0)?;
+        self.project_attention_output(&attn, b, s)
     }
 }
 
 #[derive(Debug)]
 struct SdarMlp {
-    gate: Linear,
-    up: Linear,
+    gate_up: ParallelLinear<2>,
     down: Linear,
 }
 
 impl SdarMlp {
     fn load(cfg: &SdarConfig, vb: VarBuilder) -> Result<Self, Error> {
-        let gate = linear_no_bias(cfg.hidden_size, cfg.intermediate_size, vb.pp("gate_proj"))
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load gate_proj", e))?;
-        let up = linear_no_bias(cfg.hidden_size, cfg.intermediate_size, vb.pp("up_proj"))
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load up_proj", e))?;
+        let gate_up = ParallelLinear::load(
+            cfg.hidden_size,
+            [
+                ("gate_proj", cfg.intermediate_size),
+                ("up_proj", cfg.intermediate_size),
+            ],
+            vb.clone(),
+        )?;
         let down = linear_no_bias(cfg.intermediate_size, cfg.hidden_size, vb.pp("down_proj"))
             .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load down_proj", e))?;
-        Ok(Self { gate, up, down })
+        Ok(Self { gate_up, down })
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
-        let gate = self
-            .gate
-            .forward(x)
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "gate_proj", e))?;
-        let gate = candle_nn::ops::silu(&gate).map_err(|e| proc_err("SDAR silu", e))?;
-        let up = self
-            .up
-            .forward(x)
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "up_proj", e))?;
-        let prod = (gate * up).map_err(|e| proc_err("SDAR mlp mul", e))?;
+        let [gate, up] = self.gate_up.forward(x)?;
+        let prod = silu_mul(&gate, &up)?;
         self.down
             .forward(&prod)
             .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "down_proj", e))
@@ -647,7 +625,7 @@ impl SdarMlp {
 }
 
 #[derive(Debug)]
-struct SdarLayer {
+pub(crate) struct SdarLayer {
     input_layernorm: RmsNorm,
     self_attn: SdarAttention,
     post_attention_layernorm: RmsNorm,
@@ -674,54 +652,13 @@ impl SdarLayer {
         })
     }
 
-    fn forward(
+    fn feed_forward(
         &self,
-        hidden: &Tensor,
-        cos: &Tensor,
-        sin: &Tensor,
-        mask: Option<&Tensor>,
-        cache: &mut LayerKvCache,
-        mode: AttentionMode,
-    ) -> Result<Tensor, Error> {
-        let normed = self
-            .input_layernorm
-            .forward(hidden)
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "input_layernorm", e))?;
-        let attn = self
-            .self_attn
-            .forward(&normed, cos, sin, mask, cache, mode)?;
-        let hidden = (hidden + attn).map_err(|e| proc_err("SDAR attn residual", e))?;
-        let normed = self
-            .post_attention_layernorm
-            .forward(&hidden)
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "post_attn_ln", e))?;
-        let mlp = self.mlp.forward(&normed)?;
-        (hidden + mlp).map_err(|e| proc_err("SDAR mlp residual", e))
-    }
-
-    fn forward_batch(
-        &self,
-        hidden: &Tensor,
-        cos: &Tensor,
-        sin: &Tensor,
-        caches: &mut [&mut LayerKvCache],
-        mode: AttentionMode,
-        masks: &mut CausalMaskCache,
-    ) -> Result<Tensor, Error> {
-        let normed = self
-            .input_layernorm
-            .forward(hidden)
-            .map_err(|e| candle_to_ocr_inference("Qwen3", "batched input_layernorm", e))?;
-        let attn = self
-            .self_attn
-            .forward_batch(&normed, cos, sin, caches, mode, masks)?;
-        let hidden = (hidden + attn).map_err(|e| proc_err("batched Qwen3 attn residual", e))?;
-        let normed = self
-            .post_attention_layernorm
-            .forward(&hidden)
-            .map_err(|e| candle_to_ocr_inference("Qwen3", "batched post-attn norm", e))?;
-        let mlp = self.mlp.forward(&normed)?;
-        (hidden + mlp).map_err(|e| proc_err("batched Qwen3 MLP residual", e))
+        residual: &Tensor,
+        attention: &Tensor,
+    ) -> Result<(Tensor, Tensor), Error> {
+        let (sum, normed) = residual_rms_norm(residual, attention, &self.post_attention_layernorm)?;
+        Ok((sum, self.mlp.forward(&normed)?))
     }
 }
 
@@ -767,6 +704,33 @@ impl SdarModel {
             dtype,
             device: vb.device().clone(),
         })
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn prepare_ar_cuda_graph(
+        &self,
+        graph: &mut Option<crate::runtime::decoder_graph::slots::SlotGraph>,
+        prompt: usize,
+        budget: usize,
+    ) -> Result<bool, Error> {
+        use crate::runtime::decoder_graph::{
+            decoder_cache_capacity,
+            slots::{SlotDecoder, SlotGraph},
+        };
+        const LIMIT: usize = 16384;
+        if !self.supports_slots() || prompt.saturating_add(budget) > LIMIT {
+            return Ok(false);
+        }
+        let Some(cap) = decoder_cache_capacity(prompt, budget, LIMIT) else {
+            return Ok(false);
+        };
+        if graph.as_ref().is_none_or(|g| g.cache_len < cap) {
+            if let Some(old) = graph.take() {
+                old.dispose();
+            }
+            *graph = Some(SlotGraph::capture(self, 1, cap, &self.lm_head)?);
+        }
+        Ok(true)
     }
 
     pub fn num_layers(&self) -> usize {
@@ -861,21 +825,18 @@ impl SdarModel {
             });
         }
         let (cos, sin) = self.rope_for_batch(positions)?;
-        let mut hidden = inputs_embeds.clone();
+        let rope = RotaryTables::new(cos.squeeze(0)?.unsqueeze(1)?, sin.squeeze(0)?.unsqueeze(1)?)?;
         let mode = AttentionMode {
             store_kv: true,
             is_causal: true,
         };
-        for (layer_index, layer) in self.layers.iter().enumerate() {
-            let mut layer_caches = caches
+        self.forward_layers(inputs_embeds, |index, attn, normed| {
+            let mut rows = caches
                 .iter_mut()
-                .map(|cache| &mut cache.layers[layer_index])
+                .map(|cache| &mut cache.layers[index])
                 .collect::<Vec<_>>();
-            hidden = layer.forward_batch(&hidden, &cos, &sin, &mut layer_caches, mode, masks)?;
-        }
-        self.norm
-            .forward(&hidden)
-            .map_err(|e| candle_to_ocr_inference("Qwen3", "batched final norm", e))
+            attn.forward_batch(normed, &rope, &mut rows, mode, masks)
+        })
     }
 
     fn forward_inner(
@@ -888,17 +849,38 @@ impl SdarModel {
         is_causal: bool,
     ) -> Result<Tensor, Error> {
         let (cos, sin) = self.rope_for(positions)?;
-        let mut hidden = inputs_embeds.clone();
+        let rope = RotaryTables::new(cos, sin)?;
         let mode = AttentionMode {
             store_kv,
             is_causal,
         };
-        for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter_mut()) {
-            hidden = layer.forward(&hidden, &cos, &sin, mask, layer_cache, mode)?;
+        self.forward_layers(inputs_embeds, |index, attn, normed| {
+            let layer_cache = cache
+                .layers
+                .get_mut(index)
+                .ok_or_else(|| Error::invalid_input("SDAR KV cache is missing a decoder layer"))?;
+            attn.forward(normed, &rope, mask, layer_cache, mode)
+        })
+    }
+
+    fn forward_layers(
+        &self,
+        embeds: &Tensor,
+        mut attention: impl FnMut(usize, &SdarAttention, &Tensor) -> Result<Tensor, Error>,
+    ) -> Result<Tensor, Error> {
+        let input_norm = |i| {
+            self.layers
+                .get(i)
+                .map_or(&self.norm, |l: &SdarLayer| &l.input_layernorm)
+        };
+        let mut residual = embeds.clone();
+        let mut normed = input_norm(0).forward(embeds)?;
+        for (index, layer) in self.layers.iter().enumerate() {
+            let delta = attention(index, &layer.self_attn, &normed)?;
+            let (sum, mlp) = layer.feed_forward(&residual, &delta)?;
+            (residual, normed) = residual_rms_norm(&sum, &mlp, input_norm(index + 1))?;
         }
-        self.norm
-            .forward(&hidden)
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "final norm", e))
+        Ok(normed)
     }
 
     /// Project hidden states `(1, S, hidden)` to logits `(1, S, vocab)`.
@@ -909,9 +891,145 @@ impl SdarModel {
     }
 }
 
+#[cfg(feature = "cuda")]
+impl crate::runtime::decoder_graph::slots::SlotLayer for SdarLayer {
+    fn kv_shape(&self) -> (usize, usize) {
+        (self.self_attn.num_kv_heads, self.self_attn.head_dim)
+    }
+    fn scale(&self) -> f64 {
+        self.self_attn.scale
+    }
+    fn input_norm(&self) -> &RmsNorm {
+        &self.input_layernorm
+    }
+    fn project_normed(
+        &self,
+        normed: &Tensor,
+        rope: &RotaryTables,
+    ) -> Result<(Tensor, Tensor, Tensor), Error> {
+        self.self_attn.project_qkv(normed, rope)
+    }
+    fn feed_forward(&self, residual: &Tensor, output: &Tensor) -> Result<(Tensor, Tensor), Error> {
+        let (b, s, _) = residual.dims3()?;
+        let delta = self.self_attn.project_attention_output(output, b, s)?;
+        self.feed_forward(residual, &delta)
+    }
+}
+#[cfg(feature = "cuda")]
+impl crate::runtime::decoder_graph::slots::SlotDecoder for SdarModel {
+    type Layer = SdarLayer;
+    const POSITION_AXES: usize = 1;
+    fn name(&self) -> &'static str {
+        "SDAR"
+    }
+    fn embedding(&self) -> &Embedding {
+        &self.embed_tokens
+    }
+    fn layers(&self) -> &[Self::Layer] {
+        &self.layers
+    }
+    fn final_norm(&self) -> &candle_nn::RmsNorm {
+        &self.norm
+    }
+    fn angles(&self, positions: &Tensor) -> Result<RotaryTables, Error> {
+        let (cos, sin) = self.rotary.forward_multi_axis(positions, self.dtype)?;
+        Ok(RotaryTables::new(cos, sin)?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn causal_graph_matches_eager_tokens_after_slot_reuse() -> Result<(), Error> {
+        use crate::runtime::cuda::ArgmaxFirstBf16;
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cfg: SdarConfig = serde_json::from_value(serde_json::json!({
+            "vocab_size":97,"hidden_size":256,"intermediate_size":384,"num_hidden_layers":2,
+            "num_attention_heads":2,"num_key_value_heads":1,"max_position_embeddings":512
+        }))
+        .unwrap();
+        // Use repeatable weights without loading a checkpoint.
+        device.set_seed(42)?;
+        let vars = candle_nn::VarMap::new();
+        // F32 initialization also works on devices without BF16 random kernels.
+        let _init = SdarModel::load(
+            &cfg,
+            VarBuilder::from_varmap(&vars, DType::F32, &device),
+            DType::F32,
+        )?;
+        let weights = vars
+            .data()
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, var)| Ok((key.clone(), var.as_tensor().detach().to_dtype(DType::BF16)?)))
+            .collect::<candle_core::Result<_>>()?;
+        let model = SdarModel::load(
+            &cfg,
+            VarBuilder::from_tensors(weights, DType::BF16, &device),
+            DType::BF16,
+        )?;
+        let token = |logits: &Tensor| -> candle_core::Result<u32> {
+            logits
+                .reshape((1, cfg.vocab_size))?
+                .apply_op1_no_bwd(&ArgmaxFirstBf16)?
+                .get(0)?
+                .to_scalar()
+        };
+        let mut graph = None;
+        for len in [17usize, 3] {
+            assert!(model.prepare_ar_cuda_graph(&mut graph, len, 5)?);
+            let graph = graph.as_ref().unwrap();
+            let ids = Tensor::arange(0u32, len as u32, &device)?.reshape((1, len))?;
+            let embeds = model.embed(&ids)?;
+            let pos = (0..len as i64).collect::<Vec<_>>();
+            let mut cache = SdarKvCache::new(model.num_layers());
+            let mut hidden = model
+                .forward_causal(&embeds, &pos, &mut cache, true)?
+                .narrow(1, len - 1, 1)?;
+            let mut logits = graph.prefill(
+                &model,
+                0,
+                &embeds,
+                &Tensor::from_slice(&pos, (1, 1, len), &device)?,
+            )?;
+            for step in 0..5 {
+                let expected_logits = model.lm_logits(&hidden)?.reshape((cfg.vocab_size,))?;
+                let actual_logits = logits.reshape((cfg.vocab_size,))?;
+                let max_diff = (actual_logits.to_dtype(DType::F32)?
+                    - expected_logits.to_dtype(DType::F32)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+                assert!(
+                    max_diff <= 0.05,
+                    "prompt {len}, token {step}: max logit diff {max_diff} exceeds 0.05"
+                );
+                let expected = token(&expected_logits)?;
+                let actual = token(&actual_logits)?;
+                let mut sorted = expected_logits.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+                sorted.sort_by(f32::total_cmp);
+                let margin = sorted[sorted.len() - 1] - sorted[sorted.len() - 2];
+                if margin > 0.05 {
+                    assert_eq!(
+                        actual, expected,
+                        "prompt {len}, token {step}: diff={max_diff}, margin={margin}"
+                    );
+                }
+                let position = (len + step) as u32;
+                logits = graph.decode(&[expected, position, 0, position + 1])?;
+                let embeds = model.embed(&Tensor::new(&[[expected]], &device)?)?;
+                hidden = model.forward_causal(&embeds, &[position as i64], &mut cache, true)?;
+            }
+        }
+        graph.unwrap().dispose();
+        Ok(())
+    }
 
     // The old transient path concatenated local committed KV on every call.
     fn check_transient(

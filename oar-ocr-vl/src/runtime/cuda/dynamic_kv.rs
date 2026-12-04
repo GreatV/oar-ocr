@@ -273,10 +273,12 @@ pub(crate) struct MarkRepetitionHistoryU8;
 
 pub(crate) struct DFlashRepetitionArgmaxBf16 {
     pub penalty: f32,
+    pub candle_ties: bool,
 }
 
 pub(crate) struct RepetitionArgmaxBf16 {
     pub penalty: f32,
+    pub candle_ties: bool,
 }
 
 impl InplaceOp2 for MarkRepetitionHistoryU8 {
@@ -370,7 +372,7 @@ impl CustomOp2 for RepetitionArgmaxBf16 {
             || logits.dtype() != candle_core::DType::BF16
             || history.dtype() != candle_core::DType::U8
             || !self.penalty.is_finite()
-            || self.penalty < 1.0
+            || self.penalty <= 0.0
         {
             candle_core::bail!(
                 "fused repetition argmax mismatch logits={:?}/{:?} history={:?}/{:?} penalty={}",
@@ -406,7 +408,8 @@ impl CustomOp2 for RepetitionArgmaxBf16 {
             rows as u32,
             vocab_size as u32,
             PARTITIONS_PER_ROW as u32,
-            self.penalty
+            self.penalty,
+            self.candle_ties as u32
         );
         unsafe {
             builder.launch(LaunchConfig {
@@ -425,7 +428,12 @@ impl CustomOp2 for RepetitionArgmaxBf16 {
         builder.arg(&partial_values);
         builder.arg(&partial_indices);
         builder.arg(&output);
-        candle_core::builder_arg!(builder, PARTITIONS_PER_ROW as u32, rows as u32);
+        candle_core::builder_arg!(
+            builder,
+            PARTITIONS_PER_ROW as u32,
+            rows as u32,
+            self.candle_ties as u32
+        );
         unsafe {
             builder.launch(LaunchConfig {
                 grid_dim: (rows as u32, 1, 1),
@@ -485,7 +493,7 @@ impl CustomOp3 for DFlashRepetitionArgmaxBf16 {
             || history.dtype() != candle_core::DType::U8
             || proposals.dtype() != candle_core::DType::U32
             || !self.penalty.is_finite()
-            || self.penalty < 1.0
+            || self.penalty <= 0.0
         {
             candle_core::bail!(
                 "fused DFlash repetition argmax mismatch logits={:?}/{:?} history={:?}/{:?} proposals={:?}/{:?} penalty={}",
@@ -527,7 +535,8 @@ impl CustomOp3 for DFlashRepetitionArgmaxBf16 {
             rows as u32,
             vocab_size as u32,
             PARTITIONS_PER_ROW as u32,
-            self.penalty
+            self.penalty,
+            self.candle_ties as u32
         );
         unsafe {
             builder.launch(LaunchConfig {
@@ -546,7 +555,12 @@ impl CustomOp3 for DFlashRepetitionArgmaxBf16 {
         builder.arg(&partial_values);
         builder.arg(&partial_indices);
         builder.arg(&output);
-        candle_core::builder_arg!(builder, PARTITIONS_PER_ROW as u32, rows as u32);
+        candle_core::builder_arg!(
+            builder,
+            PARTITIONS_PER_ROW as u32,
+            rows as u32,
+            self.candle_ties as u32
+        );
         unsafe {
             builder.launch(LaunchConfig {
                 grid_dim: (rows as u32, 1, 1),
@@ -596,7 +610,7 @@ impl InplaceOp2 for RepetitionPenaltyF32 {
             || logits.dtype() != candle_core::DType::F32
             || token_ids.dtype() != candle_core::DType::U32
             || !self.penalty.is_finite()
-            || self.penalty < 1.0
+            || self.penalty <= 0.0
         {
             candle_core::bail!(
                 "repetition penalty shape/dtype mismatch logits={:?}/{:?} ids={:?}/{:?} penalty={}",

@@ -242,6 +242,32 @@ pub(crate) fn rope_native(
         .map_err(|e| rotary_err(model_name, "apply", e))
 }
 
+/// Per-pass rotary tables shared by every attention layer. The CUDA BF16
+/// kernels read cosine and sine consecutively for a single sequence.
+pub(crate) struct RotaryTables {
+    pub cos: Tensor,
+    pub sin: Tensor,
+    #[cfg(feature = "cuda")]
+    pub packed: Option<Tensor>,
+}
+
+impl RotaryTables {
+    pub fn new(cos: Tensor, sin: Tensor) -> candle_core::Result<Self> {
+        #[cfg(feature = "cuda")]
+        let packed = if cos.device().is_cuda() && cos.dtype() == DType::BF16 && cos.dim(0)? == 1 {
+            Some(Tensor::cat(&[&cos, &sin], 0)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            cos,
+            sin,
+            #[cfg(feature = "cuda")]
+            packed,
+        })
+    }
+}
+
 /// [`rope_native`] over the leading `cos.dim(-1)` channels of `x`; the
 /// remaining channels pass through unchanged (partial rotary).
 pub(crate) fn rope_partial(

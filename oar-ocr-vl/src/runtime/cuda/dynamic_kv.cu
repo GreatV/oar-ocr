@@ -247,6 +247,26 @@ extern "C" __global__ void argmax_first_bf16_stage1(
   }
 }
 
+// Candle fast_argmax scans strided columns per lane, then halves its
+// reduction width with a strict comparison. Equal values are ordered by
+// bit-reversed lane id, then by column within the lane (up to 1024 lanes).
+__device__ uint32_t candle_argmax_rank(uint32_t col) {
+  return __brev(col & 1023u) | (col >> 10);
+}
+
+// A NaN in a Candle lane's first column survives every strict comparison
+// on the left of its reduction subtree. Later NaNs in that lane are ignored.
+// Each partition scans with a stride divisible by 1024, so all of a thread's
+// candidates have the same lane and the same ancestors.
+__device__ bool candle_lane_visible(const __nv_bfloat16* row, uint32_t col) {
+  uint32_t lane = col & 1023u;
+  while (!isnan(__bfloat162float(row[lane]))) {
+    if (lane == 0) return true;
+    lane ^= 1u << (31 - __clz(lane));
+  }
+  return false;
+}
+
 // Fuse BF16-to-F32 conversion, set-based repetition penalty, and stable
 // argmax for autoregressive sampling.
 extern "C" __global__ void repetition_argmax_bf16_stage1(
@@ -257,7 +277,8 @@ extern "C" __global__ void repetition_argmax_bf16_stage1(
     uint32_t rows,
     uint32_t vocab_size,
     uint32_t partitions_per_row,
-    float penalty) {
+    float penalty,
+    uint32_t candle_ties) {
   const uint32_t row = blockIdx.x / partitions_per_row;
   const uint32_t partition = blockIdx.x - row * partitions_per_row;
   const uint32_t lane = threadIdx.x;
@@ -275,12 +296,18 @@ extern "C" __global__ void repetition_argmax_bf16_stage1(
       value = value > 0.0f ? __fdiv_rn(value, penalty)
                            : __fmul_rn(value, penalty);
     }
-    if (value > best_value || (value == best_value && col < best_index)) {
+    const uint32_t rank = candle_ties ? candle_argmax_rank(col) : col;
+    if (value > best_value || (value == best_value && rank < best_index)) {
       best_value = value;
-      best_index = col;
+      best_index = rank;
     }
   }
 
+  if (candle_ties && best_index != UINT32_MAX &&
+      !candle_lane_visible(logits + row * vocab_size, global_lane)) {
+    best_value = -CUDART_INF_F;
+    best_index = UINT32_MAX;
+  }
   __shared__ float values[256];
   __shared__ uint32_t indices[256];
   values[lane] = best_value;
@@ -303,8 +330,7 @@ extern "C" __global__ void repetition_argmax_bf16_stage1(
   }
 }
 
-// DFlash row r sees the common generated history plus proposals [0, r);
-// equal maxima keep the lowest vocabulary id.
+// Verification row r sees the common history plus proposals [0, r).
 extern "C" __global__ void dflash_repetition_argmax_bf16_stage1(
     const __nv_bfloat16* logits,
     const uint8_t* history,
@@ -315,7 +341,8 @@ extern "C" __global__ void dflash_repetition_argmax_bf16_stage1(
     uint32_t rows,
     uint32_t vocab_size,
     uint32_t partitions_per_row,
-    float penalty) {
+    float penalty,
+    uint32_t candle_ties) {
   const uint32_t row = blockIdx.x / partitions_per_row;
   const uint32_t partition = blockIdx.x - row * partitions_per_row;
   const uint32_t lane = threadIdx.x;
@@ -344,12 +371,18 @@ extern "C" __global__ void dflash_repetition_argmax_bf16_stage1(
       value = value > 0.0f ? __fdiv_rn(value, penalty)
                            : __fmul_rn(value, penalty);
     }
-    if (value > best_value || (value == best_value && col < best_index)) {
+    const uint32_t rank = candle_ties ? candle_argmax_rank(col) : col;
+    if (value > best_value || (value == best_value && rank < best_index)) {
       best_value = value;
-      best_index = col;
+      best_index = rank;
     }
   }
 
+  if (candle_ties && best_index != UINT32_MAX &&
+      !candle_lane_visible(logits + row * vocab_size, global_lane)) {
+    best_value = -CUDART_INF_F;
+    best_index = UINT32_MAX;
+  }
   __shared__ float values[256];
   __shared__ uint32_t indices[256];
   values[lane] = best_value;
@@ -377,7 +410,8 @@ extern "C" __global__ void dflash_repetition_argmax_stage2(
     const uint32_t* partial_indices,
     uint32_t* output,
     uint32_t partitions_per_row,
-    uint32_t rows) {
+    uint32_t rows,
+    uint32_t candle_ties) {
   const uint32_t row = blockIdx.x;
   const uint32_t lane = threadIdx.x;
   if (row >= rows) {
@@ -414,7 +448,8 @@ extern "C" __global__ void dflash_repetition_argmax_stage2(
     }
   }
   if (lane == 0) {
-    output[row] = indices[0] == UINT32_MAX ? 0 : indices[0];
+    const uint32_t rank = indices[0] == UINT32_MAX ? 0 : indices[0];
+    output[row] = candle_ties ? ((rank << 10) | (__brev(rank) & 1023u)) : rank;
   }
 }
 

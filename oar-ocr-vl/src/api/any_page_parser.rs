@@ -967,7 +967,15 @@ impl PageParser for AnyPageParser {
             Self::HpdParsing(model) => model.parse_page(image, &hpd_options(options)),
             Self::HunyuanOcr(model) => model.parse_page(image, &hunyuan_options(options)),
             Self::JinaOcr(model) => model.parse_page(image, &jina_options(options)),
-            Self::MinerU(model) => model.parse_page(image, &mineru_options(options)),
+            Self::MinerU(model) => {
+                let mut native = mineru_options(options);
+                if options.region_batch_size.is_none() {
+                    native.region_batch_size = native
+                        .region_batch_size
+                        .max(model.recommended_region_batch_size());
+                }
+                model.parse_page(image, &native)
+            }
             Self::MinerUDiffusion(model) => {
                 model.parse_page(image, &mineru_diffusion_options(options))
             }
