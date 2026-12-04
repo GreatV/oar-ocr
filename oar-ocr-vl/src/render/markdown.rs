@@ -2,8 +2,8 @@
 pub(crate) mod native_chart;
 
 use crate::document::structure::{LayoutElement, LayoutElementType};
-use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::LazyLock;
 
 pub(crate) mod assembly;
 mod style;
@@ -29,7 +29,7 @@ pub fn default_markdown_ignore_labels() -> Vec<String> {
         .collect()
 }
 
-static TITLE_NUMBERING_PATTERN: Lazy<Result<Regex, regex::Error>> = Lazy::new(|| {
+static TITLE_NUMBERING_PATTERN: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     Regex::new(
         r"^\s*((?:[1-9][0-9]*(?:\.[1-9][0-9]*)*[.、]?|[(（](?:[1-9][0-9]*|[一二三四五六七八九十百千万亿零壹贰叁肆伍陆柒捌玖拾]+)[)）]|[一二三四五六七八九十百千万亿零壹贰叁肆伍陆柒捌玖拾]+[、.]?|(?:I|II|III|IV|V|VI|VII|VIII|IX|X)(?:\.|\s)))(\s*)(.*)$",
     )

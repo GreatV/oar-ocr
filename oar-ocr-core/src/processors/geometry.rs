@@ -4,8 +4,6 @@
 //! such as point representations, bounding boxes, and algorithms for calculating areas,
 //! perimeters, convex hulls, and minimum area rectangles.
 
-use imageproc::contours::Contour;
-use imageproc::point::Point as ImageProcPoint;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -34,31 +32,6 @@ impl Point {
     #[inline]
     pub fn new(x: f32, y: f32) -> Self {
         Self { x, y }
-    }
-
-    /// Creates a point from an imageproc point with integer coordinates.
-    ///
-    /// # Arguments
-    ///
-    /// * `p` - An imageproc point with integer coordinates.
-    ///
-    /// # Returns
-    ///
-    /// A new `Point` instance with floating-point coordinates.
-    pub fn from_imageproc_point(p: ImageProcPoint<i32>) -> Self {
-        Self {
-            x: p.x as f32,
-            y: p.y as f32,
-        }
-    }
-
-    /// Converts this point to an imageproc point with integer coordinates.
-    ///
-    /// # Returns
-    ///
-    /// An imageproc point with coordinates rounded down to integers.
-    pub fn to_imageproc_point(&self) -> ImageProcPoint<i32> {
-        ImageProcPoint::new(self.x as i32, self.y as i32)
     }
 }
 
@@ -115,22 +88,14 @@ impl BoundingBox {
         )
     }
 
-    /// Creates a bounding box from a contour.
-    ///
-    /// # Arguments
-    ///
-    /// * `contour` - A reference to a contour from imageproc.
-    ///
-    /// # Returns
-    ///
-    /// A new `BoundingBox` instance with points converted from the contour.
-    pub fn from_contour(contour: &Contour<u32>) -> Self {
-        let points = contour
-            .points
-            .iter()
-            .map(|p| Point::new(p.x as f32, p.y as f32))
-            .collect();
-        Self { points }
+    /// Creates a polygonal box from the boundary pixels of a contour.
+    pub fn from_contour_points(points: &[[u32; 2]]) -> Self {
+        Self::new(
+            points
+                .iter()
+                .map(|&[x, y]| Point::new(x as f32, y as f32))
+                .collect(),
+        )
     }
 
     /// Calculates the area of the bounding box using the shoelace formula.

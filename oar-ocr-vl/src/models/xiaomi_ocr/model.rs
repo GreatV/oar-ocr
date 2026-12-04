@@ -7,9 +7,9 @@ use crate::render::text::clean_truncated_repeats;
 pub use crate::runtime::trace::GenerationTrace;
 use candle_core::Device;
 use image::RgbImage;
-use once_cell::sync::Lazy;
 use regex::Regex;
 use std::path::Path;
+use std::sync::LazyLock;
 use tokenizers::Tokenizer;
 
 const MODEL_NAME: &str = "Xiaomi-OCR-0";
@@ -37,8 +37,8 @@ pub const DEFAULT_MAX_NEW_TOKENS: usize = 4_096;
 
 /// Blank-line separator between Markdown blocks (the official post-processing
 /// splits on `\n\s*\n` with capture-preserving splits).
-static MARKDOWN_BLOCK_SEP_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\n\s*\n").expect("static regex"));
+static MARKDOWN_BLOCK_SEP_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\n\s*\n").expect("static regex"));
 
 /// Build the official key-information-extraction prompt: the instruction
 /// followed by the caller's JSON schema.

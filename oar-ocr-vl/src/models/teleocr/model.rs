@@ -18,6 +18,7 @@ use crate::error::Error;
 use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32, MaskTokenIds};
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::CudaGraphDrainGuard;
+use crate::runtime::sampling::sample_from_probs;
 #[cfg(feature = "cuda")]
 use crate::runtime::sampling::select_penalized_greedy_token_cuda;
 use crate::runtime::sampling::{
@@ -29,8 +30,6 @@ use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Linear, Module, VarBuilder, linear_no_bias};
 use image::RgbImage;
-use rand::distr::weighted::WeightedIndex;
-use rand::prelude::*;
 use serde::Deserialize;
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -931,12 +930,6 @@ fn softmax(logits: &[f32]) -> Vec<f32> {
         return vec![0.0; logits.len()];
     }
     exps.into_iter().map(|v| v / sum).collect()
-}
-
-fn sample_from_probs(probs: &[f32]) -> Option<usize> {
-    let dist = WeightedIndex::new(probs).ok()?;
-    let mut rng = rand::rng();
-    Some(dist.sample(&mut rng))
 }
 
 fn apply_no_repeat_ngram(logits: &mut [f32], history: &[u32], ngram_size: usize) {

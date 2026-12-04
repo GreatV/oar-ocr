@@ -173,7 +173,7 @@ impl DBPostProcess {
 
         // Apply dilation if needed
         let mask_img = if self.use_dilation {
-            self.dilate_mask_img(&mask_img)
+            db_mask::dilate_mask_img(&mask_img)
         } else {
             mask_img
         };

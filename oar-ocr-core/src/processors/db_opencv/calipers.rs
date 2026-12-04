@@ -23,7 +23,7 @@ fn hull(points: &[Point]) -> Vec<Point> {
             while let [.., a, b] = out.as_slice() {
                 let ab = points[*b] - points[*a];
                 let ac = points[i] - points[*a];
-                if ab.perp(&ac) > 0. {
+                if ab.perp(ac) > 0. {
                     break;
                 }
                 out.pop();
@@ -60,7 +60,7 @@ fn hull(points: &[Point]) -> Vec<Point> {
 pub(super) fn mini_box(points: &[Point]) -> (Quad, f32) {
     let hull = hull(points);
     if hull.is_empty() {
-        return ([Point::zeros(); 4], 0.);
+        return ([Point::default(); 4], 0.);
     }
     let n = hull.len();
     let mut support = [0; 4]; // bottom, right, top, left in Cartesian coordinates
@@ -78,26 +78,31 @@ pub(super) fn mini_box(points: &[Point]) -> (Quad, f32) {
         if p.x < hull[support[3]].x {
             support[3] = i;
         }
-        edges.push(hull[(i + 1) % n] - p);
+        edges.push(hull[(i + 1) % n] - *p);
     }
     let mut best_area = f32::INFINITY;
     let mut best = None;
     for _ in 0..n {
         let [b, r, t, l] = support.map(|i| edges[i]);
-        let candidates = [b, Point::new(r.y, -r.x), -t, Point::new(-l.y, l.x)];
+        let candidates = [
+            b,
+            Point::new(r.y, -r.x),
+            Point::new(-t.x, -t.y),
+            Point::new(-l.y, l.x),
+        ];
         let mut side = 0;
         for i in 1..4 {
-            if candidates[i].perp(&candidates[side]) > 0. {
+            if candidates[i].perp(candidates[side]) > 0. {
                 side = i;
             }
         }
         let edge = candidates[side];
-        let along = edge * (1. / edge.cast::<f64>().norm()) as f32;
+        let along = edge * (1. / edge.map(f64::from).norm()) as f32;
         let across = Point::new(-along.y, along.x);
         support[side] = (support[side] + 1) % n;
         let [bottom, right, top, left] = support.map(|i| hull[i]);
-        let w = (right - left).dot(&along);
-        let h = (top - bottom).dot(&across);
+        let w = (right - left).dot(along);
+        let h = (top - bottom).dot(across);
         let area = w * h;
         if area <= best_area {
             best_area = area;
@@ -105,14 +110,14 @@ pub(super) fn mini_box(points: &[Point]) -> (Quad, f32) {
         }
     }
     let (along, across, w, h, left, bottom) = best.expect("nondegenerate convex hull");
-    let (u, v) = (along.dot(&left), across.dot(&bottom));
-    let inv_det = 1. / along.perp(&across);
+    let (u, v) = (along.dot(left), across.dot(bottom));
+    let inv_det = 1. / along.perp(across);
     let origin = Point::new(u * across.y - v * along.y, along.x * v - across.x * u) * inv_det;
     let (dx, dy) = (along * w, across * h);
     let center = origin + (dx + dy) * 0.5;
     let (width, height) = (
-        dx.cast::<f64>().norm() as f32,
-        dy.cast::<f64>().norm() as f32,
+        dx.map(f64::from).norm() as f32,
+        dy.map(f64::from).norm() as f32,
     );
     let angle = (dx.y as f64).atan2(dx.x as f64) as f32;
     let degrees = (f64::from(angle * 180.) / std::f64::consts::PI) as f32;
@@ -126,7 +131,7 @@ pub(super) fn mini_box(points: &[Point]) -> (Quad, f32) {
         center.x + a * height - b * width,
         center.y - b * height - a * width,
     );
-    let mut q = [p, t, 2. * center - p, 2. * center - t];
+    let mut q = [p, t, center * 2. - p, center * 2. - t];
     q.sort_by(|a, b| a.x.total_cmp(&b.x));
     if q[0].y > q[1].y {
         q.swap(0, 1);

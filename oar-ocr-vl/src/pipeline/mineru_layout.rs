@@ -3,8 +3,8 @@
 
 use super::geometry::cover_ratio;
 use image::RgbImage;
-use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::LazyLock;
 
 use crate::document::page::DocumentBlock;
 use crate::runtime::image::resize_for_mineru;
@@ -20,7 +20,8 @@ pub const LAYOUT_IMAGE_SIZE: u32 = 1036;
 const LAYOUT_RE: &str =
     r"<\|box_start\|>(\d+)\s+(\d+)\s+(\d+)\s+(\d+)<\|box_end\|><\|ref_start\|>(\w+?)<\|ref_end\|>";
 
-static LAYOUT_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(LAYOUT_RE).expect("layout regex"));
+static LAYOUT_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(LAYOUT_RE).expect("layout regex"));
 
 /// Backwards-compatible name used by the original examples.
 pub type ContentBlock = DocumentBlock;

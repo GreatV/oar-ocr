@@ -5,8 +5,8 @@
 
 use crate::core::OCRError;
 use crate::processors::Point;
+use crate::processors::raster::scalar::{invert_homography, try_quad_transform};
 use image::{Rgb, RgbImage, imageops};
-use nalgebra::{Matrix3, Vector3};
 use rayon::prelude::*;
 use tracing::debug;
 
@@ -212,7 +212,7 @@ pub fn get_rotate_crop_image(
 fn get_perspective_transform(
     src_points: &[Point],
     dst_points: &[Point],
-) -> Result<Matrix3<f32>, OCRError> {
+) -> Result<[f64; 9], OCRError> {
     // Validate input
     if src_points.len() != 4 || dst_points.len() != 4 {
         return Err(OCRError::InvalidInput {
@@ -220,66 +220,12 @@ fn get_perspective_transform(
         });
     }
 
-    // Set up the linear system of equations
-    let mut a = nalgebra::DMatrix::<f32>::zeros(8, 8);
-    let mut b = nalgebra::DVector::<f32>::zeros(8);
-
-    // Fill the matrix A and vector b with the equations for perspective transformation
-    for i in 0..4 {
-        let src = &src_points[i];
-        let dst = &dst_points[i];
-
-        // First equation for x coordinate transformation
-        a.set_row(
-            i * 2,
-            &nalgebra::RowDVector::from_row_slice(&[
-                src.x,
-                src.y,
-                1.0,
-                0.0,
-                0.0,
-                0.0,
-                -src.x * dst.x,
-                -src.y * dst.x,
-            ]),
-        );
-        b[i * 2] = dst.x;
-
-        // Second equation for y coordinate transformation
-        a.set_row(
-            i * 2 + 1,
-            &nalgebra::RowDVector::from_row_slice(&[
-                0.0,
-                0.0,
-                0.0,
-                src.x,
-                src.y,
-                1.0,
-                -src.x * dst.y,
-                -src.y * dst.y,
-            ]),
-        );
-        b[i * 2 + 1] = dst.y;
-    }
-
-    // Solve the linear system to find the transformation parameters
-    let decomp = a.lu();
-    let solution = decomp.solve(&b).ok_or_else(|| OCRError::InvalidInput {
-        message: "Cannot solve perspective transformation".to_string(),
-    })?;
-
-    // Construct the 3x3 transformation matrix
-    Ok(Matrix3::new(
-        solution[0],
-        solution[1],
-        solution[2],
-        solution[3],
-        solution[4],
-        solution[5],
-        solution[6],
-        solution[7],
-        1.0,
-    ))
+    let corners = |points: &[Point]| std::array::from_fn(|i| [points[i].x, points[i].y]);
+    try_quad_transform(&corners(src_points), &corners(dst_points)).ok_or_else(|| {
+        OCRError::InvalidInput {
+            message: "Cannot solve perspective transformation".into(),
+        }
+    })
 }
 
 /// Applies a perspective transformation to an image.
@@ -304,16 +250,14 @@ fn get_perspective_transform(
 /// * The transformation matrix cannot be inverted
 fn warp_perspective(
     src_image: &RgbImage,
-    transform_matrix: &Matrix3<f32>,
+    transform_matrix: &[f64; 9],
     dst_width: u32,
     dst_height: u32,
 ) -> Result<RgbImage, OCRError> {
     // Calculate the inverse transformation matrix for inverse mapping
-    let inv_matrix = transform_matrix
-        .try_inverse()
-        .ok_or_else(|| OCRError::InvalidInput {
-            message: "Cannot invert transformation matrix".to_string(),
-        })?;
+    let inv_matrix = invert_homography(transform_matrix).ok_or_else(|| OCRError::InvalidInput {
+        message: "Cannot invert transformation matrix".to_string(),
+    })?;
 
     // Create the destination image
     let mut dst_image = RgbImage::new(dst_width, dst_height);
@@ -351,17 +295,22 @@ fn warp_perspective(
 /// loop between the sequential and rayon paths.
 #[inline]
 fn warp_row(
-    inv_matrix: &Matrix3<f32>,
+    inv_matrix: &[f64; 9],
     src_image: &RgbImage,
     dst_y: u32,
     dst_width: u32,
     row_buffer: &mut [u8],
 ) {
     for dst_x in 0..dst_width {
-        let src_point = inv_matrix * Vector3::new(dst_x as f32, dst_y as f32, 1.0);
-        let final_pixel = if src_point.z.abs() > f32::EPSILON {
-            let src_x = src_point.x / src_point.z;
-            let src_y = src_point.y / src_point.z;
+        let project = |i: usize| {
+            inv_matrix[i] * f64::from(dst_x)
+                + inv_matrix[i + 1] * f64::from(dst_y)
+                + inv_matrix[i + 2]
+        };
+        let z = project(6);
+        let final_pixel = if z.abs() > f64::from(f32::EPSILON) {
+            let src_x = (project(0) / z) as f32;
+            let src_y = (project(3) / z) as f32;
             // bicubic_interpolate handles out-of-bounds via border replication
             bicubic_interpolate(src_image, src_x, src_y)
         } else {
@@ -617,12 +566,12 @@ mod tests {
 
     #[test]
     fn test_get_perspective_transform() -> Result<(), OCRError> {
-        // Define a simple square in source and destination
+        // Project a skewed quadrilateral onto a square.
         let src_points = [
-            Point::new(0.0, 0.0),
-            Point::new(1.0, 0.0),
-            Point::new(1.0, 1.0),
-            Point::new(0.0, 1.0),
+            Point::new(2.0, 1.0),
+            Point::new(9.0, 3.0),
+            Point::new(8.0, 11.0),
+            Point::new(1.0, 8.0),
         ];
 
         let dst_points = [
@@ -634,8 +583,16 @@ mod tests {
 
         let transform = get_perspective_transform(&src_points, &dst_points)?;
 
-        // Check that the transformation matrix is valid (all elements are finite)
-        assert!(transform.iter().all(|&x| x.is_finite()));
+        for (src, dst) in src_points.iter().zip(&dst_points) {
+            let at = |i: usize| {
+                transform[i] * f64::from(src.x)
+                    + transform[i + 1] * f64::from(src.y)
+                    + transform[i + 2]
+            };
+            assert!((at(0) / at(6) - f64::from(dst.x)).abs() < 1e-8);
+            assert!((at(3) / at(6) - f64::from(dst.y)).abs() < 1e-8);
+        }
+        assert!(get_perspective_transform(&[Point::new(0., 0.); 4], &dst_points).is_err());
         Ok(())
     }
 
@@ -721,7 +678,7 @@ mod tests {
         let image = RgbImage::new(2, 2);
 
         // Create a singular matrix (non-invertible)
-        let matrix = Matrix3::new(1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0);
+        let matrix = [1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
         let result = warp_perspective(&image, &matrix, 2, 2);
         assert!(result.is_err());

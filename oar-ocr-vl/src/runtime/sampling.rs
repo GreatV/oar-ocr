@@ -1,5 +1,62 @@
-//! Greedy token selection and signed repetition penalties.
+//! Greedy and weighted token selection and signed repetition penalties.
 use std::collections::HashSet;
+
+/// SplitMix64 state for sampling model outputs. An explicit seed reproduces the stream.
+pub(crate) struct Sampler(u64);
+
+impl Sampler {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut x = self.0;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+        x ^ (x >> 31)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn uniform_f32(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 * (1.0 / (1u32 << 24) as f32)
+    }
+
+    pub(crate) fn weighted_index(&mut self, weights: &[f32]) -> Option<usize> {
+        let mut total = 0.0;
+        for &weight in weights {
+            if !weight.is_finite() || weight < 0.0 {
+                return None;
+            }
+            total += f64::from(weight);
+        }
+        if total == 0.0 {
+            return None;
+        }
+        let uniform = (self.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
+        let threshold = uniform * total;
+        let mut cumulative = 0.0;
+        weights
+            .iter()
+            .position(|&w| {
+                cumulative += f64::from(w);
+                cumulative > threshold
+            })
+            .or_else(|| weights.iter().rposition(|&w| w > 0.0))
+    }
+}
+
+/// Each calling thread keeps an independently seeded stream for unseeded generation.
+pub(crate) fn sample_from_probs(weights: &[f32]) -> Option<usize> {
+    use std::{
+        cell::RefCell,
+        hash::{BuildHasher, RandomState},
+    };
+    thread_local! {
+        static RNG: RefCell<Sampler> = RefCell::new(Sampler::new(RandomState::new().hash_one(0u8)));
+    }
+    RNG.with_borrow_mut(|rng| rng.weighted_index(weights))
+}
 
 pub(crate) fn argmax_token(logits: &[f32]) -> u32 {
     let mut best_idx = 0usize;
@@ -127,4 +184,29 @@ pub(crate) fn select_penalized_greedy_token_cuda(
         .and_then(|tokens| tokens.i(0))
         .and_then(|token| token.to_scalar::<u32>())
         .map_err(|e| candle_to_ocr_inference(model, "GPU penalized argmax", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Sampler;
+
+    #[test]
+    fn weighted_sampling_skips_zero_weights_and_rejects_invalid_distributions() {
+        let mut sampler = Sampler::new(0);
+        for invalid in [
+            &[][..],
+            &[0., 0.],
+            &[-1., 2.],
+            &[1., f32::NAN],
+            &[f32::INFINITY],
+        ] {
+            assert_eq!(sampler.weighted_index(invalid), None);
+        }
+        let mut counts = [0; 4];
+        for _ in 0..1024 {
+            counts[sampler.weighted_index(&[0., 1., 0., 3.]).unwrap()] += 1;
+        }
+        assert_eq!((counts[0], counts[2]), (0, 0));
+        assert!(counts[1] > 0 && counts[3] > counts[1]);
+    }
 }

@@ -88,7 +88,7 @@ pub fn cache_dir() -> PathBuf {
             return dir;
         }
     }
-    dirs::home_dir()
+    std::env::home_dir()
         .map(|h| h.join(DEFAULT_CACHE_SUBDIR))
         .unwrap_or_else(|| PathBuf::from(DEFAULT_CACHE_SUBDIR))
 }
