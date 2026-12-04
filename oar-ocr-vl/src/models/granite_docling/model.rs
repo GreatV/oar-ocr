@@ -1,0 +1,315 @@
+use super::{
+    GenerationTrace, GraniteDoclingLoadOptions, GraniteDoclingTask,
+    config::Config,
+    mtp::{Chain, Head},
+    processing::{self, Processor},
+    text::{Rope, Text, greedy_ids},
+    vision::Vision,
+};
+#[cfg(feature = "cuda")]
+use crate::runtime::decoder_graph::CudaGraphDrainGuard;
+use crate::{
+    Error, RuntimeConfig,
+    runtime::{
+        cache::TrimmableKvCache,
+        checkpoint::{collect_safetensors, load_json_config},
+        trace::top3,
+    },
+};
+use candle_core::{DType, Device, IndexOp, Tensor};
+use candle_nn::{Module, VarBuilder};
+use image::RgbImage;
+use std::path::Path;
+use tokenizers::Tokenizer;
+
+const NAME: &str = "Granite Docling";
+
+/// Candle implementation of the tiled vision encoder and Granite text decoder.
+pub struct GraniteDocling {
+    config: Config,
+    processor: Processor,
+    vision: Vision,
+    text: Text,
+    heads: Vec<Head>,
+    tokenizer: Tokenizer,
+    device: Device,
+    dtype: DType,
+    #[cfg(feature = "cuda")]
+    cuda_graphs: bool,
+    // Drop last to drain errors from freeing graph-referenced weights.
+    #[cfg(feature = "cuda")]
+    _drain_guard: CudaGraphDrainGuard,
+}
+impl GraniteDocling {
+    pub fn from_dir(dir: impl AsRef<Path>, device: Device) -> Result<Self, Error> {
+        Self::from_dir_with_runtime(dir, RuntimeConfig::new(device))
+    }
+    pub fn from_dir_with_runtime(
+        dir: impl AsRef<Path>,
+        runtime: RuntimeConfig,
+    ) -> Result<Self, Error> {
+        Self::from_dir_with_options(dir, runtime, Default::default())
+    }
+    pub fn from_dir_with_options(
+        dir: impl AsRef<Path>,
+        runtime: RuntimeConfig,
+        options: GraniteDoclingLoadOptions,
+    ) -> Result<Self, Error> {
+        let dir = dir.as_ref();
+        let config: Config = load_json_config(dir.join("config.json"), NAME, "config.json")?;
+        config.validate()?;
+        let processor: Processor = load_json_config(
+            dir.join("processor_config.json"),
+            NAME,
+            "processor_config.json",
+        )?;
+        if processor.image_seq_len != processing::SEQ {
+            return Err(Error::config(
+                "unexpected Granite Docling image sequence length",
+            ));
+        }
+        let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
+            .map_err(|e| Error::config(format!("{NAME} tokenizer: {e}")))?;
+        processor
+            .image_processor
+            .validate(config.vision_config.image_size)?;
+        for (token, id) in [
+            ("<image>", config.image_token_id),
+            ("<|end_of_text|>", config.text_config.eos_token_id),
+        ] {
+            if tokenizer.token_to_id(token) != Some(id) {
+                return Err(Error::config(format!("expected {token} at token ID {id}")));
+            }
+        }
+        let require = |token: &str| {
+            tokenizer
+                .token_to_id(token)
+                .map(|_| ())
+                .ok_or_else(|| Error::config(format!("missing Granite Docling token {token}")))
+        };
+        for token in [
+            "<|start_of_role|>",
+            "<|end_of_role|>",
+            "<doclang>",
+            "<fake_token_around_image>",
+            "<global-img>",
+        ] {
+            require(token)?;
+        }
+        for r in 1..=16 {
+            for c in 1..=16 {
+                require(&format!("<row_{r}_col_{c}>"))?;
+            }
+        }
+        let (device, dtype) = runtime.resolve();
+        let files = collect_safetensors(dir, NAME)?;
+        // SAFETY: As for the other mmap-backed models, checkpoint files must remain unchanged while loaded.
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, &device)? };
+        let text = Text::load(&config.text_config, vb.clone())?;
+        let vision = Vision::load(&config.vision_config, vb.pp("model.vision_model"))?;
+        let mut heads = Vec::new();
+        if options.mtp && vb.contains_tensor("mtp.layers.0.eh_proj.weight") {
+            for i in 0..config.text_config.num_mtp_layers {
+                heads.push(Head::load(&config.text_config, vb.pp("mtp.layers").pp(i))?);
+            }
+        }
+        Ok(Self {
+            config,
+            processor,
+            vision,
+            text,
+            heads,
+            tokenizer,
+            #[cfg(feature = "cuda")]
+            _drain_guard: CudaGraphDrainGuard::new(&device),
+            device,
+            dtype,
+            #[cfg(feature = "cuda")]
+            cuda_graphs: options.cuda_graphs,
+        })
+    }
+    /// Generate native DocLang text, retaining the tokenizer's structural tokens.
+    pub fn generate(
+        &self,
+        image: &RgbImage,
+        task: &GraniteDoclingTask,
+        max_new_tokens: usize,
+    ) -> Result<String, Error> {
+        self.decode(&self.run(image, task, max_new_tokens, false)?.tokens)
+    }
+    /// Return the target model's greedy tokens and per-step top-three logits.
+    pub fn generate_traced(
+        &self,
+        image: &RgbImage,
+        task: &GraniteDoclingTask,
+        max_new_tokens: usize,
+    ) -> Result<GenerationTrace, Error> {
+        self.run(image, task, max_new_tokens, true)
+    }
+    pub(super) fn finished(&self, ids: &[u32]) -> bool {
+        ids.last() == Some(&self.config.text_config.eos_token_id)
+    }
+    pub(super) fn decode(&self, ids: &[u32]) -> Result<String, Error> {
+        let raw = self
+            .tokenizer
+            .decode(ids, false)
+            .map_err(|e| Error::config(format!("{NAME} decode: {e}")))?;
+        Ok(raw
+            .strip_suffix("<|end_of_text|>")
+            .unwrap_or(&raw)
+            .to_owned())
+    }
+    pub(super) fn run(
+        &self,
+        image: &RgbImage,
+        task: &GraniteDoclingTask,
+        budget: usize,
+        traced: bool,
+    ) -> Result<GenerationTrace, Error> {
+        let mut trace = GenerationTrace {
+            tokens: Vec::new(),
+            step_top: Vec::new(),
+        };
+        if budget == 0 {
+            return Ok(trace);
+        }
+        let processor = &self.processor.image_processor;
+        let (pixels, expanded) = processor.tiles(image)?;
+        let height = processor.size.height as usize;
+        let width = processor.size.width as usize;
+        let tile_elements = 3 * height * width;
+        let prompt = format!(
+            "<|start_of_role|>user<|end_of_role|>{expanded}{}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>",
+            task.prompt()
+        );
+        let encoding = self
+            .tokenizer
+            .encode(prompt, false)
+            .map_err(|e| Error::config(format!("{NAME} prompt: {e}")))?;
+        let ids = encoding.get_ids();
+        let cfg = &self.config.text_config;
+        let capacity = ids
+            .len()
+            .checked_add(budget)
+            .filter(|n| *n <= cfg.max_position_embeddings)
+            .ok_or_else(|| {
+                Error::invalid_input("Granite Docling prompt and budget exceed context length")
+            })?;
+        let indices: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| **t == self.config.image_token_id)
+            .map(|(i, _)| i as u32)
+            .collect();
+        if indices.len() != pixels.len() / tile_elements * processing::SEQ {
+            return Err(Error::invalid_input(
+                "image placeholder count differs from tile features",
+            ));
+        }
+        let positions = Tensor::new(indices.as_slice(), &self.device)?;
+        let embeds = self.text.embed.forward(&Tensor::new(ids, &self.device)?)?;
+        let mut taps = vec![Vec::new(); self.config.vision_config.deepstack_visual_indexes.len()];
+        const TILE_BATCH: usize = 8;
+        let mut slots = indices.as_chunks::<{ processing::SEQ }>().0.iter();
+        for batch in pixels.chunks(TILE_BATCH * tile_elements) {
+            let count = batch.len() / tile_elements;
+            let batch = Tensor::from_slice(batch, (count, 3, height, width), &self.device)?
+                .to_dtype(self.dtype)?;
+            let (visual, deep) = self.vision.forward(&batch)?;
+            for (i, tile_slots) in slots.by_ref().take(count).enumerate() {
+                let start = tile_slots[0] as usize;
+                if tile_slots.last().copied() != Some((start + processing::SEQ - 1) as u32) {
+                    return Err(Error::invalid_input(
+                        "noncontiguous Granite image placeholders",
+                    ));
+                }
+                embeds.slice_set(
+                    &visual.narrow(0, i * processing::SEQ, processing::SEQ)?,
+                    0,
+                    start,
+                )?;
+            }
+            for (dest, src) in taps.iter_mut().zip(deep) {
+                dest.push(src);
+            }
+        }
+        drop(pixels);
+        let deep = taps
+            .into_iter()
+            .map(|t| Tensor::cat(&t, 0))
+            .collect::<candle_core::Result<Vec<_>>>()?;
+        let rope = Rope::new(cfg, capacity, self.dtype, &self.device)?;
+        // The request owns the graph and its KV storage. Drain after both have been dropped.
+        #[cfg(feature = "cuda")]
+        let _drain = (self.cuda_graphs && self.device.is_cuda())
+            .then(|| CudaGraphDrainGuard::new(&self.device));
+        let mut cache = (0..cfg.num_hidden_layers)
+            .map(|_| TrimmableKvCache::new(2, capacity))
+            .collect::<Vec<_>>();
+        let mut hidden =
+            self.text
+                .forward(&embeds.unsqueeze(0)?, &rope, &mut cache, &deep, &positions)?;
+        drop(deep);
+        drop(embeds);
+        let last = self.text.logits(&hidden.i((.., ids.len() - 1, ..))?)?;
+        let first = greedy_ids(&last)?[0];
+        trace.tokens.push(first);
+        if traced {
+            trace.step_top.push(top3(&last)?);
+        }
+        let mut verified = Vec::new();
+        if !self.heads.is_empty() {
+            verified.extend_from_slice(&ids[1..]);
+        }
+        verified.push(first);
+        let mut chain = Chain::new(self.heads.len(), capacity);
+        #[cfg(feature = "cuda")]
+        let mut graph = super::graph::Graph::default();
+        while trace.tokens.len() < budget && !self.finished(&trace.tokens) {
+            let remaining = budget - trace.tokens.len();
+            let mut input = vec![*verified.last().unwrap()];
+            if !self.heads.is_empty() && remaining > 1 {
+                let draft = chain.draft(&self.heads, &self.text, &verified, &hidden, &rope)?;
+                input.extend(draft.into_iter().take(remaining - 1));
+            }
+            drop(hidden);
+            let start = cache[0].current_seq_len();
+            let emb = self
+                .text
+                .embed
+                .forward(&Tensor::new(input.as_slice(), &self.device)?.unsqueeze(0)?)?;
+            #[cfg(feature = "cuda")]
+            let captured = if self.cuda_graphs {
+                graph.forward(&self.text, &emb, &rope, &mut cache, capacity)?
+            } else {
+                None
+            };
+            #[cfg(not(feature = "cuda"))]
+            let captured: Option<Tensor> = None;
+            hidden = match captured {
+                Some(h) => h,
+                None => self
+                    .text
+                    .forward(&emb, &rope, &mut cache, &[], &positions)?,
+            };
+            let logits = self.text.logits(&hidden)?.squeeze(0)?;
+            verified.clear();
+            // The target contributes each matched draft and the first correction (or the bonus after a full match).
+            for (i, token) in greedy_ids(&logits)?.into_iter().enumerate() {
+                trace.tokens.push(token);
+                if traced {
+                    trace.step_top.push(top3(&logits.i(i)?)?);
+                }
+                verified.push(token);
+                if token == cfg.eos_token_id || Some(&token) != input.get(i + 1) {
+                    break;
+                }
+            }
+            for layer in &mut cache {
+                layer.trim_to(start + verified.len())?;
+            }
+            hidden = hidden.narrow(1, 0, verified.len())?;
+        }
+        Ok(trace)
+    }
+}

@@ -33,6 +33,7 @@ use crate::venusocr::VenusOcr;
 use crate::wevisdoc::{WeVisDoc, WeVisDocParseOptions};
 use crate::xiaomi_ocr::{XiaomiOcr, XiaomiOcrParseOptions};
 use crate::youtu_parsing_omni::{YoutuParsingOmni, YoutuParsingOmniParseOptions};
+use crate::{GraniteDocling, GraniteDoclingParseOptions};
 use candle_core::Device;
 use image::RgbImage;
 use std::fmt;
@@ -174,6 +175,8 @@ pub enum AnyPageParserModel {
     ChandraOcr2,
     /// PaddlePaddle/PaddleOCR-VL-1.8, composed with PP-DocLayoutV4 by default.
     PaddleOcrVl1_8,
+    /// ibm-granite/granite-docling-v2-2b.
+    GraniteDoclingV2_2B,
 }
 
 /// The canonical ID table backing [`AnyPageParserModel`] string conversions.
@@ -219,6 +222,10 @@ const MODEL_IDS: &[(&str, AnyPageParserModel)] = &[
     ("ATH-MaaS/OvisOCR3", AnyPageParserModel::OvisOcr3),
     ("SoMarkAI/OXR-1.0", AnyPageParserModel::Oxr),
     ("baidu/Unlimited-OCR-2", AnyPageParserModel::UnlimitedOcr2),
+    (
+        "ibm-granite/granite-docling-v2-2b",
+        AnyPageParserModel::GraniteDoclingV2_2B,
+    ),
     ("tencent/WeVisDoc-2B", AnyPageParserModel::WeVisDoc2B),
     ("tencent/WeVisDoc-4B", AnyPageParserModel::WeVisDoc4B),
     ("SeerRay-Lab/Xiaomi-OCR-0", AnyPageParserModel::XiaomiOcr),
@@ -299,6 +306,7 @@ impl AnyPageParserModel {
             Self::OvisOcr3 => "ATH-MaaS/OvisOCR3",
             Self::Oxr => "SoMarkAI/OXR-1.0",
             Self::UnlimitedOcr2 => "baidu/Unlimited-OCR-2",
+            Self::GraniteDoclingV2_2B => "ibm-granite/granite-docling-v2-2b",
             Self::WeVisDoc2B => "tencent/WeVisDoc-2B",
             Self::WeVisDoc4B => "tencent/WeVisDoc-4B",
             Self::XiaomiOcr => "SeerRay-Lab/Xiaomi-OCR-0",
@@ -361,6 +369,8 @@ impl FromStr for AnyPageParserModel {
 pub struct AnyPageParserLoadOptions {
     /// PP-DocLayout checkpoint directory used by the layout-composed models.
     pub layout_dir: Option<PathBuf>,
+    /// Granite Docling acceleration options.
+    pub granite_docling: crate::GraniteDoclingLoadOptions,
     /// GLM-OCR load options.
     pub glm: crate::GlmOcrLoadOptions,
     /// Jina OCR load options.
@@ -368,6 +378,15 @@ pub struct AnyPageParserLoadOptions {
 }
 
 impl AnyPageParserLoadOptions {
+    /// Set the Granite Docling acceleration options.
+    pub fn with_granite_docling_options(
+        mut self,
+        options: crate::GraniteDoclingLoadOptions,
+    ) -> Self {
+        self.granite_docling = options;
+        self
+    }
+
     /// Set the GLM-OCR load options.
     pub fn with_glm_options(mut self, options: crate::GlmOcrLoadOptions) -> Self {
         self.glm = options;
@@ -466,6 +485,8 @@ pub enum AnyPageParser {
     ChandraOcr2(Box<ChandraOcr2>),
     /// PaddleOCR-VL over a native PP-DocLayoutV4 layout source.
     PaddleOcrVlV4(Box<LayoutPageParser<PpDocLayoutV4, PaddleOcrVl>>),
+    /// Granite Docling native DocLang parsing.
+    GraniteDocling(Box<GraniteDocling>),
 }
 
 impl From<HpdParsing> for AnyPageParser {
@@ -543,6 +564,12 @@ impl From<LayoutPageParser<PpDocLayout, Oxr>> for AnyPageParser {
 impl From<UnlimitedOcr> for AnyPageParser {
     fn from(model: UnlimitedOcr) -> Self {
         Self::UnlimitedOcr(Box::new(model))
+    }
+}
+
+impl From<GraniteDocling> for AnyPageParser {
+    fn from(model: GraniteDocling) -> Self {
+        Self::GraniteDocling(Box::new(model))
     }
 }
 
@@ -712,6 +739,12 @@ impl AnyPageParser {
             )
             .into(),
             AnyPageParserModel::UnlimitedOcr2 => UnlimitedOcr::from_dir(model_dir, device)?.into(),
+            AnyPageParserModel::GraniteDoclingV2_2B => GraniteDocling::from_dir_with_options(
+                model_dir,
+                crate::RuntimeConfig::new(device),
+                options.granite_docling.clone(),
+            )?
+            .into(),
             AnyPageParserModel::WeVisDoc2B | AnyPageParserModel::WeVisDoc4B => {
                 WeVisDoc::from_dir(model_dir, device)?.into()
             }
@@ -886,7 +919,8 @@ impl AnyPageParser {
         };
         let mut load_options = AnyPageParserLoadOptions::default()
             .with_glm_options(options.glm.clone())
-            .with_jina_options(options.jina.clone());
+            .with_jina_options(options.jina.clone())
+            .with_granite_docling_options(options.granite_docling.clone());
         if Self::needs_layout_dir(model) {
             // The layout checkpoint always uses its source's default
             // revision; a pinned model revision never applies to it.
@@ -966,6 +1000,13 @@ impl PageParser for AnyPageParser {
             Self::Ocria(model) => model.parse_page(image, &ocria_options(options)),
             Self::Oxr(model) => model.parse_page(image, &layout_options(model, options)),
             Self::UnlimitedOcr(model) => model.parse_page(image, &unlimited_ocr_options(options)),
+            Self::GraniteDocling(model) => {
+                let mut opts = GraniteDoclingParseOptions::default();
+                if let Some(limit) = options.max_new_tokens {
+                    opts.max_new_tokens = limit;
+                }
+                model.parse_page(image, &opts)
+            }
             Self::WeVisDoc(model) => model.parse_page(image, &wevisdoc_options(options)),
             Self::XiaomiOcr(model) => model.parse_page(image, &xiaomi_options(options)),
             Self::YoutuParsingOmni(model) => {

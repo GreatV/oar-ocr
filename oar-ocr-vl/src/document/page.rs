@@ -54,6 +54,21 @@ pub struct DocumentOutput {
 }
 
 impl DocumentOutput {
+    /// Export all pages in reading order with DocLang page breaks.
+    pub fn to_doclang(&self) -> String {
+        if let Some(raw) = &self.raw_output
+            && crate::render::doclang::page_body(raw).is_some()
+        {
+            return raw.clone();
+        }
+        if self.pages.is_empty()
+            && let Some(markdown) = &self.markdown
+        {
+            return crate::render::doclang::from_markdown(markdown);
+        }
+        crate::render::doclang::join_pages(self.pages.iter().map(PageDocument::to_doclang))
+    }
+
     /// Build a document by joining available page Markdown in input order. Returns no document Markdown only when every page has `markdown: None`.
     pub fn from_pages(pages: Vec<PageDocument>) -> Self {
         let chunks: Vec<_> = pages
@@ -84,6 +99,11 @@ pub(crate) fn canonical_alias(label: &str) -> &str {
 }
 
 impl PageDocument {
+    /// Export the page as DocLang, preserving native model XML verbatim.
+    pub fn to_doclang(&self) -> String {
+        crate::render::doclang::serialize(self)
+    }
+
     /// Render normalized blocks with the shared label and Markdown policy.
     pub fn render_markdown(&self) -> String {
         use crate::document::{

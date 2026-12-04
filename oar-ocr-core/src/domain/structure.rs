@@ -1048,6 +1048,32 @@ impl StructureResult {
             .replace('\'', "&#39;")
     }
 
+    /// Export layout, recognized text, tables and formulas as DocLang in reading order.
+    pub fn to_doclang(&self, width: u32, height: u32) -> String {
+        let mut xml = String::from("<doclang>");
+        for element in &self.layout_elements {
+            let b = &element.bbox;
+            let bbox = super::doclang::normalize(
+                [b.x_min(), b.y_min(), b.x_max(), b.y_max()],
+                width,
+                height,
+            );
+            let label = if element.element_type == LayoutElementType::Other {
+                element.label.as_deref().unwrap_or("other")
+            } else {
+                element.element_type.as_str()
+            };
+            super::doclang::push_block(
+                &mut xml,
+                label,
+                bbox,
+                self.block_content(element).as_deref().unwrap_or(""),
+            );
+        }
+        xml.push_str("</doclang>");
+        xml
+    }
+
     /// Exports this page in the shared page JSON format.
     ///
     /// This is the versioned interchange format documented in

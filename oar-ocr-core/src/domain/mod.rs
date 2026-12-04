@@ -5,6 +5,7 @@
 //! task-level adapters that combine models with task configurations.
 
 pub mod adapters;
+pub mod doclang;
 pub mod orientation;
 pub mod predictions;
 pub mod structure;

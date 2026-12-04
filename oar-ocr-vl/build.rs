@@ -4,6 +4,7 @@ const MIN_CUDA_COMPUTE_CAP: u32 = 80;
 const MODEL_MODULES: &[&str] = &[
     "chandra_ocr",
     "glmocr",
+    "granite_docling",
     "hpd_parsing",
     "hunyuanocr",
     "infinity_parser2",

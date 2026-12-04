@@ -83,3 +83,17 @@ The example below is the golden fixture both crates test against: the same page 
   "diagnostics": []
 }
 ```
+
+## DocLang export
+
+`PageDocument::to_doclang()` preserves well-formed native DocLang XML verbatim. For other parsers it serializes the page's blocks in reading order. Markdown-only pages retain headings, lists, fenced code, display math, and tables. `DocumentOutput::to_doclang()` joins pages with `<page_break/>` inside one root. The CLI exposes this format through `oar parse`, `oar structure`, and `oar indra` with `--format doclang`.
+
+`StructureResult::to_doclang(width, height)` uses the image coordinate space described above. `IndraPage::to_doclang()` uses the upright page dimensions and falls back to recognized lines on sparse pages. Each positive-area box becomes four locations in left, top, right, bottom order. A normalized coordinate is multiplied by 512, rounded to the nearest integer (ties to even), and clamped to 0–511. Tables encode column and row headers, content cells, and merged positions as OTSL. Text is escaped for XML.
+
+For the title in the worked example, both classic and VL export this page:
+
+```xml
+<doclang><heading><location value="51"/><location value="51"/><location value="461"/><location value="102"/>Hello</heading></doclang>
+```
+
+A section heading has a `level` from 1 to 6. Layout blocks labeled `paragraph_title` use `<heading level="2">`. Table cell markers sit directly inside `<table>`. Each list item starts with `<ldiv>` and its marker, followed by its locations and content. Ordered lists use `class="ordered"`. Code languages and chart classifications use child elements such as `<label value="Rust"/>` and `<label value="chart"/>`.

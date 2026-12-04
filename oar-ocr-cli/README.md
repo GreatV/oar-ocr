@@ -30,6 +30,14 @@ On CPU, `oar ocr` and `oar structure` use up to eight ONNX Runtime threads, capp
 
 `oar parse` defaults to up to eight Rayon threads, capped by the cores available to the process; `RAYON_NUM_THREADS` sets the CLI's Rayon pool size.
 
+Use `--format doclang` with `parse`, `structure`, or `indra` to write DocLang XML. Stdout carries one document, with `<page_break/>` between pages. With `-o DIR`, images write `<stem>.doclang` and PDF pages write `<stem>_p<N>.doclang`.
+
+```bash
+oar parse --model ibm-granite/granite-docling-v2-2b --format doclang document.pdf
+```
+
+Granite Docling downloads from ModelScope by default and supports `--source huggingface`. Its native XML is preserved on single-page export. Other parsers convert their layout blocks or Markdown.
+
 Use `--format json` for structured results. Structure, Indra, and parse emit the shared [page JSON format](https://github.com/GreatV/oar-ocr/blob/main/docs/page-format.md), with pixel dimensions from the rendered page image (Indra uses the upright page after orientation correction). `page.index` is the 0-based position within the input file: images use `0`, and PDF page N uses `N-1`, including when selecting a subset of pages. The only CLI-specific addition to that format is top-level `source`, containing the input path. OCR keeps its text-region JSON with pixel coordinates and confidence scores. Text output goes to stdout without headers. `-o/--output DIR` instead writes `<image-stem>.md` or `.json` per image, and refuses to overwrite existing files. Multiple images on JSON stdout produce an array; a single image produces an object. Logs go to stderr at warn level; `-v` enables info progress.
 
 `oar parse --list-models` lists the supported Hugging Face IDs without downloading anything. IDs are explicit, and downloading from ModelScope does not change their spelling. Use `--source huggingface` to choose that source, or `--model-dir DIR` to load a local checkpoint; local PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, and VenusOCR checkpoints also require `--layout-dir DIR`. Remote loading automatically downloads the required layout checkpoint unless `--layout-dir` is supplied: `PaddlePaddle/PaddleOCR-VL-1.8` gets PP-DocLayoutV4 (quadrilateral regions and D²RO reading order), and the other layout-composed models get PP-DocLayoutV3. A local PaddleOCR-VL checkpoint runs with whichever PP-DocLayout version `--layout-dir` holds. `--max-tokens N` limits VL generation and can produce partial output with warnings.

@@ -201,6 +201,7 @@ The [`oar-ocr-vl`](oar-ocr-vl/README.md) crate provides native [Candle](https://
 
 | Model | Parameters | Capabilities |
 |---|---:|---|
+| [Granite Docling v2](https://huggingface.co/ibm-granite/granite-docling-v2-2b) | 2B | Page parsing to native DocLang XML, including reading order, locations, tables, formulas and picture descriptions |
 | [Chandra OCR 2](https://huggingface.co/datalab-to/chandra-ocr-2) | 5B | Page OCR to HTML layout blocks with labels and boxes, rendered to Markdown: tables, math, forms, image descriptions and chart data (Qwen3.5; modified OpenRAIL-M weights license) |
 | [GLM-OCR](https://huggingface.co/zai-org/GLM-OCR) | 0.9B | Page parsing, text, table, and formula recognition |
 | [HPD-Parsing](https://huggingface.co/PaddlePaddle/HPD-Parsing) | 1B | Hierarchical full-page parsing with continuously batched content branches, zero-copy shared-prefix KV, and per-branch P-MTP |
@@ -248,6 +249,8 @@ LightOnOCR-3 uses the explicit repository IDs `lightonai/LightOnOCR-3-0.8B`, `li
 Infinity-Parser2-Flash uses the explicit repository ID `infly/Infinity-Parser2-Flash` through `AnyPageParser` with the official doc2json prompt: page blocks in reading order with categories and boxes, and Markdown without headers and footers. `InfinityParser2ParseOptions::with_task(InfinityParser2Task::Doc2Md)` asks for Markdown directly. See the [Infinity-Parser2 guide](oar-ocr-vl/README.md#infinity-parser2-flash).
 
 Typhoon OCR V2 uses the explicit repository IDs `typhoon-ai/typhoon-ocr2-0.8b` and `typhoon-ai/typhoon-ocr2-2b` through `AnyPageParser`, which parses Thai and English pages into blocks with categories and boxes and Markdown without headers and footers. `TyphoonOcr2Task` adds key-information extraction and questions about a page on the 2B. The weights are Apache-2.0 and also subject to the [OpenTyphoon Terms and Conditions](https://opentyphoon.ai/tac). See the [Typhoon OCR V2 guide](oar-ocr-vl/README.md#typhoon-ocr-v2).
+
+Use `oar parse --model ibm-granite/granite-docling-v2-2b --format doclang page.png` for native DocLang XML. The same output format is available for other page parsers, classic structure analysis, and Indra OCR. See the [DocLang export format](docs/page-format.md#doclang-export).
 
 Chandra OCR 2 uses the explicit repository ID `datalab-to/chandra-ocr-2` through `AnyPageParser`, which returns HTML layout blocks with labels and boxes and their Markdown. Its weights are under a modified OpenRAIL-M license: free for research, personal use, and organizations under $2M in revenue or funding, not for competitors of Datalab, with use restrictions, share-alike and attribution terms that also cover the output. The license file is downloaded with the weights. See the [Chandra OCR 2 guide](oar-ocr-vl/README.md#chandra-ocr-2).
 
