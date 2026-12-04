@@ -10,10 +10,9 @@ use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
 use crate::runtime::decoder_graph::decoder_cache_capacity;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
-    CudaGraphDrainGuard, CudaGraphInputs, CudaGraphKvLengths, DecoderCudaGraph,
-    capture_decoder_graph, cuda_graph_error,
+    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, capture_decoder_graph,
 };
-use crate::runtime::layers::{ParallelLinear, silu_mul};
+use crate::runtime::layers::{ParallelLinear, SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::rope_native;
 use crate::utils::candle_to_ocr_inference;
 #[cfg(feature = "cuda")]
@@ -28,45 +27,6 @@ mod batch;
 pub(super) const MAX_CONTINUOUS_SLOTS: usize = 8;
 #[cfg(feature = "cuda")]
 const PADDLE_DECODE_CACHE_LEN: usize = 16_384;
-
-#[derive(Debug, Clone)]
-struct Ernie4_5Mlp {
-    gate_up_proj: ParallelLinear<2>,
-    down_proj: candle_nn::Linear,
-}
-
-impl Ernie4_5Mlp {
-    fn load(cfg: &PaddleOcrVlConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
-        let gate_up_proj = ParallelLinear::load_with_bias(
-            cfg.hidden_size,
-            [
-                ("gate_proj", cfg.intermediate_size),
-                ("up_proj", cfg.intermediate_size),
-            ],
-            cfg.use_bias,
-            vb.clone(),
-        )?;
-        let down_proj = candle_nn::linear_b(
-            cfg.intermediate_size,
-            cfg.hidden_size,
-            cfg.use_bias,
-            vb.pp("down_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load down_proj", e))?;
-        Ok(Self {
-            gate_up_proj,
-            down_proj,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
-        let [gate, up] = self.gate_up_proj.forward(xs)?;
-        let prod = silu_mul(&gate, &up)?;
-        self.down_proj
-            .forward(&prod)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "mlp down_proj", e))
-    }
-}
 
 #[derive(Debug)]
 struct Ernie4_5Attention {
@@ -305,7 +265,7 @@ impl Ernie4_5Attention {
 #[derive(Debug)]
 struct Ernie4_5DecoderLayer {
     self_attn: Ernie4_5Attention,
-    mlp: Ernie4_5Mlp,
+    mlp: SwiGluMlp,
     input_layernorm: candle_nn::RmsNorm,
     post_attention_layernorm: candle_nn::RmsNorm,
 }
@@ -313,7 +273,13 @@ struct Ernie4_5DecoderLayer {
 impl Ernie4_5DecoderLayer {
     fn load(cfg: &PaddleOcrVlConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
         let self_attn = Ernie4_5Attention::load(cfg, vb.pp("self_attn"))?;
-        let mlp = Ernie4_5Mlp::load(cfg, vb.pp("mlp"))?;
+        let mlp = SwiGluMlp::load_with_bias(
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            cfg.use_bias,
+            vb.pp("mlp"),
+        )
+        .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load mlp", e))?;
         let input_layernorm =
             candle_nn::rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))
                 .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load input_layernorm", e))?;
@@ -350,16 +316,8 @@ impl Ernie4_5DecoderLayer {
     }
 
     fn finish(&self, residual: &Tensor, attn: &Tensor) -> Result<Tensor, Error> {
-        let norm = &self.post_attention_layernorm;
-        #[cfg(feature = "cuda")]
-        if let Some((sum, normalized)) =
-            crate::runtime::layers::fused_residual_norm(residual, attn, norm.weight(), norm.eps())?
-        {
-            return Ok((sum + self.mlp.forward(&normalized)?)?);
-        }
-        let sum = (residual + attn)?;
-        let mlp = self.mlp.forward(&norm.forward(&sum)?)?;
-        Ok((sum + mlp)?)
+        let (sum, normalized) = residual_rms_norm(residual, attn, &self.post_attention_layernorm)?;
+        Ok((sum + self.mlp.forward(&normalized)?)?)
     }
 
     #[cfg(feature = "cuda")]
@@ -627,27 +585,22 @@ impl Ernie4_5Model {
                 .self_attn
                 .prepare_dynamic_cache(query_len, cache_len)?;
         }
-        let hidden_size = self
-            .embed_tokens
-            .embeddings()
+        let embeddings = self.embed_tokens.embeddings();
+        let hidden_size = embeddings
             .dim(1)
             .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "graph hidden size", e))?;
-        let device = self.embed_tokens.embeddings().device();
-        let inputs = CudaGraphInputs {
-            hidden: Tensor::zeros(
-                (1, query_len, hidden_size),
-                self.embed_tokens.embeddings().dtype(),
-                device,
-            )
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "graph hidden input", e))?,
-            positions: Tensor::zeros((3, 1, query_len), DType::I64, device)
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "graph position input", e))?,
-            query_lengths: Tensor::new(&[0u32, query_len as u32], device)
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "graph query lengths", e))?,
-            kv_lengths: CudaGraphKvLengths::new(query_len, device)
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "graph KV lengths", e))?,
-            lm_head: lm_head.clone(),
-        };
+        let inputs = CudaGraphInputs::new(
+            "PaddleOCR-VL",
+            hidden_size,
+            query_len,
+            3,
+            DType::I64,
+            embeddings.dtype(),
+            query_len,
+            None,
+            lm_head.clone(),
+            device,
+        )?;
         let graph = capture_decoder_graph(
             device,
             "PaddleOCR-VL",
@@ -691,30 +644,9 @@ impl Ernie4_5Model {
             self.invalidate_cuda_graph();
             return Ok(None);
         }
-        if inputs_embeds.shape() != captured.inputs.hidden.shape()
-            || position_ids.shape() != captured.inputs.positions.shape()
-        {
+        if !captured.replay("PaddleOCR-VL", inputs_embeds, position_ids, kv_len)? {
             return Ok(None);
         }
-        captured
-            .inputs
-            .hidden
-            .slice_set(inputs_embeds, 0, 0)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "copy graph hidden", e))?;
-        captured
-            .inputs
-            .positions
-            .slice_set(position_ids, 0, 0)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "copy graph positions", e))?;
-        captured
-            .inputs
-            .kv_lengths
-            .update(kv_len)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "update graph KV lengths", e))?;
-        captured
-            .graph
-            .launch()
-            .map_err(|e| cuda_graph_error("PaddleOCR-VL", "launch decoder CUDA graph", e))?;
         for layer in &self.layers {
             layer.set_kv_cache_len(kv_len)?;
         }

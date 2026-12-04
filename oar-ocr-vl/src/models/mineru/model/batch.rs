@@ -1,9 +1,10 @@
 //! MinerU's greedy region scheduler. Sampling history follows the request
 //! through slot refills; stale rows outside each live KV end are invisible.
-use super::{MinerU, mask_repeated_ngrams, select_greedy_token_cuda};
+use super::MinerU;
 use crate::error::Error;
 use crate::runtime::cuda::ArgmaxFirstBf16;
 use crate::runtime::decoder_graph::slots::SlotGraph;
+use crate::runtime::sampling::{mask_repeated_ngrams, select_greedy_token_cuda};
 use candle_core::Tensor;
 
 pub(super) struct RegionPrompt {
@@ -42,6 +43,7 @@ impl MinerU {
                             let logits =
                                 graph.prefill(&self.text, slot, &p.embeds, &p.positions)?;
                             next[slot] = select_greedy_token_cuda(
+                                "MinerU2.5",
                                 &logits,
                                 &p.history,
                                 self.no_repeat_ngram_size,
@@ -86,6 +88,7 @@ impl MinerU {
             for (slot, owner) in owners.iter().enumerate() {
                 if let Some(request) = owner {
                     mask_repeated_ngrams(
+                        "MinerU2.5",
                         &logits.narrow(0, slot, 1)?,
                         &prompts[*request].history,
                         self.no_repeat_ngram_size,
@@ -110,7 +113,12 @@ impl MinerU {
             let logits =
                 self.text
                     .forward_decode_logits(&embedded, &position, None, &self.lm_head)?;
-            let token = select_greedy_token_cuda(&logits, &p.history, self.no_repeat_ngram_size)?;
+            let token = select_greedy_token_cuda(
+                "MinerU2.5",
+                &logits,
+                &p.history,
+                self.no_repeat_ngram_size,
+            )?;
             if self.eos_token_ids.contains(&token) {
                 break;
             }

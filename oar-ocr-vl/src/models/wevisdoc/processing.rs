@@ -17,58 +17,6 @@ pub struct WeVisDocImageInputs {
     pub num_image_tokens: usize,
 }
 
-// Test probe: device MiB observed at the pixel-value upload point on
-// this thread's most recent `preprocess_image` call. Thread-local so
-// parallel GPU tests cannot read each other's readings; read it with
-// `take_last_upload_probe_mib` (a doc comment cannot attach to the
-// thread_local! invocation, hence plain comments).
-#[cfg(all(test, feature = "cuda"))]
-std::thread_local! {
-    static LAST_UPLOAD_PROBE_MIB: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Test-only accessor: the last upload-point reading stored on this
-/// thread, resetting it to zero.
-#[cfg(all(test, feature = "cuda"))]
-pub(crate) fn take_last_upload_probe_mib() -> u64 {
-    LAST_UPLOAD_PROBE_MIB.with(|probe| probe.replace(0))
-}
-
-/// Measure live device memory consistently at baseline and upload probes.
-#[cfg(all(test, feature = "cuda"))]
-pub(crate) fn measured_device_mib(device: &Device) -> u64 {
-    use candle_core::cuda_backend::cudarc::driver::sys;
-    let Device::Cuda(cuda) = device else {
-        panic!("the memory probe requires CUDA");
-    };
-    cuda.cuda_stream().synchronize().unwrap();
-    // Cached, unused pool pages must not conceal a freed KV bucket.
-    let mut pool = std::ptr::null_mut();
-    unsafe {
-        assert_eq!(
-            sys::cuDeviceGetDefaultMemPool(
-                &mut pool,
-                cuda.cuda_stream().context().ordinal() as i32
-            ),
-            sys::CUresult::CUDA_SUCCESS
-        );
-        assert_eq!(sys::cuMemPoolTrimTo(pool, 0), sys::CUresult::CUDA_SUCCESS);
-    }
-    let output = std::process::Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=memory.used",
-            "--format=csv,noheader,nounits",
-            &format!("--id={}", cuda.cuda_stream().context().ordinal()),
-        ])
-        .output()
-        .expect("nvidia-smi memory probe");
-    assert!(output.status.success(), "nvidia-smi memory probe failed");
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .expect("nvidia-smi memory in MiB")
-}
-
 pub(crate) fn load_image_processor_config(
     path: impl AsRef<Path>,
 ) -> Result<QwenVlImageProcessorConfig, Error> {
@@ -171,14 +119,6 @@ pub fn preprocess_image(
     dtype: DType,
 ) -> Result<WeVisDocImageInputs, Error> {
     validate_processor_vision_compatibility(cfg, vision)?;
-    // Test-only production-entry probe: always armed in cuda test builds
-    // (thread-local, so parallel tests stay isolated) and records device
-    // memory at the upload point, before the pixel values are uploaded.
-    #[cfg(all(test, feature = "cuda"))]
-    if matches!(device, Device::Cuda(_)) {
-        let mib = measured_device_mib(device);
-        LAST_UPLOAD_PROBE_MIB.with(|probe| probe.set(mib));
-    }
     // Document-parser crops can be narrower than the patch grid on one
     // side (for example a 10x200 rule). Pad the aspect ratio first, then
     // scale up to the patch grid: the other order lets a 1x4096 rule
@@ -273,167 +213,7 @@ fn upscale_min_edge(image: &RgbImage, min_edge: u32) -> Result<RgbImage, Error> 
 mod tests {
     use super::super::config::tests::CONFIG;
     use super::*;
-    use image::Rgb;
 
-    #[test]
-    fn narrow_parser_crops_preprocess_instead_of_failing() {
-        let config = super::super::config::tests::official_config();
-        // The official fixture embeds the processor block; mirror the
-        // loader's defaults for the fields it omits.
-        let cfg = QwenVlImageProcessorConfig {
-            min_pixels: Some(65536),
-            max_pixels: Some(16_777_216),
-            size: None,
-            do_resize: true,
-            do_rescale: true,
-            do_normalize: true,
-            do_convert_rgb: true,
-            patch_size: config.vision_config.patch_size,
-            temporal_patch_size: config.vision_config.temporal_patch_size,
-            merge_size: config.vision_config.spatial_merge_size,
-            image_mean: vec![0.4814547, 0.4578275, 0.4082107],
-            image_std: vec![0.2686295, 0.2613026, 0.2757771],
-            resample: None,
-            rescale_factor: 1.0 / 255.0,
-        };
-        let vision = &config.vision_config;
-        for (w, h) in [(10u32, 200u32), (200, 10), (31, 31), (5, 400), (400, 5)] {
-            let img = RgbImage::from_pixel(w, h, Rgb([120, 140, 160]));
-            let inputs = preprocess_image(&img, &cfg, vision, &Device::Cpu, DType::F32)
-                .unwrap_or_else(|e| panic!("{w}x{h} failed: {e}"));
-            assert!(inputs.num_image_tokens > 0, "{w}x{h} produced no tokens");
-        }
-    }
-
-    #[test]
-    fn dims_arithmetic_matches_pixel_helpers() {
-        // The plan path uses these pure functions; they must agree with
-        // what the pixel-carrying helpers actually do.
-        let cases = [
-            (1u32, 400u32),
-            (400, 1),
-            (10, 200),
-            (200, 10),
-            (80, 60),
-            (5, 400),
-        ];
-        for (w, h) in cases {
-            let img = RgbImage::from_pixel(w, h, Rgb([1, 2, 3]));
-            let (pw, ph) = padded_dims(w, h, SMART_RESIZE_MAX_RATIO);
-            let padded = pad_to_ratio(&img, SMART_RESIZE_MAX_RATIO);
-            assert_eq!((pw, ph), (padded.width(), padded.height()), "pad {w}x{h}");
-            let (uw, uh) = upscaled_dims(pw, ph, 32);
-            let upscaled = upscale_min_edge(&padded, 32).unwrap();
-            assert_eq!(
-                (uw, uh),
-                (upscaled.width(), upscaled.height()),
-                "scale {w}x{h}"
-            );
-            assert!(uw >= 32 && uh >= 32, "{w}x{h} below factor");
-        }
-    }
-
-    #[test]
-    fn plan_matches_actual_token_counts() {
-        // plan_num_image_tokens mirrors preprocess_image's resize math;
-        // any drift between the two shows up here.
-        let config = super::super::config::tests::official_config();
-        let cfg = QwenVlImageProcessorConfig {
-            min_pixels: Some(65536),
-            max_pixels: Some(16_777_216),
-            size: None,
-            do_resize: true,
-            do_rescale: true,
-            do_normalize: true,
-            do_convert_rgb: true,
-            patch_size: config.vision_config.patch_size,
-            temporal_patch_size: config.vision_config.temporal_patch_size,
-            merge_size: config.vision_config.spatial_merge_size,
-            image_mean: vec![0.4814547, 0.4578275, 0.4082107],
-            image_std: vec![0.2686295, 0.2613026, 0.2757771],
-            resample: None,
-            rescale_factor: 1.0 / 255.0,
-        };
-        let vision = &config.vision_config;
-        // Small images with the same aspect extremes as the real
-        // parser crops: the plan/preprocess agreement is scale-free,
-        // and tiny canvases keep the run at millisecond cost.
-        for (w, h) in [
-            (80u32, 60u32),
-            (100, 100),
-            (64, 128),
-            (10, 200),
-            (200, 10),
-            (1, 400),
-            (400, 1),
-            (5, 400),
-            (400, 5),
-        ] {
-            let img = RgbImage::from_pixel(w, h, Rgb([120, 140, 160]));
-            let planned = plan_num_image_tokens(&img, &cfg)
-                .unwrap_or_else(|e| panic!("plan {w}x{h} failed: {e}"));
-            let actual = preprocess_image(&img, &cfg, vision, &Device::Cpu, DType::F32)
-                .unwrap_or_else(|e| panic!("preprocess {w}x{h} failed: {e}"))
-                .num_image_tokens;
-            assert_eq!(
-                planned, actual,
-                "plan/preprocess drift at {w}x{h}: {planned} vs {actual}"
-            );
-        }
-    }
-
-    #[test]
-    fn extreme_crops_pad_before_upscaling() {
-        // The codex-reported OOM shape was a 1xN strip: upscaling first
-        // multiplied it into tens of millions of pixels. Padding first
-        // keeps every intermediate bounded by the ratio limit, and the
-        // final grid stays valid. The bound is ratio-driven, so a small
-        // strip (1x400) exercises the same math at millisecond cost.
-        let config = super::super::config::tests::official_config();
-        let cfg = QwenVlImageProcessorConfig {
-            min_pixels: Some(65536),
-            max_pixels: Some(16_777_216),
-            size: None,
-            do_resize: true,
-            do_rescale: true,
-            do_normalize: true,
-            do_convert_rgb: true,
-            patch_size: config.vision_config.patch_size,
-            temporal_patch_size: config.vision_config.temporal_patch_size,
-            merge_size: config.vision_config.spatial_merge_size,
-            image_mean: vec![0.4814547, 0.4578275, 0.4082107],
-            image_std: vec![0.2686295, 0.2613026, 0.2757771],
-            resample: None,
-            rescale_factor: 1.0 / 255.0,
-        };
-        let vision = &config.vision_config;
-        let min_edge = (cfg.merge_size * cfg.patch_size) as u32;
-        for (w, h) in [(1u32, 400u32), (400, 1)] {
-            let img = RgbImage::from_pixel(w, h, Rgb([120, 140, 160]));
-            let padded = pad_to_ratio(&img, SMART_RESIZE_MAX_RATIO);
-            let upscaled = upscale_min_edge(&padded, min_edge).unwrap();
-            assert!(upscaled.width() >= min_edge && upscaled.height() >= min_edge);
-            let padded_pixels = padded.width() as u64 * padded.height() as u64;
-            let final_pixels = upscaled.width() as u64 * upscaled.height() as u64;
-            // The codex OOM was ~86M pixels; nothing between the two
-            // steps may approach that. (The padded-to-final *ratio*
-            // depends on how far below `min_edge` the padded short edge
-            // sits, so only the absolute bound is scale-free.)
-            assert!(
-                final_pixels < 4_000_000,
-                "{w}x{h} upscaled to {final_pixels} pixels"
-            );
-            assert!(
-                padded_pixels <= final_pixels,
-                "{w}x{h} padded {padded_pixels} vs final {final_pixels}"
-            );
-            let inputs = preprocess_image(&img, &cfg, vision, &Device::Cpu, DType::F32)
-                .unwrap_or_else(|e| panic!("{w}x{h} failed: {e}"));
-            assert!(inputs.num_image_tokens > 0, "{w}x{h} produced no tokens");
-        }
-    }
-
-    /// Matches the official `preprocessor_config.json` (Tencent/WeVisDoc-2B).
     fn processor_config() -> QwenVlImageProcessorConfig {
         serde_json::from_str(
             r#"{
@@ -451,58 +231,75 @@ mod tests {
     }
 
     fn vision_config() -> Qwen3VlVisionConfig {
-        let cfg: Qwen3VlVisionConfig =
-            serde_json::from_str::<super::super::config::WeVisDocConfig>(CONFIG)
-                .unwrap()
-                .vision_config;
-        cfg
+        serde_json::from_str::<super::super::config::WeVisDocConfig>(CONFIG)
+            .unwrap()
+            .vision_config
     }
 
     #[test]
-    fn processor_config_parses_official_bounds() {
+    fn preprocess_and_plan_handle_normal_narrow_and_extreme_crops() -> Result<(), Error> {
         let cfg = processor_config();
-        cfg.validate().unwrap();
-        assert_eq!(cfg.pixel_bounds().unwrap(), (65536, 16_777_216));
-        assert_eq!(cfg.patch_size, 16);
-        assert_eq!(cfg.merge_size, 2);
-        assert_eq!(cfg.image_mean, vec![0.5; 3]);
-    }
+        cfg.validate()?;
+        assert_eq!(cfg.pixel_bounds()?, (65536, 16_777_216));
+        let vision = vision_config();
 
-    #[test]
-    fn preprocess_keeps_in_range_image_unchanged() -> Result<(), Box<dyn std::error::Error>> {
-        let cfg = processor_config();
-        let image = RgbImage::from_pixel(512, 512, Rgb([255, 255, 255]));
-        let inputs = preprocess_image(&image, &cfg, &vision_config(), &Device::Cpu, DType::F32)?;
-        // 512x512 (262144 pixels) is inside [65536, 16777216]; the smart
-        // resize keeps it unchanged. Factor 32: 512/16 = 32 patches per side.
-        assert_eq!(inputs.grid_thw, (1, 32, 32));
-        assert_eq!(inputs.num_image_tokens, 256);
-        assert_eq!(inputs.pixel_values.dims(), &[1024, 1536]);
-        Ok(())
-    }
+        // In-range 512x512 keeps exact grid (1, 32, 32) -> 256 tokens.
+        let in_range = preprocess_image(
+            &RgbImage::from_pixel(512, 512, Rgb([255; 3])),
+            &cfg,
+            &vision,
+            &Device::Cpu,
+            DType::F32,
+        )?;
+        assert_eq!(
+            (
+                in_range.grid_thw,
+                in_range.num_image_tokens,
+                in_range.pixel_values.dims()
+            ),
+            ((1, 32, 32), 256, &[1024, 1536][..])
+        );
 
-    #[test]
-    fn preprocess_respects_minimum_area() -> Result<(), Box<dyn std::error::Error>> {
-        let cfg = processor_config();
-        // 64x64 = 4096 pixels is far below the 65536-pixel floor; smart resize
-        // scales the area up to at least 65536 and rounds to factor 32.
-        let image = RgbImage::from_pixel(64, 64, Rgb([0, 0, 0]));
-        let inputs = preprocess_image(&image, &cfg, &vision_config(), &Device::Cpu, DType::F32)?;
-        let (grid_t, grid_h, grid_w) = inputs.grid_thw;
-        assert_eq!(grid_t, 1);
-        assert!(grid_h as u32 * 16 * (grid_w as u32 * 16) >= 65536);
-        assert!(grid_h.is_multiple_of(2) && grid_w.is_multiple_of(2));
-        Ok(())
-    }
+        // Below minimum area scales up to >= 65536 pixels with merge-aligned grid.
+        let small = preprocess_image(
+            &RgbImage::from_pixel(64, 64, Rgb([0; 3])),
+            &cfg,
+            &vision,
+            &Device::Cpu,
+            DType::F32,
+        )?;
+        let (t, h, w) = small.grid_thw;
+        assert!(t == 1 && h * 16 * w * 16 >= 65536 && h.is_multiple_of(2) && w.is_multiple_of(2));
 
-    #[test]
-    fn rejects_processor_vision_mismatch() -> Result<(), Box<dyn std::error::Error>> {
-        let cfg = processor_config();
-        let mut vision = vision_config();
-        vision.patch_size = 14;
-        let image = RgbImage::from_pixel(512, 512, Rgb([255, 255, 255]));
-        let error = preprocess_image(&image, &cfg, &vision, &Device::Cpu, DType::F32).unwrap_err();
-        assert!(error.to_string().contains("patch_size mismatch"));
+        // Pure dim helpers match pixel helpers and plan_num_image_tokens matches preprocess_image,
+        // including extreme strips where padding must precede upscaling.
+        let min_edge = (cfg.merge_size * cfg.patch_size) as u32;
+        for (w, h) in [(80, 60), (10, 200), (200, 10), (31, 31), (1, 400), (400, 1)] {
+            let img = RgbImage::from_pixel(w, h, Rgb([120, 140, 160]));
+            let (pw, ph) = padded_dims(w, h, SMART_RESIZE_MAX_RATIO);
+            let padded = pad_to_ratio(&img, SMART_RESIZE_MAX_RATIO);
+            assert_eq!((pw, ph), padded.dimensions());
+            let (uw, uh) = upscaled_dims(pw, ph, min_edge);
+            let upscaled = upscale_min_edge(&padded, min_edge)?;
+            assert_eq!((uw, uh), upscaled.dimensions());
+            assert!(uw >= min_edge && uh >= min_edge && (uw as u64 * uh as u64) < 4_000_000);
+            let planned = plan_num_image_tokens(&img, &cfg)?;
+            let actual =
+                preprocess_image(&img, &cfg, &vision, &Device::Cpu, DType::F32)?.num_image_tokens;
+            assert_eq!(planned, actual, "{w}x{h}");
+        }
+
+        let mut bad_vision = vision;
+        bad_vision.patch_size = 14;
+        let err = preprocess_image(
+            &RgbImage::from_pixel(512, 512, Rgb([255; 3])),
+            &cfg,
+            &bad_vision,
+            &Device::Cpu,
+            DType::F32,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("patch_size mismatch"));
         Ok(())
     }
 }

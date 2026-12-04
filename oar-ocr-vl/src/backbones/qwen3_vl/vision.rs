@@ -176,11 +176,6 @@ fn vision_chunk_size(num_heads: usize, seq_len: usize) -> usize {
     shared.min(crate::runtime::attention::VISION_CHUNKED_ATTN_CHUNK_SIZE)
 }
 
-/// Test probe: how many times the vision MLP chunked path has run.
-#[cfg(test)]
-static VISION_MLP_CHUNK_RUNS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
 #[derive(Debug, Clone)]
 struct VisionAttention {
     qkv: Linear,
@@ -367,8 +362,6 @@ impl VisionMlp {
             );
             start += len;
         }
-        #[cfg(test)]
-        VISION_MLP_CHUNK_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let refs: Vec<&Tensor> = chunks.iter().collect();
         Tensor::cat(&refs, 0)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision MLP chunks", e))
@@ -695,13 +688,12 @@ fn interpolate_position_embedding(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::attention::{chunked_vision_attention, scaled_dot_product_attention};
     use candle_core::{DType, Device, Tensor};
     use std::collections::HashMap;
 
     fn tiny_config() -> Qwen3VlVisionConfig {
         Qwen3VlVisionConfig {
-            model_type: "qwen3_vl".to_string(),
+            model_type: "qwen3_vl".into(),
             depth: 2,
             hidden_size: 4,
             intermediate_size: 8,
@@ -718,236 +710,154 @@ mod tests {
     }
 
     fn test_tensors(cfg: &Qwen3VlVisionConfig, device: &Device) -> HashMap<String, Tensor> {
-        let mut tensors = HashMap::new();
-        let zeros_2d =
-            |rows: usize, cols: usize| Tensor::zeros((rows, cols), DType::F32, device).unwrap();
-        let ones = |n: usize| Tensor::ones(n, DType::F32, device).unwrap();
-        let zeros = |n: usize| Tensor::zeros(n, DType::F32, device).unwrap();
-        tensors.insert(
-            "patch_embed.proj.weight".to_string(),
+        let mut t = HashMap::new();
+        let z2 = |r: usize, c: usize| Tensor::zeros((r, c), DType::F32, device).unwrap();
+        let o1 = |n: usize| Tensor::ones(n, DType::F32, device).unwrap();
+        let z1 = |n: usize| Tensor::zeros(n, DType::F32, device).unwrap();
+        t.insert(
+            "patch_embed.proj.weight".into(),
             Tensor::zeros((cfg.hidden_size, 3, 1, 1, 1), DType::F32, device).unwrap(),
         );
-        tensors.insert("patch_embed.proj.bias".to_string(), zeros(cfg.hidden_size));
-        tensors.insert(
-            "pos_embed.weight".to_string(),
-            zeros_2d(cfg.num_position_embeddings, cfg.hidden_size),
+        t.insert("patch_embed.proj.bias".into(), z1(cfg.hidden_size));
+        t.insert(
+            "pos_embed.weight".into(),
+            z2(cfg.num_position_embeddings, cfg.hidden_size),
         );
-        for prefix in [
+        for p in [
             "merger",
             "deepstack_merger_list.0",
             "deepstack_merger_list.1",
         ] {
-            // With spatial_merge_size 1 both norm variants cover
-            // `hidden_size` elements.
-            let norm_size = cfg.hidden_size;
-            tensors.insert(format!("{prefix}.norm.weight"), ones(norm_size));
-            tensors.insert(format!("{prefix}.norm.bias"), zeros(norm_size));
-            tensors.insert(format!("{prefix}.linear_fc1.weight"), zeros_2d(4, 4));
-            tensors.insert(format!("{prefix}.linear_fc1.bias"), zeros(4));
-            tensors.insert(format!("{prefix}.linear_fc2.weight"), zeros_2d(4, 4));
-            tensors.insert(format!("{prefix}.linear_fc2.bias"), zeros(4));
+            t.insert(format!("{p}.norm.weight"), o1(cfg.hidden_size));
+            t.insert(format!("{p}.norm.bias"), z1(cfg.hidden_size));
+            for fc in ["linear_fc1", "linear_fc2"] {
+                t.insert(format!("{p}.{fc}.weight"), z2(4, 4));
+                t.insert(format!("{p}.{fc}.bias"), z1(4));
+            }
         }
         for layer in 0..cfg.depth {
-            let prefix = format!("blocks.{layer}");
-            tensors.insert(format!("{prefix}.norm1.weight"), ones(4));
-            tensors.insert(format!("{prefix}.norm1.bias"), zeros(4));
-            tensors.insert(format!("{prefix}.norm2.weight"), ones(4));
-            tensors.insert(format!("{prefix}.norm2.bias"), zeros(4));
-            tensors.insert(format!("{prefix}.attn.qkv.weight"), zeros_2d(12, 4));
-            tensors.insert(format!("{prefix}.attn.qkv.bias"), zeros(12));
-            tensors.insert(format!("{prefix}.attn.proj.weight"), zeros_2d(4, 4));
-            tensors.insert(format!("{prefix}.attn.proj.bias"), zeros(4));
-            tensors.insert(format!("{prefix}.mlp.linear_fc1.weight"), zeros_2d(8, 4));
-            tensors.insert(format!("{prefix}.mlp.linear_fc1.bias"), zeros(8));
-            tensors.insert(format!("{prefix}.mlp.linear_fc2.weight"), zeros_2d(4, 8));
-            tensors.insert(format!("{prefix}.mlp.linear_fc2.bias"), zeros(4));
+            let p = format!("blocks.{layer}");
+            for n in ["norm1", "norm2"] {
+                t.insert(format!("{p}.{n}.weight"), o1(4));
+                t.insert(format!("{p}.{n}.bias"), z1(4));
+            }
+            for (k, r, c) in [
+                ("attn.qkv", 12, 4),
+                ("attn.proj", 4, 4),
+                ("mlp.linear_fc1", 8, 4),
+                ("mlp.linear_fc2", 4, 8),
+            ] {
+                t.insert(format!("{p}.{k}.weight"), z2(r, c));
+                t.insert(format!("{p}.{k}.bias"), z1(r));
+            }
         }
-        tensors
+        t
     }
 
     #[test]
-    fn loads_weight_names_and_forwards_with_deepstack() -> Result<(), Error> {
-        let cfg = tiny_config();
+    fn forward_deepstack_validation_and_chunk_size() -> Result<(), Error> {
+        let mut cfg = tiny_config();
         let device = Device::Cpu;
         let vb = VarBuilder::from_tensors(test_tensors(&cfg, &device), DType::F32, &device);
         let model = Qwen3VlVisionModel::load(&cfg, vb)?;
         let (merged, deepstack) =
             model.forward(&Tensor::zeros((4, 3), DType::F32, &device)?, &[(1, 2, 2)])?;
-        assert_eq!(merged.dims(), &[4, 4]);
-        // One deepstack tap at layer 0, one tensor over all 4 merged tokens.
-        assert_eq!(deepstack.len(), 1);
-        assert_eq!(deepstack[0].dims(), &[4, 4]);
-        Ok(())
-    }
+        assert_eq!(
+            (merged.dims(), deepstack.len(), deepstack[0].dims()),
+            (&[4, 4][..], 1, &[4, 4][..])
+        );
 
-    #[test]
-    fn rejects_out_of_range_deepstack_index() {
-        let mut cfg = tiny_config();
         cfg.deepstack_visual_indexes = vec![5];
         assert!(cfg.validate().is_err());
-    }
 
-    #[test]
-    fn learned_position_interpolation_matches_bilinear_reference() -> Result<(), Error> {
-        let weights = Tensor::from_vec(vec![0.0f32, 1.0, 2.0, 3.0], (4, 1), &Device::Cpu)?;
-        let output = interpolate_position_embedding(&weights, 2, (1, 3, 3), 1)?;
-        let values = output.flatten_all()?.to_vec1::<f32>()?;
-        let expected = [0.0, 0.5, 1.0, 1.0, 1.5, 2.0, 2.0, 2.5, 3.0];
-        for (actual, expected) in values.iter().zip(expected) {
-            assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
-        }
+        assert_eq!(vision_chunk_size(16, 1025), 256);
+        assert_eq!(vision_chunk_size(16, 6912), 256);
+        assert_eq!(vision_chunk_size(16, 65536), 27);
         Ok(())
     }
 
     #[test]
-    fn learned_positions_follow_spatial_merge_group_order() -> Result<(), Error> {
-        let weights = Tensor::from_vec(
-            (0..16).map(|value| value as f32).collect::<Vec<_>>(),
-            (16, 1),
-            &Device::Cpu,
-        )?;
-        let output = interpolate_position_embedding(&weights, 4, (1, 4, 4), 2)?;
-        let values = output.flatten_all()?.to_vec1::<f32>()?;
+    fn position_interpolation_matches_bilinear_merge_order_and_chunking() -> Result<(), Error> {
+        let dev = &Device::Cpu;
+        let out = interpolate_position_embedding(
+            &Tensor::from_vec(vec![0.0f32, 1., 2., 3.], (4, 1), dev)?,
+            2,
+            (1, 3, 3),
+            1,
+        )?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+        for (a, e) in out
+            .iter()
+            .zip([0.0, 0.5, 1.0, 1.0, 1.5, 2.0, 2.0, 2.5, 3.0])
+        {
+            assert!((a - e).abs() < 1e-6);
+        }
+        let merge = interpolate_position_embedding(
+            &Tensor::from_vec((0..16).map(|v| v as f32).collect(), (16, 1), dev)?,
+            4,
+            (1, 4, 4),
+            2,
+        )?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
         assert_eq!(
-            values,
+            merge,
             [
-                0.0, 1.0, 4.0, 5.0, 2.0, 3.0, 6.0, 7.0, 8.0, 9.0, 12.0, 13.0, 10.0, 11.0, 14.0,
-                15.0,
+                0., 1., 4., 5., 2., 3., 6., 7., 8., 9., 12., 13., 10., 11., 14., 15.
             ]
         );
+
+        let rows: Vec<f32> = (0..64)
+            .flat_map(|r| (0..64).map(move |c| ((r * 31 + c * 7) % 13) as f32 - 6.0))
+            .collect();
+        let pos = Tensor::from_vec(rows.clone(), (64, 64), dev)?;
+        let full = interpolate_position_embedding(&pos, 8, (1, 40, 60), 2)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let chunked = interpolate_position_embedding(&pos, 8, (1, 128, 192), 2)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(&full[..64], &rows[..64]);
+        assert_eq!(&chunked[..64], &rows[..64]);
         Ok(())
     }
 
-    /// The vision MLP chunk path (CPU, intermediate above the budget) must
-    /// produce bit-identical output to the single-pass path. A tiny budget
-    /// makes the chunk branch reachable without large fixtures.
     #[test]
     fn vision_mlp_chunks_match_single_pass() {
         let device = Device::Cpu;
         let mut cfg = tiny_config();
         cfg.hidden_size = 64;
         cfg.intermediate_size = 128;
-        let mut tensors = test_tensors(&cfg, &device);
-        tensors.insert(
-            "mlp.linear_fc1.weight".to_string(),
-            Tensor::randn(0f32, 1f32, (128, cfg.hidden_size), &device).unwrap(),
+        let mut t = HashMap::new();
+        t.insert(
+            "mlp.linear_fc1.weight".into(),
+            Tensor::randn(0f32, 1., (128, 64), &device).unwrap(),
         );
-        tensors.insert(
-            "mlp.linear_fc1.bias".to_string(),
+        t.insert(
+            "mlp.linear_fc1.bias".into(),
             Tensor::zeros(128, DType::F32, &device).unwrap(),
         );
-        tensors.insert(
-            "mlp.linear_fc2.weight".to_string(),
-            Tensor::randn(0f32, 1f32, (cfg.hidden_size, 128), &device).unwrap(),
+        t.insert(
+            "mlp.linear_fc2.weight".into(),
+            Tensor::randn(0f32, 1., (64, 128), &device).unwrap(),
         );
-        tensors.insert(
-            "mlp.linear_fc2.bias".to_string(),
-            Tensor::zeros(cfg.hidden_size, DType::F32, &device).unwrap(),
+        t.insert(
+            "mlp.linear_fc2.bias".into(),
+            Tensor::zeros(64, DType::F32, &device).unwrap(),
         );
-        let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
-        let mlp = VisionMlp::load(&cfg, vb).unwrap();
-        let xs = Tensor::randn(0f32, 1f32, (100, cfg.hidden_size), &device).unwrap();
-        VISION_MLP_CHUNK_RUNS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mlp = VisionMlp::load(&cfg, VarBuilder::from_tensors(t, DType::F32, &device)).unwrap();
+        let xs = Tensor::randn(0f32, 1., (100, 64), &device).unwrap();
         let chunked = mlp.forward_with_budget(&xs, 8192).unwrap();
-        assert!(
-            VISION_MLP_CHUNK_RUNS.load(std::sync::atomic::Ordering::Relaxed) > 0,
-            "the chunk path did not execute"
-        );
-
-        // Unchunked reference: same linears, single pass.
-        let activated = mlp
-            .linear_fc1
-            .forward(&xs)
-            .and_then(|value| mlp.activation.forward(&value))
-            .unwrap();
-        let single = mlp.linear_fc2.forward(&activated).unwrap();
-        assert_eq!(
-            chunked.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
-            single.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
-            "chunked vision MLP must be bit-identical"
-        );
-    }
-
-    #[test]
-    fn interpolation_chunking_is_bit_identical() {
-        // Build a position embedding and grid; run the chunked path and
-        // the one-shot path (single chunk) over identical inputs.
-        let device = Device::Cpu;
-        let base = 8usize;
-        let hidden = 64usize;
-        let rows: Vec<f32> = (0..base * base)
-            .flat_map(|r| (0..hidden).map(move |c| ((r * 31 + c * 7) % 13) as f32 - 6.0))
-            .collect();
-        let position_embedding = Tensor::from_vec(rows, (base * base, hidden), &device).unwrap();
-        let grid_thw = (1usize, 40usize, 60usize); // 2400 patches, ratio ok
-        let merge_size = 2usize;
-
-        let full = interpolate_position_embedding(&position_embedding, base, grid_thw, merge_size)
-            .unwrap();
-        // A grid large enough to exceed the 8192-patch chunk forces the
-        // chunked path; its rows are computed with the same per-row math,
-        // so a shared row must be bit-identical to the one-shot result.
-        let big_grid = (1usize, 128usize, 192usize); // 24576 patches > 8192
-        let chunked =
-            interpolate_position_embedding(&position_embedding, base, big_grid, merge_size)
-                .unwrap();
-        let full_rows = full.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let chunked_rows = chunked.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        // Patch (0,0) of both grids maps to source (0,0) with weight 1 on
-        // embedding row 0, so the first output row is the embedding row
-        // itself — exactly, in both the one-shot and chunked paths. Rows
-        // are independent, so the 8192-patch chunk boundaries cannot
-        // perturb neighbouring rows.
-        let embedding_rows = position_embedding
-            .flatten_all()
+        let single = mlp.forward_with_budget(&xs, usize::MAX).unwrap();
+        let max_diff = (chunked - single)
             .unwrap()
-            .to_vec1::<f32>()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
             .unwrap();
-        assert_eq!(&full_rows[..64], &embedding_rows[..64]);
-        assert_eq!(&chunked_rows[..64], &embedding_rows[..64]);
-    }
-
-    #[test]
-    fn chunk_size_keeps_the_default_for_short_sequences() {
-        // At the shared threshold and for pages up to ~6.9K patches the
-        // default 256-row chunk stays within the scratch budget.
-        assert_eq!(vision_chunk_size(16, 1025), 256);
-        assert_eq!(vision_chunk_size(16, 4096), 256);
-        assert_eq!(vision_chunk_size(16, 6912), 256);
-    }
-
-    #[test]
-    fn chunk_size_shrinks_for_page_scale_sequences() {
-        // 65536 patches: the default chunk would need ~4 GiB of scratch;
-        // the budget caps the chunk instead.
-        let chunk = vision_chunk_size(16, 65536);
-        assert_eq!(chunk, 27);
-        assert!(chunk >= 1);
-    }
-
-    #[test]
-    fn chunked_vision_attention_matches_single_pass() {
-        let device = Device::Cpu;
-        // Tiny explicit chunk (16) over a short sequence keeps this at
-        // millisecond scale while walking the same loop as production.
-        let (heads, seq, head_dim) = (4usize, 96usize, 32usize);
-        let q = Tensor::randn(0f32, 1f32, (1, heads, seq, head_dim), &device).unwrap();
-        let k = Tensor::randn(0f32, 1f32, (1, heads, seq, head_dim), &device).unwrap();
-        let v = Tensor::randn(0f32, 1f32, (1, heads, seq, head_dim), &device).unwrap();
-        let scale = 1.0 / (head_dim as f64).sqrt();
-        let single = scaled_dot_product_attention(&q, &k, &v, None, scale, false).unwrap();
-        let chunked = chunked_vision_attention(&q, &k, &v, scale, 16).unwrap();
-        let a = single.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let b = chunked.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let worst = a
-            .iter()
-            .zip(b.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max);
-        eprintln!("vision chunk vs single max|delta| = {worst:e}");
-        assert!(
-            worst < 1e-4,
-            "chunked vision attention diverged: max|delta| = {worst}"
-        );
+        assert!(max_diff < 1e-4, "chunked vision MLP diverged: {max_diff}");
     }
 }

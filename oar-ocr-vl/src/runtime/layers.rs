@@ -100,6 +100,10 @@ impl<const N: usize> ParallelLinear<N> {
         }
     }
 
+    pub(crate) fn from_fused(linear: Linear, widths: [usize; N]) -> Self {
+        Self::Packed { linear, widths }
+    }
+
     pub(crate) fn forward(&self, x: &Tensor) -> Result<[Tensor; N]> {
         // Use the stack for the few output views on the decode hot path.
         let mut output = [const { None }; N];
@@ -119,6 +123,95 @@ impl<const N: usize> ParallelLinear<N> {
             }
         }
         Ok(output.map(Option::unwrap))
+    }
+}
+
+/// Shared SwiGLU feed-forward block (`down_proj(silu(gate(x)) * up(x))`).
+///
+/// Packs `gate_proj` and `up_proj` into one GEMM on CUDA via [`ParallelLinear`]
+/// and fuses `silu * up` on CUDA BF16 via [`silu_mul`].
+#[derive(Clone, Debug)]
+pub(crate) struct SwiGluMlp {
+    gate_up: ParallelLinear<2>,
+    down_proj: Linear,
+    intermediate_size: usize,
+}
+
+impl SwiGluMlp {
+    pub(crate) fn load(hidden: usize, intermediate: usize, vb: VarBuilder) -> Result<Self> {
+        Self::load_with_bias(hidden, intermediate, false, vb)
+    }
+
+    pub(crate) fn load_with_bias(
+        hidden: usize,
+        intermediate: usize,
+        bias: bool,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        let gate_up = ParallelLinear::load_with_bias(
+            hidden,
+            [("gate_proj", intermediate), ("up_proj", intermediate)],
+            bias,
+            vb.clone(),
+        )?;
+        let down_proj = candle_nn::linear_b(intermediate, hidden, bias, vb.pp("down_proj"))?;
+        Ok(Self {
+            gate_up,
+            down_proj,
+            intermediate_size: intermediate,
+        })
+    }
+
+    pub(crate) fn load_fused(hidden: usize, intermediate: usize, vb: VarBuilder) -> Result<Self> {
+        let fused = candle_nn::linear_no_bias(hidden, intermediate * 2, vb.pp("gate_up_proj"))?;
+        let down_proj = candle_nn::linear_no_bias(intermediate, hidden, vb.pp("down_proj"))?;
+        Ok(Self {
+            gate_up: ParallelLinear::from_fused(fused, [intermediate, intermediate]),
+            down_proj,
+            intermediate_size: intermediate,
+        })
+    }
+
+    pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let [gate, up] = self.gate_up.forward(x)?;
+        self.down_proj.forward(&silu_mul(&gate, &up)?)
+    }
+
+    pub(crate) fn forward_with_activation(
+        &self,
+        x: &Tensor,
+        act: candle_nn::Activation,
+    ) -> Result<Tensor> {
+        if matches!(act, candle_nn::Activation::Silu) {
+            return self.forward(x);
+        }
+        let [gate, up] = self.gate_up.forward(x)?;
+        self.down_proj.forward(&(gate.apply(&act)? * up)?)
+    }
+
+    /// Runs row-chunked on non-CUDA devices when `(rows, intermediate)` would
+    /// exceed `budget` bytes; keeps single-pass GEMMs on CUDA.
+    pub(crate) fn forward_with_budget(&self, x: &Tensor, budget: usize) -> Result<Tensor> {
+        let (batch, seq_len, _) = x.dims3()?;
+        let row_bytes = self
+            .intermediate_size
+            .saturating_mul(x.dtype().size_in_bytes());
+        let rows_per_chunk = budget.checked_div(row_bytes).unwrap_or(0);
+        if x.device().is_cuda()
+            || rows_per_chunk == 0
+            || batch.saturating_mul(seq_len) <= rows_per_chunk
+        {
+            return self.forward(x);
+        }
+        let seq_chunk = (rows_per_chunk / batch.max(1)).max(1);
+        let mut chunks = Vec::with_capacity(seq_len.div_ceil(seq_chunk));
+        let mut start = 0;
+        while start < seq_len {
+            let len = seq_chunk.min(seq_len - start);
+            chunks.push(self.forward(&x.narrow(1, start, len)?)?);
+            start += len;
+        }
+        Tensor::cat(&chunks, 1)
     }
 }
 
@@ -192,6 +285,41 @@ mod tests {
                 out.elem_count()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn swiglu_chunked_matches_single_pass() -> Result<()> {
+        let dev = &Device::Cpu;
+        let (hidden, inter) = (16, 32);
+        let det = |rows: usize, cols: usize, seed: u32| -> Result<Tensor> {
+            let vals: Vec<f32> = (0..rows * cols)
+                .map(|i| {
+                    let x = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed) % 10_001;
+                    (x as f32 / 10_000.0 - 0.5) * 0.2
+                })
+                .collect();
+            Tensor::from_vec(vals, (rows, cols), dev)
+        };
+        let mut tensors = std::collections::HashMap::new();
+        tensors.insert("gate_proj.weight".to_string(), det(inter, hidden, 1)?);
+        tensors.insert("up_proj.weight".to_string(), det(inter, hidden, 2)?);
+        tensors.insert("down_proj.weight".to_string(), det(hidden, inter, 3)?);
+        let vb = VarBuilder::from_tensors(tensors, DType::F32, dev);
+        let mlp = SwiGluMlp::load(hidden, inter, vb)?;
+        let xs = det(100, hidden, 4)?.unsqueeze(0)?;
+        let single = mlp.forward(&xs)?;
+        // 100 * 32 * 4 = 12,800 B > 2,048 B -> forces multi-chunk execution.
+        let chunked = mlp.forward_with_budget(&xs, 2048)?;
+        let a = chunked.flatten_all()?.to_vec1::<f32>()?;
+        let b = single.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(a.len(), b.len());
+        let max_diff = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-5, "chunked SwiGLU drifted by {max_diff}");
         Ok(())
     }
 }

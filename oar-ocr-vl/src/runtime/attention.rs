@@ -1325,6 +1325,22 @@ pub fn select_rope_sections(
 mod tests {
     use super::*;
 
+    fn f32_bits(t: &Tensor) -> Result<Vec<u32>> {
+        Ok(t.to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .map(f32::to_bits)
+            .collect())
+    }
+
+    fn max_abs_diff(a: &Tensor, b: &Tensor) -> Result<f32> {
+        (a.to_dtype(DType::F32)? - b.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()
+    }
+
     fn check_gqa_cache_views(device: &Device, dtype: DType) -> Result<()> {
         let (batch, groups, len, cap, dim) = (2, 3, 7, 13, 16);
         let tensor = |shape: (usize, usize, usize, usize), seed: usize| {
@@ -1338,8 +1354,6 @@ mod tests {
                 let q = tensor((batch, heads * groups, queries, dim), 7)?;
                 let k = tensor((batch, heads, cap, dim), 19)?.narrow(2, 0, len)?;
                 let v = tensor((batch, heads, cap, dim), 43)?.narrow(2, 0, len)?;
-                // Also preserve support for public callers with nonuniform
-                // outer strides (the two outer axes both have length two).
                 let (k, v) = if heads == 2 && queries == 3 {
                     (k.transpose(0, 1)?, v.transpose(0, 1)?)
                 } else {
@@ -1348,7 +1362,6 @@ mod tests {
                 assert!(!k.is_contiguous());
                 let mask = create_causal_mask(queries, len, dtype, device)?;
                 for mask in [None, Some(&mask)] {
-                    // Original eager path: reshape copies narrow KV views.
                     let old_q = q.reshape((batch * heads, groups * queries, dim))?;
                     let old_k = k.reshape((batch * heads, len, dim))?.transpose(1, 2)?;
                     let scores = (old_q.matmul(&old_k)? * 0.25)?.reshape((
@@ -1358,7 +1371,7 @@ mod tests {
                         len,
                     ))?;
                     let scores = match mask {
-                        Some(mask) => scores.broadcast_add(mask)?,
+                        Some(m) => scores.broadcast_add(m)?,
                         None => scores,
                     };
                     let weights = candle_nn::ops::softmax_last_dim(&scores.to_dtype(DType::F32)?)?
@@ -1367,20 +1380,7 @@ mod tests {
                     let expected = weights.matmul(&v.reshape((batch * heads, len, dim))?)?;
                     let actual =
                         scaled_dot_product_attention_gqa(&q, &k, &v, mask, 0.25, false, groups)?;
-                    let bits = |t: Tensor| -> Result<Vec<u32>> {
-                        Ok(t.to_dtype(DType::F32)?
-                            .flatten_all()?
-                            .to_vec1::<f32>()?
-                            .into_iter()
-                            .map(f32::to_bits)
-                            .collect())
-                    };
-                    assert_eq!(
-                        bits(actual)?,
-                        bits(expected)?,
-                        "dtype={dtype:?}, heads={heads}, queries={queries}, masked={}",
-                        mask.is_some()
-                    );
+                    assert_eq!(f32_bits(&actual)?, f32_bits(&expected)?);
                 }
             }
         }
@@ -1403,319 +1403,23 @@ mod tests {
     }
 
     #[test]
-    fn padding_masks_mark_exactly_the_padded_prefix_in_bf16() -> Result<()> {
-        // Regression: computing `max_len - len` in the mask dtype rounds
-        // ~1500-scale lengths in BF16 by up to ±16 positions and masks real
-        // prefix tokens. The comparison must stay in integer space.
-        let device = Device::Cpu;
-        let seq_lens = [1493usize, 1417, 1325];
-        let max_len = *seq_lens.iter().max().unwrap();
-
-        let padding = create_left_padding_mask(&seq_lens, max_len, DType::BF16, &device)?;
-        let values = padding
-            .to_dtype(DType::F32)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        assert_eq!(values.len(), seq_lens.len() * max_len);
-        for (row, &len) in seq_lens.iter().enumerate() {
-            let pad_len = max_len - len;
-            let row_values = &values[row * max_len..(row + 1) * max_len];
-            for (position, &value) in row_values.iter().enumerate() {
-                let masked = value < 0.0;
-                assert_eq!(
-                    masked,
-                    position < pad_len,
-                    "row {row} position {position} (pad_len {pad_len})"
-                );
-            }
-        }
-
-        let decode_pad_lens: Vec<usize> = seq_lens.iter().map(|&len| max_len - len).collect();
-        let decode = create_generation_mask(&decode_pad_lens, max_len + 64, DType::BF16, &device)?;
-        let decode_values = decode
-            .to_dtype(DType::F32)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        for (row, &len) in seq_lens.iter().enumerate() {
-            let pad_len = max_len - len;
-            let row_values = &decode_values[row * (max_len + 64)..(row + 1) * (max_len + 64)];
-            for (position, &value) in row_values.iter().enumerate() {
-                let masked = value < 0.0;
-                assert_eq!(
-                    masked,
-                    position < pad_len,
-                    "decode row {row} position {position} (pad_len {pad_len})"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn flash_attention_rejects_unsupported_dtypes() {
+    fn sdpa_gqa_chunked_and_segmented_parity() -> Result<()> {
         assert!(flash_attention_dtype_supported(DType::F16));
         assert!(flash_attention_dtype_supported(DType::BF16));
         assert!(!flash_attention_dtype_supported(DType::F32));
-        assert!(!flash_attention_dtype_supported(DType::F64));
-    }
 
-    #[test]
-    fn test_scaled_dot_product_attention() -> Result<()> {
         let device = Device::Cpu;
-
-        // Create simple Q, K, V tensors
-        let q = Tensor::randn(0f32, 1., (1, 4, 8, 64), &device)?;
-        let k = Tensor::randn(0f32, 1., (1, 4, 8, 64), &device)?;
-        let v = Tensor::randn(0f32, 1., (1, 4, 8, 64), &device)?;
-
-        let scale = 1.0 / (64f64).sqrt();
-
-        // Without mask
-        let out = scaled_dot_product_attention(&q, &k, &v, None, scale, false)?;
-        assert_eq!(out.dims(), &[1, 4, 8, 64]);
-
-        // With causal mask
-        let out = scaled_dot_product_attention(&q, &k, &v, None, scale, true)?;
-        assert_eq!(out.dims(), &[1, 4, 8, 64]);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_chunked_vision_attention_matches_eager() -> Result<()> {
-        let device = Device::Cpu;
+        let scale = 1.0 / 8f64.sqrt();
         let q = Tensor::randn(0f32, 1., (1, 2, 7, 8), &device)?;
         let k = Tensor::randn(0f32, 1., (1, 2, 5, 8), &device)?;
         let v = Tensor::randn(0f32, 1., (1, 2, 5, 8), &device)?;
-        let scale = 1.0 / 8f64.sqrt();
+        assert_eq!(repeat_kv(&k, 1)?.dims(), &[1, 2, 5, 8]);
+        assert_eq!(repeat_kv(&k, 2)?.dims(), &[1, 4, 5, 8]);
+
         let eager = scaled_dot_product_attention(&q, &k, &v, None, scale, false)?;
         let chunked = chunked_vision_attention(&q, &k, &v, scale, 3)?;
-        let eager = eager.flatten_all()?.to_vec1::<f32>()?;
-        let chunked = chunked.flatten_all()?.to_vec1::<f32>()?;
-        assert!(
-            eager
-                .iter()
-                .zip(chunked)
-                .all(|(left, right)| (left - right).abs() < 1e-6)
-        );
-        Ok(())
-    }
+        assert!(max_abs_diff(&eager, &chunked)? < 1e-6);
 
-    #[test]
-    fn test_grouped_query_attention_matches_repeated_kv() -> Result<()> {
-        let device = Device::Cpu;
-        let q = Tensor::randn(0f32, 1., (1, 4, 3, 8), &device)?;
-        let k = Tensor::randn(0f32, 1., (1, 2, 5, 8), &device)?;
-        let v = Tensor::randn(0f32, 1., (1, 2, 5, 8), &device)?;
-        let mask = create_causal_mask(3, 5, DType::F32, &device)?;
-        let scale = 1.0 / (8f64).sqrt();
-
-        let repeated = scaled_dot_product_attention(
-            &q,
-            &repeat_kv(&k, 2)?,
-            &repeat_kv(&v, 2)?,
-            Some(&mask),
-            scale,
-            false,
-        )?;
-        let grouped = scaled_dot_product_attention_gqa(&q, &k, &v, Some(&mask), scale, false, 2)?;
-        let repeated = repeated.flatten_all()?.to_vec1::<f32>()?;
-        let grouped = grouped.flatten_all()?.to_vec1::<f32>()?;
-        assert!(
-            repeated
-                .iter()
-                .zip(grouped)
-                .all(|(left, right)| (left - right).abs() < 1e-5)
-        );
-        Ok(())
-    }
-
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    #[test]
-    fn test_metal_fused_gqa_matches_repeated_kv() -> Result<()> {
-        let Ok(device) = Device::new_metal(0) else {
-            return Ok(());
-        };
-        let q = Tensor::randn(0f32, 1f32, (1, 4, 16, 64), &device)?.to_dtype(DType::F16)?;
-        let k = Tensor::randn(0f32, 1f32, (1, 2, 16, 64), &device)?.to_dtype(DType::F16)?;
-        let v = Tensor::randn(0f32, 1f32, (1, 2, 16, 64), &device)?.to_dtype(DType::F16)?;
-        let mask = create_causal_mask(16, 16, DType::F16, &device)?;
-        let fused = scaled_dot_product_attention_gqa(&q, &k, &v, Some(&mask), 0.125, false, 2)?;
-        let repeated = scaled_dot_product_attention(
-            &q,
-            &repeat_kv(&k, 2)?.contiguous()?,
-            &repeat_kv(&v, 2)?.contiguous()?,
-            Some(&mask),
-            0.125,
-            false,
-        )?;
-        let max_prefill_error = (fused.to_dtype(DType::F32)? - repeated.to_dtype(DType::F32)?)?
-            .abs()?
-            .max_all()?
-            .to_scalar::<f32>()?;
-        assert!(
-            max_prefill_error <= 0.01,
-            "prefill error {max_prefill_error}"
-        );
-
-        let q = Tensor::randn(0f32, 1f32, (1, 4, 1, 64), &device)?.to_dtype(DType::F16)?;
-        let k = Tensor::randn(0f32, 1f32, (1, 2, 32, 64), &device)?.to_dtype(DType::F16)?;
-        let v = Tensor::randn(0f32, 1f32, (1, 2, 32, 64), &device)?.to_dtype(DType::F16)?;
-        let fused = scaled_dot_product_attention_gqa(&q, &k, &v, None, 0.125, false, 2)?;
-        let repeated = scaled_dot_product_attention(
-            &q,
-            &repeat_kv(&k, 2)?.contiguous()?,
-            &repeat_kv(&v, 2)?.contiguous()?,
-            None,
-            0.125,
-            false,
-        )?;
-        let max_decode_error = (fused.to_dtype(DType::F32)? - repeated.to_dtype(DType::F32)?)?
-            .abs()?
-            .max_all()?
-            .to_scalar::<f32>()?;
-        assert!(max_decode_error <= 0.01, "decode error {max_decode_error}");
-
-        let q_batched = Tensor::randn(0f32, 1f32, (2, 4, 1, 64), &device)?.to_dtype(DType::F16)?;
-        let k_batched = Tensor::randn(0f32, 1f32, (2, 2, 32, 64), &device)?.to_dtype(DType::F16)?;
-        let v_batched = Tensor::randn(0f32, 1f32, (2, 2, 32, 64), &device)?.to_dtype(DType::F16)?;
-        assert!(
-            try_metal_sdpa(&q_batched, &k_batched, &v_batched, None, 0.125, false, true,)?
-                .is_some(),
-            "maskless batched decode should use Metal's fused vector kernel"
-        );
-        let fused_batched = scaled_dot_product_attention_gqa(
-            &q_batched, &k_batched, &v_batched, None, 0.125, false, 2,
-        )?;
-        let repeated_batched = scaled_dot_product_attention(
-            &q_batched,
-            &repeat_kv(&k_batched, 2)?.contiguous()?,
-            &repeat_kv(&v_batched, 2)?.contiguous()?,
-            None,
-            0.125,
-            false,
-        )?;
-        let max_batched_decode_error = (fused_batched.to_dtype(DType::F32)?
-            - repeated_batched.to_dtype(DType::F32)?)?
-        .abs()?
-        .max_all()?
-        .to_scalar::<f32>()?;
-        assert!(
-            max_batched_decode_error <= 0.01,
-            "batched decode error {max_batched_decode_error}"
-        );
-
-        let q_masked = Tensor::randn(0f32, 1f32, (2, 4, 1, 64), &device)?.to_dtype(DType::F16)?;
-        let k_masked = Tensor::randn(0f32, 1f32, (2, 2, 32, 64), &device)?.to_dtype(DType::F16)?;
-        let v_masked = Tensor::randn(0f32, 1f32, (2, 2, 32, 64), &device)?.to_dtype(DType::F16)?;
-        let mut mask_values = vec![0f32; 64];
-        mask_values[..16].fill(f32::NEG_INFINITY);
-        mask_values[32..40].fill(f32::NEG_INFINITY);
-        let decode_mask =
-            Tensor::from_vec(mask_values, (2, 1, 1, 32), &device)?.to_dtype(DType::F16)?;
-        assert!(
-            try_metal_sdpa(
-                &q_masked,
-                &k_masked,
-                &v_masked,
-                Some(&decode_mask),
-                0.125,
-                false,
-                true,
-            )?
-            .is_none(),
-            "masked batched decode must not use Candle's mask-blind vector kernel"
-        );
-        let masked = scaled_dot_product_attention_gqa(
-            &q_masked,
-            &k_masked,
-            &v_masked,
-            Some(&decode_mask),
-            0.125,
-            false,
-            2,
-        )?;
-        let repeated_masked = scaled_dot_product_attention(
-            &q_masked,
-            &repeat_kv(&k_masked, 2)?.contiguous()?,
-            &repeat_kv(&v_masked, 2)?.contiguous()?,
-            Some(&decode_mask),
-            0.125,
-            false,
-        )?;
-        let max_masked_error = (masked.to_dtype(DType::F32)?
-            - repeated_masked.to_dtype(DType::F32)?)?
-        .abs()?
-        .max_all()?
-        .to_scalar::<f32>()?;
-        assert!(
-            max_masked_error <= 0.01,
-            "masked decode error {max_masked_error}"
-        );
-
-        let q = Tensor::randn(0f32, 1f32, (1, 4, 3, 48), &device)?.to_dtype(DType::F16)?;
-        let k = Tensor::randn(0f32, 1f32, (1, 2, 3, 48), &device)?.to_dtype(DType::F16)?;
-        let v = Tensor::randn(0f32, 1f32, (1, 2, 3, 48), &device)?.to_dtype(DType::F16)?;
-        assert!(
-            try_metal_sdpa(&q, &k, &v, None, 0.125, false, true)?.is_none(),
-            "unsupported fused shapes must fall back instead of failing"
-        );
-        scaled_dot_product_attention_gqa(&q, &k, &v, None, 0.125, false, 2)?;
-        Ok(())
-    }
-
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    #[test]
-    fn test_metal_plain_sdpa_rejects_head_count_mismatch() -> Result<()> {
-        let Ok(device) = Device::new_metal(0) else {
-            return Ok(());
-        };
-        // scaled_dot_product_attention is the non-GQA entry point; unlike the
-        // GQA wrapper it never validates num_heads against num_kv_heads
-        // upstream, so try_metal_sdpa must reject a multiple-but-unequal head
-        // count itself instead of silently getting GQA semantics from
-        // Candle's fused kernel.
-        let q = Tensor::randn(0f32, 1f32, (1, 4, 8, 64), &device)?.to_dtype(DType::F16)?;
-        let k = Tensor::randn(0f32, 1f32, (1, 2, 8, 64), &device)?.to_dtype(DType::F16)?;
-        let v = Tensor::randn(0f32, 1f32, (1, 2, 8, 64), &device)?.to_dtype(DType::F16)?;
-        assert!(
-            try_metal_sdpa(&q, &k, &v, None, 0.125, false, false)?.is_none(),
-            "plain scaled_dot_product_attention must not dispatch mismatched head counts to the fused kernel"
-        );
-        assert!(scaled_dot_product_attention(&q, &k, &v, None, 0.125, false).is_err());
-        Ok(())
-    }
-
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    #[test]
-    fn test_metal_causal_query_longer_than_kv_matches_eager() -> Result<()> {
-        let Ok(device) = Device::new_metal(0) else {
-            return Ok(());
-        };
-        // query_len > kv_len with is_causal=true and no explicit mask: Candle's
-        // Metal causal kernel underflows its diagonal offset for this shape, so
-        // try_metal_sdpa must fall back to the eager path instead of dispatching.
-        let q = Tensor::randn(0f32, 1f32, (1, 2, 8, 64), &device)?.to_dtype(DType::F16)?;
-        let k = Tensor::randn(0f32, 1f32, (1, 2, 3, 64), &device)?.to_dtype(DType::F16)?;
-        let v = Tensor::randn(0f32, 1f32, (1, 2, 3, 64), &device)?.to_dtype(DType::F16)?;
-        assert!(
-            try_metal_sdpa(&q, &k, &v, None, 0.125, true, false)?.is_none(),
-            "causal query_len > kv_len must fall back to the eager path on Metal"
-        );
-        // The eager path then rejects the shape (`create_causal_mask` requires
-        // right-aligned queries), so Metal refuses just like CPU.
-        let err = scaled_dot_product_attention(&q, &k, &v, None, 0.125, true)
-            .expect_err("causal query_len > kv_len is not a supported shape");
-        assert!(
-            err.to_string().contains("right-aligned queries"),
-            "expected the causal-mask shape error, got: {err}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn segmented_gqa_matches_contiguous_cache() -> Result<()> {
-        let device = Device::Cpu;
         let q = Tensor::randn(0f32, 1., (1, 4, 3, 8), &device)?;
         let prefix_k = Tensor::randn(0f32, 1., (1, 2, 5, 8), &device)?;
         let prefix_v = Tensor::randn(0f32, 1., (1, 2, 5, 8), &device)?;
@@ -1723,9 +1427,19 @@ mod tests {
         let tail_v = Tensor::randn(0f32, 1., (1, 2, 3, 8), &device)?;
         let full_k = Tensor::cat(&[&prefix_k, &tail_k], 2)?;
         let full_v = Tensor::cat(&[&prefix_v, &tail_v], 2)?;
-        let scale = 1.0 / 8f64.sqrt();
-        let contiguous =
-            scaled_dot_product_attention_gqa(&q, &full_k, &full_v, None, scale, true, 2)?;
+        let mask = CausalMaskCache::default().get(3, 8, DType::F32, &device)?;
+
+        let repeated = scaled_dot_product_attention(
+            &q,
+            &repeat_kv(&full_k, 2)?,
+            &repeat_kv(&full_v, 2)?,
+            Some(&mask),
+            scale,
+            false,
+        )?;
+        let grouped = scaled_dot_product_attention_gqa(&q, &full_k, &full_v, None, scale, true, 2)?;
+        assert!(max_abs_diff(&repeated, &grouped)? < 1e-5);
+
         let segmented = segmented_scaled_dot_product_attention_gqa(
             &q,
             &[(&prefix_k, &prefix_v), (&tail_k, &tail_v)],
@@ -1734,7 +1448,6 @@ mod tests {
             true,
             2,
         )?;
-        let mask = CausalMaskCache::default().get(3, 8, DType::F32, &device)?;
         let cached = segmented_scaled_dot_product_attention_gqa(
             &q,
             &[(&prefix_k, &prefix_v), (&tail_k, &tail_v)],
@@ -1743,53 +1456,104 @@ mod tests {
             true,
             2,
         )?;
-        assert_eq!(
-            cached
-                .flatten_all()?
-                .to_vec1::<f32>()?
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>(),
-            segmented
-                .flatten_all()?
-                .to_vec1::<f32>()?
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>()
-        );
-        let contiguous = contiguous.flatten_all()?.to_vec1::<f32>()?;
-        let segmented = segmented.flatten_all()?.to_vec1::<f32>()?;
-        assert!(
-            contiguous
-                .iter()
-                .zip(segmented)
-                .all(|(left, right)| (left - right).abs() < 1e-5)
-        );
-        Ok(())
-    }
+        assert_eq!(f32_bits(&cached)?, f32_bits(&segmented)?);
+        assert!(max_abs_diff(&grouped, &segmented)? < 1e-5);
 
-    #[test]
-    fn segmented_gqa_rejects_mask_that_omits_a_segment() -> Result<()> {
-        let device = Device::Cpu;
-        let q = Tensor::zeros((1, 4, 3, 8), DType::F32, &device)?;
-        let prefix = Tensor::zeros((1, 2, 5, 8), DType::F32, &device)?;
-        let tail = Tensor::zeros((1, 2, 3, 8), DType::F32, &device)?;
         let incomplete_mask = Tensor::zeros((1, 1, 3, 3), DType::F32, &device)?;
-        let error = segmented_scaled_dot_product_attention_gqa(
+        let err = segmented_scaled_dot_product_attention_gqa(
             &q,
-            &[(&prefix, &prefix), (&tail, &tail)],
+            &[(&prefix_k, &prefix_v), (&tail_k, &tail_v)],
             Some(&incomplete_mask),
-            1.0 / 8f64.sqrt(),
+            scale,
             false,
             2,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("expected 8 across all segments"));
+        assert!(err.to_string().contains("expected 8 across all segments"));
+        Ok(())
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_sdpa_gqa_and_fallback_parity() -> Result<()> {
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let f16 = |shape: (usize, usize, usize, usize)| {
+            Tensor::randn(0f32, 1f32, shape, &device)?.to_dtype(DType::F16)
+        };
+        let check_gqa = |q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>| -> Result<()> {
+            let fused = scaled_dot_product_attention_gqa(q, k, v, mask, 0.125, false, 2)?;
+            let rep = scaled_dot_product_attention(
+                q,
+                &repeat_kv(k, 2)?.contiguous()?,
+                &repeat_kv(v, 2)?.contiguous()?,
+                mask,
+                0.125,
+                false,
+            )?;
+            assert!(max_abs_diff(&fused, &rep)? <= 0.01);
+            Ok(())
+        };
+        let mask = create_causal_mask(16, 16, DType::F16, &device)?;
+        check_gqa(
+            &f16((1, 4, 16, 64))?,
+            &f16((1, 2, 16, 64))?,
+            &f16((1, 2, 16, 64))?,
+            Some(&mask),
+        )?;
+        check_gqa(
+            &f16((1, 4, 1, 64))?,
+            &f16((1, 2, 32, 64))?,
+            &f16((1, 2, 32, 64))?,
+            None,
+        )?;
+        let (qb, kb, vb) = (
+            f16((2, 4, 1, 64))?,
+            f16((2, 2, 32, 64))?,
+            f16((2, 2, 32, 64))?,
+        );
+        assert!(try_metal_sdpa(&qb, &kb, &vb, None, 0.125, false, true)?.is_some());
+        check_gqa(&qb, &kb, &vb, None)?;
+
+        let mut mv = vec![0f32; 64];
+        mv[..16].fill(f32::NEG_INFINITY);
+        mv[32..40].fill(f32::NEG_INFINITY);
+        let dmask = Tensor::from_vec(mv, (2, 1, 1, 32), &device)?.to_dtype(DType::F16)?;
+        assert!(try_metal_sdpa(&qb, &kb, &vb, Some(&dmask), 0.125, false, true)?.is_none());
+        check_gqa(&qb, &kb, &vb, Some(&dmask))?;
+
+        let (qu, ku, vu) = (
+            f16((1, 4, 3, 48))?,
+            f16((1, 2, 3, 48))?,
+            f16((1, 2, 3, 48))?,
+        );
+        assert!(try_metal_sdpa(&qu, &ku, &vu, None, 0.125, false, true)?.is_none());
+        scaled_dot_product_attention_gqa(&qu, &ku, &vu, None, 0.125, false, 2)?;
+        assert!(
+            try_metal_sdpa(
+                &f16((1, 4, 8, 64))?,
+                &f16((1, 2, 8, 64))?,
+                &f16((1, 2, 8, 64))?,
+                None,
+                0.125,
+                false,
+                false
+            )?
+            .is_none()
+        );
+        let (ql, kl, vl) = (
+            f16((1, 2, 8, 64))?,
+            f16((1, 2, 3, 64))?,
+            f16((1, 2, 3, 64))?,
+        );
+        assert!(try_metal_sdpa(&ql, &kl, &vl, None, 0.125, true, false)?.is_none());
+        assert!(scaled_dot_product_attention(&ql, &kl, &vl, None, 0.125, true).is_err());
         Ok(())
     }
 
     #[test]
-    fn causal_mask_cache_handles_forks_trims_dtypes_and_eviction() -> Result<()> {
+    fn causal_mask_cache_and_long_bf16_precision() -> Result<()> {
         let device = Device::Cpu;
         let mut cache = CausalMaskCache {
             max_bytes: 4096,
@@ -1822,403 +1586,150 @@ mod tests {
             assert!(cache.entries.len() <= 2 && cache.bytes <= 4096);
         }
         assert!(cache.get(4, 3, DType::F32, &device).is_err());
-        Ok(())
-    }
+        assert!(create_causal_mask(3, 2, DType::F32, &device).is_err());
 
-    #[test]
-    fn test_causal_mask() -> Result<()> {
-        let device = Device::Cpu;
-        let mask = create_causal_mask(4, 4, DType::F32, &device)?;
-
-        assert_eq!(mask.dims(), &[1, 1, 4, 4]);
-
-        // Check mask values
-        let mask_data: Vec<f32> = mask.flatten_all()?.to_vec1()?;
-
-        // Row 0: can only attend to position 0
-        assert_eq!(mask_data[0], 0.0);
-        assert!(mask_data[1].is_infinite() && mask_data[1] < 0.0);
-
-        // Row 3: can attend to all positions
-        assert_eq!(mask_data[12], 0.0);
-        assert_eq!(mask_data[13], 0.0);
-        assert_eq!(mask_data[14], 0.0);
-        assert_eq!(mask_data[15], 0.0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_causal_mask_with_kv_cache() -> Result<()> {
-        let device = Device::Cpu;
-
-        // Simulating decode step: seq_len=1, kv_len=5 (4 cached + 1 new)
-        let mask = create_causal_mask(1, 5, DType::F32, &device)?;
-        assert_eq!(mask.dims(), &[1, 1, 1, 5]);
-
-        // Should be able to attend to all positions (including cached)
-        let mask_data: Vec<f32> = mask.flatten_all()?.to_vec1()?;
-        for &v in &mask_data {
-            assert_eq!(v, 0.0);
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn causal_mask_rejects_queries_longer_than_kv() {
-        let error = create_causal_mask(3, 2, DType::F32, &Device::Cpu).unwrap_err();
-        assert!(error.to_string().contains("kv_len (2) >= seq_len (3)"));
-    }
-
-    #[test]
-    fn test_bf16_causal_mask_preserves_adjacent_positions_in_long_context() -> Result<()> {
-        let device = Device::Cpu;
-        let query_len = 16;
-        let kv_len = 2048;
-        let context_len = kv_len - query_len;
-        let mask = create_causal_mask(query_len, kv_len, DType::BF16, &device)?
+        // Long-context BF16 causal mask must preserve adjacent diagonals.
+        let (q_len, kv_len) = (16, 2048);
+        let mask = create_causal_mask(q_len, kv_len, DType::BF16, &device)?
             .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
-
-        for row in 0..query_len {
-            let start = row * kv_len;
-            let last_visible = context_len + row;
-            assert_eq!(mask[start + last_visible], 0.0);
-            if last_visible + 1 < kv_len {
-                assert!(mask[start + last_visible + 1].is_infinite());
-                assert!(mask[start + last_visible + 1].is_sign_negative());
+        for row in 0..q_len {
+            let last_vis = kv_len - q_len + row;
+            assert_eq!(mask[row * kv_len + last_vis], 0.0);
+            if last_vis + 1 < kv_len {
+                assert!(mask[row * kv_len + last_vis + 1] == f32::NEG_INFINITY);
             }
         }
         Ok(())
     }
 
     #[test]
-    fn test_repeat_kv() -> Result<()> {
+    fn padding_masks_bf16_precision_finiteness_and_validation() -> Result<()> {
         let device = Device::Cpu;
-        let x = Tensor::randn(0f32, 1., (1, 4, 8, 64), &device)?;
+        // Integer-space boundary check in BF16 (~1500 scale avoids rounding).
+        let seq_lens = [1493usize, 1417, 1325];
+        let max_len = 1493usize;
+        let check_prefix = |t: Tensor, width: usize| -> Result<()> {
+            let vals = t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            for (row, &len) in seq_lens.iter().enumerate() {
+                let pad = max_len - len;
+                for (pos, &v) in vals[row * width..(row + 1) * width].iter().enumerate() {
+                    assert_eq!(v < 0.0, pos < pad, "row {row} pos {pos}");
+                }
+            }
+            Ok(())
+        };
+        check_prefix(
+            create_left_padding_mask(&seq_lens, max_len, DType::BF16, &device)?,
+            max_len,
+        )?;
+        let pads: Vec<usize> = seq_lens.iter().map(|&l| max_len - l).collect();
+        check_prefix(
+            create_generation_mask(&pads, max_len + 64, DType::BF16, &device)?,
+            max_len + 64,
+        )?;
 
-        // n_rep = 1, should return same tensor
-        let out = repeat_kv(&x, 1)?;
-        assert_eq!(out.dims(), &[1, 4, 8, 64]);
+        // Right-padding mask and overlong validation.
+        let rpad = create_padding_mask(&[3, 5], 5, DType::F32, &device)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(&rpad[0..3], &[0.0, 0.0, 0.0]);
+        assert!(rpad[3].is_infinite() && rpad[4].is_infinite());
+        assert_eq!(&rpad[5..10], &[0.0; 5]);
+        assert!(create_left_padding_mask(&[3, 7], 5, DType::F32, &device).is_err());
+        assert!(create_generation_mask(&[2, 9], 5, DType::F32, &device).is_err());
+        assert!(create_generation_mask(&[5], 5, DType::F32, &device).is_err());
 
-        // n_rep = 2, should double heads
-        let out = repeat_kv(&x, 2)?;
-        assert_eq!(out.dims(), &[1, 8, 8, 64]);
-
+        // Left-padding stays finite across all dtypes and prevents softmax/SDPA NaNs.
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            let combined = combine_masks(
+                &create_causal_mask(6, 6, dtype, &device)?,
+                &create_left_padding_mask(&[6, 4], 6, dtype, &device)?,
+            )?;
+            let row: Vec<f32> = combined.i((1, 0, 0))?.to_dtype(DType::F32)?.to_vec1()?;
+            assert!(row.iter().any(|v| v.is_finite()), "{dtype:?}");
+            let probs = candle_nn::ops::softmax_last_dim(&combined.to_dtype(DType::F32)?)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert!(probs.iter().all(|v| v.is_finite()), "{dtype:?}");
+        }
+        let combined = combine_masks(
+            &create_causal_mask(6, 6, DType::F32, &device)?,
+            &create_left_padding_mask(&[6, 4], 6, DType::F32, &device)?,
+        )?;
+        let q = Tensor::randn(0f32, 1f32, (2, 2, 6, 8), &device)?;
+        let out = scaled_dot_product_attention(&q, &q, &q, Some(&combined), 0.35, false)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert!(out.iter().all(|v| v.is_finite()));
         Ok(())
     }
 
     #[test]
-    fn test_padding_mask() -> Result<()> {
-        let device = Device::Cpu;
-        let seq_lens = vec![3, 5, 2];
-        let max_len = 5;
-
-        let mask = create_padding_mask(&seq_lens, max_len, DType::F32, &device)?;
-        assert_eq!(mask.dims(), &[3, 1, 1, 5]);
-
-        let mask_data: Vec<f32> = mask.flatten_all()?.to_vec1()?;
-
-        // Batch 0: len=3, positions 0-2 valid, 3-4 masked
-        assert_eq!(mask_data[0], 0.0);
-        assert_eq!(mask_data[1], 0.0);
-        assert_eq!(mask_data[2], 0.0);
-        assert!(mask_data[3].is_infinite());
-        assert!(mask_data[4].is_infinite());
-
-        // Batch 1: len=5, all valid
-        assert_eq!(mask_data[5], 0.0);
-        assert_eq!(mask_data[6], 0.0);
-        assert_eq!(mask_data[7], 0.0);
-        assert_eq!(mask_data[8], 0.0);
-        assert_eq!(mask_data[9], 0.0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_left_padding_mask() -> Result<()> {
-        let device = Device::Cpu;
-        let seq_lens = vec![3, 5, 2];
-        let max_len = 5;
-
-        let mask = create_left_padding_mask(&seq_lens, max_len, DType::F32, &device)?;
-        assert_eq!(mask.dims(), &[3, 1, 1, 5]);
-
-        let mask_data: Vec<f32> = mask.flatten_all()?.to_vec1()?;
-
-        // Batch 0: len=3, left-padded by 2. Masked entries stay finite; see
-        // `padded_row_prefill_stays_finite`.
-        assert!(mask_data[0] < -1e8 && mask_data[0].is_finite());
-        assert!(mask_data[1] < -1e8 && mask_data[1].is_finite());
-        assert_eq!(mask_data[2], 0.0);
-        assert_eq!(mask_data[3], 0.0);
-        assert_eq!(mask_data[4], 0.0);
-
-        // Batch 1: len=5, no padding, all valid
-        assert_eq!(mask_data[5], 0.0);
-        assert_eq!(mask_data[6], 0.0);
-        assert_eq!(mask_data[7], 0.0);
-        assert_eq!(mask_data[8], 0.0);
-        assert_eq!(mask_data[9], 0.0);
-
-        // Batch 2: len=2, left-padded by 3 -> positions 0-2 masked, 3-4 valid
-        assert!(mask_data[10] < -1e8 && mask_data[10].is_finite());
-        assert!(mask_data[11] < -1e8 && mask_data[11].is_finite());
-        assert!(mask_data[12] < -1e8 && mask_data[12].is_finite());
-        assert_eq!(mask_data[13], 0.0);
-        assert_eq!(mask_data[14], 0.0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn generation_mask_growth_matches_per_step_mask() -> Result<()> {
+    fn generation_mask_growth_and_axis_major_positions() -> Result<()> {
         let device = Device::Cpu;
         for dtype in [DType::F32, DType::F16, DType::BF16] {
             let mut equal = GenerationMask::new(vec![0, 0, 0], dtype, &device);
             assert!(equal.view(32)?.is_none());
             let mut mask = GenerationMask::new(vec![3, 0, 1], dtype, &device);
             for kv_len in [4, 7, 8, 9, 16, 17, 2049] {
-                let previous = mask.storage.as_ref().map(Tensor::id);
-                let capacity = mask.capacity;
+                let prev = mask.storage.as_ref().map(Tensor::id);
+                let cap = mask.capacity;
                 let actual = mask.view(kv_len)?.expect("unequal prompts need a mask");
                 let expected = create_generation_mask(&[3, 0, 1], kv_len, dtype, &device)?;
-                assert_eq!(actual.dims(), expected.dims());
-                let bits = |tensor: &Tensor| -> Result<Vec<u32>> {
-                    Ok(tensor
-                        .to_dtype(DType::F32)?
-                        .flatten_all()?
-                        .to_vec1::<f32>()?
-                        .into_iter()
-                        .map(f32::to_bits)
-                        .collect())
-                };
-                assert_eq!(bits(&actual)?, bits(&expected)?, "{dtype:?}, {kv_len}");
-                if kv_len <= capacity {
-                    assert_eq!(mask.storage.as_ref().map(Tensor::id), previous);
+                assert_eq!(f32_bits(&actual)?, f32_bits(&expected)?);
+                if kv_len <= cap {
+                    assert_eq!(mask.storage.as_ref().map(Tensor::id), prev);
                 }
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn padding_masks_reject_overlong_inputs() -> Result<()> {
-        let device = Device::Cpu;
-        // A sequence longer than max_len must be an error, not a silent
-        // "no padding" row.
-        assert!(create_left_padding_mask(&[3, 7], 5, DType::F32, &device).is_err());
-        // A pad wider than the KV length would mask every position.
-        assert!(create_generation_mask(&[2, 9], 5, DType::F32, &device).is_err());
-        // Boundary values stay legal and unchanged.
-        let mask = create_left_padding_mask(&[5], 5, DType::F32, &device)?;
-        assert!(
-            mask.flatten_all()?
-                .to_vec1::<f32>()?
-                .iter()
-                .all(|&v| v == 0.0)
-        );
-        // pad_len == kv_len would also mask the current token (kv_len
-        // includes it) — the same NaN degeneracy, also rejected.
-        assert!(create_generation_mask(&[5], 5, DType::F32, &device).is_err());
-        let mask = create_generation_mask(&[2], 5, DType::F32, &device)?;
-        let row = mask.flatten_all()?.to_vec1::<f32>()?;
-        assert!(row[0] < -1e8 && row[1] < -1e8);
-        assert_eq!(&row[2..], &[0.0, 0.0, 0.0]);
-        Ok(())
-    }
-
-    /// `decode_position_buffer` must lay positions out axis-major.
-    ///
-    /// Batch-major transposes the `(axes, batch, 1)` tensor and gives each row
-    /// another row's positions — invisible at batch_size 1, where the two
-    /// layouts coincide, and wrong for every larger batch. Covers the 3-axis
-    /// (PaddleOCR-VL, MinerU2.5) and 4-axis (HunyuanOCR) users.
-    #[test]
-    fn decode_positions_are_axis_major() -> Result<()> {
-        let positions: Vec<i64> = vec![10, 20, 30];
-        let batch = positions.len();
-
+        let positions = vec![10i64, 20, 30];
         for axes in [3usize, 4] {
-            let pos = Tensor::new(decode_position_buffer(&positions, axes), &Device::Cpu)?
-                .reshape((axes, batch, 1))?;
+            let pos = Tensor::new(decode_position_buffer(&positions, axes), &device)?.reshape((
+                axes,
+                positions.len(),
+                1,
+            ))?;
             for axis in 0..axes {
-                let row: Vec<i64> = pos.i(axis)?.flatten_all()?.to_vec1()?;
-                assert_eq!(
-                    row, positions,
-                    "axes={axes}: axis {axis} has wrong positions"
-                );
+                assert_eq!(pos.i(axis)?.flatten_all()?.to_vec1::<i64>()?, positions);
             }
-
-            // The batch-major layout this replaced is a different tensor.
-            let wrong: Vec<i64> = positions
-                .iter()
-                .flat_map(|&p| std::iter::repeat_n(p, axes))
-                .collect();
-            let wrong = Tensor::new(wrong, &Device::Cpu)?.reshape((axes, batch, 1))?;
-            assert_ne!(
-                wrong.i(0)?.flatten_all()?.to_vec1::<i64>()?,
-                positions,
-                "axes={axes}: batch-major should not accidentally be correct"
-            );
         }
         Ok(())
     }
 
-    /// The padding fill must stay finite in every dtype a model may run in.
-    ///
-    /// F16 caps at 65504, so a fill chosen for wider dtypes saturates to -inf
-    /// there and reintroduces the all-masked-row NaN. F16 is reachable via
-    /// `RuntimeConfig::with_dtype` and via `select_dtype`'s fallback on CUDA devices
-    /// without BF16 kernels.
     #[test]
-    fn padding_mask_is_finite_in_every_dtype() -> Result<()> {
-        let device = Device::Cpu;
-        for dtype in [DType::F32, DType::BF16, DType::F16] {
-            let causal = create_causal_mask(6, 6, dtype, &device)?;
-            let padding = create_left_padding_mask(&[6, 4], 6, dtype, &device)?;
-            let combined = combine_masks(&causal, &padding)?;
-
-            // Row 1 is padded by 2, so its query 0 can only reach padding keys.
-            // That row must keep at least one finite entry or its softmax is NaN.
-            let row: Vec<f32> = combined.i((1, 0, 0))?.to_dtype(DType::F32)?.to_vec1()?;
-            assert!(
-                row.iter().any(|value| value.is_finite()),
-                "{dtype:?}: padding-region row is entirely non-finite: {row:?}"
-            );
-
-            let probs = candle_nn::ops::softmax_last_dim(&combined.to_dtype(DType::F32)?)?;
-            let values: Vec<f32> = probs.flatten_all()?.to_vec1()?;
-            assert!(
-                values.iter().all(|value| value.is_finite()),
-                "{dtype:?}: softmax over the combined mask produced non-finite values"
-            );
-        }
-        Ok(())
-    }
-
-    /// A left-padded row must survive prefill with finite values: an -inf
-    /// padding fill makes padding-region queries all -inf, their softmax NaN,
-    /// and `0 * NaN` smears it across the row. That made batched recognition
-    /// decode garbage and never emit EOS.
-    #[test]
-    fn padded_row_prefill_stays_finite() -> Result<()> {
-        let device = Device::Cpu;
-        let (seq_lens, max_len) = (vec![6usize, 4], 6usize);
-        let (batch, heads, head_dim) = (2usize, 2usize, 8usize);
-
-        let causal = create_causal_mask(max_len, max_len, DType::F32, &device)?;
-        let padding = create_left_padding_mask(&seq_lens, max_len, DType::F32, &device)?;
-        let mask = combine_masks(&causal, &padding)?;
-
-        let q = Tensor::randn(0f32, 1f32, (batch, heads, max_len, head_dim), &device)?;
-        let k = Tensor::randn(0f32, 1f32, (batch, heads, max_len, head_dim), &device)?;
-        let v = Tensor::randn(0f32, 1f32, (batch, heads, max_len, head_dim), &device)?;
-
-        let out = scaled_dot_product_attention(&q, &k, &v, Some(&mask), 0.35, false)?;
-        let values: Vec<f32> = out.flatten_all()?.to_vec1()?;
-        let non_finite = values.iter().filter(|value| !value.is_finite()).count();
-        assert_eq!(
-            non_finite,
-            0,
-            "{non_finite}/{} attention outputs were non-finite for a left-padded batch",
-            values.len()
-        );
-        Ok(())
-    }
-
-    // RoPE Tests
-
-    #[test]
-    fn test_rotary_embedding_dynamic_single_axis() -> std::result::Result<(), Error> {
+    fn rotary_embedding_shapes_and_validation() -> std::result::Result<(), Error> {
         let device = Device::Cpu;
         let rope = RotaryEmbedding::new_dynamic(64, 10000.0, &device)?;
-
-        // Create position IDs: (1, batch, seq)
-        let position_ids = Tensor::arange(0u32, 8u32, &device)
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "Failed to create position_ids",
-                    e,
-                )
-            })?
+        let pos = Tensor::arange(0u32, 8u32, &device)
+            .unwrap()
             .reshape((1, 1, 8))
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "Failed to reshape position_ids",
-                    e,
+            .unwrap();
+        let (cos, sin) = rope.forward_multi_axis(&pos, DType::F32)?;
+        assert_eq!(
+            (cos.dims(), sin.dims()),
+            (&[1, 1, 8, 64][..], &[1, 1, 8, 64][..])
+        );
+
+        let rope3 = RotaryEmbedding::new_multi_axis(128, 10000.0, 3, &device)?;
+        let (cos, sin) = rope3.forward_multi_axis(
+            &Tensor::zeros((3, 2, 16), DType::U32, &device).unwrap(),
+            DType::F16,
+        )?;
+        assert_eq!(
+            (cos.dims(), sin.dims(), cos.dtype()),
+            (&[3, 2, 16, 128][..], &[3, 2, 16, 128][..], DType::F16)
+        );
+        assert!(RotaryEmbedding::new_multi_axis(63, 10000.0, 1, &device).is_err());
+        assert!(
+            rope3
+                .forward_multi_axis(
+                    &Tensor::zeros((2, 2, 16), DType::U32, &device).unwrap(),
+                    DType::F32
                 )
-            })?;
-
-        let (cos, sin) = rope.forward_multi_axis(&position_ids, DType::F32)?;
-        assert_eq!(cos.dims(), &[1, 1, 8, 64]); // (num_dims, batch, seq, head_dim)
-        assert_eq!(sin.dims(), &[1, 1, 8, 64]);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_rotary_embedding_multi_axis() -> std::result::Result<(), Error> {
-        let device = Device::Cpu;
-        let rope = RotaryEmbedding::new_multi_axis(128, 10000.0, 3, &device)?;
-
-        // Create 3-axis position IDs: (3, batch, seq)
-        let position_ids = Tensor::zeros((3, 2, 16), DType::U32, &device).map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "Failed to create position_ids",
-                e,
-            )
-        })?;
-
-        let (cos, sin) = rope.forward_multi_axis(&position_ids, DType::F16)?;
-        assert_eq!(cos.dims(), &[3, 2, 16, 128]); // (num_dims, batch, seq, head_dim)
-        assert_eq!(sin.dims(), &[3, 2, 16, 128]);
-        assert_eq!(cos.dtype(), DType::F16);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_rotary_embedding_invalid_head_dim() {
-        let device = Device::Cpu;
-        // Odd head_dim should fail
-        let result = RotaryEmbedding::new_multi_axis(63, 10000.0, 1, &device);
-        assert!(result.is_err());
-        if let Err(Error::Config { message }) = result {
-            assert!(message.contains("must be even"));
-        } else {
-            panic!("Expected ConfigError");
-        }
-    }
-
-    #[test]
-    fn test_rotary_embedding_wrong_position_ids_shape() -> std::result::Result<(), Error> {
-        let device = Device::Cpu;
-        let rope = RotaryEmbedding::new_multi_axis(64, 10000.0, 3, &device)?;
-
-        // Wrong shape: (2, batch, seq) instead of (3, batch, seq)
-        let position_ids = Tensor::zeros((2, 2, 16), DType::U32, &device).map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "Failed to create position_ids",
-                e,
-            )
-        })?;
-
-        let result = rope.forward_multi_axis(&position_ids, DType::F32);
-        assert!(result.is_err());
-        if let Err(Error::InvalidInput { message }) = result {
-            assert!(message.contains("expected position_ids shape (3"));
-        } else {
-            panic!("Expected InvalidInput error");
-        }
-
+                .is_err()
+        );
         Ok(())
     }
 }

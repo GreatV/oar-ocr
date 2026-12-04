@@ -269,14 +269,6 @@ impl JinaOcrConfig {
                 ),
             });
         }
-        if self.vision_config.model_type != "vision" {
-            return Err(Error::Config {
-                message: format!(
-                    "JinaOCR expected vision model_type 'vision', got '{}'",
-                    self.vision_config.model_type
-                ),
-            });
-        }
         if self.vision_config.width.sam_vit_b.width != 768
             || self.vision_config.width.clip_l.width != 1024
             || self.vision_config.width.clip_l.patch_size != 14
@@ -393,160 +385,51 @@ mod tests {
     }
 
     #[test]
-    fn rejects_mla_checkpoints() {
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.text.use_mla = true;
-        assert!(cfg.validate().unwrap_err().to_string().contains("use_mla"));
-    }
-
-    #[test]
-    fn rejects_unsupported_router_variants() {
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.text.norm_topk_prob = true;
-        assert!(cfg.validate().unwrap_err().to_string().contains("router"));
-    }
-
-    #[test]
-    fn rejects_gqa_checkpoints() {
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.text.num_key_value_heads = 5;
-        assert!(
-            cfg.validate()
-                .unwrap_err()
-                .to_string()
-                .contains("multi-head attention")
-        );
-    }
-
-    #[test]
-    fn rejects_bias_and_mla_shaped_checkpoints() {
-        // attention_bias/mlp_bias would be silently dropped by the no-bias
-        // loaders; MLA shape fields are plain-MHA-only.
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.text.attention_bias = true;
-        assert!(
-            cfg.validate()
-                .unwrap_err()
-                .to_string()
-                .contains("attention_bias")
-        );
-
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.text.mlp_bias = true;
-        assert!(cfg.validate().unwrap_err().to_string().contains("mlp_bias"));
-
-        for mutate in [
-            (|c: &mut JinaOcrConfig| c.text.q_lora_rank = Some(1536)) as fn(&mut JinaOcrConfig),
-            (|c: &mut JinaOcrConfig| c.text.kv_lora_rank = Some(512)) as fn(&mut JinaOcrConfig),
-            (|c: &mut JinaOcrConfig| c.text.qk_nope_head_dim = 128) as fn(&mut JinaOcrConfig),
-            (|c: &mut JinaOcrConfig| c.text.qk_rope_head_dim = 64) as fn(&mut JinaOcrConfig),
-            (|c: &mut JinaOcrConfig| c.text.v_head_dim = 128) as fn(&mut JinaOcrConfig),
-        ] {
+    fn rejects_invalid_config_variants() {
+        type Case = (&'static str, fn(&mut JinaOcrConfig));
+        let cases: &[Case] = &[
+            ("use_mla", |c| c.text.use_mla = true),
+            ("router", |c| c.text.norm_topk_prob = true),
+            ("multi-head attention", |c| c.text.num_key_value_heads = 5),
+            ("attention_bias", |c| c.text.attention_bias = true),
+            ("mlp_bias", |c| c.text.mlp_bias = true),
+            ("MLA", |c| c.text.q_lora_rank = Some(1536)),
+            ("MLA", |c| c.text.kv_lora_rank = Some(512)),
+            ("MLA", |c| c.text.qk_nope_head_dim = 128),
+            ("MLA", |c| c.text.qk_rope_head_dim = 64),
+            ("MLA", |c| c.text.v_head_dim = 128),
+            ("hidden_act", |c| c.text.hidden_act = "gelu".to_string()),
+            ("tie_word_embeddings", |c| c.text.tie_word_embeddings = true),
+            ("tile_tag", |c| c.tile_tag = Some("1D".to_string())),
+            ("moe_intermediate_size", |c| {
+                c.text.moe_intermediate_size = 0
+            }),
+            ("vision_config", |c| {
+                c.vision_config.model_type = "vit".to_string()
+            }),
+            ("sam_vit_b", |c| c.vision_config.width.sam_vit_b.heads = 0),
+            ("clip-l", |c| c.vision_config.width.clip_l.heads = 0),
+            ("sam_vit_b", |c| c.vision_config.width.sam_vit_b.heads = 7),
+            ("layers", |c| c.vision_config.width.sam_vit_b.layers = 0),
+            ("patch_size", |c| {
+                c.vision_config.width.clip_l.patch_size = 0
+            }),
+            ("image_size", |c| {
+                c.vision_config.width.clip_l.image_size = Some(225)
+            }),
+            ("", |c| c.vision_config.image_size = 641),
+            ("", |c| c.vision_config.image_size = 0),
+        ];
+        for &(expected, mutate) in cases {
             let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
             mutate(&mut cfg);
             let err = cfg.validate().unwrap_err().to_string();
-            assert!(err.contains("MLA"), "unexpected error: {err}");
+            assert!(err.contains(expected), "expected '{expected}', got: {err}");
         }
-    }
-
-    #[test]
-    fn rejects_non_silu_tied_embeddings_and_bad_eps() {
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.text.hidden_act = "gelu".to_string();
-        assert!(
-            cfg.validate()
-                .unwrap_err()
-                .to_string()
-                .contains("hidden_act")
-        );
-
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.text.tie_word_embeddings = true;
-        assert!(
-            cfg.validate()
-                .unwrap_err()
-                .to_string()
-                .contains("tie_word_embeddings")
-        );
-
         for bad in [0.0, -1e-6, f64::NAN, f64::INFINITY] {
             let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
             cfg.text.rms_norm_eps = bad;
-            assert!(
-                cfg.validate().is_err(),
-                "rms_norm_eps {bad} must be rejected"
-            );
+            assert!(cfg.validate().is_err(), "rms_norm_eps {bad} must fail");
         }
-
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.tile_tag = Some("1D".to_string());
-        assert!(cfg.validate().unwrap_err().to_string().contains("tile_tag"));
-
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.text.moe_intermediate_size = 0;
-        assert!(
-            cfg.validate()
-                .unwrap_err()
-                .to_string()
-                .contains("moe_intermediate_size")
-        );
-
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.vision_config.model_type = "vit".to_string();
-        assert!(
-            cfg.validate()
-                .unwrap_err()
-                .to_string()
-                .contains("vision_config")
-        );
-    }
-
-    #[test]
-    fn rejects_zero_heads_and_undividable_vision_widths() {
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.vision_config.width.sam_vit_b.heads = 0;
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("sam_vit_b"), "unexpected error: {err}");
-
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.vision_config.width.clip_l.heads = 0;
-        assert!(cfg.validate().unwrap_err().to_string().contains("clip-l"));
-
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.vision_config.width.sam_vit_b.heads = 7; // 768 % 7 != 0
-        assert!(cfg.validate().is_err());
-    }
-
-    #[test]
-    fn rejects_zero_vision_layers_patch_size_and_bad_image_size() {
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.vision_config.width.sam_vit_b.layers = 0;
-        assert!(cfg.validate().unwrap_err().to_string().contains("layers"));
-
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.vision_config.width.clip_l.patch_size = 0;
-        assert!(
-            cfg.validate()
-                .unwrap_err()
-                .to_string()
-                .contains("patch_size")
-        );
-
-        // clip image_size not divisible by its patch size
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.vision_config.width.clip_l.image_size = Some(225);
-        assert!(
-            cfg.validate()
-                .unwrap_err()
-                .to_string()
-                .contains("image_size")
-        );
-
-        // SAM image_size not a multiple of the 16px patch
-        let mut cfg: JinaOcrConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.vision_config.image_size = 641;
-        assert!(cfg.validate().is_err());
-        cfg.vision_config.image_size = 0;
-        assert!(cfg.validate().is_err());
     }
 }

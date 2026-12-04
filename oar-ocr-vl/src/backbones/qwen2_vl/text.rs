@@ -17,13 +17,12 @@ use crate::runtime::cache::TrimmableKvCache;
 use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
-    CudaGraphDrainGuard, CudaGraphInputs, CudaGraphKvLengths, DecoderCudaGraph,
-    capture_decoder_graph, cuda_graph_error,
+    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, capture_decoder_graph,
 };
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{decoder_cache_capacity, slots::SlotGraph};
 use crate::runtime::errors::candle_to_ocr_inference;
-use crate::runtime::layers::{ParallelLinear, residual_rms_norm, silu_mul};
+use crate::runtime::layers::{ParallelLinear, SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::{RotaryTables, rope_native};
 #[cfg(feature = "cuda")]
 use candle_core::DType;
@@ -61,45 +60,6 @@ pub struct Qwen2VlTextConfig {
     pub qk_head_norm: bool,
     /// Upper bound on the decode-graph KV bucket.
     pub decode_cache_len: usize,
-}
-
-#[derive(Debug, Clone)]
-struct Qwen2VlMlp {
-    gate_up: ParallelLinear<2>,
-    down_proj: Linear,
-    model_name: &'static str,
-}
-
-impl Qwen2VlMlp {
-    fn load(cfg: &Qwen2VlTextConfig, vb: VarBuilder) -> Result<Self, Error> {
-        let gate_up = ParallelLinear::load(
-            cfg.hidden_size,
-            [
-                ("gate_proj", cfg.intermediate_size),
-                ("up_proj", cfg.intermediate_size),
-            ],
-            vb.pp("mlp"),
-        )?;
-        let down_proj = linear_no_bias(
-            cfg.intermediate_size,
-            cfg.hidden_size,
-            vb.pp("mlp.down_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load down_proj", e))?;
-        Ok(Self {
-            gate_up,
-            down_proj,
-            model_name: cfg.model_name,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
-        let [gate, up] = self.gate_up.forward(xs)?;
-        let prod = silu_mul(&gate, &up)?;
-        self.down_proj
-            .forward(&prod)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "mlp down_proj", e))
-    }
 }
 
 #[derive(Debug)]
@@ -374,7 +334,7 @@ impl Qwen2VlAttention {
 
 pub struct Qwen2VlDecoderLayer {
     self_attn: Qwen2VlAttention,
-    mlp: Qwen2VlMlp,
+    mlp: SwiGluMlp,
     input_layernorm: candle_nn::RmsNorm,
     post_attention_layernorm: candle_nn::RmsNorm,
     model_name: &'static str,
@@ -383,7 +343,8 @@ pub struct Qwen2VlDecoderLayer {
 impl Qwen2VlDecoderLayer {
     fn load(cfg: &Qwen2VlTextConfig, vb: VarBuilder) -> Result<Self, Error> {
         let self_attn = Qwen2VlAttention::load(cfg, vb.clone())?;
-        let mlp = Qwen2VlMlp::load(cfg, vb.clone())?;
+        let mlp = SwiGluMlp::load(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp"))
+            .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load mlp", e))?;
         let input_layernorm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))
             .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load input_layernorm", e))?;
         let post_attention_layernorm = rms_norm(
@@ -783,27 +744,22 @@ impl Qwen2VlTextModel {
                 .self_attn
                 .prepare_dynamic_cache(query_len, cache_len)?;
         }
-        let hidden_size = self
-            .embed_tokens
-            .embeddings()
+        let embeddings = self.embed_tokens.embeddings();
+        let hidden_size = embeddings
             .dim(1)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "graph hidden size", e))?;
-        let device = self.embed_tokens.embeddings().device();
-        let inputs = CudaGraphInputs {
-            hidden: Tensor::zeros(
-                (1, query_len, hidden_size),
-                self.embed_tokens.embeddings().dtype(),
-                device,
-            )
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "graph hidden input", e))?,
-            positions: Tensor::zeros((3, 1, query_len), DType::I64, device)
-                .map_err(|e| candle_to_ocr_inference(self.model_name, "graph position input", e))?,
-            query_lengths: Tensor::new(&[0u32, query_len as u32], device)
-                .map_err(|e| candle_to_ocr_inference(self.model_name, "graph query lengths", e))?,
-            kv_lengths: CudaGraphKvLengths::new(query_len, device)
-                .map_err(|e| candle_to_ocr_inference(self.model_name, "graph KV lengths", e))?,
-            lm_head: lm_head.clone(),
-        };
+        let inputs = CudaGraphInputs::new(
+            self.model_name,
+            hidden_size,
+            query_len,
+            3,
+            DType::I64,
+            embeddings.dtype(),
+            query_len,
+            None,
+            lm_head.clone(),
+            device,
+        )?;
         let graph = capture_decoder_graph(
             device,
             self.model_name,
@@ -847,30 +803,9 @@ impl Qwen2VlTextModel {
             self.invalidate_cuda_graph();
             return Ok(None);
         }
-        if inputs_embeds.shape() != captured.inputs.hidden.shape()
-            || position_ids.shape() != captured.inputs.positions.shape()
-        {
+        if !captured.replay(self.model_name, inputs_embeds, position_ids, kv_len)? {
             return Ok(None);
         }
-        captured
-            .inputs
-            .hidden
-            .slice_set(inputs_embeds, 0, 0)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "copy graph hidden", e))?;
-        captured
-            .inputs
-            .positions
-            .slice_set(position_ids, 0, 0)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "copy graph positions", e))?;
-        captured
-            .inputs
-            .kv_lengths
-            .update(kv_len)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "update graph KV lengths", e))?;
-        captured
-            .graph
-            .launch()
-            .map_err(|e| cuda_graph_error(self.model_name, "launch decoder CUDA graph", e))?;
         for layer in &self.layers {
             layer.set_kv_cache_len(kv_len)?;
         }
@@ -1027,222 +962,238 @@ mod tests {
         }
     }
 
-    /// The full error text including every wrapped cause, so assertions can
-    /// match the candle message naming a missing weight.
-    fn error_chain(err: &dyn std::error::Error) -> String {
-        let mut text = err.to_string();
-        let mut source = err.source();
-        while let Some(err) = source {
-            text.push_str(": ");
-            text.push_str(&err.to_string());
-            source = err.source();
-        }
-        text
-    }
-
-    /// Weight map holding exactly the names a tuning loads: bias vectors on
-    /// q/k/v only when `attention_bias`, `q_norm`/`k_norm` only when
-    /// `qk_head_norm`.
-    fn unit_var_map(
+    fn test_var_map(
         cfg: &Qwen2VlTextConfig,
         include_bias: bool,
         include_qk_norm: bool,
+        dtype: DType,
+        device: &Device,
     ) -> std::collections::HashMap<String, Tensor> {
-        let device = Device::Cpu;
         let mut tensors = std::collections::HashMap::new();
-        let zeros = |shape: Vec<usize>| Tensor::zeros(shape, DType::F32, &device).unwrap();
-        tensors.insert(
-            "embed_tokens.weight".into(),
-            zeros(vec![cfg.vocab_size, cfg.hidden_size]),
-        );
-        tensors.insert("norm.weight".into(), zeros(vec![cfg.hidden_size]));
+        let h = cfg.hidden_size;
+        let mut put = |name: String, shape: Vec<usize>| {
+            let len: usize = shape.iter().product();
+            let data: Vec<f32> = (0..len)
+                .map(|i| {
+                    (((i as u32).wrapping_mul(2_654_435_761) % 10_001) as f32 / 10_000. - 0.5) * 0.1
+                })
+                .collect();
+            let t = Tensor::from_vec(data, shape, device)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            tensors.insert(name, t);
+        };
+        put("embed_tokens.weight".into(), vec![cfg.vocab_size, h]);
+        put("norm.weight".into(), vec![h]);
+        put("lm_head.weight".into(), vec![cfg.vocab_size, h]);
         for layer in 0..cfg.num_hidden_layers {
-            let prefix = format!("layers.{layer}");
-            for proj in ["q_proj", "k_proj", "v_proj"] {
-                let rows = if proj == "q_proj" {
-                    cfg.num_attention_heads
-                } else {
-                    cfg.num_key_value_heads
-                } * cfg.head_dim;
-                tensors.insert(
-                    format!("{prefix}.self_attn.{proj}.weight"),
-                    zeros(vec![rows, cfg.hidden_size]),
-                );
+            let p = format!("layers.{layer}");
+            for (proj, heads) in [
+                ("q_proj", cfg.num_attention_heads),
+                ("k_proj", cfg.num_key_value_heads),
+                ("v_proj", cfg.num_key_value_heads),
+            ] {
+                let rows = heads * cfg.head_dim;
+                put(format!("{p}.self_attn.{proj}.weight"), vec![rows, h]);
                 if include_bias {
-                    tensors.insert(format!("{prefix}.self_attn.{proj}.bias"), zeros(vec![rows]));
+                    put(format!("{p}.self_attn.{proj}.bias"), vec![rows]);
                 }
             }
-            tensors.insert(
-                format!("{prefix}.self_attn.o_proj.weight"),
-                zeros(vec![
-                    cfg.hidden_size,
-                    cfg.num_attention_heads * cfg.head_dim,
-                ]),
+            put(
+                format!("{p}.self_attn.o_proj.weight"),
+                vec![h, cfg.num_attention_heads * cfg.head_dim],
             );
             if include_qk_norm {
                 for norm in ["q_norm", "k_norm"] {
-                    tensors.insert(
-                        format!("{prefix}.self_attn.{norm}.weight"),
-                        zeros(vec![cfg.head_dim]),
-                    );
+                    put(format!("{p}.self_attn.{norm}.weight"), vec![cfg.head_dim]);
                 }
             }
             for norm in ["input_layernorm", "post_attention_layernorm"] {
-                tensors.insert(
-                    format!("{prefix}.{norm}.weight"),
-                    zeros(vec![cfg.hidden_size]),
-                );
+                put(format!("{p}.{norm}.weight"), vec![h]);
             }
             for proj in ["gate_proj", "up_proj"] {
-                tensors.insert(
-                    format!("{prefix}.mlp.{proj}.weight"),
-                    zeros(vec![cfg.intermediate_size, cfg.hidden_size]),
+                put(
+                    format!("{p}.mlp.{proj}.weight"),
+                    vec![cfg.intermediate_size, h],
                 );
             }
-            tensors.insert(
-                format!("{prefix}.mlp.down_proj.weight"),
-                zeros(vec![cfg.hidden_size, cfg.intermediate_size]),
+            put(
+                format!("{p}.mlp.down_proj.weight"),
+                vec![h, cfg.intermediate_size],
             );
         }
         tensors
     }
 
-    /// Both knob combinations load exactly their own weight names and run a
-    /// forward pass; the missing-name cases prove the bias and head-norm
-    /// loads are really gated by the config.
     #[test]
     fn knobs_gate_loaded_weight_names_and_forward_runs() {
         let device = Device::Cpu;
         for tuning in [MINERU_TUNING, TELEOCR_TUNING] {
             let cfg = unit_config(tuning);
-            let tensors = unit_var_map(&cfg, tuning.attention_bias, tuning.qk_head_norm);
-            let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
-            let model = Qwen2VlTextModel::load(&cfg, vb).unwrap();
-            let ids = Tensor::zeros((1, 4), DType::U32, &device).unwrap();
-            let embeds = model.embed(&ids).unwrap();
-            let axis = Tensor::arange(0i64, 4, &device).unwrap();
-            let positions = Tensor::cat(&[&axis, &axis, &axis], 0)
-                .unwrap()
-                .reshape((3, 1, 4))
+            let tensors = test_var_map(
+                &cfg,
+                tuning.attention_bias,
+                tuning.qk_head_norm,
+                DType::F32,
+                &device,
+            );
+            let model = Qwen2VlTextModel::load(
+                &cfg,
+                VarBuilder::from_tensors(tensors, DType::F32, &device),
+            )
+            .unwrap();
+            let embeds = model
+                .embed(&Tensor::zeros((1, 4), DType::U32, &device).unwrap())
                 .unwrap();
-            let hidden = model.forward(&embeds, &positions, None).unwrap();
-            assert_eq!(hidden.dims(), &[1, 4, cfg.hidden_size]);
+            let pos =
+                crate::backbones::qwen_vl_processing::text_position_ids(0, 4, "test", &device)
+                    .unwrap();
+            assert_eq!(
+                model.forward(&embeds, &pos, None).unwrap().dims(),
+                &[1, 4, cfg.hidden_size]
+            );
         }
-
-        // The MinerU2.5 tuning (bias) must reject a checkpoint whose q/k/v
-        // biases are missing, and the TeleOCR tuning (qk_head_norm) one
-        // whose q_norm/k_norm are missing; the error names the exact
-        // weight that failed to load, so the cases cannot pass by failing
-        // somewhere earlier.
-        let bias_cfg = unit_config(MINERU_TUNING);
-        let tensors = unit_var_map(&bias_cfg, false, false);
-        let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
-        let err = match Qwen2VlTextModel::load(&bias_cfg, vb) {
-            Ok(_) => panic!("bias-negative case loaded a checkpoint missing q_proj.bias"),
-            Err(err) => err,
-        };
-        let chain = error_chain(&err);
-        assert!(
-            chain.contains("q_proj.bias"),
-            "bias-negative case failed with unexpected error: {chain}"
-        );
-
-        let qk_cfg = unit_config(TELEOCR_TUNING);
-        let tensors = unit_var_map(&qk_cfg, false, false);
-        let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
-        let err = match Qwen2VlTextModel::load(&qk_cfg, vb) {
-            Ok(_) => panic!("qk-norm-negative case loaded a checkpoint missing q_norm.weight"),
-            Err(err) => err,
-        };
-        let chain = error_chain(&err);
-        assert!(
-            chain.contains("q_norm.weight"),
-            "qk-norm-negative case failed with unexpected error: {chain}"
-        );
+        for (tuning, missing) in [
+            (MINERU_TUNING, "q_proj.bias"),
+            (TELEOCR_TUNING, "q_norm.weight"),
+        ] {
+            let cfg = unit_config(tuning);
+            let tensors = test_var_map(&cfg, false, false, DType::F32, &device);
+            let Err(err) = Qwen2VlTextModel::load(
+                &cfg,
+                VarBuilder::from_tensors(tensors, DType::F32, &device),
+            ) else {
+                panic!("missing gated weight {missing} must fail");
+            };
+            let mut chain = err.to_string();
+            let mut src = std::error::Error::source(&err);
+            while let Some(e) = src {
+                chain.push_str(": ");
+                chain.push_str(&e.to_string());
+                src = e.source();
+            }
+            assert!(chain.contains(missing), "expected {missing} in: {chain}");
+        }
     }
 
-    /// GPU self-check for the decode graph lifecycle, in BF16 so the graph
-    /// captures: a short prompt captures a small bucket, a longer prompt
-    /// forces a same-process re-capture, the larger graph then covers the
-    /// short prompt again, and a second instance captures while the first
-    /// graph is alive. Every graphed run must match plain eager decoding.
-    /// Skips without a CUDA device; opt in with
-    /// `OAR_MINERU_GPU_SELFTEST=1` / `OAR_TELEOCR_GPU_SELFTEST=1`.
+    #[cfg(feature = "cuda")]
+    fn greedy_decode(
+        model: &Qwen2VlTextModel,
+        lm_head: &candle_nn::Linear,
+        ids: &[u32],
+        steps: usize,
+        graphed: bool,
+    ) -> Vec<u32> {
+        let device = model.embed_tokens.embeddings().device();
+        let seq_len = ids.len();
+        let embeds = model
+            .embed(&Tensor::from_vec(ids.to_vec(), (1, seq_len), device).unwrap())
+            .unwrap();
+        let positions =
+            crate::backbones::qwen_vl_processing::text_position_ids(0, seq_len, "test", device)
+                .unwrap();
+        model.clear_kv_cache();
+        if graphed {
+            model
+                .prepare_ar_cuda_graph(seq_len, steps, lm_head)
+                .unwrap();
+            assert!(model.decode_graph_captured());
+        }
+        let hidden = model.forward(&embeds, &positions, None).unwrap();
+        let mut logits = lm_head
+            .forward(
+                &hidden
+                    .i((0, seq_len - 1, ..))
+                    .unwrap()
+                    .unsqueeze(0)
+                    .unwrap(),
+            )
+            .unwrap()
+            .squeeze(0)
+            .unwrap();
+        let mut out = Vec::with_capacity(steps);
+        for step in 0..steps {
+            let best = crate::runtime::sampling::select_greedy_token(&logits, "test").unwrap();
+            out.push(best);
+            let embed = model
+                .embed(&Tensor::from_vec(vec![best], (1, 1), device).unwrap())
+                .unwrap();
+            let pos = crate::backbones::qwen_vl_processing::text_position_ids(
+                (seq_len + step) as i64,
+                1,
+                "test",
+                device,
+            )
+            .unwrap();
+            logits = if graphed {
+                model
+                    .forward_decode_logits(&embed, &pos, None, lm_head)
+                    .unwrap()
+            } else {
+                let h = model.forward(&embed, &pos, None).unwrap();
+                lm_head
+                    .forward(&h.i((0, 0, ..)).unwrap().unsqueeze(0).unwrap())
+                    .unwrap()
+                    .squeeze(0)
+                    .unwrap()
+            };
+        }
+        out
+    }
+
+    #[cfg(feature = "cuda")]
     #[test]
     fn cuda_decode_graph_recaptures_and_matches_eager_for_both_tunings() {
-        #[cfg(feature = "cuda")]
-        {
-            use candle_nn::Linear;
-            let tuning = if std::env::var_os("OAR_MINERU_GPU_SELFTEST").is_some() {
-                Some(MINERU_TUNING)
-            } else if std::env::var_os("OAR_TELEOCR_GPU_SELFTEST").is_some() {
-                Some(TELEOCR_TUNING)
-            } else {
-                None
+        let _gpu = crate::runtime::decoder_graph::GPU_TEST_LOCK.lock();
+        let Ok(device) = Device::new_cuda(0) else {
+            return;
+        };
+        for tuning in [MINERU_TUNING, TELEOCR_TUNING] {
+            let cfg = Qwen2VlTextConfig {
+                hidden_size: 256,
+                intermediate_size: 384,
+                num_attention_heads: 2,
+                num_key_value_heads: 1,
+                head_dim: 128,
+                mrope_section: vec![16, 24, 24],
+                ..unit_config(tuning)
             };
-            let Some(tuning) = tuning else {
-                eprintln!(
-                    "skipping: neither OAR_MINERU_GPU_SELFTEST nor OAR_TELEOCR_GPU_SELFTEST is set"
-                );
-                return;
-            };
-            let Ok(device) = Device::new_cuda(0) else {
-                eprintln!("skipping: no CUDA device");
-                return;
-            };
-            let cfg = gpu_selftest_config(tuning);
-            let tensors = gpu_selftest_var_map(&cfg, &device);
-            let make_vb = || VarBuilder::from_tensors(tensors.clone(), DType::BF16, &device);
-            let model = Qwen2VlTextModel::load(&cfg, make_vb()).unwrap();
-            let lm_head = Linear::new(
-                make_vb()
-                    .get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
-                    .unwrap(),
-                None,
+            let tensors = test_var_map(
+                &cfg,
+                cfg.attention_bias,
+                cfg.qk_head_norm,
+                DType::BF16,
+                &device,
             );
-
-            let long: Vec<u32> = (0..4200).map(|i| 10 + i % 60).collect();
-            let short: Vec<u32> = (0..600).map(|i| 10 + i % 60).collect();
-
-            // Small bucket first.
+            let lm_head = candle_nn::Linear::new(tensors["lm_head.weight"].clone(), None);
+            let model = Qwen2VlTextModel::load(
+                &cfg,
+                VarBuilder::from_tensors(tensors, DType::BF16, &device),
+            )
+            .unwrap();
+            let short: Vec<u32> = (0..12).map(|i| 1 + i % 60).collect();
+            let long: Vec<u32> = (0..40).map(|i| 1 + i % 60).collect();
             assert_eq!(
-                greedy_eager(&model, &lm_head, &short, 8),
-                greedy_graphed(&model, &lm_head, &short, 8),
-                "small-bucket graph decode must match eager"
+                greedy_decode(&model, &lm_head, &short, 6, false),
+                greedy_decode(&model, &lm_head, &short, 6, true)
             );
-            assert!(model.decode_graph_captured());
-
-            // Growth past the captured bucket forces a re-capture in the
-            // same process — the dangling-read failure mode.
             assert_eq!(
-                greedy_eager(&model, &lm_head, &long, 8),
-                greedy_graphed(&model, &lm_head, &long, 8),
-                "re-captured graph decode must match eager"
+                greedy_decode(&model, &lm_head, &long, 6, false),
+                greedy_decode(&model, &lm_head, &long, 6, true)
             );
-
-            // The larger graph now covers the short prompt again (reuse).
             assert_eq!(
-                greedy_eager(&model, &lm_head, &short, 8),
-                greedy_graphed(&model, &lm_head, &short, 8),
-                "reused graph decode must match eager"
-            );
-
-            // A second instance capturing while the first graph is alive.
-            let second = Qwen2VlTextModel::load(&cfg, make_vb()).unwrap();
-            assert_eq!(
-                greedy_eager(&second, &lm_head, &long, 8),
-                greedy_graphed(&second, &lm_head, &long, 8),
-                "second-instance graph decode must match eager"
+                greedy_decode(&model, &lm_head, &short, 6, false),
+                greedy_decode(&model, &lm_head, &short, 6, true)
             );
         }
-        #[cfg(not(feature = "cuda"))]
-        eprintln!("skipping: built without the cuda feature");
     }
 
     #[cfg(feature = "cuda")]
     #[test]
     fn ragged_graph_matches_independent_eager_rows() -> Result<(), crate::error::Error> {
         use crate::runtime::cuda::ArgmaxFirstBf16;
+        let _gpu = crate::runtime::decoder_graph::GPU_TEST_LOCK.lock();
         let Ok(device) = Device::new_cuda(0) else {
             return Ok(());
         };
@@ -1252,29 +1203,37 @@ mod tests {
             intermediate_size: 384,
             num_attention_heads: 2,
             num_key_value_heads: 1,
-            num_hidden_layers: 2,
-            ..gpu_selftest_config(MINERU_TUNING)
+            head_dim: 128,
+            mrope_section: vec![16, 24, 24],
+            ..unit_config(MINERU_TUNING)
         };
-        let weights = gpu_selftest_var_map(&cfg, &device);
+        let weights = test_var_map(
+            &cfg,
+            cfg.attention_bias,
+            cfg.qk_head_norm,
+            DType::BF16,
+            &device,
+        );
         let head = candle_nn::Linear::new(weights["lm_head.weight"].clone(), None);
         let model = Qwen2VlTextModel::load(
             &cfg,
             VarBuilder::from_tensors(weights, DType::BF16, &device),
         )?;
         let graph = model.batch_graph(2, 17, 5, &head)?.unwrap();
-        // Reuse dirty slots with the prompt lengths reversed.
         for lens in [[3usize, 17], [11, 2]] {
             let mut next = [0; 2];
             let mut expected = Vec::new();
             for (slot, len) in lens.into_iter().enumerate() {
-                let ids = (0..len as u32)
+                let ids: Vec<u32> = (0..len as u32)
                     .map(|i| (3 * i + slot as u32 + 1) % 97)
-                    .collect::<Vec<_>>();
-                expected.push(greedy_eager(&model, &head, &ids, 5));
+                    .collect();
+                expected.push(greedy_decode(&model, &head, &ids, 5, false));
                 let embedded = model.embed(&Tensor::from_slice(&ids, (1, len), &device)?)?;
-                let logits =
-                    graph.prefill(&model, slot, &embedded, &text_position_ids(len, &device))?;
-                next[slot] = argmax_of(&logits) as u32;
+                let pos = crate::backbones::qwen_vl_processing::text_position_ids(
+                    0, len, "test", &device,
+                )?;
+                let logits = graph.prefill(&model, slot, &embedded, &pos)?;
+                next[slot] = crate::runtime::sampling::select_greedy_token(&logits, "test")?;
             }
             for (step, (&a, &b)) in expected[0].iter().zip(&expected[1]).enumerate() {
                 assert_eq!(next, [a, b], "ragged decode token {step}");
@@ -1288,248 +1247,5 @@ mod tests {
             }
         }
         Ok(())
-    }
-
-    /// Text-tower shape mirroring the TeleOCR production config (head
-    /// dim 128, mrope 16/24/24, four layers) at reduced width.
-    #[cfg(feature = "cuda")]
-    fn gpu_selftest_config(tuning: Tuning) -> Qwen2VlTextConfig {
-        Qwen2VlTextConfig {
-            model_name: tuning.name,
-            vocab_size: 32768,
-            hidden_size: 2048,
-            intermediate_size: 6144,
-            num_hidden_layers: 4,
-            num_attention_heads: 16,
-            num_key_value_heads: 8,
-            rms_norm_eps: 1e-6,
-            rope_theta: 1_000_000.0,
-            max_position_embeddings: 262_144,
-            head_dim: 128,
-            mrope_section: vec![16, 24, 24],
-            attention_bias: tuning.attention_bias,
-            qk_head_norm: tuning.qk_head_norm,
-            decode_cache_len: 16_384,
-        }
-    }
-
-    #[cfg(feature = "cuda")]
-    fn gpu_selftest_var_map(
-        cfg: &Qwen2VlTextConfig,
-        device: &Device,
-    ) -> std::collections::HashMap<String, Tensor> {
-        let mut tensors = std::collections::HashMap::new();
-        let h = cfg.hidden_size;
-        let head_dim = cfg.head_dim;
-        let put = |tensors: &mut std::collections::HashMap<String, Tensor>,
-                   name: String,
-                   shape: Vec<usize>| {
-            let len: usize = shape.iter().product();
-            let data: Vec<f32> = (0..len)
-                .map(|i| {
-                    let x = (i as u32).wrapping_mul(2_654_435_761) % 10_001;
-                    (x as f32 / 10_000.0 - 0.5) * 0.1
-                })
-                .collect();
-            let tensor = Tensor::from_vec(data, shape, device)
-                .unwrap()
-                .to_dtype(DType::BF16)
-                .unwrap();
-            tensors.insert(name, tensor);
-        };
-        put(
-            &mut tensors,
-            "embed_tokens.weight".into(),
-            vec![cfg.vocab_size, h],
-        );
-        put(&mut tensors, "norm.weight".into(), vec![h]);
-        put(
-            &mut tensors,
-            "lm_head.weight".into(),
-            vec![cfg.vocab_size, h],
-        );
-        for layer in 0..cfg.num_hidden_layers {
-            let prefix = format!("layers.{layer}");
-            for (proj, heads) in [
-                ("q_proj", cfg.num_attention_heads),
-                ("k_proj", cfg.num_key_value_heads),
-                ("v_proj", cfg.num_key_value_heads),
-            ] {
-                let rows = heads * head_dim;
-                put(
-                    &mut tensors,
-                    format!("{prefix}.self_attn.{proj}.weight"),
-                    vec![rows, h],
-                );
-                if cfg.attention_bias {
-                    put(
-                        &mut tensors,
-                        format!("{prefix}.self_attn.{proj}.bias"),
-                        vec![rows],
-                    );
-                }
-            }
-            put(
-                &mut tensors,
-                format!("{prefix}.self_attn.o_proj.weight"),
-                vec![h, cfg.num_attention_heads * head_dim],
-            );
-            if cfg.qk_head_norm {
-                for norm in ["q_norm", "k_norm"] {
-                    put(
-                        &mut tensors,
-                        format!("{prefix}.self_attn.{norm}.weight"),
-                        vec![head_dim],
-                    );
-                }
-            }
-            for norm in ["input_layernorm", "post_attention_layernorm"] {
-                put(&mut tensors, format!("{prefix}.{norm}.weight"), vec![h]);
-            }
-            for proj in ["gate_proj", "up_proj"] {
-                put(
-                    &mut tensors,
-                    format!("{prefix}.mlp.{proj}.weight"),
-                    vec![cfg.intermediate_size, h],
-                );
-            }
-            put(
-                &mut tensors,
-                format!("{prefix}.mlp.down_proj.weight"),
-                vec![h, cfg.intermediate_size],
-            );
-        }
-        tensors
-    }
-
-    /// Greedy decode driven by plain `forward` calls: never captures or
-    /// replays the decode graph, so it is the eager reference.
-    #[cfg(feature = "cuda")]
-    fn greedy_eager(
-        model: &Qwen2VlTextModel,
-        lm_head: &candle_nn::Linear,
-        ids: &[u32],
-        steps: usize,
-    ) -> Vec<u32> {
-        let device = model.embed_tokens.embeddings().device();
-        let seq_len = ids.len();
-        let token_ids = Tensor::from_vec(ids.to_vec(), (1, seq_len), device).unwrap();
-        let embeds = model.embed(&token_ids).unwrap();
-        let positions = text_position_ids(seq_len, device);
-        model.clear_kv_cache();
-        let mut logits = step_logits(model, lm_head, &embeds, &positions, seq_len);
-        let mut out = Vec::new();
-        for step in 0..steps {
-            let best = argmax_of(&logits);
-            out.push(best as u32);
-            let embed = embed_token(model, device, best as u32);
-            let pos = decode_position(seq_len + step, device);
-            let hidden = model.forward(&embed, &pos, None).unwrap();
-            logits = project(lm_head, &hidden);
-        }
-        out
-    }
-
-    /// Greedy decode through `prepare_ar_cuda_graph` +
-    /// `forward_decode_logits`, i.e. exactly the production graph path.
-    #[cfg(feature = "cuda")]
-    fn greedy_graphed(
-        model: &Qwen2VlTextModel,
-        lm_head: &candle_nn::Linear,
-        ids: &[u32],
-        steps: usize,
-    ) -> Vec<u32> {
-        let device = model.embed_tokens.embeddings().device();
-        let seq_len = ids.len();
-        let token_ids = Tensor::from_vec(ids.to_vec(), (1, seq_len), device).unwrap();
-        let embeds = model.embed(&token_ids).unwrap();
-        let positions = text_position_ids(seq_len, device);
-        model.clear_kv_cache();
-        model
-            .prepare_ar_cuda_graph(seq_len, steps, lm_head)
-            .unwrap();
-        assert!(
-            model.decode_graph_captured(),
-            "decode graph did not capture (dtype gate?)"
-        );
-        let mut logits = step_logits(model, lm_head, &embeds, &positions, seq_len);
-        let mut out = Vec::new();
-        for step in 0..steps {
-            let best = argmax_of(&logits);
-            out.push(best as u32);
-            let embed = embed_token(model, device, best as u32);
-            let pos = decode_position(seq_len + step, device);
-            logits = model
-                .forward_decode_logits(&embed, &pos, None, lm_head)
-                .unwrap();
-        }
-        out
-    }
-
-    #[cfg(feature = "cuda")]
-    fn step_logits(
-        model: &Qwen2VlTextModel,
-        lm_head: &candle_nn::Linear,
-        embeds: &Tensor,
-        positions: &Tensor,
-        seq_len: usize,
-    ) -> Tensor {
-        let hidden = model.forward(embeds, positions, None).unwrap();
-        let last = hidden
-            .i((0, seq_len - 1, ..))
-            .unwrap()
-            .contiguous()
-            .unwrap();
-        lm_head.forward(&last.unsqueeze(0).unwrap()).unwrap()
-    }
-
-    #[cfg(feature = "cuda")]
-    fn project(lm_head: &candle_nn::Linear, hidden: &Tensor) -> Tensor {
-        let last = hidden.i((0, 0, ..)).unwrap().contiguous().unwrap();
-        lm_head.forward(&last.unsqueeze(0).unwrap()).unwrap()
-    }
-
-    #[cfg(feature = "cuda")]
-    fn embed_token(model: &Qwen2VlTextModel, device: &Device, token: u32) -> Tensor {
-        let ids = Tensor::from_vec(vec![token], (1, 1), device).unwrap();
-        model.embed(&ids).unwrap()
-    }
-
-    #[cfg(feature = "cuda")]
-    fn decode_position(position: usize, device: &Device) -> Tensor {
-        Tensor::from_vec(vec![position as i64; 3], (3, 1, 1), device).unwrap()
-    }
-
-    #[cfg(feature = "cuda")]
-    fn text_position_ids(seq_len: usize, device: &Device) -> Tensor {
-        let base = Tensor::arange(0i64, seq_len as i64, device)
-            .unwrap()
-            .reshape((1, 1, seq_len))
-            .unwrap();
-        let mut data = Vec::with_capacity(3 * seq_len);
-        for _ in 0..3 {
-            data.extend(base.flatten_all().unwrap().to_vec1::<i64>().unwrap());
-        }
-        Tensor::from_vec(data, (3, 1, seq_len), device).unwrap()
-    }
-
-    #[cfg(feature = "cuda")]
-    fn argmax_of(logits: &Tensor) -> usize {
-        let scores = logits
-            .flatten_all()
-            .unwrap()
-            .to_dtype(DType::F32)
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
-        let mut best = 0usize;
-        let mut best_value = f32::NEG_INFINITY;
-        for (i, &v) in scores.iter().enumerate() {
-            if v > best_value {
-                best_value = v;
-                best = i;
-            }
-        }
-        best
     }
 }

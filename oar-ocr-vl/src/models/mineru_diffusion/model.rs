@@ -13,12 +13,14 @@
 use super::config::MinerUDiffusionConfig;
 use super::text::{SdarKvCache, SdarModel};
 use crate::backbones::patch_merger::{MergerKeys, SpatialPatchMerger};
-use crate::backbones::qwen_vl_processing::{QwenVlImageProcessorConfig, preprocess_images};
+use crate::backbones::qwen_vl_processing::{
+    QwenVlImageProcessorConfig, expand_image_tokens as expand_tokens, preprocess_images,
+};
 use crate::backbones::qwen2_vl::Qwen2VlVisionModel;
 use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::cuda::SampleWithConfidence;
-use crate::runtime::sampling::Sampler;
+use crate::runtime::sampling::{Sampler, apply_top_k, argmax_token, softmax};
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
 use candle_core::{DType, Device, Tensor};
 use image::RgbImage;
@@ -276,7 +278,12 @@ impl MinerUDiffusion {
             .map_err(|e| Error::InvalidInput {
                 message: format!("MinerU-Diffusion: tokenizer encode failed: {e}"),
             })?;
-        let input_ids = expand_image_tokens(enc.get_ids(), self.image_token_id, num_image_tokens)?;
+        let input_ids = expand_tokens(
+            enc.get_ids(),
+            self.image_token_id,
+            &[num_image_tokens],
+            "MinerU-Diffusion",
+        )?;
         let prompt_len = input_ids.len();
 
         // 3) Embed prompt and splice image features into the placeholder span.
@@ -479,26 +486,6 @@ fn build_prompt(instruction: &str) -> String {
     )
 }
 
-fn expand_image_tokens(ids: &[u32], image_token: u32, n: usize) -> Result<Vec<u32>, Error> {
-    let count = ids.iter().filter(|&&id| id == image_token).count();
-    if count != 1 {
-        return Err(Error::InvalidInput {
-            message: format!(
-                "MinerU-Diffusion: expected exactly one image placeholder token, found {count}"
-            ),
-        });
-    }
-    let mut out = Vec::with_capacity(ids.len() + n.saturating_sub(1));
-    for &id in ids {
-        if id == image_token {
-            out.extend(std::iter::repeat_n(image_token, n));
-        } else {
-            out.push(id);
-        }
-    }
-    Ok(out)
-}
-
 /// Reference `get_num_transfer_tokens`: spread `block` unmaskings across
 /// `steps`, distributing the remainder to the earliest steps.
 fn num_transfer_tokens(block: usize, steps: usize) -> Vec<usize> {
@@ -548,7 +535,7 @@ fn sample_tokens_and_conf(
 
     for mut row in rows {
         if greedy {
-            let idx = argmax_index(&row);
+            let idx = argmax_token(&row) as usize;
             let probs = softmax(&row);
             tokens.push(idx as u32);
             confs.push(probs[idx]);
@@ -570,7 +557,7 @@ fn sample_tokens_and_conf(
         let probs = softmax(&row);
         let idx = rng
             .weighted_index(&probs)
-            .unwrap_or_else(|| argmax_index(&probs));
+            .unwrap_or_else(|| argmax_token(&probs) as usize);
         tokens.push(idx as u32);
         confs.push(probs[idx]);
     }
@@ -620,56 +607,6 @@ fn sample_tokens_and_conf_cuda(
         confs.push(row[1]);
     }
     Ok((tokens, confs))
-}
-
-/// Numerically stable softmax over a logits row.
-fn softmax(logits: &[f32]) -> Vec<f32> {
-    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    if !max.is_finite() {
-        // All -inf (shouldn't happen post-filter) -> uniform to stay well-defined.
-        let n = logits.len().max(1) as f32;
-        return vec![1.0 / n; logits.len()];
-    }
-    let mut exps: Vec<f32> = logits.iter().map(|&l| (l - max).exp()).collect();
-    let sum: f32 = exps.iter().sum();
-    if sum > 0.0 {
-        for e in exps.iter_mut() {
-            *e /= sum;
-        }
-    }
-    exps
-}
-
-fn argmax_index(values: &[f32]) -> usize {
-    let mut best = 0usize;
-    let mut best_val = f32::NEG_INFINITY;
-    for (i, &v) in values.iter().enumerate() {
-        if v > best_val {
-            best_val = v;
-            best = i;
-        }
-    }
-    best
-}
-
-/// Reference `top_k_logits`: keep the `top_k` largest logits, set the rest to
-/// `-inf`.
-fn apply_top_k(logits: &mut [f32], top_k: usize) {
-    if top_k == 0 || top_k >= logits.len() {
-        return;
-    }
-    // Only the top-`top_k`/rest partition matters, not the full order, so a
-    // linear-time partial selection beats an O(N log N) sort over the whole
-    // vocabulary (~152k entries) on every denoising step.
-    let mut order: Vec<usize> = (0..logits.len()).collect();
-    order.select_nth_unstable_by(top_k, |&a, &b| {
-        logits[b]
-            .partial_cmp(&logits[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    for &i in order.iter().skip(top_k) {
-        logits[i] = f32::NEG_INFINITY;
-    }
 }
 
 /// Reference `top_p_logits`: keep the smallest set of highest-probability tokens
@@ -743,193 +680,73 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_matches_reference_chat_template() {
-        // Locked against `chat_template.jinja` from
-        // `MinerU-Diffusion-V1-0320-2.5B`: system -> user(image,text) ->
-        // assistant, with NO inter-segment newlines (the template emits none).
-        // Rendering that template with the README's messages yields exactly:
-        let expected = "<|im_start|>systemYou are a helpful assistant.<|im_end|>\
-             <|im_start|>user<|vision_start|><|image_pad|><|vision_end|>\
-             \nText Recognition:<|im_end|><|im_start|>assistant";
-        assert_eq!(build_prompt(DEFAULT_PROMPT), expected);
-    }
-
-    #[test]
-    fn num_transfer_tokens_sums_to_block() {
-        // Reference get_num_transfer_tokens: base everywhere, +1 on the first
-        // `remainder` steps. The schedule must unmask exactly `block` positions.
-        let sched = num_transfer_tokens(32, 32);
-        assert_eq!(sched, vec![1; 32]);
-        assert_eq!(sched.iter().sum::<usize>(), 32);
-
-        let sched = num_transfer_tokens(32, 10);
-        // 32 = 3*10 + 2 -> first two steps get 4, the rest 3.
-        assert_eq!(sched, vec![4, 4, 3, 3, 3, 3, 3, 3, 3, 3]);
-        assert_eq!(sched.iter().sum::<usize>(), 32);
-    }
-
-    #[test]
-    fn num_transfer_tokens_handles_zero_steps() {
-        // steps is clamped to >= 1 to avoid a divide-by-zero.
+    fn prompt_transfer_schedule_and_block_causal_mask() {
+        assert_eq!(
+            build_prompt(DEFAULT_PROMPT),
+            "<|im_start|>systemYou are a helpful assistant.<|im_end|><|im_start|>user<|vision_start|><|image_pad|><|vision_end|>\nText Recognition:<|im_end|><|im_start|>assistant"
+        );
+        assert_eq!(num_transfer_tokens(32, 32), vec![1; 32]);
+        assert_eq!(
+            num_transfer_tokens(32, 10),
+            vec![4, 4, 3, 3, 3, 3, 3, 3, 3, 3]
+        );
         assert_eq!(num_transfer_tokens(8, 0), vec![8]);
-    }
 
-    #[test]
-    fn select_transfer_takes_all_above_threshold() {
-        // When at least `want` positions clear the threshold, take all of them.
-        let masked = vec![0, 1, 2, 3];
-        let confs = vec![0.99, 0.5, 0.97, 0.96];
-        let mut got = select_transfer(&masked, &confs, 0.95, 1);
+        let mut got = select_transfer(&[0, 1, 2, 3], &[0.99, 0.5, 0.97, 0.96], 0.95, 1);
         got.sort_unstable();
         assert_eq!(got, vec![0, 2, 3]);
-    }
+        assert_eq!(
+            select_transfer(&[0, 1, 2, 3], &[0.1, 0.9, 0.3, 0.2], 0.95, 1),
+            vec![1]
+        );
+        assert_eq!(
+            select_transfer(&[0, 2], &[0.5, 0.99, 0.97, 0.5], 0.95, 1),
+            vec![2]
+        );
+        assert_eq!(select_transfer(&[0, 1], &[0.1, 0.2], 0.95, 0), vec![1]);
 
-    #[test]
-    fn select_transfer_falls_back_to_top_want() {
-        // Nothing clears the threshold -> take the `want` highest-confidence
-        // masked positions (here the single best).
-        let masked = vec![0, 1, 2, 3];
-        let confs = vec![0.1, 0.9, 0.3, 0.2];
-        assert_eq!(select_transfer(&masked, &confs, 0.95, 1), vec![1]);
-    }
-
-    #[test]
-    fn select_transfer_only_considers_masked_positions() {
-        // Position 1 has the highest confidence but is not masked, so it must
-        // never be selected even though confs[1] > threshold.
-        let masked = vec![0, 2];
-        let confs = vec![0.5, 0.99, 0.97, 0.5];
-        assert_eq!(select_transfer(&masked, &confs, 0.95, 1), vec![2]);
-    }
-
-    #[test]
-    fn select_transfer_forces_at_least_one() {
-        // want == 0 still commits the single best masked position, guaranteeing
-        // forward progress (this is the deliberate divergence from the
-        // reference, which permits zero transfers).
-        let masked = vec![0, 1];
-        let confs = vec![0.1, 0.2];
-        assert_eq!(select_transfer(&masked, &confs, 0.95, 0), vec![1]);
-    }
-
-    #[test]
-    fn expand_image_tokens_expands_single_placeholder() {
-        // The lone image token is replaced by `n` copies; surrounding ids stay.
-        let ids = vec![10, 11, 99, 12];
-        let out = expand_image_tokens(&ids, 99, 3).unwrap();
-        assert_eq!(out, vec![10, 11, 99, 99, 99, 12]);
-    }
-
-    #[test]
-    fn expand_image_tokens_rejects_wrong_count() {
-        assert!(expand_image_tokens(&[10, 11, 12], 99, 3).is_err());
-        assert!(expand_image_tokens(&[99, 11, 99], 99, 3).is_err());
-    }
-
-    #[test]
-    fn block_causal_mask_is_block_granular_and_end_aligned() {
-        // prompt_len=3, block=2 -> 2 prompt blocks, offset = 4 - 3 = 1, so the
-        // block boundary lands so the LAST block ends at prompt_len. Token 0 is
-        // alone in block 0; tokens 1,2 share block 1.
-        let m = block_causal_mask_data(3, 2);
-        let at = |i: usize, j: usize| m[i * 3 + j];
         let neg = f32::NEG_INFINITY;
-        // Query 0 (block 0) cannot see tokens 1,2 (block 1).
-        assert_eq!(at(0, 0), 0.0);
-        assert_eq!(at(0, 1), neg);
-        assert_eq!(at(0, 2), neg);
-        // Queries 1 and 2 (block 1) see everything (block 0 and their own block).
-        for j in 0..3 {
-            assert_eq!(at(1, j), 0.0);
-            assert_eq!(at(2, j), 0.0);
-        }
+        let m3 = block_causal_mask_data(3, 2);
+        assert_eq!(&m3[0..3], &[0.0, neg, neg]);
+        assert_eq!(&m3[3..9], &[0.0; 6]);
+        let m4 = block_causal_mask_data(4, 2);
+        assert_eq!(
+            (m4[2], m4[7], m4[4], m4[13], m4[15]),
+            (neg, neg, 0.0, 0.0, 0.0)
+        );
     }
 
     #[test]
-    fn softmax_is_stable_and_normalized() {
+    fn diffusion_sampling_top_k_top_p_and_reproducibility() {
         let p = softmax(&[2.0, 1.0, 0.0]);
-        let sum: f32 = p.iter().sum();
-        assert!((sum - 1.0).abs() < 1e-6);
-        // Monotonic with logits and matches the closed form.
-        assert!((p[0] - 0.665240).abs() < 1e-4);
-        assert!(p[0] > p[1] && p[1] > p[2]);
-        // Large logits must not overflow (stability subtracts the max).
-        let big = softmax(&[1000.0, 999.0]);
-        assert!(big.iter().all(|x| x.is_finite()));
-    }
+        assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-6 && (p[0] - 0.665240).abs() < 1e-4);
+        assert!(softmax(&[1000.0, 999.0]).iter().all(|x| x.is_finite()));
 
-    #[test]
-    fn apply_top_k_keeps_only_the_k_largest() {
-        // Reference top_k_logits: everything outside the top-k becomes -inf.
         let mut l = vec![0.0, 3.0, 1.0, 2.0];
         apply_top_k(&mut l, 2);
-        assert_eq!(l[1], 3.0);
-        assert_eq!(l[3], 2.0);
-        assert_eq!(l[0], f32::NEG_INFINITY);
-        assert_eq!(l[2], f32::NEG_INFINITY);
-        // k >= len is a no-op.
-        let mut l2 = vec![0.0, 1.0];
-        apply_top_k(&mut l2, 5);
-        assert_eq!(l2, vec![0.0, 1.0]);
-    }
+        assert_eq!(l, vec![f32::NEG_INFINITY, 3.0, f32::NEG_INFINITY, 2.0]);
 
-    #[test]
-    fn apply_top_p_keeps_threshold_crossing_token() {
-        // probs([2,1,0]) ~= [0.665, 0.245, 0.090].
-        // p=0.8: keep ranks until cumulative-before exceeds 0.8 -> keep 0 and 1,
-        // drop 2 (cum-before at rank 2 = 0.910 > 0.8).
-        let mut l = vec![2.0, 1.0, 0.0];
-        apply_top_p(&mut l, 0.8);
-        assert_eq!(l[0], 2.0);
-        assert_eq!(l[1], 1.0);
-        assert_eq!(l[2], f32::NEG_INFINITY);
-        // p=0.6: the top token alone already exceeds 0.6, but rank 0 is always
-        // kept; ranks 1 and 2 are dropped.
-        let mut l2 = vec![2.0, 1.0, 0.0];
-        apply_top_p(&mut l2, 0.6);
-        assert_eq!(l2[0], 2.0);
-        assert_eq!(l2[1], f32::NEG_INFINITY);
-        assert_eq!(l2[2], f32::NEG_INFINITY);
-    }
+        let mut p8 = vec![2.0, 1.0, 0.0];
+        apply_top_p(&mut p8, 0.8);
+        assert_eq!(p8, vec![2.0, 1.0, f32::NEG_INFINITY]);
+        let mut p6 = vec![2.0, 1.0, 0.0];
+        apply_top_p(&mut p6, 0.6);
+        assert_eq!(p6, vec![2.0, f32::NEG_INFINITY, f32::NEG_INFINITY]);
 
-    #[test]
-    fn sample_greedy_returns_argmax_and_its_prob() {
-        // temperature <= 0 -> deterministic argmax with the softmax prob as
-        // confidence (matches the old greedy decode path).
         let logits = Tensor::from_vec(vec![2.0f32, 1.0, 0.0], (1, 1, 3), &Device::Cpu).unwrap();
-        let mut rng = Sampler::new(0);
-        let (toks, confs) = sample_tokens_and_conf(&logits, 0.0, 0, 1.0, &mut rng).unwrap();
+        let (toks, confs) =
+            sample_tokens_and_conf(&logits, 0.0, 0, 1.0, &mut Sampler::new(0)).unwrap();
         assert_eq!(toks, vec![0]);
         assert!((confs[0] - 0.665240).abs() < 1e-4);
-    }
 
-    #[test]
-    fn sample_is_reproducible_for_a_fixed_seed() {
-        // Same seed + same logits -> identical samples (so a decode is
-        // reproducible even though the reference torch RNG stream differs).
-        let logits =
-            Tensor::from_vec(vec![1.0f32, 1.0, 1.0, 1.0], (1, 2, 2), &Device::Cpu).unwrap();
-        let run = || {
-            let mut rng = Sampler::new(42);
-            sample_tokens_and_conf(&logits, 1.0, 0, 1.0, &mut rng)
+        let flat = Tensor::from_vec(vec![1.0f32; 4], (1, 2, 2), &Device::Cpu).unwrap();
+        assert_eq!(
+            sample_tokens_and_conf(&flat, 1.0, 0, 1.0, &mut Sampler::new(42))
+                .unwrap()
+                .0,
+            sample_tokens_and_conf(&flat, 1.0, 0, 1.0, &mut Sampler::new(42))
                 .unwrap()
                 .0
-        };
-        assert_eq!(run(), run());
-    }
-
-    #[test]
-    fn block_causal_mask_exact_multiple_no_offset() {
-        // prompt_len=4, block=2 -> offset 0, two clean blocks {0,1} and {2,3}.
-        let m = block_causal_mask_data(4, 2);
-        let at = |i: usize, j: usize| m[i * 4 + j];
-        let neg = f32::NEG_INFINITY;
-        // Block 0 queries (0,1) masked from block 1 keys (2,3).
-        assert_eq!(at(0, 2), neg);
-        assert_eq!(at(1, 3), neg);
-        // Within-block and earlier-block attention is allowed.
-        assert_eq!(at(1, 0), 0.0);
-        assert_eq!(at(3, 1), 0.0);
-        assert_eq!(at(3, 3), 0.0);
+        );
     }
 }

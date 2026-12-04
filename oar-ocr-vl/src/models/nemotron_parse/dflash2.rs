@@ -13,6 +13,7 @@ use crate::{
         attention::{RotaryEmbedding, scaled_dot_product_attention_gqa},
         cache::TrimmableKvCache,
         checkpoint::{collect_safetensors, load_json_config},
+        layers::SwiGluMlp,
         tensor::rope_native,
     },
 };
@@ -296,42 +297,25 @@ fn rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     rope_native(x, cos, sin, NAME).map_err(|e| candle_core::Error::Msg(e.to_string()))
 }
 
-struct Mlp {
-    gate: Linear,
-    up: Linear,
-    down: Linear,
-}
-
-impl Module for Mlp {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        (candle_nn::ops::silu(&self.gate.forward(x)?)? * self.up.forward(x)?)?.apply(&self.down)
-    }
-}
-
 struct Layer {
     input_norm: RmsNorm,
     attention_conv: GroupedConv,
     attention: Attention,
     post_norm: RmsNorm,
     mlp_conv: GroupedConv,
-    mlp: Mlp,
+    mlp: SwiGluMlp,
 }
 
 impl Layer {
     fn load(cfg: &Config, vb: VarBuilder) -> Result<Self> {
         let (hidden, inner) = (cfg.hidden_size, cfg.intermediate_size);
-        let mlp = vb.pp("mlp");
         Ok(Self {
             input_norm: rms_norm(hidden, cfg.rms_norm_eps, vb.pp("input_layernorm"))?,
             attention_conv: GroupedConv::load(cfg, vb.pp("attention_conv"))?,
             attention: Attention::load(cfg, vb.pp("self_attn"))?,
             post_norm: rms_norm(hidden, cfg.rms_norm_eps, vb.pp("post_attention_layernorm"))?,
             mlp_conv: GroupedConv::load(cfg, vb.pp("mlp_conv"))?,
-            mlp: Mlp {
-                gate: linear_no_bias(hidden, inner, mlp.pp("gate_proj"))?,
-                up: linear_no_bias(hidden, inner, mlp.pp("up_proj"))?,
-                down: linear_no_bias(inner, hidden, mlp.pp("down_proj"))?,
-            },
+            mlp: SwiGluMlp::load(hidden, inner, vb.pp("mlp"))?,
         })
     }
 

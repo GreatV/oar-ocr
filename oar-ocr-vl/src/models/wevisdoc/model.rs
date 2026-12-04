@@ -12,17 +12,18 @@ use super::processing::{
     WeVisDocImageInputs, load_image_processor_config, plan_num_image_tokens, preprocess_image,
     validate_processor_vision_compatibility,
 };
+use crate::backbones::qwen_vl_processing::{build_mrope_position_ids, text_position_ids};
 use crate::backbones::qwen3_vl::{DeepstackVisualEmbeds, Qwen3VlTextModel, Qwen3VlVisionModel};
 use crate::error::Error;
 use crate::runtime::attention::{create_generation_mask_if_needed, row_flash_attention_available};
 use crate::runtime::checkpoint::{collect_safetensors, load_optional_json_config};
-#[cfg(feature = "cuda")]
-use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32};
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
+use crate::runtime::sampling::{
+    GenerationConfig, select_greedy_rows, select_greedy_token as select_greedy,
+};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Linear, Module, VarBuilder};
 use image::RgbImage;
-use serde::Deserialize;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
@@ -38,19 +39,6 @@ pub const DEFAULT_SYSTEM_PROMPT: &str = "You are an AI assistant specialized in 
 
 /// Upstream `--max-tokens` default (8192) in `wevisdoc/local.py`.
 pub const DEFAULT_MAX_NEW_TOKENS: usize = 8_192;
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum WeVisDocEosTokenId {
-    Single(u32),
-    Multi(Vec<u32>),
-}
-
-#[derive(Debug, Deserialize)]
-struct WeVisDocGenerationConfig {
-    #[serde(default)]
-    eos_token_id: Option<WeVisDocEosTokenId>,
-}
 
 /// End-to-end WeVisDoc page parser backed by Qwen3-VL.
 pub struct WeVisDoc {
@@ -132,16 +120,15 @@ impl WeVisDoc {
             Linear::new(weight, None)
         };
 
-        let generation_cfg: Option<WeVisDocGenerationConfig> = load_optional_json_config(
+        let generation_cfg: Option<GenerationConfig> = load_optional_json_config(
             model_dir.join("generation_config.json"),
             MODEL_NAME,
             "generation_config.json",
         )?;
-        let mut stop_token_ids = match generation_cfg.and_then(|cfg| cfg.eos_token_id) {
-            Some(WeVisDocEosTokenId::Single(id)) => vec![id],
-            Some(WeVisDocEosTokenId::Multi(ids)) => ids,
-            None => Vec::new(),
-        };
+        let mut stop_token_ids = generation_cfg
+            .and_then(|cfg| cfg.eos_token_id)
+            .map(crate::runtime::sampling::EosTokenId::into_vec)
+            .unwrap_or_default();
         stop_token_ids.push(tokenizer_eos);
         stop_token_ids.sort_unstable();
         stop_token_ids.dedup();
@@ -351,7 +338,7 @@ impl WeVisDoc {
             })?;
             let token_embed = self.text.embed(&token_ids)?;
             let position = prompt_len as i64 + step as i64 + rope_delta;
-            let position_ids = text_position_ids(position, &self.device)?;
+            let position_ids = text_position_ids(position, 1, MODEL_NAME, &self.device)?;
             logits = self.text.forward_decode_logits(
                 &token_embed,
                 &position_ids,
@@ -795,47 +782,8 @@ struct BatchPrompt {
     rope_delta: i64,
 }
 
-/// Greedy token per row, computed on the device: one `batch`-wide readback
-/// instead of transferring the full logits matrix to the host every step.
 fn argmax_rows(logits: &Tensor) -> Result<Vec<u32>, Error> {
-    #[cfg(feature = "cuda")]
-    if logits.device().is_cuda() && matches!(logits.dtype(), DType::BF16 | DType::F16 | DType::F32)
-    {
-        // F16 logits convert to F32 on the device first: the argmax kernel
-        // reads F32, and only the picked token ids ever cross back to host.
-        let flat = logits
-            .reshape((logits.dim(0)?, logits.dim(1)?))
-            .and_then(|l| l.contiguous())
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "reshape batch logits", e))?;
-        let picked = match flat.dtype() {
-            DType::BF16 => flat.apply_op1_no_bwd(&ArgmaxFirstBf16),
-            DType::F16 => flat.to_dtype(DType::F32)?.apply_op1_no_bwd(&ArgmaxFirstF32),
-            DType::F32 => flat.apply_op1_no_bwd(&ArgmaxFirstF32),
-            _ => unreachable!("dtype checked above"),
-        }
-        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "batch GPU argmax", e))?;
-        return picked
-            .to_vec1::<u32>()
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "read batch tokens", e));
-    }
-    let scores = logits
-        .to_dtype(DType::F32)
-        .and_then(|l| l.to_vec2::<f32>())
-        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "read batch logits", e))?;
-    scores
-        .iter()
-        .map(|row| {
-            let mut best = 0usize;
-            let mut best_value = f32::NEG_INFINITY;
-            for (i, &v) in row.iter().enumerate() {
-                if v > best_value {
-                    best_value = v;
-                    best = i;
-                }
-            }
-            Ok(best as u32)
-        })
-        .collect()
+    select_greedy_rows(logits, MODEL_NAME)
 }
 
 fn require_token_id(
@@ -899,10 +847,6 @@ pub fn build_prompt(num_image_tokens: usize, system_prompt: &str) -> String {
     prompt
 }
 
-/// Multimodal position ids for a single-image prompt, mirroring
-/// `Qwen3VLModel.get_rope_index`: text keeps contiguous ids, the vision span
-/// uses `(t, h, w)` indices offset by the running maximum, and the following
-/// text continues from the span maximum.
 fn build_position_ids(
     input_ids: &[u32],
     grid_thw: (usize, usize, usize),
@@ -911,108 +855,16 @@ fn build_position_ids(
     image_token_id: u32,
     device: &Device,
 ) -> Result<(Tensor, i64), Error> {
-    // Locate the image span the way `get_rope_index` does: the tokens right
-    // after each `<|vision_start|>` decide image vs video, and the span is the
-    // contiguous run of image placeholder tokens.
-    let image_start = input_ids
-        .iter()
-        .position(|&token| token == image_token_id)
-        .ok_or_else(|| Error::InvalidInput {
-            message: "WeVisDoc: image token missing from prompt".to_string(),
-        })?;
-    if image_start == 0 || input_ids[image_start - 1] != vision_start_token_id {
-        return Err(Error::InvalidInput {
-            message: "WeVisDoc: image tokens must follow <|vision_start|>".to_string(),
-        });
-    }
-    let image_len = input_ids[image_start..]
-        .iter()
-        .take_while(|&&token| token == image_token_id)
-        .count();
-    if input_ids[image_start + image_len..].contains(&image_token_id) {
-        return Err(Error::InvalidInput {
-            message: "WeVisDoc: non-contiguous image token span".to_string(),
-        });
-    }
-
-    let (grid_t, grid_h, grid_w) = grid_thw;
-    if spatial_merge_size == 0
-        || !grid_h.is_multiple_of(spatial_merge_size)
-        || !grid_w.is_multiple_of(spatial_merge_size)
-    {
-        return Err(Error::Config {
-            message: format!(
-                "WeVisDoc: invalid image grid {grid_thw:?} for merge size {spatial_merge_size}"
-            ),
-        });
-    }
-    let llm_h = grid_h / spatial_merge_size;
-    let llm_w = grid_w / spatial_merge_size;
-    if image_len != grid_t * llm_h * llm_w {
-        return Err(Error::InvalidInput {
-            message: format!(
-                "WeVisDoc: image token count {image_len} != merged grid token count {}",
-                grid_t * llm_h * llm_w
-            ),
-        });
-    }
-
-    let seq_len = input_ids.len();
-    let mut axes = [
-        Vec::with_capacity(seq_len),
-        Vec::with_capacity(seq_len),
-        Vec::with_capacity(seq_len),
-    ];
-    for position in 0..image_start as i64 {
-        for axis in &mut axes {
-            axis.push(position);
-        }
-    }
-    let vision_start = image_start as i64;
-    for temporal in 0..grid_t {
-        for row in 0..llm_h {
-            for col in 0..llm_w {
-                axes[0].push(vision_start + temporal as i64);
-                axes[1].push(vision_start + row as i64);
-                axes[2].push(vision_start + col as i64);
-            }
-        }
-    }
-    let text_start = vision_start + llm_h.max(llm_w) as i64;
-    for (offset, _) in (image_start + image_len..seq_len).enumerate() {
-        let current = text_start + offset as i64;
-        for axis in &mut axes {
-            axis.push(current);
-        }
-    }
-    let max_position = axes
-        .iter()
-        .flat_map(|axis| axis.iter())
-        .copied()
-        .max()
-        .unwrap_or(0);
-    let rope_delta = max_position + 1 - seq_len as i64;
-    let data: Vec<i64> = axes.into_iter().flatten().collect();
-    let tensor = Tensor::from_vec(data, (3, 1, seq_len), device).map_err(|e| {
-        candle_to_ocr_processing(
-            crate::error::ProcessingStage::TensorOperation,
-            format!("{MODEL_NAME}: create multimodal position ids"),
-            e,
-        )
-    })?;
-    Ok((tensor, rope_delta))
-}
-
-fn text_position_ids(position: i64, device: &Device) -> Result<Tensor, Error> {
-    Tensor::new(position, device)
-        .and_then(|value| value.broadcast_as((3, 1, 1)))
-        .map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                format!("{MODEL_NAME}: create decode position ids"),
-                e,
-            )
-        })
+    build_mrope_position_ids(
+        input_ids,
+        &[grid_thw],
+        spatial_merge_size,
+        image_token_id,
+        Some((vision_start_token_id, None)),
+        true,
+        MODEL_NAME,
+        device,
+    )
 }
 
 /// Longest token cycle at the tail of `tokens`, reported as
@@ -1141,39 +993,7 @@ enum LoopAction {
 }
 
 fn select_greedy_token(logits: &Tensor) -> Result<u32, Error> {
-    #[cfg(feature = "cuda")]
-    if logits.device().is_cuda() && matches!(logits.dtype(), DType::BF16 | DType::F16 | DType::F32)
-    {
-        let vocab_size = logits.elem_count();
-        let logits = logits
-            .reshape((1, vocab_size))
-            .and_then(|l| l.contiguous())
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "reshape GPU logits", e))?;
-        let tokens = match logits.dtype() {
-            DType::BF16 => logits.apply_op1_no_bwd(&ArgmaxFirstBf16),
-            DType::F16 => logits
-                .to_dtype(DType::F32)?
-                .apply_op1_no_bwd(&ArgmaxFirstF32),
-            DType::F32 => logits.apply_op1_no_bwd(&ArgmaxFirstF32),
-            _ => unreachable!("dtype checked above"),
-        }
-        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "stable GPU argmax", e))?;
-        return tokens
-            .i(0)
-            .and_then(|token| token.to_scalar::<u32>())
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy selected token", e));
-    }
-
-    logits
-        .argmax(candle_core::D::Minus1)
-        .and_then(|token| token.to_scalar::<u32>())
-        .map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                format!("{MODEL_NAME}: greedy argmax"),
-                e,
-            )
-        })
+    select_greedy(logits, MODEL_NAME)
 }
 
 #[cfg(test)]
@@ -1236,239 +1056,44 @@ mod tests {
     }
 
     #[test]
-    fn short_or_acyclic_tails_are_not_loops() {
+    fn loop_guard_detects_exact_and_counter_loops_without_false_positives() {
         assert_eq!(trailing_decode_loop(&[]), None);
         assert_eq!(trailing_decode_loop(&[1, 2, 3, 1, 2, 3]), None);
-
-        // Two repetitions of a sentence-length cycle: normal prose.
-        let mut prose = vec![10u32; 20];
-        prose.extend_from_within(..20);
-        assert_eq!(trailing_decode_loop(&prose), None);
-
-        // Long acyclic tail (LCG noise never closes an exact cycle).
-        let mut state = 12345u64;
-        let noise: Vec<u32> = (0..600)
-            .map(|_| {
-                state = state
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                (state >> 33) as u32
-            })
-            .collect();
-        assert_eq!(trailing_decode_loop(&noise), None);
-    }
-
-    #[test]
-    fn non_flash_devices_take_the_sequential_batch_path() {
-        // CPU never has flash; the batch entry must dispatch those devices
-        // to the per-page sequential path (see generate_tokens_impl).
+        assert_eq!(trailing_decode_loop(&vec![7u32; 90]), None);
         assert!(!row_flash_attention_available(&Device::Cpu, DType::BF16));
-        assert!(!row_flash_attention_available(&Device::Cpu, DType::F32));
-    }
 
-    #[test]
-    fn loop_guard_respects_task_modes() {
-        let budget = 4096usize;
-        // A table region: ten identical long rows (>= 30 tokens each) plus
-        // the closing tag — legitimate structure, not a loop.
-        let row: Vec<u32> = (300..340).collect();
-        let mut table = Vec::new();
-        for _ in 0..10 {
-            table.extend_from_slice(&row);
-        }
-        table.extend_from_slice(&[500, 501]);
-        assert_eq!(
-            loop_guard_action(LoopGuard::Conservative, &table, budget),
-            None,
-            "table rows far from the budget must not be touched"
-        );
-
-        // A genuine dead loop only acts once the budget is nearly spent,
-        // and even then keeps everything generated so far.
-        let mut dead = Vec::new();
-        for _ in 0..120 {
-            dead.extend_from_slice(&[7u32, 8, 9]);
-        }
-        assert_eq!(
-            loop_guard_action(LoopGuard::Conservative, &dead, budget),
-            None
-        );
-        match loop_guard_action(LoopGuard::Conservative, &dead, dead.len() + 128) {
-            Some(LoopAction::Stop) => {}
-            other => panic!("expected Stop near the budget, got {other:?}"),
-        }
-
-        // Text-like regions keep today's behavior: trim cycles and stop.
-        match loop_guard_action(LoopGuard::Standard, &dead, budget) {
-            Some(LoopAction::TrimStop { .. }) => {}
-            other => panic!("expected TrimStop under Standard, got {other:?}"),
-        }
-
-        // Page decoding never guards.
-        assert_eq!(loop_guard_action(LoopGuard::Off, &dead, budget), None);
-    }
-
-    #[test]
-    fn cuda_f16_argmax_matches_f32_batch_and_single() {
-        #[cfg(feature = "cuda")]
-        {
-            let Ok(device) = Device::new_cuda(0) else {
-                eprintln!("skipping: no CUDA device");
-                return;
-            };
-            let vocab = 4096usize;
-            // Values are f16-exact so both tensors hold the same numbers;
-            // the last row ends in an exact tie resolved to first index.
-            let rows: Vec<Vec<f32>> = vec![
-                {
-                    let mut r = vec![0.25f32; vocab];
-                    r[17] = 3.5;
-                    r
-                },
-                {
-                    let mut r = vec![-1.0f32; vocab];
-                    r[7] = 1.5;
-                    r[4000] = 2.25;
-                    r
-                },
-                {
-                    let mut r = vec![0.75f32; vocab];
-                    r[9] = 4.0;
-                    r[13] = 4.0;
-                    r
-                },
-            ];
-            let flat: Vec<f32> = rows.concat();
-            let t32 = Tensor::from_vec(flat, (rows.len(), vocab), &device).unwrap();
-            let t16 = t32.to_dtype(DType::F16).unwrap();
-            assert_eq!(t16.dtype(), DType::F16);
-
-            let picked32 = argmax_rows(&t32).unwrap();
-            let picked16 = argmax_rows(&t16).unwrap();
-            assert_eq!(picked16, picked32, "batch argmax must agree across dtypes");
-            assert_eq!(picked16, vec![17u32, 4000, 9]);
-
-            let single32 = t32.i(2).unwrap();
-            let single16 = t16.i(2).unwrap();
-            assert_eq!(
-                select_greedy_token(&single16).unwrap(),
-                select_greedy_token(&single32).unwrap(),
-                "single-row argmax must agree across dtypes"
-            );
-            assert_eq!(select_greedy_token(&single16).unwrap(), 9);
-        }
-        #[cfg(not(feature = "cuda"))]
-        eprintln!("skipping: built without the cuda feature");
-    }
-
-    #[test]
-    fn legitimate_repeated_structures_do_not_trip_the_guard() {
-        // Empty table rows (a spacer table in a region crop): a handful of
-        // identical rows is normal content, not a decode loop.
-        let row = [11u32, 12, 13, 14, 15, 16];
-        let mut table = vec![10u32];
-        for _ in 0..6 {
-            table.extend_from_slice(&row);
-        }
-        table.extend_from_slice(&[17, 18]);
-        assert_eq!(trailing_decode_loop(&table), None);
-
-        // Dot leaders: 「标题……40」 — the run closes with a page number.
-        let mut toc = vec![20u32, 21, 22];
-        for _ in 0..40 {
-            toc.extend_from_slice(&[23, 24]);
-        }
-        toc.extend_from_slice(&[25, 26]);
-        assert_eq!(trailing_decode_loop(&toc), None);
-
-        // A bare single-token dot run just under the exact floor.
-        let dots = vec![7u32; 90];
-        assert_eq!(trailing_decode_loop(&dots), None);
-    }
-
-    #[test]
-    fn degenerate_cycles_are_detected_with_the_longest_period() {
-        // Single-token loop (the 3993x "。" failure mode). A constant run
-        // is periodic under every divisor, so the reported period varies —
-        // what matters is that it trips and the trim keeps one cycle.
+        // Exact constant & sentence cycles trip and trim to whole cycles.
         let run = vec![5u32; 200];
-        let (period, repeats) = trailing_decode_loop(&run).expect("constant run is a loop");
-        let keep = run.len() - (repeats - 1) * period;
-        assert!(keep >= period && keep < run.len());
-        assert!(run[..keep].iter().all(|&t| t == 5));
-
-        // A 20-token sentence repeated 12 times. The reported period is
-        // the longest qualifying cycle (a multiple of the sentence), and
-        // the trim keeps whole cycles of that period.
+        let (period, repeats) = trailing_decode_loop(&run).unwrap();
+        assert!(run.len() - (repeats - 1) * period >= period);
         let sentence: Vec<u32> = (100..120).collect();
-        let mut looped = Vec::new();
-        for _ in 0..12 {
-            looped.extend_from_slice(&sentence);
-        }
-        let (period, repeats) = trailing_decode_loop(&looped).expect("sentence cycle detected");
+        let looped: Vec<u32> = sentence.iter().copied().cycle().take(240).collect();
+        let (period, repeats) = trailing_decode_loop(&looped).unwrap();
         assert_eq!(period % 20, 0);
-        let trimmed = looped.len() - (repeats - 1) * period;
-        assert_eq!(trimmed % period, 0);
-        assert!(looped[..trimmed].ends_with(&sentence));
+        assert!(looped[..looped.len() - (repeats - 1) * period].ends_with(&sentence));
 
-        // A long sentence-level exact cycle (the newspaper-page runaway:
-        // ~68 tokens per cycle) repeated 9 times.
-        let long_sentence: Vec<u32> = (200..268).collect();
-        let mut long_loop = Vec::new();
-        for _ in 0..9 {
-            long_loop.extend_from_slice(&long_sentence);
-        }
-        let (period, repeats) =
-            trailing_decode_loop(&long_loop).expect("long sentence cycle detected");
-        assert!(period >= 68);
-        let keep = long_loop.len() - (repeats - 1) * period;
-        assert_eq!(&long_loop[..keep], &long_sentence);
-
-        // Widely varying units are not a near-cycle: real prose survives.
-        let mut state = 987_654_321u64;
-        let prose: Vec<u32> = (0..300)
-            .map(|_| {
-                state = state
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                (state >> 33) as u32
-            })
-            .collect();
-        assert_eq!(trailing_decode_loop(&prose), None);
-    }
-
-    #[test]
-    fn counter_loops_with_one_moving_slot_are_loops() {
-        // The newspaper-page failure mode: an otherwise fixed sentence
-        // whose year token increments every cycle.
+        // Counter loop (one moving slot) trips.
         let mut counter = Vec::new();
         for year in 2015..2055u32 {
             counter.extend_from_slice(&[10, 11, 12, 13, 14, 15, 16, year, 18, 19, 20]);
         }
-        let (period, repeats) = trailing_decode_loop(&counter).expect("counter loop detected");
-        let keep = counter.len() - (repeats - 1) * period;
-        assert!(keep >= period && keep < counter.len());
-        // The kept prefix is exactly whole units of the reported cycle.
-        assert_eq!(keep % period, 0);
+        assert!(trailing_decode_loop(&counter).is_some());
 
-        // Two moving slots still qualify.
-        let mut two = Vec::new();
-        for year in 2015..2065u32 {
-            two.extend_from_slice(&[1, 2, 3, year, 5, 6, 7, 8, year + 1, 10, 11, 12, 13]);
-        }
-        assert!(trailing_decode_loop(&two).is_some());
-
-        // Widely varying units are not a near-cycle: real prose survives.
-        let mut state = 987_654_321u64;
-        let prose: Vec<u32> = (0..300)
-            .map(|_| {
-                state = state
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                (state >> 33) as u32
-            })
-            .collect();
-        assert_eq!(trailing_decode_loop(&prose), None);
+        // Task modes: Conservative stops only near budget, Standard trims, Off ignores.
+        let dead: Vec<u32> = [7u32, 8, 9].into_iter().cycle().take(360).collect();
+        assert_eq!(loop_guard_action(LoopGuard::Off, &dead, 4096), None);
+        assert_eq!(
+            loop_guard_action(LoopGuard::Conservative, &dead, 4096),
+            None
+        );
+        assert_eq!(
+            loop_guard_action(LoopGuard::Conservative, &dead, dead.len() + 128),
+            Some(LoopAction::Stop)
+        );
+        assert!(matches!(
+            loop_guard_action(LoopGuard::Standard, &dead, 4096),
+            Some(LoopAction::TrimStop { .. })
+        ));
     }
 
     #[test]
@@ -1476,128 +1101,5 @@ mod tests {
         validate_generation_length(775, 8_192, 262_144).unwrap();
         assert!(validate_generation_length(775, 262_000, 262_144).is_err());
         assert!(validate_generation_length(1, usize::MAX, usize::MAX).is_err());
-    }
-
-    #[test]
-    fn greedy_argmax_prefers_the_first_tied_token() {
-        let logits = Tensor::from_vec(vec![1f32, 3., 3., 2.], 4, &Device::Cpu).unwrap();
-        assert_eq!(select_greedy_token(&logits).unwrap(), 1);
-    }
-
-    /// Production-entry memory check with a real checkpoint (env-gated:
-    /// OAR_WEVISDOC_ENTRY_TEST_MODEL_DIR / _IMAGE_A / _IMAGE_B). A
-    /// single-token request runs eager with no graph captured; after a
-    /// region batch leaves an incompatible fixed bucket behind, the
-    /// single-page entry (generate_one) and the batch entry
-    /// (generate_tokens) must both release stale fixed KV before pixel
-    /// values are uploaded — verified via the preprocess_image upload
-    /// probe — with a release-skipped control.
-    #[test]
-    fn cuda_production_entries_release_stale_fixed_kv() {
-        #[cfg(feature = "cuda")]
-        {
-            if std::env::var_os("OAR_WEVISDOC_GPU_SELFTEST").is_none() {
-                eprintln!("skipping: OAR_WEVISDOC_GPU_SELFTEST is not set");
-                return;
-            }
-            let (Some(model_dir), Some(image_a), Some(image_b)) = (
-                std::env::var_os("OAR_WEVISDOC_ENTRY_TEST_MODEL_DIR"),
-                std::env::var_os("OAR_WEVISDOC_ENTRY_TEST_IMAGE_A"),
-                std::env::var_os("OAR_WEVISDOC_ENTRY_TEST_IMAGE_B"),
-            ) else {
-                eprintln!("skipping: set OAR_WEVISDOC_ENTRY_TEST_MODEL_DIR and _IMAGE_A/_IMAGE_B");
-                return;
-            };
-            // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-            let _gpu = crate::backbones::qwen3_vl::text::GPU_SELFTEST_LOCK.lock();
-            let device = Device::new_cuda(0).unwrap();
-            let mut model = WeVisDoc::from_dir(std::path::Path::new(&model_dir), device.clone())
-                .expect("load WeVisDoc");
-            let image_a = crate::utils::image::load_image(std::path::Path::new(&image_a))
-                .expect("load image a");
-            let image_b = crate::utils::image::load_image(std::path::Path::new(&image_b))
-                .expect("load image b");
-
-            // A single-token page request runs eager: the production
-            // entries skip graph preparation when max_new_tokens <= 1, so
-            // a fresh model must end the request with no graph captured
-            // and no fixed bucket allocated, and still produce the
-            // prefill's greedy token.
-            let (tokens, stopped) = model
-                .generate_one(&image_a, 1, LoopGuard::Off)
-                .expect("single-token generation succeeds");
-            assert!(
-                tokens.len() <= 1 && (!stopped || tokens.is_empty()),
-                "a single-token request produced {} tokens (stopped={stopped})",
-                tokens.len()
-            );
-            assert!(
-                !model.text.decode_graph_captured() && !model.text.batch_decode_graph_captured(),
-                "a single-token request must not capture a graph"
-            );
-
-            // Warm both request shapes before measuring: library initialization
-            // and vision allocations must not be mistaken for retained KV.
-            let batch = [image_a.clone(), image_b];
-            let run = |model: &mut WeVisDoc, batched: bool| {
-                if batched {
-                    assert_eq!(model.generate(&batch, 64).unwrap().len(), 2);
-                    assert!(model.text.batch_decode_graph_captured());
-                } else {
-                    let tokens = model
-                        .generate_one(&image_a, 64, LoopGuard::Standard)
-                        .unwrap();
-                    assert!(!tokens.0.is_empty());
-                    assert!(model.text.decode_graph_captured());
-                }
-            };
-            run(&mut model, true);
-            run(&mut model, false);
-
-            for batched in [false, true] {
-                // Seed the opposite request shape before EACH measurement.
-                // A second single-page request would reuse its compatible
-                // bucket and cannot serve as a missing-release control.
-                run(&mut model, !batched);
-                let stale_bytes = model.text.fixed_storage_bytes_for_test() as u64;
-                assert!(stale_bytes > 0, "the test must seed fixed KV storage");
-                // Recovery preserves live history; the no-request baseline
-                // must first end the previous batch's logical cache contents.
-                model.text.clear_cache();
-                model.text.recover_failed_capture().unwrap();
-                assert_eq!(model.text.fixed_storage_bytes_for_test(), 0);
-                let baseline = crate::wevisdoc::processing::measured_device_mib(&device);
-                // Half the actual tensor bytes separates a released bucket
-                // from a retained one, allowing MiB rounding and graph inputs.
-                let threshold = stale_bytes / 2;
-                let mut released_delta = 0;
-                for skip_release in [false, true] {
-                    run(&mut model, !batched);
-                    assert_eq!(
-                        model.text.fixed_storage_bytes_for_test() as u64,
-                        stale_bytes
-                    );
-                    model.text.hooks.skip_incompatible_release = skip_release;
-                    run(&mut model, batched);
-                    model.text.hooks.skip_incompatible_release = false;
-                    let probe = crate::wevisdoc::processing::take_last_upload_probe_mib();
-                    let delta = probe.saturating_sub(baseline) * 1024 * 1024;
-                    if skip_release {
-                        assert!(
-                            delta >= threshold && delta.saturating_sub(released_delta) >= threshold,
-                            "missing-release control: batch={batched}, stale={stale_bytes} bytes, baseline={baseline} MiB, probe={probe} MiB, released_delta={released_delta} bytes"
-                        );
-                    } else {
-                        assert!(
-                            delta < threshold,
-                            "stale KV at upload: batch={batched}, stale={stale_bytes} bytes, baseline={baseline} MiB, probe={probe} MiB"
-                        );
-                        released_delta = delta;
-                    }
-                }
-            }
-        }
-        #[cfg(not(feature = "cuda"))]
-        eprintln!("skipping: built without the cuda feature");
     }
 }

@@ -1496,26 +1496,36 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(output.report.findings.len(), 2);
-        assert_eq!(output.report.findings[0].block_index, Some(4));
-        assert_eq!(output.report.findings[0].rule_id, "output-the-sidecar");
-        assert_eq!(output.report.findings[1].block_index, Some(16));
-        assert_eq!(output.report.findings[1].rule_id, "text-inline-equations");
+        assert_eq!(
+            output
+                .report
+                .findings
+                .iter()
+                .map(|f| (f.block_index, f.rule_id.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (Some(4), "output-the-sidecar"),
+                (Some(16), "text-inline-equations")
+            ]
+        );
         assert_eq!(output.sidecar.items[14].md, "$$x$$");
         let json = serde_json::to_value(&output.sidecar).unwrap();
-        let table = json["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| item["type"] == "Table")
-            .unwrap();
-        assert_eq!(table["continuesFromPreviousPage"], false);
-        assert_eq!(table["continuesOnNextPage"], false);
-        assert_eq!(table["bBox"]["x"], 150.0);
+        let items = json["items"].as_array().unwrap();
+        let table = items.iter().find(|item| item["type"] == "Table").unwrap();
+        assert_eq!(
+            (
+                &table["continuesFromPreviousPage"],
+                &table["continuesOnNextPage"],
+                &table["bBox"]["x"]
+            ),
+            (
+                &serde_json::json!(false),
+                &serde_json::json!(false),
+                &serde_json::json!(150.0)
+            )
+        );
         assert!(
-            json["items"]
-                .as_array()
-                .unwrap()
+            items
                 .iter()
                 .all(|item| item.get("layoutAwareBbox").is_none())
         );
@@ -1523,8 +1533,13 @@ mod tests {
             &context.clone().with_dimensions(612.0, 792.0),
             &DppOptions::default().with_coordinate_space(DppCoordinateSpace::PdfPoints),
         );
-        assert_eq!(points.sidecar.items[1].b_box.as_ref().unwrap().x, 153.0);
-        assert_eq!(points.report.protocol_revision, PROTOCOL_REVISION);
+        assert_eq!(
+            (
+                points.sidecar.items[1].b_box.as_ref().unwrap().x,
+                points.report.protocol_revision.as_str()
+            ),
+            (153.0, PROTOCOL_REVISION)
+        );
 
         let mut rounded = PageDocument {
             blocks: vec![block("text", "Rounded")],
@@ -1570,10 +1585,7 @@ mod tests {
         equation_number.bbox = [0.8, 0.25, 0.9, 0.35];
         let linked = PageDocument {
             blocks: vec![
-                block(
-                    "text",
-                    r#"[API $x$](https://example.com/items(foo)?$filter=x&$select=y) <a href="https://example.com/?$filter=x&$select=y" title="> ` \[ $literal">\(y\)</a> `<a href="$z">\(literal\)</a>`"#,
-                ),
+                block("text", r#"[API $x$](https://example.com/items(foo)?$filter=x&$select=y) <a href="https://example.com/?$filter=x&$select=y" title="> ` \[ $literal">\(y\)</a> `<a href="$z">\(literal\)</a>`"#),
                 block("formula", "$$E=mc^2$$"),
                 equation_number,
                 block("formula_number", "(99)"),
@@ -1587,17 +1599,27 @@ mod tests {
             r#"[API $$x$$](https://example.com/items(foo)?$filter=x&$select=y) <a href="https://example.com/?$filter=x&$select=y" title="> ` \[ $literal">$$y$$</a> `<a href="$z">\(literal\)</a>`"#
         );
         let number = &linked.sidecar.items[2];
-        assert_eq!(number.item_type, DppClass::Formula);
+        assert_eq!(
+            (
+                number.item_type,
+                linked.sidecar.items[1].b_box.as_ref().unwrap().w,
+                linked.markdown.matches("(7)").count()
+            ),
+            (DppClass::Formula, 390.0, 1)
+        );
         assert_eq!(
             linked.sidecar.items[1].md,
             format!("$$E=mc^2$$ {}", anchored(number, 1))
         );
-        assert_eq!(linked.markdown.matches("(7)").count(), 1);
-        assert_eq!(linked.sidecar.items[1].b_box.as_ref().unwrap().w, 390.0);
-        assert_eq!(linked.sidecar.items[4].item_type, DppClass::Picture);
         assert_eq!(
-            linked.sidecar.items[4].md,
-            "```diagram/mermaid\ngraph TD; A-->B\n```"
+            (
+                linked.sidecar.items[4].item_type,
+                linked.sidecar.items[4].md.as_str()
+            ),
+            (
+                DppClass::Picture,
+                "```diagram/mermaid\ngraph TD; A-->B\n```"
+            )
         );
         assert_eq!(
             linked
@@ -1608,7 +1630,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 (Some(2), "output-the-sidecar"),
-                (Some(3), "text-displayed-equations"),
+                (Some(3), "text-displayed-equations")
             ]
         );
 
@@ -1667,22 +1689,23 @@ mod tests {
             DppPageContext::default(),
         ];
         let output = document.to_dpp(&contexts, &DppOptions::default());
-        assert_eq!(output.sidecar.len(), 4);
-        assert_eq!(output.markdown.matches("\n\n---\n\n").count(), 3);
+        assert_eq!(
+            (
+                output.sidecar.len(),
+                output.markdown.matches("\n\n---\n\n").count(),
+                output.markdown.matches("<table>").count()
+            ),
+            (4, 3, 2)
+        );
         assert!(
             output
                 .markdown
                 .contains("<!-- blank page -->\n\n---\n\nNative transcript")
+                && !output.markdown.contains("Joint merged transcript")
         );
-        assert!(!output.markdown.contains("Joint merged transcript"));
-        assert_eq!(output.markdown.matches("<table>").count(), 2);
-        assert!(output.sidecar[3].items.is_empty());
         assert!(
-            output
-                .report
-                .findings
-                .iter()
-                .all(|finding| finding.page == 4)
+            output.sidecar[3].items.is_empty()
+                && output.report.findings.iter().all(|f| f.page == 4)
         );
         contexts[0].blocks.clear();
         let unknown = document.to_dpp(&contexts, &DppOptions::default());
@@ -1736,10 +1759,12 @@ mod tests {
             output
                 .markdown
                 .contains("<table data-source=\"chart\"><tr><th>Year</th><th><code>A</code></th>")
+                && output.markdown.contains(r"Unclosed \[x")
         );
-        assert!(output.markdown.contains(r"Unclosed \[x"));
-        assert!(output.sidecar.items.iter().all(|item| item.b_box.is_none()));
-        assert_eq!(output.report.emitted_granularity, DppGranularity::None);
+        assert!(
+            output.sidecar.items.iter().all(|item| item.b_box.is_none())
+                && output.report.emitted_granularity == DppGranularity::None
+        );
         for index in [6, 7] {
             assert!(
                 output
@@ -1765,7 +1790,6 @@ mod tests {
         ] {
             assert!(output.markdown.contains(cell), "{cell}");
         }
-
         for rule in [
             "output-the-sidecar",
             "output-boxes-and-granularity",

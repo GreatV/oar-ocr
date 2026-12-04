@@ -14,6 +14,7 @@ use crate::error::Error;
 use crate::runtime::attention::{flash_attention, scaled_dot_product_attention_gqa};
 use crate::runtime::cache::TrimmableKvCache;
 use crate::runtime::errors::candle_to_ocr_inference;
+use crate::runtime::layers::SwiGluMlp;
 use crate::runtime::tensor::rope_native;
 use candle_core::{D, DType, Device, Tensor};
 use candle_nn::{Embedding, Linear, Module, RmsNorm, VarBuilder, embedding, linear_b, rms_norm};
@@ -33,9 +34,7 @@ struct DraftLayer {
     k_norm: RmsNorm,
     input_layernorm: RmsNorm,
     post_attention_layernorm: RmsNorm,
-    gate_proj: Linear,
-    up_proj: Linear,
-    down_proj: Linear,
+    mlp: SwiGluMlp,
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
@@ -50,7 +49,6 @@ impl DraftLayer {
         let (hidden, head_dim) = (c.hidden_size, c.head_dim);
         let bias = c.attention_bias;
         let attn = vb.pp("self_attn");
-        let mlp = vb.pp("mlp");
         Ok(Self {
             q_proj: linear_b(
                 hidden,
@@ -92,12 +90,8 @@ impl DraftLayer {
                 vb.pp("post_attention_layernorm"),
             )
             .map_err(err("load post_attention_layernorm"))?,
-            gate_proj: linear_b(hidden, c.intermediate_size, false, mlp.pp("gate_proj"))
-                .map_err(err("load gate_proj"))?,
-            up_proj: linear_b(hidden, c.intermediate_size, false, mlp.pp("up_proj"))
-                .map_err(err("load up_proj"))?,
-            down_proj: linear_b(c.intermediate_size, hidden, false, mlp.pp("down_proj"))
-                .map_err(err("load down_proj"))?,
+            mlp: SwiGluMlp::load(hidden, c.intermediate_size, vb.pp("mlp"))
+                .map_err(err("load mlp"))?,
             heads: c.num_attention_heads,
             kv_heads: c.num_key_value_heads,
             head_dim,
@@ -209,15 +203,7 @@ impl DraftLayer {
             .post_attention_layernorm
             .forward(&hidden)
             .map_err(err("post_attention_layernorm"))?;
-        let gate = self
-            .gate_proj
-            .forward(&x)
-            .and_then(|g| candle_nn::ops::silu(&g))
-            .map_err(err("gate"))?;
-        let up = self.up_proj.forward(&x).map_err(err("up"))?;
-        let mlp = (gate * up)
-            .and_then(|m| self.down_proj.forward(&m))
-            .map_err(err("down"))?;
+        let mlp = self.mlp.forward(&x).map_err(err("mlp"))?;
         let out = (hidden + mlp).map_err(err("mlp residual"))?;
         debug_assert_eq!(out.dim(2).ok(), Some(width));
         Ok(out)

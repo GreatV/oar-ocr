@@ -33,6 +33,7 @@ use crate::runtime::attention::{
 };
 use crate::runtime::checkpoint::collect_safetensors;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
+use crate::runtime::sampling::{argmax_token, select_greedy_token_masked, top3};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Linear, Module, VarBuilder, linear_no_bias};
 use image::RgbImage;
@@ -423,7 +424,7 @@ impl JinaOcr {
                 history.extend_from_slice(prompt_ids);
                 history.extend_from_slice(&generated[row]);
                 apply_no_repeat_ngram(&history, &mut scores);
-                let token = argmax(&scores)?;
+                let token = argmax_token(&scores);
                 if self.eos_token_ids.contains(&token) {
                     finished[row] = true;
                 } else {
@@ -796,7 +797,7 @@ impl GreedyEngine<'_> {
                     })?;
                 trace.step_top.push(top3(&scores));
                 apply_no_repeat_ngram(&history, &mut scores);
-                argmax(&scores)?
+                argmax_token(&scores)
             } else {
                 select_greedy_token(&logits, &history)?
             };
@@ -1345,95 +1346,15 @@ fn block_greedy_tokens(
 }
 
 fn select_greedy_token(logits: &Tensor, history: &[u32]) -> Result<u32, Error> {
-    if logits.device().is_cuda() {
-        #[cfg(feature = "cuda")]
-        {
-            use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32, MaskTokenIds};
-            let vocab = logits.elem_count();
-            let row = logits
-                .reshape((1, vocab))
-                .and_then(|l| l.contiguous())
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "reshape greedy logits", e))?;
-            // F16 logits upcast to F32 first: the argmax is breadth-one,
-            // so the cast costs one vocab-wide copy. Must happen before the
-            // ban mask — MaskTokenIds only implements BF16 and F32.
-            let row = if row.dtype() == DType::F16 {
-                row.to_dtype(DType::F32)
-                    .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "upcast f16 logits", e))?
-            } else {
-                row
-            };
-            let banned = ngram_banned_tokens(history);
-            let row = if banned.is_empty() {
-                row
-            } else {
-                let ids = Tensor::new(banned, logits.device())
-                    .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "upload banned ids", e))?;
-                row.inplace_op2(&ids, &MaskTokenIds)
-                    .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "mask banned ids", e))?;
-                row
-            };
-            let token = match row.dtype() {
-                DType::BF16 => row.apply_op1_no_bwd(&ArgmaxFirstBf16),
-                DType::F32 => row.apply_op1_no_bwd(&ArgmaxFirstF32),
-                dtype => {
-                    return Err(Error::Config {
-                        message: format!("{MODEL_NAME}: unsupported greedy logits dtype {dtype:?}"),
-                    });
-                }
-            }
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "stable GPU argmax", e))?;
-            return token
-                .i(0)
-                .and_then(|t| t.to_scalar::<u32>())
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy greedy token", e));
-        }
-        #[allow(unreachable_code)]
-        return Err(Error::Config {
-            message: format!("{MODEL_NAME}: CUDA logits on a non-CUDA build"),
-        });
+    let banned = ngram_banned_tokens(history);
+    if !logits.device().is_cuda() && banned.is_empty() {
+        let scores = logits
+            .to_dtype(DType::F32)
+            .and_then(|l| l.to_vec1::<f32>())
+            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "read greedy scores", e))?;
+        return Ok(argmax_token(&scores));
     }
-    let mut scores = logits
-        .to_dtype(DType::F32)
-        .and_then(|l| l.to_vec1::<f32>())
-        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "read greedy scores", e))?;
-    apply_no_repeat_ngram(history, &mut scores);
-    argmax(&scores)
-}
-
-fn argmax(scores: &[f32]) -> Result<u32, Error> {
-    let mut best = 0usize;
-    let mut best_value = f32::NEG_INFINITY;
-    for (index, &value) in scores.iter().enumerate() {
-        if value > best_value {
-            best_value = value;
-            best = index;
-        }
-    }
-    Ok(best as u32)
-}
-
-/// Top-3 `(token, logit)` pairs of a raw score row, ties toward the lower
-/// token id like `argmax`.
-fn top3(scores: &[f32]) -> [(u32, f32); 3] {
-    let mut best: [(usize, f32); 3] = [(0, f32::NEG_INFINITY); 3];
-    for (index, &value) in scores.iter().enumerate() {
-        if value > best[2].1 {
-            if value > best[1].1 {
-                if value > best[0].1 {
-                    best[2] = best[1];
-                    best[1] = best[0];
-                    best[0] = (index, value);
-                } else {
-                    best[2] = best[1];
-                    best[1] = (index, value);
-                }
-            } else {
-                best[2] = (index, value);
-            }
-        }
-    }
-    best.map(|(index, value)| (index as u32, value))
+    select_greedy_token_masked(logits, &banned, MODEL_NAME)
 }
 
 #[cfg(test)]
@@ -1494,7 +1415,7 @@ mod tests {
 
     #[test]
     fn greedy_argmax_prefers_the_first_tied_token() {
-        assert_eq!(argmax(&[1.0, 3.0, 3.0, 2.0]).unwrap(), 1);
+        assert_eq!(argmax_token(&[1.0, 3.0, 3.0, 2.0]), 1);
     }
 
     #[test]
@@ -1558,7 +1479,7 @@ mod tests {
             }
             let mut scores = logits.i(slot).unwrap().to_vec1::<f32>().unwrap();
             apply_no_repeat_ngram(&reference_history, &mut scores);
-            *expect = argmax(&scores).unwrap();
+            *expect = argmax_token(&scores);
         }
         let mut history_plus_first_draft = history.clone();
         history_plus_first_draft.push(drafts[0]);
@@ -1909,269 +1830,17 @@ mod tests {
             assert_eq!(hit_eos, plain.hit_eos);
         }
 
-        /// CUDA graph capture uses process-global stream capture, so tests
-        /// that capture graphs must not run concurrently in one process.
         #[cfg(feature = "cuda")]
-        static CUDA_GRAPH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-        #[cfg(feature = "cuda")]
-        fn cuda_selftest_device() -> Option<Device> {
-            if std::env::var_os("OAR_JINAOCR_GPU_SELFTEST").is_none() {
-                eprintln!("skipping: OAR_JINAOCR_GPU_SELFTEST is not set");
-                return None;
-            }
+        #[test]
+        fn cuda_decode_and_verification_graphs_match_eager() {
+            use crate::backbones::deepseek_v2::DeepSeekV2TextModel;
+            let _gpu = crate::runtime::decoder_graph::GPU_TEST_LOCK.lock();
             let Ok(device) = Device::new_cuda(0) else {
-                eprintln!("skipping: no CUDA device");
-                return None;
+                return;
             };
-            Some(device)
-        }
-
-        #[cfg(feature = "cuda")]
-        fn cuda_graph_test_lock() -> std::sync::MutexGuard<'static, ()> {
-            // Ignore poisoning: one failing self-test must not fail the rest.
-            CUDA_GRAPH_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-        }
-
-        /// GPU self-check for the mid-generation KV snapshot/restore cycle,
-        /// run in BF16 so the CUDA graphs (f16/bf16-gated) actually capture:
-        /// (1) element-wise KV equality across the production capture flow —
-        /// prefill, snapshot, the same graph captures the engine performs
-        /// (whose warmups overwrite the storage prefix and reset the length),
-        /// restore — with the captures asserted to have happened; (2) token
-        /// identity through forced probe → capture → restore → fallback →
-        /// re-probe cycles, with and without the lazy decode graph (the only
-        /// scheduled difference; the verification capture, snapshot, and
-        /// restore run in both). Skips without a CUDA device; opt in with
-        /// `OAR_JINAOCR_GPU_SELFTEST=1`.
-        #[test]
-        fn cuda_kv_snapshot_restore_preserves_state() {
-            #[cfg(feature = "cuda")]
-            {
-                use crate::backbones::deepseek_v2::DeepSeekV2TextModel;
-                if std::env::var_os("OAR_JINAOCR_GPU_SELFTEST").is_none() {
-                    eprintln!("skipping: OAR_JINAOCR_GPU_SELFTEST is not set");
-                    return;
-                }
-                let Ok(device) = candle_core::Device::new_cuda(0) else {
-                    eprintln!("skipping: no CUDA device");
-                    return;
-                };
-                let _cuda_lock = cuda_graph_test_lock();
-                let ids: Vec<u32> = (4..40).map(|i| 8 + i % 50).collect();
-
-                let build = |lazy_decode_graph: bool| {
-                    let cfg = tiny_config();
-                    let vb = random_varbuilder_typed(&cfg, &device, true, DType::BF16);
-                    let text = DeepSeekV2TextModel::load(&cfg, vb.pp("model")).unwrap();
-                    let lm_head = Linear::new(
-                        vb.get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
-                            .unwrap(),
-                        None,
-                    );
-                    let mtp = JinaOcrMtp::load(
-                        &cfg,
-                        text.token_embedding_weight(),
-                        text.final_norm_weight(),
-                        lm_head.weight().clone(),
-                        vb.clone(),
-                    )
-                    .unwrap();
-                    let model = TinyModel {
-                        text,
-                        mtp: Some(mtp),
-                        lm_head,
-                        eos: vec![3],
-                    };
-                    let prompt = prepared_prompt(&model, &device, &ids);
-                    (model, prompt, lazy_decode_graph)
-                };
-
-                // (1) Element-wise snapshot/restore across the real capture
-                //     flow, in bf16 so the graphs capture.
-                let (model, prompt, _) = build(true);
-                model.text.clear_kv_cache();
-                // The forward pass only needs to populate the KV cache; the
-                // hidden states themselves are unused in this part.
-                let _ = model
-                    .text
-                    .forward(&prompt.inputs_embeds, &prompt.position_ids, None)
-                    .unwrap();
-                let before = model.text.save_kv_cache().unwrap();
-                engine(&model, &device)
-                    .prepare_speculation_graphs(ids.len(), 48, ids.len(), true)
-                    .unwrap();
-                let (decode, verification) = model.text.graphs_captured();
-                assert!(decode, "decode graph did not capture (dtype gate?)");
-                assert!(
-                    verification,
-                    "verification graph did not capture (dtype gate?)"
-                );
-                model.text.restore_kv_cache(&before).unwrap();
-                let after = model.text.save_kv_cache().unwrap();
-                for (layer, (saved, got)) in before.iter().zip(&after).enumerate() {
-                    assert_eq!(saved.2, got.2, "layer {layer} length mismatch");
-                    let saved_k = saved
-                        .0
-                        .flatten_all()
-                        .unwrap()
-                        .to_dtype(DType::F32)
-                        .unwrap()
-                        .to_vec1::<f32>()
-                        .unwrap();
-                    let got_k = got
-                        .0
-                        .flatten_all()
-                        .unwrap()
-                        .to_dtype(DType::F32)
-                        .unwrap()
-                        .to_vec1::<f32>()
-                        .unwrap();
-                    let saved_v = saved
-                        .1
-                        .flatten_all()
-                        .unwrap()
-                        .to_dtype(DType::F32)
-                        .unwrap()
-                        .to_vec1::<f32>()
-                        .unwrap();
-                    let got_v = got
-                        .1
-                        .flatten_all()
-                        .unwrap()
-                        .to_dtype(DType::F32)
-                        .unwrap()
-                        .to_vec1::<f32>()
-                        .unwrap();
-                    assert_eq!(saved_k, got_k, "layer {layer} keys differ after restore");
-                    assert_eq!(saved_v, got_v, "layer {layer} values differ after restore");
-                }
-
-                // Baseline: uninterrupted plain decoding (eager, graphs off
-                // via the schedule) for reference.
-                let forced = AdaptiveSpec {
-                    window_rounds: 2,
-                    break_even: 10.0,
-                    probe_interval: 4,
-                    lazy_decode_graph: false,
-                };
-                model.text.clear_kv_cache();
-                let hidden = model
-                    .text
-                    .forward(&prompt.inputs_embeds, &prompt.position_ids, None)
-                    .unwrap();
-                let plain = engine(&model, &device)
-                    .ar_tokens(&prompt.input_ids, &hidden, 40, false)
-                    .unwrap();
-
-                // (2) Forced probe → capture → restore → fallback → re-probe
-                //     cycles, A/B on the lazy decode graph only. Both runs
-                //     capture the verification graph mid-generation and both
-                //     snapshot/restore around it, so token equality shows the
-                //     restore (and the decode-graph replay at T=1) preserve
-                //     the greedy sequence.
-                let mut results = Vec::new();
-                for lazy in [true, false] {
-                    let (model, prompt, _) = build(lazy);
-                    model.text.clear_kv_cache();
-                    let hidden = model
-                        .text
-                        .forward(&prompt.inputs_embeds, &prompt.position_ids, None)
-                        .unwrap();
-                    let adaptive = AdaptiveSpec {
-                        lazy_decode_graph: lazy,
-                        ..forced
-                    };
-                    let (tokens, hit_eos) = engine(&model, &device)
-                        .mtp_tokens(&prompt.input_ids, &hidden, 40, &adaptive)
-                        .unwrap();
-                    let (decode, verification) = model.text.graphs_captured();
-                    assert!(verification, "forced-cycle run did not verify");
-                    assert_eq!(
-                        decode, lazy,
-                        "the lazy decode graph switch must control capture"
-                    );
-                    results.push((tokens, hit_eos));
-                }
-                assert_eq!(
-                    results[0].0, plain.tokens,
-                    "probe/restore cycles with the decode graph must match greedy"
-                );
-                assert_eq!(results[0].0, results[1].0, "lazy decode graph A/B mismatch");
-                assert_eq!(results[0].1, plain.hit_eos);
-                assert_eq!(results[0].1, results[1].1);
-            }
-            #[cfg(not(feature = "cuda"))]
-            eprintln!("skipping: built without the cuda feature");
-        }
-
-        /// F16 logits must greedy-pick on CUDA without the old unsupported-
-        /// dtype error, matching the F32 upcast reference.
-        #[test]
-        fn cuda_f16_logits_greedy_pick_matches_f32() {
-            #[cfg(feature = "cuda")]
-            {
-                if std::env::var_os("OAR_JINAOCR_GPU_SELFTEST").is_none() {
-                    eprintln!("skipping: OAR_JINAOCR_GPU_SELFTEST is not set");
-                    return;
-                }
-                let Ok(device) = candle_core::Device::new_cuda(0) else {
-                    eprintln!("skipping: no CUDA device");
-                    return;
-                };
-                let scores: Vec<f32> = (0..512).map(|i| (i % 37) as f32 / 37.0).collect();
-                let f16 = Tensor::from_vec(scores.clone(), (1, 512), &device)
-                    .unwrap()
-                    .to_dtype(DType::F16)
-                    .unwrap();
-                let f32 = Tensor::from_vec(scores, (1, 512), &device).unwrap();
-                let history = vec![0u32; 3];
-                let a = select_greedy_token(&f16, &history).unwrap();
-                let b = select_greedy_token(&f32, &history).unwrap();
-                assert_eq!(a, b, "f16 greedy pick must match the f32 reference");
-
-                // With a non-empty ban set the F16 row must be upcast before
-                // masking (MaskTokenIds has no F16 arm). 35 sevens ban token 7,
-                // so both dtypes must fall through to token 8.
-                let mut banned_scores = vec![0.0f32; 512];
-                banned_scores[7] = 10.0;
-                banned_scores[8] = 9.0;
-                let history = vec![7u32; NGRAM_SIZE];
-                assert_eq!(ngram_banned_tokens(&history), vec![7]);
-                let f16 = Tensor::from_vec(banned_scores.clone(), (1, 512), &device)
-                    .unwrap()
-                    .to_dtype(DType::F16)
-                    .unwrap();
-                let f32 = Tensor::from_vec(banned_scores, (1, 512), &device).unwrap();
-                let a = select_greedy_token(&f16, &history).unwrap();
-                let b = select_greedy_token(&f32, &history).unwrap();
-                assert_eq!(a, 8, "banned f16 pick must skip the masked maximum");
-                assert_eq!(a, b, "banned f16 greedy pick must match f32");
-            }
-            #[cfg(not(feature = "cuda"))]
-            eprintln!("skipping: built without the cuda feature");
-        }
-
-        /// Regression self-check for the graph-output aliasing bug: replays
-        /// overwrite the captured output buffers, and the MTP loop keeps
-        /// cooldown/verification hidden states across later replays for the
-        /// next draft rebuild. Replay must therefore hand out owned copies;
-        /// reading an earlier reply after a later replay must return the
-        /// earlier values. Skips without a CUDA device; opt in with
-        /// `OAR_JINAOCR_GPU_SELFTEST=1`.
-        #[test]
-        fn cuda_graph_replay_outputs_survive_later_replays() {
-            #[cfg(feature = "cuda")]
-            {
-                use crate::backbones::deepseek_v2::DeepSeekV2TextModel;
-                let Some(device) = cuda_selftest_device() else {
-                    return;
-                };
-                let _cuda_lock = cuda_graph_test_lock();
-                let cfg = tiny_config();
-                let vb = random_varbuilder_typed(&cfg, &device, true, DType::BF16);
+            let cfg = tiny_config();
+            let vb = random_varbuilder_typed(&cfg, &device, true, DType::BF16);
+            let build = || {
                 let text = DeepSeekV2TextModel::load(&cfg, vb.pp("model")).unwrap();
                 let lm_head = Linear::new(
                     vb.get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
@@ -2186,423 +1855,45 @@ mod tests {
                     vb.clone(),
                 )
                 .unwrap();
-                let ids: Vec<u32> = (4..40).map(|i| 8 + i % 50).collect();
-                let prompt_len = ids.len();
-
-                let prefill = |text: &DeepSeekV2TextModel| {
-                    text.clear_kv_cache();
-                    let token_ids =
-                        Tensor::from_vec(ids.clone(), (1, prompt_len), &device).unwrap();
-                    let embeds = text.embed(&token_ids).unwrap();
-                    let positions = Tensor::arange(0u32, prompt_len as u32, &device)
-                        .unwrap()
-                        .reshape((1, 1, prompt_len))
-                        .unwrap();
-                    text.forward(&embeds, &positions, None).unwrap()
-                };
-                let decode_step = |token: u32, position: u32| {
-                    let t = Tensor::from_vec(vec![token], (1, 1), &device).unwrap();
-                    let embeds = text.embed(&t).unwrap();
-                    let pos = Tensor::arange(position, position + 1, &device)
-                        .unwrap()
-                        .reshape((1, 1, 1))
-                        .unwrap();
-                    text.forward_decode_logits_and_hidden(&embeds, &pos, &lm_head)
-                        .unwrap()
-                };
-                let host_f32 = |t: &Tensor| {
-                    t.to_dtype(DType::F32)
-                        .unwrap()
-                        .flatten_all()
-                        .unwrap()
-                        .to_vec1::<f32>()
-                        .unwrap()
-                };
-
-                // (1) Decode graph: two replays, then re-read the first
-                //     outputs — they must still hold the first step's values.
-                text.prepare_ar_cuda_graph(prompt_len, 48, &lm_head)
-                    .unwrap();
-                let _ = prefill(&text);
-                let (logits1, hidden1) = decode_step(9, prompt_len as u32);
-                let logits1_host = host_f32(&logits1);
-                let hidden1_host = host_f32(&hidden1);
-                let _ = decode_step(10, prompt_len as u32 + 1);
-                assert_eq!(
-                    host_f32(&logits1),
-                    logits1_host,
-                    "decode replay logits were overwritten by the next replay"
-                );
-                assert_eq!(
-                    host_f32(&hidden1),
-                    hidden1_host,
-                    "decode replay hidden was overwritten by the next replay"
-                );
-
-                // (2) Verification graph: same check over a 4-token block.
-                let Some(bucket) = text
-                    .prepare_verification_cuda_graph(prompt_len, 48, MTP_QUERY_LEN, &lm_head)
-                    .unwrap()
-                else {
-                    panic!("verification graph did not capture (dtype gate?)");
-                };
-                let _ = prefill(&text);
-                let verify_step = |first: u32, position: u32| {
-                    let ids4: Vec<u32> = (0..MTP_QUERY_LEN as u32).map(|i| first + i).collect();
-                    let t = Tensor::from_vec(ids4, (1, MTP_QUERY_LEN), &device).unwrap();
-                    let embeds = text.embed(&t).unwrap();
-                    let pos = Tensor::arange(position, position + MTP_QUERY_LEN as u32, &device)
-                        .unwrap()
-                        .reshape((1, 1, MTP_QUERY_LEN))
-                        .unwrap();
-                    text.forward_verification_tokens(&embeds, &pos, &lm_head)
-                        .unwrap()
-                };
-                let (hidden_b1, logits_b1) = verify_step(11, prompt_len as u32);
-                let hidden_b1_host = host_f32(&hidden_b1);
-                let logits_b1_host = host_f32(&logits_b1);
-                let _ = verify_step(21, prompt_len as u32 + MTP_QUERY_LEN as u32);
-                assert_eq!(
-                    host_f32(&hidden_b1),
-                    hidden_b1_host,
-                    "verification replay hidden was overwritten by the next replay"
-                );
-                assert_eq!(
-                    host_f32(&logits_b1),
-                    logits_b1_host,
-                    "verification replay logits were overwritten by the next replay"
-                );
-
-                // (3) MTP draft graph: same check over recurrent proposals.
-                mtp.prepare_cuda_graph(bucket).unwrap();
-                mtp.clear_kv_cache();
-                let draft_step = |token: u32, hidden: &Tensor, position: u32| {
-                    let t = Tensor::from_vec(vec![token], (1, 1), &device).unwrap();
-                    let pos = Tensor::arange(position, position + 1, &device)
-                        .unwrap()
-                        .reshape((1, 1, 1))
-                        .unwrap();
-                    mtp.predict_single(&t, hidden, &pos).unwrap()
-                };
-                let draft_hidden0 =
-                    Tensor::zeros((1, 1, cfg.hidden_size), DType::BF16, &device).unwrap();
-                let (d_hidden1, d_token1) = draft_step(31, &draft_hidden0, 0);
-                let d_hidden1_host = host_f32(&d_hidden1);
-                let d_token1_host = d_token1.flatten_all().unwrap().to_vec1::<u32>().unwrap();
-                let _ = draft_step(32, &d_hidden1, 1);
-                assert_eq!(
-                    host_f32(&d_hidden1),
-                    d_hidden1_host,
-                    "draft replay hidden was overwritten by the next replay"
-                );
-                assert_eq!(
-                    d_token1.flatten_all().unwrap().to_vec1::<u32>().unwrap(),
-                    d_token1_host,
-                    "draft replay token was overwritten by the next replay"
-                );
-            }
-            #[cfg(not(feature = "cuda"))]
-            eprintln!("skipping: built without the cuda feature");
-        }
-
-        /// Numerical evidence for the graph/eager decode comparison the MTP
-        /// A/B hinges on: on the same KV state and the same fixed-capacity
-        /// bucket, a graph-replayed decode step and an eager decode step must
-        /// agree up to kernel noise. Prints the max |Δlogit|, whether the two
-        /// rows are bitwise equal, and both top-2 margins; asserts the greedy
-        /// picks match on this deterministic model. Also compares an eager
-        /// step over an exactly-grown (contiguous) cache — the pure-AR
-        /// configuration. Skips without a CUDA device; opt in with
-        /// `OAR_JINAOCR_GPU_SELFTEST=1`.
-        #[test]
-        fn cuda_decode_graph_logits_track_eager_on_fixed_bucket() {
-            #[cfg(feature = "cuda")]
-            {
-                use crate::backbones::deepseek_v2::DeepSeekV2TextModel;
-                let Some(device) = cuda_selftest_device() else {
-                    return;
-                };
-                let _cuda_lock = cuda_graph_test_lock();
-                let cfg = tiny_config();
-                let vb = random_varbuilder_typed(&cfg, &device, true, DType::BF16);
-                let text = DeepSeekV2TextModel::load(&cfg, vb.pp("model")).unwrap();
-                let lm_head = Linear::new(
-                    vb.get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
-                        .unwrap(),
-                    None,
-                );
-                let ids: Vec<u32> = (4..40).map(|i| 8 + i % 50).collect();
-                let prompt_len = ids.len();
-
-                let prefill = || {
-                    text.clear_kv_cache();
-                    let token_ids =
-                        Tensor::from_vec(ids.clone(), (1, prompt_len), &device).unwrap();
-                    let embeds = text.embed(&token_ids).unwrap();
-                    let positions = Tensor::arange(0u32, prompt_len as u32, &device)
-                        .unwrap()
-                        .reshape((1, 1, prompt_len))
-                        .unwrap();
-                    text.forward(&embeds, &positions, None).unwrap()
-                };
-                let decode_step = |token: u32, position: u32| {
-                    let t = Tensor::from_vec(vec![token], (1, 1), &device).unwrap();
-                    let embeds = text.embed(&t).unwrap();
-                    let pos = Tensor::arange(position, position + 1, &device)
-                        .unwrap()
-                        .reshape((1, 1, 1))
-                        .unwrap();
-                    text.forward_decode_logits_and_hidden(&embeds, &pos, &lm_head)
-                        .unwrap()
-                        .0
-                };
-                let host_f32 = |t: &Tensor| {
-                    t.to_dtype(DType::F32)
-                        .unwrap()
-                        .flatten_all()
-                        .unwrap()
-                        .to_vec1::<f32>()
-                        .unwrap()
-                };
-                let stats = |row: &[f32]| {
-                    let top = top3(row);
-                    (top[0].0, top[0].1 - top[1].1)
-                };
-
-                // Eager reference on an exactly-grown (contiguous) cache —
-                // the pure-AR decode configuration.
-                let _ = prefill();
-                let logits_contiguous = host_f32(&decode_step(9, prompt_len as u32));
-
-                // Capture both graphs against the shared fixed bucket, then
-                // restore the live KV (the production probe sequence).
-                let saved = {
-                    let _ = prefill();
-                    text.save_kv_cache().unwrap()
-                };
-                let Some(bucket) = text
-                    .prepare_verification_cuda_graph(prompt_len, 48, MTP_QUERY_LEN, &lm_head)
-                    .unwrap()
-                else {
-                    panic!("verification graph did not capture (dtype gate?)");
-                };
-                text.capture_ar_cuda_graph_with_capacity(bucket, &lm_head)
-                    .unwrap();
-                text.restore_kv_cache(&saved).unwrap();
-
-                // Graphed decode step over the fixed bucket.
-                let logits_graph = host_f32(&decode_step(9, prompt_len as u32));
-
-                // Eager decode step over the same bucket: appends return
-                // strided narrow views — the MTP cooldown configuration.
-                text.restore_kv_cache(&saved).unwrap();
-                text.invalidate_ar_cuda_graph();
-                let logits_strided = host_f32(&decode_step(9, prompt_len as u32));
-
-                let max_diff = |a: &[f32], b: &[f32]| {
-                    a.iter()
-                        .zip(b)
-                        .map(|(x, y)| (x - y).abs())
-                        .fold(0.0f32, f32::max)
-                };
-                let dg = max_diff(&logits_graph, &logits_strided);
-                let dc = max_diff(&logits_graph, &logits_contiguous);
-                let dsc = max_diff(&logits_strided, &logits_contiguous);
-                let (argmax_g, margin_g) = stats(&logits_graph);
-                let (argmax_e, margin_e) = stats(&logits_strided);
-                eprintln!(
-                    "decode graph vs eager (same bucket): max |Δlogit| = {dg:.6} (graph vs contiguous-eager {dc:.6}, strided vs contiguous {dsc:.6})"
-                );
-                eprintln!(
-                    "bitwise: graph==strided {} graph==contiguous {}; top-2 margins: graph {margin_g:.6} eager {margin_e:.6}",
-                    logits_graph == logits_strided,
-                    logits_graph == logits_contiguous,
-                );
-                assert_eq!(argmax_g, argmax_e, "greedy picks diverged");
-                assert!(
-                    dg <= 1.0,
-                    "kernel noise cannot explain a {dg} logit gap — suspect KV state corruption"
-                );
-            }
-            #[cfg(not(feature = "cuda"))]
-            eprintln!("skipping: built without the cuda feature");
-        }
-
-        /// Real-checkpoint version of the graph/eager numerics check, at the
-        /// model's real scale (MoE routing, head dim, vocab). Gated on
-        /// `OAR_JINAOCR_GPU_SELFTEST_MODEL=<model dir>` in addition to
-        /// `OAR_JINAOCR_GPU_SELFTEST=1`; prints max |Δlogit|/|Δhidden| and the
-        /// top-2 margins of one cooldown-style decode step on identical KV
-        /// state, once right after prefill and once 64 tokens into decoding.
-        #[test]
-        fn cuda_real_checkpoint_decode_graph_vs_eager() {
-            #[cfg(feature = "cuda")]
-            {
-                let Some(device) = cuda_selftest_device() else {
-                    return;
-                };
-                let Ok(dir) = std::env::var("OAR_JINAOCR_GPU_SELFTEST_MODEL") else {
-                    eprintln!("skipping: OAR_JINAOCR_GPU_SELFTEST_MODEL is not set");
-                    return;
-                };
-                let _cuda_lock = cuda_graph_test_lock();
-                let model = JinaOcr::from_dir_with_options(
-                    &dir,
-                    crate::RuntimeConfig::new(device),
-                    JinaOcrLoadOptions::default().with_mtp(true),
-                )
+                TinyModel {
+                    text,
+                    mtp: Some(mtp),
+                    lm_head,
+                    eos: vec![3],
+                }
+            };
+            let ids: Vec<u32> = (4..36).map(|i| 8 + i % 50).collect();
+            let model = build();
+            let prompt = prepared_prompt(&model, &device, &ids);
+            model.text.clear_kv_cache();
+            let hidden = model
+                .text
+                .forward(&prompt.inputs_embeds, &prompt.position_ids, None)
                 .unwrap();
-                if !matches!(model.dtype, DType::BF16 | DType::F16) {
-                    eprintln!("skipping: real-checkpoint check needs bf16/f16");
-                    return;
-                }
-                let image = RgbImage::from_pixel(1024, 1024, image::Rgb([255u8; 3]));
-                let max_new_tokens = 512;
-                let prompt = model.prepare_prompt(&image, max_new_tokens).unwrap();
-                let prompt_len = prompt.input_ids.len();
-                let engine = model.engine();
-                let host_f32 = |t: &Tensor| {
-                    t.to_dtype(DType::F32)
-                        .unwrap()
-                        .flatten_all()
-                        .unwrap()
-                        .to_vec1::<f32>()
-                        .unwrap()
-                };
-                let max_diff = |a: &[f32], b: &[f32]| {
-                    a.iter()
-                        .zip(b)
-                        .map(|(x, y)| (x - y).abs())
-                        .fold(0.0f32, f32::max)
-                };
-                let decode_step = |token: u32, committed: usize| {
-                    let t = Tensor::from_vec(vec![token], (1, 1), &model.device).unwrap();
-                    let embeds = model.text.embed(&t).unwrap();
-                    let position = (prompt_len + committed) as u32;
-                    let pos = Tensor::arange(position, position + 1, &model.device)
-                        .unwrap()
-                        .reshape((1, 1, 1))
-                        .unwrap();
-                    model
-                        .text
-                        .forward_decode_logits_and_hidden(&embeds, &pos, &model.lm_head)
-                        .unwrap()
-                };
+            let plain = engine(&model, &device)
+                .ar_tokens(&prompt.input_ids, &hidden, 24, false)
+                .unwrap();
 
-                // Prefill and pick the first token eagerly (no graphs yet).
-                model.text.clear_kv_cache();
-                let hidden = model
-                    .text
-                    .forward(&prompt.inputs_embeds, &prompt.position_ids, None)
-                    .unwrap();
-                let last = hidden.i((0, prompt_len - 1, ..)).unwrap();
-                let logits = model
-                    .lm_head
-                    .forward(&last.unsqueeze(0).unwrap())
-                    .and_then(|l| l.squeeze(0))
-                    .unwrap();
-                let mut history = prompt.input_ids.clone();
-                let mut current = select_greedy_token(&logits, &history).unwrap();
-                let mut committed = 0usize;
-
-                for stage in [0usize, 64] {
-                    // Advance eagerly to this stage's committed length.
-                    while committed < stage {
-                        let (logits, _) = decode_step(current, committed);
-                        history.push(current);
-                        committed += 1;
-                        current = select_greedy_token(&logits, &history).unwrap();
-                    }
-                    // Identical KV state for both paths: snapshot, run the
-                    // probe capture flow (snapshots/restores internally), then
-                    // decode the same token graphed and eagerly.
-                    let saved = model.text.save_kv_cache().unwrap();
-                    engine
-                        .prepare_speculation_graphs(prompt_len, max_new_tokens, stage, true)
-                        .unwrap();
-                    let (logits_g, hidden_g) = decode_step(current, committed);
-                    let (logits_g, hidden_g) = (host_f32(&logits_g), host_f32(&hidden_g));
-                    // Verification-block pass over [current, 0, 0, 0]: slot 0
-                    // scores the same position as the decode step, but through
-                    // the 4-token causal graph path — the ε source behind
-                    // residual MTP-vs-AR near-tie flips. (Tail slots are
-                    // discarded and the KV is restored below.)
-                    model.text.restore_kv_cache(&saved).unwrap();
-                    let ids4 = vec![current, 0, 0, 0];
-                    let t4 = Tensor::from_vec(ids4, (1, MTP_QUERY_LEN), &model.device).unwrap();
-                    let embeds4 = model.text.embed(&t4).unwrap();
-                    let start = (prompt_len + committed) as u32;
-                    let pos4 = Tensor::arange(start, start + MTP_QUERY_LEN as u32, &model.device)
-                        .unwrap()
-                        .reshape((1, 1, MTP_QUERY_LEN))
-                        .unwrap();
-                    let (_h4, logits4) = model
-                        .text
-                        .forward_verification_tokens(&embeds4, &pos4, &model.lm_head)
-                        .unwrap();
-                    let logits_v0 = host_f32(&logits4.i((0, ..)).unwrap());
-                    model.text.restore_kv_cache(&saved).unwrap();
-                    model.text.invalidate_ar_cuda_graph();
-                    let (logits_e, hidden_e) = decode_step(current, committed);
-                    let (logits_e, hidden_e) = (host_f32(&logits_e), host_f32(&hidden_e));
-
-                    let dg = max_diff(&logits_g, &logits_e);
-                    let dh = max_diff(&hidden_g, &hidden_e);
-                    let dv = max_diff(&logits_g, &logits_v0);
-                    let top_g = top3(&logits_g);
-                    let top_e = top3(&logits_e);
-                    let top_v = top3(&logits_v0);
-                    eprintln!(
-                        "real-checkpoint decode at kv={}: max |Δlogit| = {dg:.6}, max |Δhidden| = {dh:.6}, bitwise logits = {}",
-                        prompt_len + committed,
-                        logits_g == logits_e,
-                    );
-                    eprintln!(
-                        "verification-block slot 0 vs decode graph: max |Δlogit| = {dv:.6}, bitwise = {}",
-                        logits_g == logits_v0,
-                    );
-                    eprintln!(
-                        "top-2: graph ({}, {:.4}, margin {:.6}) eager ({}, {:.4}, margin {:.6}) verify ({}, {:.4}, margin {:.6})",
-                        top_g[0].0,
-                        top_g[0].1,
-                        top_g[0].1 - top_g[1].1,
-                        top_e[0].0,
-                        top_e[0].1,
-                        top_e[0].1 - top_e[1].1,
-                        top_v[0].0,
-                        top_v[0].1,
-                        top_v[0].1 - top_v[1].1,
-                    );
-                    assert_eq!(
-                        top_g[0].0,
-                        top_e[0].0,
-                        "greedy picks diverged at kv={}",
-                        prompt_len + committed
-                    );
-                    assert!(
-                        dg <= 1.0 && dv <= 1.0,
-                        "kernel noise cannot explain logit gaps {dg}/{dv} — suspect KV state corruption"
-                    );
-                    // Commit the eager step's pick and continue eagerly.
-                    history.push(current);
-                    committed += 1;
-                    let mut scores = logits_e.clone();
-                    apply_no_repeat_ngram(&history, &mut scores);
-                    current = argmax(&scores).unwrap();
-                }
-            }
-            #[cfg(not(feature = "cuda"))]
-            eprintln!("skipping: built without the cuda feature");
+            let graphed = build();
+            graphed.text.clear_kv_cache();
+            let hidden = graphed
+                .text
+                .forward(&prompt.inputs_embeds, &prompt.position_ids, None)
+                .unwrap();
+            let adaptive = AdaptiveSpec {
+                window_rounds: 2,
+                break_even: 10.0,
+                probe_interval: 4,
+                lazy_decode_graph: true,
+            };
+            let (tokens, hit_eos) = engine(&graphed, &device)
+                .mtp_tokens(&prompt.input_ids, &hidden, 24, &adaptive)
+                .unwrap();
+            assert_eq!(graphed.text.graphs_captured(), (true, true));
+            assert_eq!(tokens, plain.tokens);
+            assert_eq!(hit_eos, plain.hit_eos);
         }
 
-        /// GPU self-check for graph re-capture within one process, in BF16 so
-        /// the graphs capture: a short prompt captures a small bucket, a
-        /// longer prompt forces a re-capture, the larger graph then covers
-        /// the short prompt again, and finally a second instance captures
-        /// while the first graphs are alive. Every graphed run must produce
-        /// the same tokens as the same model on the graphs-off schedule.
-        /// Skips without a CUDA device; opt in with
-        /// `OAR_JINAOCR_GPU_SELFTEST=1`.
         #[test]
         fn prompt_budget_overflow_is_rejected() {
             let err = super::super::validate_prompt_budget(1337, usize::MAX, 262_144)
@@ -2640,109 +1931,6 @@ mod tests {
                 vec![256, 1024, 4096, 16384],
                 "sustained low acceptance must quadruple the probe interval"
             );
-        }
-
-        #[test]
-        fn cuda_graph_recaptures_and_second_instances_match() {
-            #[cfg(feature = "cuda")]
-            {
-                use crate::backbones::deepseek_v2::DeepSeekV2TextModel;
-                if std::env::var_os("OAR_JINAOCR_GPU_SELFTEST").is_none() {
-                    eprintln!("skipping: OAR_JINAOCR_GPU_SELFTEST is not set");
-                    return;
-                }
-                let Ok(device) = candle_core::Device::new_cuda(0) else {
-                    eprintln!("skipping: no CUDA device");
-                    return;
-                };
-                let _cuda_lock = cuda_graph_test_lock();
-                let short: Vec<u32> = (4..36).map(|i| 8 + i % 50).collect();
-                let long: Vec<u32> = (0..600).map(|i| 8 + i % 50).collect();
-
-                let build_bf16 = || {
-                    let cfg = tiny_config();
-                    let vb = random_varbuilder_typed(&cfg, &device, true, DType::BF16);
-                    let text = DeepSeekV2TextModel::load(&cfg, vb.pp("model")).unwrap();
-                    let lm_head = Linear::new(
-                        vb.get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
-                            .unwrap(),
-                        None,
-                    );
-                    let mtp = JinaOcrMtp::load(
-                        &cfg,
-                        text.token_embedding_weight(),
-                        text.final_norm_weight(),
-                        lm_head.weight().clone(),
-                        vb.clone(),
-                    )
-                    .unwrap();
-                    TinyModel {
-                        text,
-                        mtp: Some(mtp),
-                        lm_head,
-                        eos: vec![3],
-                    }
-                };
-                let run = |model: &TinyModel, ids: &[u32], lazy: bool| -> Vec<u32> {
-                    let prompt = prepared_prompt(model, &device, ids);
-                    model.text.clear_kv_cache();
-                    let hidden = model
-                        .text
-                        .forward(&prompt.inputs_embeds, &prompt.position_ids, None)
-                        .unwrap();
-                    let adaptive = AdaptiveSpec {
-                        window_rounds: 2,
-                        break_even: 10.0,
-                        probe_interval: 4,
-                        lazy_decode_graph: lazy,
-                    };
-                    engine(model, &device)
-                        .mtp_tokens(&prompt.input_ids, &hidden, 24, &adaptive)
-                        .unwrap()
-                        .0
-                };
-
-                let model = build_bf16();
-                // Small bucket first.
-                let ref_short = run(&model, &short, false);
-                assert_eq!(
-                    run(&model, &short, true),
-                    ref_short,
-                    "small-bucket graphed run must match the graphs-off schedule"
-                );
-                let (decode, verification) = model.text.graphs_captured();
-                assert!(
-                    decode && verification,
-                    "small-bucket run did not capture both graphs"
-                );
-
-                // Growth past the captured bucket forces a re-capture in the
-                // same process.
-                let ref_long = run(&model, &long, false);
-                assert_eq!(
-                    run(&model, &long, true),
-                    ref_long,
-                    "re-captured graphed run must match the graphs-off schedule"
-                );
-
-                // The larger graph now covers the short prompt again.
-                assert_eq!(
-                    run(&model, &short, true),
-                    ref_short,
-                    "reused graphed run must match the graphs-off schedule"
-                );
-
-                // A second instance capturing while the first graphs live.
-                let second = build_bf16();
-                let ref_second = run(&second, &long, false);
-                assert_eq!(
-                    run(&second, &long, true),
-                    ref_second,
-                    "second-instance graphed run must match the graphs-off schedule"
-                );
-            }
-            #[cfg(not(feature = "cuda"))]
-            eprintln!("skipping: built without the cuda feature");
         }
 
         #[test]

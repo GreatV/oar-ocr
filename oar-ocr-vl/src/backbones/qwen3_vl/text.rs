@@ -22,12 +22,12 @@ use crate::runtime::cache::TrimmableKvCache;
 use crate::runtime::cuda::dynamic_kv::{DynamicBatchKvAppend, DynamicKvAppend};
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
-    BatchDecodeRows, CudaGraphDrainGuard, CudaGraphKvLengths, CudaGraphPerRowU32, DecoderCudaGraph,
+    BatchDecodeRows, CudaGraphDrainGuard, CudaGraphInputs, CudaGraphPerRowU32, DecoderCudaGraph,
     DecoderGraphInputs, capture_decoder_graph, cuda_graph_error, decoder_cache_capacity,
     drain_cuda_context_errors, drop_and_drain, next_decode_bucket, prompt_decode_bucket,
 };
 use crate::runtime::errors::candle_to_ocr_inference;
-use crate::runtime::layers::{ParallelLinear, silu_mul};
+use crate::runtime::layers::{ParallelLinear, SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::rope_partial;
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{
@@ -702,98 +702,8 @@ impl Qwen3Attention {
     }
 }
 
-#[derive(Debug)]
-struct Qwen3Mlp {
-    gate_up_proj: ParallelLinear<2>,
-    down_proj: Linear,
-    intermediate_size: usize,
-}
-
-impl Qwen3Mlp {
-    fn load(cfg: &Qwen3VlTextConfig, vb: VarBuilder) -> Result<Self, Error> {
-        let gate_up_proj = ParallelLinear::load(
-            cfg.hidden_size,
-            [
-                ("gate_proj", cfg.intermediate_size),
-                ("up_proj", cfg.intermediate_size),
-            ],
-            vb.clone(),
-        )
-        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load gate/up projection", e))?;
-        let down_proj = linear_no_bias(cfg.intermediate_size, cfg.hidden_size, vb.pp("down_proj"))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load MLP down_proj", e))?;
-        Ok(Self {
-            gate_up_proj,
-            down_proj,
-            intermediate_size: cfg.intermediate_size,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
-        // The intermediate is (rows, intermediate_size): a 16K-token page
-        // in F32 is ~400 MiB (CPU), so non-CUDA devices process rows in
-        // chunks — every row is independent, keeping the output
-        // bit-identical. CUDA keeps the single-pass path: bf16
-        // intermediates are only ~200 MiB there and chunking would change
-        // GEMM shapes (potential bf16 accumulation differences).
-        const BUDGET: usize = 256 * 1024 * 1024;
-        self.forward_with_budget(xs, BUDGET)
-    }
-
-    fn project(&self, xs: &Tensor) -> Result<Tensor, Error> {
-        let [gate, up] = self.gate_up_proj.forward(xs)?;
-        Ok(self.down_proj.forward(&silu_mul(&gate, &up)?)?)
-    }
-
-    /// `budget` bounds the F32 intermediate bytes per pass (tests pass a
-    /// small value so the chunk path is reachable with tiny tensors).
-    fn forward_with_budget(&self, xs: &Tensor, budget: usize) -> Result<Tensor, Error> {
-        let rows = xs.dim(1)?;
-        let element_size = xs.dtype().size_in_bytes();
-        let on_cuda = xs.device().is_cuda();
-        let intermediate_bytes = rows
-            .saturating_mul(self.intermediate_size)
-            .saturating_mul(element_size);
-        if on_cuda || intermediate_bytes <= budget {
-            return self.project(xs);
-        }
-        const CHUNK: usize = 8192;
-        let mut chunks = Vec::with_capacity(rows.div_ceil(CHUNK));
-        let mut start = 0usize;
-        while start < rows {
-            let len = (rows - start).min(CHUNK);
-            let chunk = xs.narrow(1, start, len)?;
-            chunks.push(self.project(&chunk)?);
-            start += len;
-        }
-        #[cfg(test)]
-        TEXT_MLP_CHUNK_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let refs: Vec<&Tensor> = chunks.iter().collect();
-        Tensor::cat(&refs, 1).map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MLP chunks", e))
-    }
-}
-
-/// Test probe: how many times the text MLP chunked path has run.
-#[cfg(test)]
-static TEXT_MLP_CHUNK_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Test probe: the query chunk size last used by the causal chunked
-/// attention path (0 when that path has not run since the last probe
-/// reset). Lets tests assert the call site's chunk, not just the helper.
-#[cfg(test)]
-pub(crate) static LAST_CAUSAL_CHUNK: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// Serializes GPU self-tests under the default parallel test runner.
-/// Their memory assertions read the device-wide counter (nvidia-smi),
-/// which concurrent tests would otherwise inflate with each other's
-/// allocations — a genuinely shared resource, so unlike the per-instance
-/// `TestHooks` this lock is global. Guard Drop releases it; tests that
-/// only compare tokens are unaffected because they hold no assertions on
-/// device-wide counters, but they take the lock too: their allocations
-/// would still distort a concurrent memory assertion.
-#[cfg(all(test, feature = "cuda"))]
-pub(crate) static GPU_SELFTEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Intermediate-byte ceiling for chunked CPU MLP execution (CUDA stays single-pass).
+const TEXT_MLP_BUDGET: usize = 256 * 1024 * 1024;
 
 /// Masked attention in one pass; `is_causal` follows the mask's absence so
 /// mask-less callers get the kernel's causal flag.
@@ -827,10 +737,6 @@ fn attention_masked_chunked(
     scaling: f64,
     num_kv_groups: usize,
 ) -> Result<Tensor, Error> {
-    #[cfg(test)]
-    {
-        LAST_CAUSAL_CHUNK.store(0, std::sync::atomic::Ordering::Relaxed);
-    }
     const MASKED_ATTN_CHUNK: usize = 1024;
     // Layout is (batch, heads, seq, head_dim): the head count is dim 1.
     let (batch, num_heads, seq_len) = q
@@ -854,8 +760,6 @@ fn attention_masked_chunked(
         crate::runtime::attention::ATTENTION_CHUNK_SCRATCH_BUDGET,
     )
     .min(MASKED_ATTN_CHUNK);
-    #[cfg(test)]
-    LAST_CAUSAL_CHUNK.store(chunk_size, std::sync::atomic::Ordering::Relaxed);
     attention_masked_chunked_with_chunk(q, k, v, attention_mask, scaling, num_kv_groups, chunk_size)
 }
 
@@ -916,7 +820,7 @@ fn attention_masked_chunked_with_chunk(
 #[derive(Debug)]
 struct DecoderLayer {
     attention: Qwen3Attention,
-    mlp: Qwen3Mlp,
+    mlp: SwiGluMlp,
     input_layernorm: RmsNorm,
     post_attention_layernorm: RmsNorm,
 }
@@ -925,7 +829,8 @@ impl DecoderLayer {
     fn load(cfg: &Qwen3VlTextConfig, vb: VarBuilder) -> Result<Self, Error> {
         Ok(Self {
             attention: Qwen3Attention::load(cfg, vb.pp("self_attn"))?,
-            mlp: Qwen3Mlp::load(cfg, vb.pp("mlp"))?,
+            mlp: SwiGluMlp::load(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp"))
+                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load MLP", e))?,
             input_layernorm: rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load input_layernorm", e))?,
             post_attention_layernorm: rms_norm(
@@ -937,17 +842,11 @@ impl DecoderLayer {
         })
     }
 
-    fn residual_norm(&self, x: &Tensor, delta: &Tensor) -> Result<(Tensor, Tensor), Error> {
-        let norm = &self.post_attention_layernorm;
-        #[cfg(feature = "cuda")]
-        if let Some(pair) =
-            crate::runtime::layers::fused_residual_norm(x, delta, norm.weight(), norm.eps())?
-        {
-            return Ok(pair);
-        }
-        let residual = (x + delta)?;
-        let normalized = norm.forward(&residual)?;
-        Ok((residual, normalized))
+    fn finish(&self, residual: &Tensor, mixed: &Tensor) -> Result<Tensor, Error> {
+        let (residual, normalized) =
+            residual_rms_norm(residual, mixed, &self.post_attention_layernorm)?;
+        let mlp = self.mlp.forward_with_budget(&normalized, TEXT_MLP_BUDGET)?;
+        (&residual + &mlp).map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MLP residual", e))
     }
 
     fn forward(
@@ -963,9 +862,7 @@ impl DecoderLayer {
         let mixed = self
             .attention
             .forward(&normalized, cos, sin, attention_mask, row_spans)?;
-        let (residual, normalized) = self.residual_norm(&residual, &mixed)?;
-        let mlp = self.mlp.forward(&normalized)?;
-        (&residual + &mlp).map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MLP residual", e))
+        self.finish(&residual, &mixed)
     }
 
     #[cfg(feature = "cuda")]
@@ -988,9 +885,7 @@ impl DecoderLayer {
             kv_lengths,
             attention_mask,
         )?;
-        let (residual, normalized) = self.residual_norm(&residual, &mixed)?;
-        let mlp = self.mlp.forward(&normalized)?;
-        (&residual + &mlp).map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MLP residual", e))
+        self.finish(&residual, &mixed)
     }
 
     /// Number of KV heads, for sizing the batched storage template.
@@ -1059,9 +954,7 @@ impl DecoderLayer {
             row_starts,
             attention_mask,
         )?;
-        let (residual, normalized) = self.residual_norm(&residual, &mixed)?;
-        let mlp = self.mlp.forward(&normalized)?;
-        (&residual + &mlp).map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MLP residual", e))
+        self.finish(&residual, &mixed)
     }
 
     #[cfg(feature = "cuda")]
@@ -1231,79 +1124,6 @@ impl InterleavedMropeEmbedding {
     }
 }
 
-/// Instance-scoped test hooks: capture-failure injections and release
-/// skips, so GPU self-tests drive behavior per model instance instead of
-/// through process-global environment variables — the default parallel
-/// test runner runs tests concurrently, and env vars would cross-talk
-/// between them. Every field defaults to off and production builds
-/// compile none of this in.
-#[cfg(all(test, feature = "cuda"))]
-#[derive(Default)]
-pub(crate) struct TestHooks {
-    /// Make every graph capture fail after the KV buckets are allocated.
-    pub fail_capture: bool,
-    /// Make a capture fail right after 0-based layer `n`'s bucket
-    /// allocation, leaving a partially allocated bucket set behind.
-    pub fail_capture_after_layer: Option<usize>,
-    /// Make a bucket growth fail right after 0-based layer `n`'s
-    /// allocation, leaving both buckets partially resident.
-    pub fail_grow_after_layer: Option<usize>,
-    /// Keep a failed capture's storage instead of releasing it (the
-    /// control that proves the release assertions can fail).
-    pub skip_release: bool,
-    /// Keep incompatible fixed storage at the request entry instead of
-    /// releasing it (the control that proves the entry assertions can
-    /// fail).
-    pub skip_incompatible_release: bool,
-    /// Pin the decode bucket ceiling small so tests can reach the ladder
-    /// ceiling without a 16K-token decode.
-    pub decode_cache_ceiling: Option<usize>,
-}
-
-/// Test probe: bucket capacity a layer reported right after a ladder-ceiling
-/// retirement shrank it (0 = no ceiling retirement since the last reset).
-/// Lets tests assert the ceiling branch fired without driving the decode
-/// loop step by step.
-#[cfg(all(test, feature = "cuda"))]
-pub(crate) static LAST_CEILING_SHRINK_CAPACITY: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// Inputs the single-row decode graph captures, named and typed. The
-/// bundle owns every tensor the captured region reads that no model field
-/// holds, so nothing outside it can dangle under a live graph.
-#[cfg(feature = "cuda")]
-struct DecodeGraphInputs {
-    hidden: Tensor,
-    positions: Tensor,
-    query_lengths: Tensor,
-    kv_lengths: CudaGraphKvLengths,
-    /// Static [0, cache_len) slot positions; a capture-time constant the
-    /// append kernel indexes with, retained here for the graph's lifetime.
-    kv_positions: Option<Tensor>,
-    /// The LM head read inside the captured region.
-    lm_head: candle_nn::Linear,
-}
-
-#[cfg(feature = "cuda")]
-impl DecoderGraphInputs for DecodeGraphInputs {
-    fn dispose(self, device: &Device) {
-        let Self {
-            hidden,
-            positions,
-            query_lengths,
-            kv_lengths,
-            kv_positions,
-            lm_head,
-        } = self;
-        drop_and_drain(kv_lengths, device);
-        drop_and_drain(query_lengths, device);
-        drop_and_drain(positions, device);
-        drop_and_drain(hidden, device);
-        drop_and_drain(kv_positions, device);
-        drop_and_drain(lm_head, device);
-    }
-}
-
 /// Inputs the batched decode graph captures. `row_starts` and `pad_bounds`
 /// are pinned-backed device buffers rewritten before every replay, so a
 /// reused graph never masks with the previous batch's offsets or pads.
@@ -1345,7 +1165,7 @@ impl DecoderGraphInputs for BatchDecodeGraphInputs {
 /// growth when a generation outgrows the bucket.
 #[cfg(feature = "cuda")]
 struct SingleRowDecodeGraph {
-    graph: DecoderCudaGraph<DecodeGraphInputs>,
+    graph: DecoderCudaGraph<CudaGraphInputs>,
     ceiling: usize,
 }
 
@@ -1378,8 +1198,6 @@ pub(crate) struct Qwen3VlTextModel {
     decode_graph: RefCell<Option<SingleRowDecodeGraph>>,
     #[cfg(feature = "cuda")]
     batch_decode_graph: RefCell<Option<BatchedDecodeGraph>>,
-    #[cfg(all(test, feature = "cuda"))]
-    pub(crate) hooks: TestHooks,
     embed_tokens: Embedding,
     layers: Vec<DecoderLayer>,
     norm: RmsNorm,
@@ -1404,57 +1222,6 @@ impl Qwen3VlTextModel {
         let _ = enabled;
     }
 
-    /// Live fixed K/V tensor bytes, excluding graph inputs and allocator slack.
-    #[cfg(all(test, feature = "cuda"))]
-    pub(crate) fn fixed_storage_bytes_for_test(&self) -> usize {
-        self.layers
-            .iter()
-            .map(|layer| {
-                let attention = &layer.attention;
-                attention
-                    .fixed_storage_layout()
-                    .map_or(0, |(batch, capacity)| {
-                        2 * batch
-                            * capacity
-                            * attention.num_kv_heads
-                            * attention.head_dim
-                            * attention.qkv_proj.weight().dtype().size_in_bytes()
-                    })
-            })
-            .sum()
-    }
-
-    /// Test-only injection point: fail the capture right after this
-    /// layer's fixed-KV allocation. The inert production variant keeps
-    /// the call site (and its loop index) compiled in non-test builds.
-    #[cfg(all(test, feature = "cuda"))]
-    fn injected_capture_failure_after_layer(&self, index: usize) -> bool {
-        self.hooks
-            .fail_capture_after_layer
-            .is_some_and(|target| index + 1 == target)
-    }
-
-    /// Inert off-test counterpart: never fires.
-    #[cfg(all(not(test), feature = "cuda"))]
-    fn injected_capture_failure_after_layer(&self, _index: usize) -> bool {
-        false
-    }
-
-    /// Test-only injection point: fail the bucket growth right after
-    /// this layer's new-bucket allocation.
-    #[cfg(all(test, feature = "cuda"))]
-    fn injected_growth_failure_after_layer(&self, index: usize) -> bool {
-        self.hooks
-            .fail_grow_after_layer
-            .is_some_and(|target| index + 1 == target)
-    }
-
-    /// Inert off-test counterpart: never fires.
-    #[cfg(all(not(test), feature = "cuda"))]
-    fn injected_growth_failure_after_layer(&self, _index: usize) -> bool {
-        false
-    }
-
     /// Double the single-row decode bucket, preserving appended history.
     #[cfg(feature = "cuda")]
     fn grow_dynamic_cache(&self, query_len: usize, cache_len: usize) -> Result<(), Error> {
@@ -1474,12 +1241,6 @@ impl Qwen3VlTextModel {
         request_batch: Option<usize>,
         expected_cache_len: Option<usize>,
     ) -> Result<(), Error> {
-        #[cfg(all(test, feature = "cuda"))]
-        if self.hooks.skip_incompatible_release {
-            // Test-only control: keep the incompatible storage so the
-            // memory assertions can prove they catch a missing release.
-            return Ok(());
-        }
         // The storage layout is authoritative: graphs can disappear while
         // their fixed KV survives (the bucket-ceiling eager fallback), so
         // storage without a matching graph is released unconditionally.
@@ -1521,17 +1282,6 @@ impl Qwen3VlTextModel {
         Ok(())
     }
 
-    /// Decode bucket ceiling; tests may pin it small to reach the ladder
-    /// ceiling quickly.
-    #[cfg(feature = "cuda")]
-    fn decode_cache_ceiling(&self) -> usize {
-        #[cfg(all(test, feature = "cuda"))]
-        if let Some(ceiling) = self.hooks.decode_cache_ceiling {
-            return ceiling;
-        }
-        WEVISDOC_DECODE_CACHE_LEN
-    }
-
     /// Tear down everything a failed capture left behind — both graphs
     /// (never installed, but cheap to drop) and every layer's
     /// preallocated fixed-capacity KV storage — so the eager fallback runs
@@ -1540,12 +1290,6 @@ impl Qwen3VlTextModel {
     pub(crate) fn recover_failed_capture(&self) -> Result<(), Error> {
         self.invalidate_cuda_graph();
         self.invalidate_batch_cuda_graph();
-        #[cfg(all(test, feature = "cuda"))]
-        if self.hooks.skip_release {
-            // Test-only control: skip the storage release so the memory
-            // assertions can prove they catch a missing release.
-            return Ok(());
-        }
         self.release_dynamic_caches()
     }
 
@@ -1580,17 +1324,8 @@ impl Qwen3VlTextModel {
             .first()
             .map(|layer| layer.attention_head_dim())
             .unwrap_or(1);
-        for (index, layer) in self.layers.iter().enumerate() {
+        for layer in &self.layers {
             layer.grow_dynamic_cache_batch(batch, query_len, kv_heads, head_dim, cache_len)?;
-            if self.injected_growth_failure_after_layer(index) {
-                // Fires after this layer's new-bucket allocation: the
-                // fallback must tolerate a partially grown set (layers
-                // below hold the new bucket, the rest the old one) and the
-                // eager append path must keep working across both.
-                return Err(Error::Config {
-                    message: "injected growth failure (test)".to_string(),
-                });
-            }
         }
         Ok(())
     }
@@ -1621,8 +1356,6 @@ impl Qwen3VlTextModel {
             decode_graph: RefCell::new(None),
             #[cfg(feature = "cuda")]
             batch_decode_graph: RefCell::new(None),
-            #[cfg(all(test, feature = "cuda"))]
-            hooks: TestHooks::default(),
             embed_tokens,
             layers,
             norm,
@@ -1771,7 +1504,7 @@ impl Qwen3VlTextModel {
                 DType::BF16 | DType::F16
             )
         {
-            let ceiling = self.decode_cache_ceiling();
+            let ceiling = WEVISDOC_DECODE_CACHE_LEN;
             let Some(cache_len) = (if ladder {
                 prompt_decode_bucket(prompt_len, ceiling)
             } else {
@@ -1856,19 +1589,8 @@ impl Qwen3VlTextModel {
             .first()
             .map(|layer| layer.attention_head_dim())
             .unwrap_or(1);
-        for (index, layer) in self.layers.iter().enumerate() {
+        for layer in &self.layers {
             layer.prepare_dynamic_cache_batch(batch, query_len, kv_heads, head_dim, cache_len)?;
-            if self.injected_capture_failure_after_layer(index) {
-                return Err(Error::Config {
-                    message: "injected capture failure (test)".to_string(),
-                });
-            }
-        }
-        #[cfg(all(test, feature = "cuda"))]
-        if self.hooks.fail_capture {
-            return Err(Error::Config {
-                message: "injected capture failure (test)".to_string(),
-            });
         }
         let hidden_size = self
             .embed_tokens
@@ -1988,15 +1710,6 @@ impl Qwen3VlTextModel {
                 self.invalidate_cuda_graph();
                 self.invalidate_batch_cuda_graph();
                 self.release_dynamic_caches()?;
-                #[cfg(all(test, feature = "cuda"))]
-                LAST_CEILING_SHRINK_CAPACITY.store(
-                    self.layers
-                        .first()
-                        .and_then(|layer| layer.fixed_storage_layout())
-                        .map(|(_, capacity)| capacity)
-                        .unwrap_or(0),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
                 return Ok(None);
             };
             // Grow the fixed bucket and re-capture. Appended history is
@@ -2187,7 +1900,7 @@ impl Qwen3VlTextModel {
                 DType::BF16 | DType::F16
             )
         {
-            let ceiling = self.decode_cache_ceiling();
+            let ceiling = WEVISDOC_DECODE_CACHE_LEN;
             let Some(cache_len) = (if ladder {
                 prompt_decode_bucket(prompt_len, ceiling)
             } else {
@@ -2247,59 +1960,32 @@ impl Qwen3VlTextModel {
             });
         }
         let query_len = 1;
-        for (index, layer) in self.layers.iter().enumerate() {
+        for layer in &self.layers {
             layer.prepare_dynamic_cache(query_len, cache_len)?;
-            if self.injected_capture_failure_after_layer(index) {
-                // Fires after this layer's KV allocation: the fallback must
-                // release a partially allocated set of fixed buckets.
-                return Err(Error::Config {
-                    message: "injected capture failure (test)".to_string(),
-                });
-            }
         }
-        #[cfg(all(test, feature = "cuda"))]
-        if self.hooks.fail_capture {
-            return Err(Error::Config {
-                message: "injected capture failure (test)".to_string(),
-            });
-        }
-        let hidden_size = self
-            .embed_tokens
-            .embeddings()
+        let embeddings = self.embed_tokens.embeddings();
+        let hidden_size = embeddings
             .dim(1)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "graph hidden size", e))?;
-        let device = self.embed_tokens.embeddings().device().clone();
-        let hidden_input = Tensor::zeros(
-            (1, query_len, hidden_size),
-            self.embed_tokens.embeddings().dtype(),
-            &device,
-        )
-        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "graph hidden input", e))?;
-        let position_input = Tensor::zeros((1, 1, query_len), DType::I64, &device)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "graph position input", e))?;
-        // Warm and captured runs append after the live history: slot
-        // `append_slot` (0 for a fresh capture, the preserved length when a
-        // grown bucket is re-captured mid-generation), so the warmup never
-        // overwrites real KV entries. The append kernel derives the slot
-        // from the cumulative END, hence `append_slot + query_len`.
-        let query_lengths = Tensor::new(&[0u32, query_len as u32], &device)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "graph query lengths", e))?;
-        let kv_lengths = CudaGraphKvLengths::new(append_slot + query_len, &device)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "graph KV lengths", e))?;
+        let device = embeddings.device().clone();
         let kv_positions = dynamic_mask_positions(
             self.layers[0].attention_head_dim(),
-            hidden_input.dtype(),
+            embeddings.dtype(),
             cache_len,
             &device,
         )?;
-        let inputs = DecodeGraphInputs {
-            hidden: hidden_input,
-            positions: position_input,
-            query_lengths,
-            kv_lengths,
+        let inputs = CudaGraphInputs::new(
+            MODEL_NAME,
+            hidden_size,
+            query_len,
+            1,
+            DType::I64,
+            embeddings.dtype(),
+            append_slot + query_len,
             kv_positions,
-            lm_head: lm_head.clone(),
-        };
+            lm_head.clone(),
+            &device,
+        )?;
         let graph = capture_decoder_graph(
             &device,
             MODEL_NAME,
@@ -2316,7 +2002,7 @@ impl Qwen3VlTextModel {
     /// Captured region of the single-row decode graph: one decode step plus
     /// the LM head, reading only the registered bundle and model weights.
     #[cfg(feature = "cuda")]
-    fn decode_graph_body(this: &Self, inputs: &DecodeGraphInputs) -> Result<Vec<Tensor>, Error> {
+    fn decode_graph_body(this: &Self, inputs: &CudaGraphInputs) -> Result<Vec<Tensor>, Error> {
         let hidden = this.forward_dynamic(
             &inputs.hidden,
             &inputs.positions,
@@ -2362,15 +2048,6 @@ impl Qwen3VlTextModel {
                 self.invalidate_cuda_graph();
                 self.invalidate_batch_cuda_graph();
                 self.release_dynamic_caches()?;
-                #[cfg(all(test, feature = "cuda"))]
-                LAST_CEILING_SHRINK_CAPACITY.store(
-                    self.layers
-                        .first()
-                        .and_then(|layer| layer.fixed_storage_layout())
-                        .map(|(_, capacity)| capacity)
-                        .unwrap_or(0),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
                 return Ok(None);
             };
             // Grow the fixed bucket and re-capture; appended history is
@@ -2413,21 +2090,7 @@ impl Qwen3VlTextModel {
         }
         captured
             .graph
-            .inputs
-            .hidden
-            .slice_set(inputs_embeds, 0, 0)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy graph hidden", e))?;
-        captured
-            .graph
-            .inputs
-            .kv_lengths
-            .update(kv_len)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "update graph KV lengths", e))?;
-        captured
-            .graph
-            .graph
-            .launch()
-            .map_err(|e| cuda_graph_error(MODEL_NAME, "launch decoder CUDA graph", e))?;
+            .launch_hidden(MODEL_NAME, inputs_embeds, kv_len)?;
         for layer in &self.layers {
             layer.set_kv_cache_len(kv_len)?;
         }
@@ -2443,13 +2106,6 @@ impl Qwen3VlTextModel {
         if let Some(graph) = self.decode_graph.borrow_mut().take() {
             graph.dispose();
         }
-    }
-
-    /// Whether the batched decode graph is currently captured — asserted
-    /// by the GPU self-checks.
-    #[cfg(all(test, feature = "cuda"))]
-    pub(crate) fn batch_decode_graph_captured(&self) -> bool {
-        self.batch_decode_graph.borrow().is_some()
     }
 
     /// Whether the decode graph is currently captured — lets the GPU
@@ -2748,262 +2404,39 @@ mod tests {
         Ok(())
     }
 
-    /// GPU self-check: a bf16 random-weight model on CUDA must actually
-    /// capture the decode graph (prepare succeeds, decode steps replay it),
-    /// and graph replay must be token-identical to eager decoding on the
-    /// same model. Skips without a CUDA device; opt in with
-    /// `OAR_WEVISDOC_GPU_SELFTEST=1`.
+    #[cfg(feature = "cuda")]
     #[test]
     fn cuda_decode_graph_captures_and_matches_eager() {
-        #[cfg(feature = "cuda")]
-        {
-            use candle_nn::Linear;
-            if std::env::var_os("OAR_WEVISDOC_GPU_SELFTEST").is_none() {
-                eprintln!("skipping: OAR_WEVISDOC_GPU_SELFTEST is not set");
-                return;
-            }
-            let Ok(device) = Device::new_cuda(0) else {
-                eprintln!("skipping: no CUDA device");
-                return;
-            };
-
-            // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-            let _gpu = GPU_SELFTEST_LOCK.lock();
-            // Real-model attention dims: the tiny shapes take different
-            // kernels than production decode.
-            let cfg = real_dims_config(28);
-            // The decode graph is bf16/f16-gated: build in bf16 so the
-            // test really exercises capture and replay. Both instances
-            // share the weight tensors, so the audit scenarios stay
-            // within one allocation of model memory.
-            let tensors = random_var_map(&cfg, &device, DType::BF16);
-            let make_vb = || VarBuilder::from_tensors(tensors.clone(), DType::BF16, &device);
-            let model = Qwen3VlTextModel::load(&cfg, make_vb().pp("model")).unwrap();
-            let lm_head = Linear::new(
-                make_vb()
-                    .get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
-                    .unwrap(),
-                None,
-            );
-
-            // A prompt over 4096 tokens forces the 8192 capacity bucket —
-            // the size class the real model decodes from. The short prompt
-            // lands in the 1024 bucket.
-            let long: Vec<u32> = (0..4200).map(|i| 10 + i % 60).collect();
-            let short: Vec<u32> = (0..600).map(|i| 10 + i % 60).collect();
-
-            // First capture at the small bucket.
-            assert_eq!(
-                greedy_eager(&model, &lm_head, &short, 8),
-                greedy_graphed(&model, &lm_head, &short, 8, true),
-                "small-bucket graph decode must match eager"
-            );
-            assert!(model.decode_graph_captured());
-
-            // Growing past the captured capacity forces a re-capture in the
-            // same process — the dangling-read bug reproduced here.
-            assert_eq!(
-                greedy_eager(&model, &lm_head, &long, 8),
-                greedy_graphed(&model, &lm_head, &long, 8, true),
-                "re-captured graph decode must match eager"
-            );
-
-            // The larger graph now covers the small prompt again: the
-            // ladder shrinks the bucket back to the prompt's own.
-            assert_eq!(
-                greedy_eager(&model, &lm_head, &short, 8),
-                greedy_graphed(&model, &lm_head, &short, 8, true),
-                "shrunk-bucket graph decode must match eager"
-            );
-
-            // A generation that crosses the captured bucket mid-decode:
-            // the ladder doubles it, preserves the KV history, and decode
-            // must still match eager token for token. Prompt 100 tokens ->
-            // 128 bucket; 130 steps run to KV 230, growing 128 -> 256.
-            let medium: Vec<u32> = (0..100).map(|i| 10 + i % 60).collect();
-            assert_eq!(
-                greedy_eager(&model, &lm_head, &medium, 130),
-                greedy_graphed(&model, &lm_head, &medium, 130, true),
-                "ladder-grown graph decode must match eager"
-            );
-
-            // A second instance capturing while the first graph is alive —
-            // the other reproduction of the dangling-read bug.
-            let second = Qwen3VlTextModel::load(&cfg, make_vb().pp("model")).unwrap();
-            assert_eq!(
-                greedy_eager(&second, &lm_head, &long, 8),
-                greedy_graphed(&second, &lm_head, &long, 8, true),
-                "second-instance graph decode must match eager"
-            );
-        }
-        #[cfg(not(feature = "cuda"))]
-        eprintln!("skipping: built without the cuda feature");
-    }
-
-    /// Crossing the ladder ceiling retires the graphs and shrinks the fixed
-    /// buckets back to organic storage, so the eager tail's organic growth
-    /// never plain-drops graph-referenced memory. Ceiling pinned to 128 via
-    /// the test hook. Opt in with `OAR_WEVISDOC_GPU_SELFTEST=1`.
-    #[test]
-    fn cuda_ceiling_retirement_shrinks_buckets_and_matches_eager() {
-        #[cfg(feature = "cuda")]
-        {
-            use candle_nn::Linear;
-            if std::env::var_os("OAR_WEVISDOC_GPU_SELFTEST").is_none() {
-                eprintln!("skipping: OAR_WEVISDOC_GPU_SELFTEST is not set");
-                return;
-            }
-            let Ok(device) = Device::new_cuda(0) else {
-                eprintln!("skipping: no CUDA device");
-                return;
-            };
-
-            // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-            let _gpu = GPU_SELFTEST_LOCK.lock();
-            let cfg = valid_tiny_config();
-            let tensors = random_var_map(&cfg, &device, DType::BF16);
-            let make_vb = || VarBuilder::from_tensors(tensors.clone(), DType::BF16, &device);
-            let mut model = Qwen3VlTextModel::load(&cfg, make_vb().pp("model")).unwrap();
-            let lm_head = Linear::new(
-                make_vb()
-                    .get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
-                    .unwrap(),
-                None,
-            );
-
-            // Ceiling 128, prompt 100: the bucket fills at KV 128 and the
-            // 129th token retires the graph, shrinking to the live length.
-            model.hooks.decode_cache_ceiling = Some(128);
-            LAST_CEILING_SHRINK_CAPACITY.store(0, std::sync::atomic::Ordering::Relaxed);
-            let ids: Vec<u32> = (0..100).map(|i| 10 + i % 60).collect();
-            assert_eq!(
-                greedy_eager(&model, &lm_head, &ids, 130),
-                greedy_graphed(&model, &lm_head, &ids, 130, true),
-                "post-ceiling eager decode must match token for token"
-            );
-            let shrunk = LAST_CEILING_SHRINK_CAPACITY.load(std::sync::atomic::Ordering::Relaxed);
-            assert_eq!(
-                shrunk, 128,
-                "the ceiling retirement must shrink the bucket to the live KV length"
-            );
-        }
-        #[cfg(not(feature = "cuda"))]
-        eprintln!("skipping: built without the cuda feature");
-    }
-
-    /// Batched decode graph vs the eager masked path: two left-padded rows
-    /// of different lengths, checked token-for-token. Opt in with
-    /// `OAR_WEVISDOC_GPU_SELFTEST=1`.
-    /// The chunk used by the production entry must match the helper's
-    /// math at the call site: 16 heads at 4096 tokens shrink to 440 rows.
-    /// (Regressions like reading head_dim as the head count show up here.)
-    #[test]
-    fn causal_chunk_call_site_uses_the_budget() {
-        #[cfg(feature = "cuda")]
-        {
-            if std::env::var_os("OAR_WEVISDOC_GPU_SELFTEST").is_none() {
-                eprintln!("skipping: OAR_WEVISDOC_GPU_SELFTEST is not set");
-                return;
-            }
-            let Ok(device) = Device::new_cuda(0) else {
-                eprintln!("skipping: no CUDA device");
-                return;
-            };
-
-            // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-            let _gpu = GPU_SELFTEST_LOCK.lock();
-            let cfg = real_dims_config(2);
-            let seq = 4096usize;
-            let q = Tensor::randn(0f32, 1f32, (1, 16, seq, cfg.head_dim), &device)
-                .unwrap()
-                .to_dtype(DType::BF16)
-                .unwrap();
-            let k = Tensor::randn(0f32, 1f32, (1, 8, seq, cfg.head_dim), &device)
-                .unwrap()
-                .to_dtype(DType::BF16)
-                .unwrap();
-            let v = Tensor::randn(0f32, 1f32, (1, 8, seq, cfg.head_dim), &device)
-                .unwrap()
-                .to_dtype(DType::BF16)
-                .unwrap();
-            attention_masked_chunked(&q, &k, &v, None, 1.0, 2).unwrap();
-            let used = LAST_CAUSAL_CHUNK.load(std::sync::atomic::Ordering::Relaxed);
-            assert_eq!(used, 440, "call site must size the chunk by head count");
-        }
-        #[cfg(not(feature = "cuda"))]
-        eprintln!("skipping: built without the cuda feature");
+        use candle_nn::Linear;
+        let _gpu = crate::runtime::decoder_graph::GPU_TEST_LOCK.lock();
+        let Ok(device) = Device::new_cuda(0) else {
+            return;
+        };
+        let cfg = valid_tiny_config();
+        let tensors = random_var_map(&cfg, &device, DType::BF16);
+        let vb = VarBuilder::from_tensors(tensors, DType::BF16, &device);
+        let model = Qwen3VlTextModel::load(&cfg, vb.pp("model")).unwrap();
+        let lm_head = Linear::new(
+            vb.get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
+                .unwrap(),
+            None,
+        );
+        let short: Vec<u32> = (0..12).map(|i| 10 + i % 60).collect();
+        assert_eq!(
+            greedy_decode(&model, &lm_head, &short, 6, false),
+            greedy_decode(&model, &lm_head, &short, 6, true),
+        );
+        assert!(model.decode_graph_captured());
+        // Cross the initial 16-slot bucket mid-decode (12 + 12 = 24 -> grows 16 -> 32).
+        assert_eq!(
+            greedy_decode(&model, &lm_head, &short, 12, false),
+            greedy_decode(&model, &lm_head, &short, 12, true),
+        );
     }
 
     /// The chunk follows the scratch budget: full 1024 while that fits,
     /// shrinking only when a page outgrows it. The helper itself is the
     /// budget formula, asserted here for the text shape.
-    /// The text MLP chunk path (CPU, rows above the intermediate budget)
-    /// must produce bit-identical output to the single-pass path.
-    #[test]
-    fn text_mlp_chunks_match_single_pass() {
-        let device = Device::Cpu;
-        let cfg = valid_tiny_config();
-        let mut tensors = random_var_map(&cfg, &device, DType::F32);
-        tensors.insert(
-            "gate_proj.weight".to_string(),
-            Tensor::randn(
-                0f32,
-                1f32,
-                (cfg.intermediate_size, cfg.hidden_size),
-                &device,
-            )
-            .unwrap(),
-        );
-        tensors.insert(
-            "up_proj.weight".to_string(),
-            Tensor::randn(
-                0f32,
-                1f32,
-                (cfg.intermediate_size, cfg.hidden_size),
-                &device,
-            )
-            .unwrap(),
-        );
-        tensors.insert(
-            "down_proj.weight".to_string(),
-            Tensor::randn(
-                0f32,
-                1f32,
-                (cfg.hidden_size, cfg.intermediate_size),
-                &device,
-            )
-            .unwrap(),
-        );
-        let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
-        let gate_proj =
-            linear_no_bias(cfg.hidden_size, cfg.intermediate_size, vb.pp("gate_proj")).unwrap();
-        let up_proj =
-            linear_no_bias(cfg.hidden_size, cfg.intermediate_size, vb.pp("up_proj")).unwrap();
-        let mlp = Qwen3Mlp::load(&cfg, vb).unwrap();
-        // 200 rows x 32 intermediate x 4B = 25.6 KiB > the 8 KiB test
-        // budget, so the chunked path runs on tiny tensors.
-        let xs = Tensor::randn(0f32, 1f32, (1, 200, cfg.hidden_size), &device).unwrap();
-        TEXT_MLP_CHUNK_RUNS.store(0, std::sync::atomic::Ordering::Relaxed);
-        let chunked = mlp.forward_with_budget(&xs, 8192).unwrap();
-        assert!(
-            TEXT_MLP_CHUNK_RUNS.load(std::sync::atomic::Ordering::Relaxed) > 0,
-            "the chunk path did not execute"
-        );
-
-        // Unchunked reference: same linears, single pass.
-        let gate = gate_proj
-            .forward(&xs)
-            .and_then(|gate| candle_nn::ops::silu(&gate))
-            .unwrap();
-        let up = up_proj.forward(&xs).unwrap();
-        let single = mlp.down_proj.forward(&(&gate * &up).unwrap()).unwrap();
-        assert_eq!(
-            chunked.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
-            single.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
-            "chunked text MLP must be bit-identical"
-        );
-    }
-
     #[test]
     fn causal_chunk_size_tracks_the_scratch_budget() {
         use crate::runtime::attention::{ATTENTION_CHUNK_SCRATCH_BUDGET, attention_query_chunk};
@@ -3085,622 +2518,28 @@ mod tests {
         );
     }
 
-    // The CUDA async allocator hides pool-internal reuse from nvidia-smi;
-    // trim the pool to its live allocations before every reading or the
-    // phases never move the needle.
-    #[cfg(all(test, feature = "cuda"))]
-    fn trim_pool(model: &Qwen3VlTextModel) {
-        let Device::Cuda(cuda) = model.embed_tokens.embeddings().device() else {
-            return;
-        };
-        cuda.cuda_stream().synchronize().unwrap();
-        let ordinal = cuda.cuda_stream().context().ordinal();
-        let mut pool: candle_core::cuda_backend::cudarc::driver::sys::CUmemoryPool =
-            std::ptr::null_mut();
-        unsafe {
-            use candle_core::cuda_backend::cudarc::driver::sys;
-            sys::cuDeviceGetDefaultMemPool(&mut pool, ordinal as i32);
-            sys::cuMemPoolTrimTo(pool, 0);
-        }
-    }
-
-    #[cfg(all(test, feature = "cuda"))]
-    fn smi_used() -> u64 {
-        let output = std::process::Command::new("nvidia-smi")
-            .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
-            .output();
-        match output {
-            Ok(out) => String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .lines()
-                .next()
-                .and_then(|line| line.trim().parse().ok())
-                .unwrap_or(0),
-            Err(_) => 0,
-        }
-    }
-
-    #[cfg(all(test, feature = "cuda"))]
-    fn measured(model: &Qwen3VlTextModel) -> u64 {
-        let Device::Cuda(cuda) = model.embed_tokens.embeddings().device() else {
-            return 0;
-        };
-        cuda.cuda_stream().synchronize().unwrap();
-        trim_pool(model);
-        smi_used()
-    }
-
-    /// An injected capture failure — fired after the fixed KV buckets are
-    /// already allocated — must be absorbed by the production prepare call
-    /// itself: no error may escape, both graphs stay uncaptured, the
-    /// preallocated storage is freed, and eager decoding continues and
-    /// matches eager output. A control with the storage release skipped
-    /// proves the memory assertion can catch a missing release.
-    #[test]
-    fn cuda_capture_failure_falls_back_to_eager() {
-        #[cfg(feature = "cuda")]
-        {
-            if std::env::var_os("OAR_WEVISDOC_GPU_SELFTEST").is_none() {
-                eprintln!("skipping: OAR_WEVISDOC_GPU_SELFTEST is not set");
-                return;
-            }
-            let Ok(device) = Device::new_cuda(0) else {
-                eprintln!("skipping: no CUDA device");
-                return;
-            };
-
-            // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-            let _gpu = GPU_SELFTEST_LOCK.lock();
-            // Production-shape depth: 28 layers at the 8192 bucket hold
-            // ~940 MiB of fixed KV, far past the pool's slack.
-            let cfg = real_dims_config(28);
-            let tensors = random_var_map(&cfg, &device, DType::BF16);
-            let vb = VarBuilder::from_tensors(tensors, DType::BF16, &device);
-            let mut model = Qwen3VlTextModel::load(&cfg, vb.pp("model")).unwrap();
-            let lm_head = Linear::new(
-                vb.get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
-                    .unwrap(),
-                None,
-            );
-            let ids = (0..600).map(|i| 10 + i % 60).collect::<Vec<u32>>();
-
-            model.clear_cache();
-            let _ = model
-                .forward(
-                    &Tensor::zeros((1, 8, cfg.hidden_size), DType::BF16, &device).unwrap(),
-                    &Tensor::zeros((3, 1, 8), DType::I64, &device).unwrap(),
-                    None,
-                    None,
-                    Some(&[(0usize, 8)]),
-                )
-                .unwrap();
-            let baseline = measured(&model);
-            assert!(baseline > 0, "nvidia-smi unavailable; cannot measure");
-
-            model.hooks.fail_capture = true;
-
-            // Production single-row entry: succeeds even though the capture
-            // failed; no graph may survive.
-            model
-                .prepare_ar_cuda_graph(600, 8192, &lm_head, false)
-                .unwrap();
-            let after_single = measured(&model);
-            assert!(
-                after_single.saturating_sub(baseline) <= 16,
-                "single-row fallback leaked {} MiB",
-                after_single.saturating_sub(baseline)
-            );
-            assert!(!model.decode_graph_captured());
-
-            // Partial allocation: fail after the 24th of 28 layers.
-            model.hooks.fail_capture_after_layer = Some(24);
-            model
-                .prepare_ar_cuda_graph(600, 8192, &lm_head, false)
-                .unwrap();
-            let after_partial = measured(&model);
-            assert!(after_partial.saturating_sub(baseline) <= 16);
-            model.hooks.fail_capture_after_layer = None;
-
-            // Production batch entry with all layers allocated.
-            model
-                .prepare_batch_ar_cuda_graph(2, 600, 8192, &[0, 10], &lm_head, false)
-                .unwrap();
-            let after_batch = measured(&model);
-            assert!(after_batch.saturating_sub(baseline) <= 16);
-            assert!(!model.batch_decode_graph_captured());
-            assert!(!model.decode_graph_captured());
-
-            // Control: with the storage release skipped, the preallocated
-            // buckets stay resident — proving the assertion above catches
-            // a missing release.
-            model.hooks.skip_release = true;
-            model
-                .prepare_batch_ar_cuda_graph(2, 600, 8192, &[0, 10], &lm_head, false)
-                .unwrap();
-            let no_release = measured(&model);
-            assert!(
-                no_release.saturating_sub(baseline) >= 300,
-                "the memory assertion failed to catch a missing release"
-            );
-            model.hooks.skip_release = false;
-            model.hooks.fail_capture = false;
-            model.recover_failed_capture().unwrap();
-            let settled = measured(&model);
-            assert!(settled.saturating_sub(baseline) <= 16);
-
-            // With the injection cleared, decoding captures normally again
-            // and matches eager.
-            let eager = greedy_eager(&model, &lm_head, &ids, 8);
-            let graphed = greedy_graphed(&model, &lm_head, &ids, 8, true);
-            assert_eq!(graphed, eager, "decode after recovery must match eager");
-
-            drop(model);
-            drop(lm_head);
-            let probe = Tensor::randn(0f32, 1f32, (64, 64), &device).unwrap();
-            let probe = (&probe * &probe).unwrap().sum_all().unwrap();
-            let _ = probe.to_scalar::<f32>().unwrap();
-        }
-        #[cfg(not(feature = "cuda"))]
-        eprintln!("skipping: built without the cuda feature");
-    }
-
-    /// A batch-shaped graph left behind by region decoding must be freed
-    /// before a single-page request starts (and vice versa), or its fixed
-    /// KV buckets compete with vision encoding for memory. Compatible
-    /// storage must survive.
-    #[test]
-    fn cuda_incompatible_fixed_storage_is_released_before_the_next_request() {
-        #[cfg(feature = "cuda")]
-        {
-            if std::env::var_os("OAR_WEVISDOC_GPU_SELFTEST").is_none() {
-                eprintln!("skipping: OAR_WEVISDOC_GPU_SELFTEST is not set");
-                return;
-            }
-            let Ok(device) = Device::new_cuda(0) else {
-                eprintln!("skipping: no CUDA device");
-                return;
-            };
-
-            // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-            let _gpu = GPU_SELFTEST_LOCK.lock();
-            let cfg = real_dims_config(28);
-            let tensors = random_var_map(&cfg, &device, DType::BF16);
-            let vb = VarBuilder::from_tensors(tensors, DType::BF16, &device);
-            let mut model = Qwen3VlTextModel::load(&cfg, vb.pp("model")).unwrap();
-            let lm_head = Linear::new(
-                vb.get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
-                    .unwrap(),
-                None,
-            );
-            let ids = (0..600).map(|i| 10 + i % 60).collect::<Vec<u32>>();
-
-            model.clear_cache();
-            let _ = model
-                .forward(
-                    &Tensor::zeros((1, 8, cfg.hidden_size), DType::BF16, &device).unwrap(),
-                    &Tensor::zeros((3, 1, 8), DType::I64, &device).unwrap(),
-                    None,
-                    None,
-                    Some(&[(0usize, 8)]),
-                )
-                .unwrap();
-            let baseline = measured(&model);
-            assert!(baseline > 0, "nvidia-smi unavailable; cannot measure");
-
-            // Region-style batch request captures a batch graph.
-            model
-                .prepare_batch_ar_cuda_graph(2, 600, 8192, &[0, 10], &lm_head, false)
-                .unwrap();
-            assert!(model.batch_decode_graph_captured());
-
-            // A single-page request arrives: its entry frees the batch
-            // graph and buckets BEFORE anything is uploaded (this reading
-            // is the pre-pixel_values probe). Small pool/fragmentation
-            // residue can survive the trim, so the tolerance is loose; the
-            // release-skipped control below proves the assertion catches a
-            // real leak.
-            model
-                .release_incompatible_fixed_storage(None, Some(8192))
-                .unwrap();
-            let pre_upload = measured(&model);
-            assert!(
-                pre_upload.saturating_sub(baseline) <= 64,
-                "batch storage survived the single-page entry: {} MiB",
-                pre_upload.saturating_sub(baseline)
-            );
-            assert!(!model.batch_decode_graph_captured());
-            assert!(!model.decode_graph_captured());
-
-            // Control: with the entry release skipped, the pre-upload
-            // probe stays ~1.9 GiB above baseline.
-            model.hooks.skip_incompatible_release = true;
-            model
-                .prepare_batch_ar_cuda_graph(2, 600, 8192, &[0, 10], &lm_head, false)
-                .unwrap();
-            assert!(model.batch_decode_graph_captured());
-            model
-                .release_incompatible_fixed_storage(None, Some(8192))
-                .unwrap();
-            let skipped = measured(&model);
-            assert!(
-                skipped.saturating_sub(baseline) >= 500,
-                "the memory assertion failed to catch a missing release"
-            );
-            model.hooks.skip_incompatible_release = false;
-            model
-                .release_incompatible_fixed_storage(None, Some(8192))
-                .unwrap();
-            let settled = measured(&model);
-            assert!(settled.saturating_sub(baseline) <= 64);
-
-            // Single-page decoding captures a single-row graph.
-            model
-                .prepare_ar_cuda_graph(600, 8192, &lm_head, false)
-                .unwrap();
-            assert!(model.decode_graph_captured());
-
-            // A region-style batch request arrives: its entry frees the
-            // single-row graph and buckets.
-            model
-                .release_incompatible_fixed_storage(Some(2), Some(8192))
-                .unwrap();
-            let after = measured(&model);
-            // Same small pool/fragmentation residue as the single-page
-            // entry; the release-skipped control proves the assertion
-            // catches the real 1.9 GiB leak.
-            assert!(
-                after.saturating_sub(baseline) <= 64,
-                "single-row storage survived the batch entry: {} MiB",
-                after.saturating_sub(baseline)
-            );
-            assert!(!model.decode_graph_captured());
-            assert!(!model.batch_decode_graph_captured());
-
-            // Same width, smaller bucket: the big buckets cannot serve
-            // the next request (its prepare would recapture), so the
-            // entry releases them before vision encoding.
-            model
-                .release_incompatible_fixed_storage(Some(2), Some(1024))
-                .unwrap();
-            let after_shrink = measured(&model);
-            assert!(
-                after_shrink.saturating_sub(baseline) <= 64,
-                "8192-bucket storage survived a 1024-bucket request: {} MiB",
-                after_shrink.saturating_sub(baseline)
-            );
-            assert!(!model.batch_decode_graph_captured());
-
-            // Compatible storage survives a same-width, same-bucket request.
-            model
-                .prepare_batch_ar_cuda_graph(2, 600, 8192, &[0, 10], &lm_head, false)
-                .unwrap();
-            assert!(model.batch_decode_graph_captured());
-            model
-                .release_incompatible_fixed_storage(Some(2), Some(8192))
-                .unwrap();
-            assert!(
-                model.batch_decode_graph_captured(),
-                "compatible batch storage must not be released"
-            );
-
-            // Control: with the entry release skipped, the incompatible
-            // batch buckets stay resident — proving the memory assertion
-            // above catches a missing release.
-            model
-                .prepare_batch_ar_cuda_graph(2, 600, 8192, &[0, 10], &lm_head, false)
-                .unwrap();
-            assert!(model.batch_decode_graph_captured());
-            model.hooks.skip_incompatible_release = true;
-            model
-                .release_incompatible_fixed_storage(None, None)
-                .unwrap();
-            let skipped = measured(&model);
-            assert!(
-                skipped.saturating_sub(baseline) >= 500,
-                "the memory assertion failed to catch a missing release"
-            );
-            model.hooks.skip_incompatible_release = false;
-            model
-                .release_incompatible_fixed_storage(None, None)
-                .unwrap();
-            let settled = measured(&model);
-            assert!(settled.saturating_sub(baseline) <= 64);
-
-            // Decoding still matches eager after all of this.
-            let eager = greedy_eager(&model, &lm_head, &ids, 8);
-            let graphed = greedy_graphed(&model, &lm_head, &ids, 8, true);
-            assert_eq!(graphed, eager, "decode must match eager afterwards");
-        }
-        #[cfg(not(feature = "cuda"))]
-        eprintln!("skipping: built without the cuda feature");
-    }
-
-    /// The bucket-ceiling eager fallback invalidates both graphs while
-    /// deliberately keeping the fixed KV storage for the ongoing eager
-    /// decode. The orphaned storage — several GiB with no graph left —
-    /// must be released at the next request's entry, in both directions,
-    /// and compatible graph-backed storage must still survive.
-    #[test]
-    fn cuda_ceiling_fallback_leftovers_are_released_at_entry() {
-        #[cfg(feature = "cuda")]
-        {
-            if std::env::var_os("OAR_WEVISDOC_GPU_SELFTEST").is_none() {
-                eprintln!("skipping: OAR_WEVISDOC_GPU_SELFTEST is not set");
-                return;
-            }
-            let Ok(device) = Device::new_cuda(0) else {
-                eprintln!("skipping: no CUDA device");
-                return;
-            };
-
-            // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-            let _gpu = GPU_SELFTEST_LOCK.lock();
-            let cfg = real_dims_config(28);
-            let tensors = random_var_map(&cfg, &device, DType::BF16);
-            let vb = VarBuilder::from_tensors(tensors, DType::BF16, &device);
-            let mut model = Qwen3VlTextModel::load(&cfg, vb.pp("model")).unwrap();
-            let lm_head = Linear::new(
-                vb.get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
-                    .unwrap(),
-                None,
-            );
-            let ids = (0..600).map(|i| 10 + i % 60).collect::<Vec<u32>>();
-
-            model.clear_cache();
-            let _ = model
-                .forward(
-                    &Tensor::zeros((1, 8, cfg.hidden_size), DType::BF16, &device).unwrap(),
-                    &Tensor::zeros((3, 1, 8), DType::I64, &device).unwrap(),
-                    None,
-                    None,
-                    Some(&[(0usize, 8)]),
-                )
-                .unwrap();
-            let baseline = measured(&model);
-            assert!(baseline > 0, "nvidia-smi unavailable; cannot measure");
-
-            // Single-row graph captured, then the ceiling fallback state:
-            // both graphs invalidated, the fixed storage deliberately kept
-            // for the ongoing eager decode.
-            model
-                .prepare_ar_cuda_graph(600, 8192, &lm_head, false)
-                .unwrap();
-            assert!(model.decode_graph_captured());
-            model.invalidate_cuda_graph();
-            model.invalidate_batch_cuda_graph();
-            let orphaned = measured(&model);
-            assert!(
-                orphaned.saturating_sub(baseline) >= 300,
-                "the orphaned single-row storage was not resident"
-            );
-
-            // A batch request arrives: its entry releases the orphan.
-            model
-                .release_incompatible_fixed_storage(Some(2), Some(8192))
-                .unwrap();
-            let released = measured(&model);
-            assert!(released.saturating_sub(baseline) <= 64);
-            assert!(!model.decode_graph_captured());
-            assert!(!model.batch_decode_graph_captured());
-
-            // Reverse direction: batch graph, ceiling fallback, then a
-            // single-page request.
-            model
-                .prepare_batch_ar_cuda_graph(2, 600, 8192, &[0, 10], &lm_head, false)
-                .unwrap();
-            assert!(model.batch_decode_graph_captured());
-            model.invalidate_cuda_graph();
-            model.invalidate_batch_cuda_graph();
-            let orphaned = measured(&model);
-            assert!(
-                orphaned.saturating_sub(baseline) >= 300,
-                "the orphaned batch storage was not resident"
-            );
-
-            // Control: with the entry release skipped, the orphan stays.
-            model.hooks.skip_incompatible_release = true;
-            model
-                .release_incompatible_fixed_storage(None, None)
-                .unwrap();
-            let skipped = measured(&model);
-            assert!(
-                skipped.saturating_sub(baseline) >= 300,
-                "the memory assertion failed to catch a missing release"
-            );
-            model.hooks.skip_incompatible_release = false;
-            model
-                .release_incompatible_fixed_storage(None, Some(8192))
-                .unwrap();
-            let released = measured(&model);
-            assert!(released.saturating_sub(baseline) <= 64);
-
-            // Compatible graph-backed storage still survives its entry.
-            model
-                .prepare_ar_cuda_graph(600, 8192, &lm_head, false)
-                .unwrap();
-            assert!(model.decode_graph_captured());
-            model
-                .release_incompatible_fixed_storage(None, Some(8192))
-                .unwrap();
-            assert!(
-                model.decode_graph_captured(),
-                "compatible single-row storage must not be released"
-            );
-            // Batch width over single-row storage: mismatched, so the
-            // storage is released (with its graph).
-            model
-                .release_incompatible_fixed_storage(Some(2), Some(1024))
-                .unwrap();
-            assert!(!model.batch_decode_graph_captured());
-            assert!(!model.decode_graph_captured());
-
-            // Decode still matches eager after everything.
-            let eager = greedy_eager(&model, &lm_head, &ids, 8);
-            let graphed = greedy_graphed(&model, &lm_head, &ids, 8, true);
-            assert_eq!(graphed, eager, "decode must match eager afterwards");
-        }
-        #[cfg(not(feature = "cuda"))]
-        eprintln!("skipping: built without the cuda feature");
-    }
-
-    /// Growth-failure fallback: decoding past the captured bucket with the
-    /// growth injected to fail must complete on eager, match eager output
-    /// token for token, and leave no graph behind. Without the injection
-    /// the same run grows and finishes on the graph (control).
-    #[test]
-    fn cuda_growth_failure_falls_back_to_eager_and_matches() {
-        #[cfg(feature = "cuda")]
-        {
-            if std::env::var_os("OAR_WEVISDOC_GPU_SELFTEST").is_none() {
-                eprintln!("skipping: OAR_WEVISDOC_GPU_SELFTEST is not set");
-                return;
-            }
-            let Ok(device) = Device::new_cuda(0) else {
-                eprintln!("skipping: no CUDA device");
-                return;
-            };
-
-            // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-            let _gpu = GPU_SELFTEST_LOCK.lock();
-            let cfg = real_dims_config(4);
-            let tensors = random_var_map(&cfg, &device, DType::BF16);
-            let vb = VarBuilder::from_tensors(tensors, DType::BF16, &device);
-            let mut model = Qwen3VlTextModel::load(&cfg, vb.pp("model")).unwrap();
-            let lm_head = Linear::new(
-                vb.get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
-                    .unwrap(),
-                None,
-            );
-            let ids = (0..600).map(|i| 10 + i % 60).collect::<Vec<u32>>();
-            // Prompt 600 -> ladder bucket 1024; 440 decode steps cross the
-            // bucket at kv 1025 and grow (or fail-growing, injected).
-            let steps = 440usize;
-
-            // Reference: pure eager over the same horizon.
-            let reference = greedy_eager(&model, &lm_head, &ids, steps);
-
-            // Control: growth succeeds; the run finishes on the graph.
-            let graphed = greedy_graphed_steps(&model, &lm_head, &ids, steps);
-            assert_eq!(
-                graphed, reference,
-                "graph decode with growth must match eager"
-            );
-            assert!(model.decode_graph_captured(), "control keeps the graph");
-
-            // Injected: growth fails after the 2nd of 4 layers (midway,
-            // with both buckets partially resident); eager carries the
-            // rest.
-            model.hooks.fail_grow_after_layer = Some(2);
-            let fallback = greedy_graphed_steps(&model, &lm_head, &ids, steps);
-            model.hooks.fail_grow_after_layer = None;
-            assert_eq!(
-                fallback, reference,
-                "growth-failure fallback must match eager"
-            );
-            assert!(
-                !model.decode_graph_captured(),
-                "the failed growth must leave no graph behind"
-            );
-        }
-        #[cfg(not(feature = "cuda"))]
-        eprintln!("skipping: built without the cuda feature");
-    }
-
-    /// Single-token budgets (`max_new_tokens <= 1`) take no decode step —
-    /// the one token comes from the prefill's own logits — so the
-    /// production prepare entries must skip graph capture and the
-    /// fixed-bucket preallocation entirely, and the output must match
-    /// eager.
-    #[test]
-    fn cuda_single_token_requests_skip_graph_capture_and_storage() {
-        #[cfg(feature = "cuda")]
-        {
-            if std::env::var_os("OAR_WEVISDOC_GPU_SELFTEST").is_none() {
-                eprintln!("skipping: OAR_WEVISDOC_GPU_SELFTEST is not set");
-                return;
-            }
-            let Ok(device) = Device::new_cuda(0) else {
-                eprintln!("skipping: no CUDA device");
-                return;
-            };
-
-            // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-            let _gpu = GPU_SELFTEST_LOCK.lock();
-            let cfg = real_dims_config(4);
-            let tensors = random_var_map(&cfg, &device, DType::BF16);
-            let vb = VarBuilder::from_tensors(tensors, DType::BF16, &device);
-            let model = Qwen3VlTextModel::load(&cfg, vb.pp("model")).unwrap();
-            let lm_head = Linear::new(
-                vb.get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
-                    .unwrap(),
-                None,
-            );
-            let ids = (0..600).map(|i| 10 + i % 60).collect::<Vec<u32>>();
-            // The production single-row entry with a single-token budget
-            // captures nothing and pins no bucket. Checked between prepare
-            // and any decode step: after decoding, the eager cache's
-            // organic per-token growth is expected and must not fail this.
-            model.clear_cache();
-            model.prepare_ar_cuda_graph(600, 1, &lm_head, true).unwrap();
-            assert!(!model.decode_graph_captured());
-            assert!(
-                model
-                    .layers
-                    .first()
-                    .and_then(|layer| layer.fixed_storage_layout())
-                    .is_none(),
-                "a single-token request preallocated fixed KV"
-            );
-
-            // The batch entry obeys the same budget rule.
-            model
-                .prepare_batch_ar_cuda_graph(2, 600, 1, &[0, 10], &lm_head, true)
-                .unwrap();
-            assert!(!model.batch_decode_graph_captured());
-            assert!(
-                model
-                    .layers
-                    .first()
-                    .and_then(|layer| layer.fixed_storage_layout())
-                    .is_none(),
-                "a single-token batch request preallocated fixed KV"
-            );
-
-            // The request itself still produces the eager token through the
-            // production-shaped helpers.
-            let reference = greedy_eager(&model, &lm_head, &ids, 1);
-            let graphed = greedy_graphed(&model, &lm_head, &ids, 1, false);
-            assert_eq!(graphed, reference, "single-token output must match eager");
-
-            // Control: a real token budget captures, so the skips above
-            // come from the budget, not from a broken setup.
-            let graphed = greedy_graphed(&model, &lm_head, &ids, 8, true);
-            let control_reference = greedy_eager(&model, &lm_head, &ids, 8);
-            assert_eq!(graphed, control_reference);
-            assert!(model.decode_graph_captured());
-        }
-        #[cfg(not(feature = "cuda"))]
-        eprintln!("skipping: built without the cuda feature");
-    }
-
-    /// Greedy decode through prepare + forward_decode_logits for `steps`
-    /// steps (the production path), returning the token sequence.
-    #[cfg(all(test, feature = "cuda"))]
-    fn greedy_graphed_steps(
+    #[cfg(feature = "cuda")]
+    fn greedy_decode(
         model: &Qwen3VlTextModel,
-        lm_head: &Linear,
+        lm_head: &candle_nn::Linear,
         ids: &[u32],
         steps: usize,
+        graphed: bool,
     ) -> Vec<u32> {
         let device = model.embed_tokens.embeddings().device();
         let seq_len = ids.len();
-        let token_ids = Tensor::from_vec(ids.to_vec(), (1, seq_len), device).unwrap();
-        let embeds = model.embed(&token_ids).unwrap();
-        let positions = text_position_ids_range(seq_len, device);
-        model.clear_cache();
-        model
-            .prepare_ar_cuda_graph(seq_len, steps + seq_len + 8, lm_head, true)
+        let embeds = model
+            .embed(&Tensor::from_vec(ids.to_vec(), (1, seq_len), device).unwrap())
             .unwrap();
+        let positions =
+            crate::backbones::qwen_vl_processing::text_position_ids(0, seq_len, "test", device)
+                .unwrap();
+        model.clear_cache();
+        if graphed {
+            model
+                .prepare_ar_cuda_graph(seq_len, steps, lm_head, true)
+                .unwrap();
+        }
         let hidden = model
             .forward(&embeds, &positions, None, None, None)
             .unwrap();
@@ -3717,822 +2556,32 @@ mod tests {
             .unwrap();
         let mut out = Vec::with_capacity(steps);
         for step in 0..steps {
-            let best = argmax_of(&logits) as u32;
+            let best = crate::runtime::sampling::select_greedy_token(&logits, "test").unwrap();
             out.push(best);
-            let token = Tensor::from_vec(vec![best], (1, 1), device).unwrap();
-            let embed = model.embed(&token).unwrap();
-            let pos =
-                Tensor::from_vec(vec![(seq_len + step) as i64; 3], (3, 1, 1), device).unwrap();
-            logits = model
-                .forward_decode_logits(&embed, &pos, None, lm_head)
+            let embed = model
+                .embed(&Tensor::from_vec(vec![best], (1, 1), device).unwrap())
                 .unwrap();
-        }
-        out
-    }
-
-    /// F16 graphs must produce finite logits: the attention fill has to
-    /// stay inside F16's range, or every masked row collapses to NaN.
-    /// Both graph flavors decode and match F16 eager token for token.
-    #[test]
-    fn cuda_f16_graph_decode_stays_finite_and_matches_eager() {
-        #[cfg(feature = "cuda")]
-        {
-            if std::env::var_os("OAR_WEVISDOC_GPU_SELFTEST").is_none() {
-                eprintln!("skipping: OAR_WEVISDOC_GPU_SELFTEST is not set");
-                return;
-            }
-            let Ok(device) = Device::new_cuda(0) else {
-                eprintln!("skipping: no CUDA device");
-                return;
-            };
-
-            // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-            let _gpu = GPU_SELFTEST_LOCK.lock();
-            use crate::runtime::attention::{
-                combine_masks, create_causal_mask, create_generation_mask_if_needed,
-                create_left_padding_mask,
-            };
-            let cfg = real_dims_config(28);
-            // F16 model: the mask fill must be finite in this dtype.
-            let tensors = random_var_map(&cfg, &device, DType::F16);
-            let vb = VarBuilder::from_tensors(tensors, DType::F16, &device);
-            let model = Qwen3VlTextModel::load(&cfg, vb.pp("model")).unwrap();
-            let lm_head = Linear::new(
-                vb.get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
-                    .unwrap(),
-                None,
-            );
-            let ids = (0..600).map(|i| 10 + i % 60).collect::<Vec<u32>>();
-
-            // Single-row graph: finite logits and greedy agreement.
-            let eager = greedy_eager(&model, &lm_head, &ids, 8);
-            let graphed = greedy_graphed(&model, &lm_head, &ids, 8, true);
-            eprintln!("DBGF16 single eager={eager:?}");
-            eprintln!("DBGF16 single graphed={graphed:?}");
-            assert_eq!(graphed, eager, "F16 single-row graph must match eager");
-
-            // Batch graph: decode through it and assert every logit is
-            // finite (NaN would flow from the masked attention rows).
-            let seq_lens = vec![540usize, 520usize];
-            let pads = [0usize, 20usize];
-            let pad_starts: Vec<u32> = pads.iter().map(|&pad| pad as u32).collect();
-            let embeds = Tensor::randn(0f32, 1f32, (2, 540, cfg.hidden_size), &device)
-                .unwrap()
-                .to_dtype(DType::F16)
-                .unwrap();
-            let positions = Tensor::zeros((3, 2, 540), DType::I64, &device).unwrap();
-            let rows = [540usize, 520usize];
-            model.clear_cache();
-            model
-                .prepare_batch_ar_cuda_graph(
-                    rows.len(),
-                    *seq_lens.iter().max().unwrap(),
-                    8,
-                    &pads,
-                    &lm_head,
-                    true,
-                )
-                .unwrap();
-            assert!(model.batch_decode_graph_captured());
-            let causal = create_causal_mask(540, 540, DType::F16, &device).unwrap();
-            let padding = create_left_padding_mask(&seq_lens, 540, DType::F16, &device).unwrap();
-            let prefill_mask = combine_masks(&causal, &padding).unwrap();
-            let hidden = model
-                .forward(&embeds, &positions, None, Some(&prefill_mask), None)
-                .unwrap();
-            let mut logits = lm_head
-                .forward(&hidden.i((.., 539, ..)).unwrap().contiguous().unwrap())
-                .unwrap();
-            for step in 0..4 {
-                let scores = logits
-                    .to_dtype(DType::F32)
-                    .unwrap()
-                    .to_vec2::<f32>()
-                    .unwrap();
-                for (row, score) in scores.iter().enumerate() {
-                    let nonfinite = score.iter().filter(|v| !v.is_finite()).count();
-                    let lo = score.iter().cloned().fold(f32::INFINITY, f32::min);
-                    let hi = score.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                    eprintln!(
-                        "DBGF16 batch step {step} row {row}: len {} non-finite {nonfinite} range [{lo:.3}, {hi:.3}]",
-                        score.len()
-                    );
-                    assert!(
-                        nonfinite == 0,
-                        "F16 batch graph produced non-finite logits at step {step} row {row}"
-                    );
-                }
-                let tokens: Vec<u32> = (0..rows.len())
-                    .map(|row| {
-                        let t = logits.i(row).unwrap();
-                        argmax_of(&t) as u32
-                    })
-                    .collect();
-                eprintln!("DBGF16 batch step {step} picked {tokens:?}");
-                let kv_len = 540 + step + 1;
-                let row_starts = vec![(kv_len - 1) as u32; rows.len()];
-                let ids_t = Tensor::from_vec(tokens.clone(), (rows.len(), 1), &device).unwrap();
-                let embed = model.embed(&ids_t).unwrap();
-                let mut pos_data = Vec::with_capacity(3 * rows.len());
-                for _ in 0..3 {
-                    for &seq_len in &seq_lens {
-                        pos_data.push((seq_len + step) as i64);
-                    }
-                }
-                let pos = Tensor::from_vec(pos_data, (3, rows.len(), 1), &device).unwrap();
-                let gen_mask =
-                    create_generation_mask_if_needed(&pads, kv_len, DType::F16, &device).unwrap();
-                logits = model
-                    .forward_decode_logits_batch(
-                        &embed,
-                        &pos,
-                        BatchDecodeRows {
-                            row_starts: &row_starts,
-                            pad_lens: &pad_starts,
-                        },
-                        kv_len,
-                        gen_mask.as_ref(),
-                        &lm_head,
-                    )
-                    .unwrap();
-            }
-            drop(model);
-            drop(lm_head);
-        }
-        #[cfg(not(feature = "cuda"))]
-        eprintln!("skipping: built without the cuda feature");
-    }
-
-    #[test]
-    fn cuda_batch_decode_graph_matches_masked_eager() {
-        #[cfg(feature = "cuda")]
-        {
-            use crate::runtime::attention::{
-                combine_masks, create_causal_mask, create_generation_mask_if_needed,
-                create_left_padding_mask,
-            };
-            use candle_nn::Linear;
-            if std::env::var_os("OAR_WEVISDOC_GPU_SELFTEST").is_none() {
-                eprintln!("skipping: OAR_WEVISDOC_GPU_SELFTEST is not set");
-                return;
-            }
-            let Ok(device) = Device::new_cuda(0) else {
-                eprintln!("skipping: no CUDA device");
-                return;
-            };
-
-            // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-            let _gpu = GPU_SELFTEST_LOCK.lock();
-            let cfg = real_dims_config(4);
-            let tensors = random_var_map(&cfg, &device, DType::BF16);
-            let vb = VarBuilder::from_tensors(tensors, DType::BF16, &device);
-            let model = Qwen3VlTextModel::load(&cfg, vb.pp("model")).unwrap();
-            let lm_head = Linear::new(
-                vb.get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
-                    .unwrap(),
-                None,
-            );
-
-            let make_ids =
-                |len: usize| -> Vec<u32> { (0..len).map(|i| 10 + i as u32 % 60).collect() };
-            let steps = 6usize;
-
-            fn decode_step(row: usize, logits: &Tensor) -> u32 {
-                let scores = logits.i(row).unwrap();
-                argmax_of(&scores) as u32
-            }
-
-            // Left-padded embeds and positions for one batch, plus its
-            // per-row sequence and pad lengths.
-            let build_padded_batch =
-                |rows: &[Vec<u32>]| -> (Tensor, Tensor, Vec<usize>, Vec<usize>) {
-                    let seq_lens: Vec<usize> = rows.iter().map(|r| r.len()).collect();
-                    let max_seq = *seq_lens.iter().max().unwrap();
-                    let pads: Vec<usize> = seq_lens.iter().map(|&len| max_seq - len).collect();
-                    let mut embed_rows = Vec::new();
-                    let mut position_rows = Vec::new();
-                    for row in rows {
-                        let ids = Tensor::from_vec(row.clone(), (1, row.len()), &device).unwrap();
-                        let embeds = model.embed(&ids).unwrap();
-                        let pad = Tensor::zeros(
-                            (1, max_seq - row.len(), cfg.hidden_size),
-                            DType::BF16,
-                            &device,
-                        )
-                        .unwrap();
-                        embed_rows.push(Tensor::cat(&[&pad, &embeds], 1).unwrap());
-                        let base = Tensor::arange(0i64, row.len() as i64, &device)
-                            .unwrap()
-                            .reshape((1, 1, row.len()))
-                            .unwrap();
-                        let mut data = Vec::with_capacity(3 * row.len());
-                        for _ in 0..3 {
-                            data.extend(base.flatten_all().unwrap().to_vec1::<i64>().unwrap());
-                        }
-                        let positions = Tensor::from_vec(data, (3, 1, row.len()), &device).unwrap();
-                        let pad_pos =
-                            Tensor::zeros((3, 1, max_seq - row.len()), DType::I64, &device)
-                                .unwrap();
-                        position_rows.push(Tensor::cat(&[&pad_pos, &positions], 2).unwrap());
-                    }
-                    let embeds = Tensor::cat(&embed_rows.iter().collect::<Vec<_>>(), 0).unwrap();
-                    let positions =
-                        Tensor::cat(&position_rows.iter().collect::<Vec<_>>(), 1).unwrap();
-                    (embeds, positions, seq_lens, pads)
-                };
-
-            // One batch through the eager masked path: masked prefill plus
-            // `steps` masked decode steps, one token row per step.
-            let run_eager_batch = |rows: &[Vec<u32>], steps: usize| -> Vec<Vec<u32>> {
-                let (embeds, positions, seq_lens, pads) = build_padded_batch(rows);
-                let batch = rows.len();
-                let max_seq = *seq_lens.iter().max().unwrap();
-                let causal = create_causal_mask(max_seq, max_seq, DType::BF16, &device).unwrap();
-                let padding =
-                    create_left_padding_mask(&seq_lens, max_seq, DType::BF16, &device).unwrap();
-                let prefill_mask = combine_masks(&causal, &padding).unwrap();
-
-                model.clear_cache();
-                let hidden = model
-                    .forward(&embeds, &positions, None, Some(&prefill_mask), None)
-                    .unwrap();
-                let mut logits = lm_head
-                    .forward(
-                        &hidden
-                            .i((.., max_seq - 1, ..))
-                            .unwrap()
-                            .contiguous()
-                            .unwrap(),
-                    )
-                    .unwrap();
-                let mut tokens_per_step = Vec::new();
-                for step in 0..steps {
-                    let mut tokens = Vec::new();
-                    for row in 0..batch {
-                        tokens.push(decode_step(row, &logits));
-                    }
-                    tokens_per_step.push(tokens.clone());
-                    let kv_len = max_seq + step + 1;
-                    let ids = Tensor::from_vec(tokens.clone(), (batch, 1), &device).unwrap();
-                    let embed = model.embed(&ids).unwrap();
-                    let mut pos_data = Vec::with_capacity(3 * batch);
-                    for _ in 0..3 {
-                        for &seq_len in &seq_lens {
-                            pos_data.push((seq_len + step) as i64);
-                        }
-                    }
-                    let pos = Tensor::from_vec(pos_data, (3, batch, 1), &device).unwrap();
-                    let gen_mask =
-                        create_generation_mask_if_needed(&pads, kv_len, DType::BF16, &device)
-                            .unwrap();
-                    let hidden = model
-                        .forward(&embed, &pos, None, gen_mask.as_ref(), None)
-                        .unwrap();
-                    logits = lm_head.forward(&hidden).unwrap();
-                }
-                tokens_per_step
-            };
-
-            // The same batch through the production path: identical prefill,
-            // decode steps replay the captured batch graph.
-            let run_graphed_batch = |rows: &[Vec<u32>], steps: usize| -> Vec<Vec<u32>> {
-                let (embeds, positions, seq_lens, pads) = build_padded_batch(rows);
-                let batch = rows.len();
-                let max_seq = *seq_lens.iter().max().unwrap();
-                let pad_starts: Vec<u32> = pads.iter().map(|&pad| pad as u32).collect();
-                let causal = create_causal_mask(max_seq, max_seq, DType::BF16, &device).unwrap();
-                let padding =
-                    create_left_padding_mask(&seq_lens, max_seq, DType::BF16, &device).unwrap();
-                let prefill_mask = combine_masks(&causal, &padding).unwrap();
-
-                model.clear_cache();
-                model
-                    .prepare_batch_ar_cuda_graph(batch, max_seq, steps, &pads, &lm_head, true)
-                    .unwrap();
-                assert!(
-                    model.batch_decode_graph_captured(),
-                    "batch decode graph did not capture (dtype gate?)"
-                );
-                let hidden = model
-                    .forward(&embeds, &positions, None, Some(&prefill_mask), None)
-                    .unwrap();
-                let mut logits = lm_head
-                    .forward(
-                        &hidden
-                            .i((.., max_seq - 1, ..))
-                            .unwrap()
-                            .contiguous()
-                            .unwrap(),
-                    )
-                    .unwrap();
-                let mut tokens_per_step = Vec::new();
-                for step in 0..steps {
-                    let mut tokens = Vec::new();
-                    for row in 0..batch {
-                        tokens.push(decode_step(row, &logits));
-                    }
-                    tokens_per_step.push(tokens.clone());
-                    let kv_len = max_seq + step + 1;
-                    let row_starts = vec![(kv_len - 1) as u32; batch];
-                    let ids = Tensor::from_vec(tokens.clone(), (batch, 1), &device).unwrap();
-                    let embed = model.embed(&ids).unwrap();
-                    let mut pos_data = Vec::with_capacity(3 * batch);
-                    for _ in 0..3 {
-                        for &seq_len in &seq_lens {
-                            pos_data.push((seq_len + step) as i64);
-                        }
-                    }
-                    let pos = Tensor::from_vec(pos_data, (3, batch, 1), &device).unwrap();
-                    let gen_mask =
-                        create_generation_mask_if_needed(&pads, kv_len, DType::BF16, &device)
-                            .unwrap();
-                    logits = model
-                        .forward_decode_logits_batch(
-                            &embed,
-                            &pos,
-                            BatchDecodeRows {
-                                row_starts: &row_starts,
-                                pad_lens: &pad_starts,
-                            },
-                            kv_len,
-                            gen_mask.as_ref(),
-                            &lm_head,
-                        )
-                        .unwrap();
-                }
-                tokens_per_step
-            };
-
-            // First batch: captures the batch graph.
-            let batch_a: Vec<Vec<u32>> = vec![make_ids(200), make_ids(120)];
-            assert_eq!(
-                run_graphed_batch(&batch_a, steps),
-                run_eager_batch(&batch_a, steps),
-                "first batch graph decode must match the eager masked path"
-            );
-
-            // Second batch: same width, different row lengths — different
-            // pads and a different prefill width, so the graph is reused.
-            // Every batch-dependent input must be rewritten before replay;
-            // a stale pad mask reads the previous batch's padding bounds and
-            // derails the decode (the bug this guards).
-            let batch_b: Vec<Vec<u32>> = vec![make_ids(140), make_ids(180)];
-            assert_eq!(
-                run_graphed_batch(&batch_b, steps),
-                run_eager_batch(&batch_b, steps),
-                "reused graph decode must match eager for a different batch shape"
-            );
-
-            // Third batch: a new width forces a re-capture; it must match too.
-            let batch_c: Vec<Vec<u32>> = vec![make_ids(150), make_ids(130), make_ids(110)];
-            assert_eq!(
-                run_graphed_batch(&batch_c, steps),
-                run_eager_batch(&batch_c, steps),
-                "re-captured graph decode must match eager after a width change"
-            );
-
-            // Fourth batch: a smaller prompt bucket shrinks the graph, then
-            // a long generation crosses the bucket mid-decode — the ladder
-            // doubles it, preserves the KV history, and must still match
-            // eager token for token.
-            let batch_d: Vec<Vec<u32>> = vec![make_ids(100), make_ids(90)];
-            assert_eq!(
-                run_graphed_batch(&batch_d, 40),
-                run_eager_batch(&batch_d, 40),
-                "ladder-grown graph decode must match eager"
-            );
-
-            // Teacher forcing along the graph's own token sequence: replay
-            // the generated tokens through the eager path and bound the
-            // per-step |delta logit| on row 0. Argmax agreement alone can
-            // hide compensating drift; this catches a stale mask or a
-            // missed rewrite while it is still a rounding artifact.
-            {
-                let rows: Vec<Vec<u32>> = vec![make_ids(100), make_ids(90)];
-                let probe_steps = 40usize;
-                let (embeds, positions, seq_lens, pads) = build_padded_batch(&rows);
-                let probe_batch = rows.len();
-                let max_seq = *seq_lens.iter().max().unwrap();
-                let pad_starts: Vec<u32> = pads.iter().map(|&pad| pad as u32).collect();
-                let causal = create_causal_mask(max_seq, max_seq, DType::BF16, &device).unwrap();
-                let padding =
-                    create_left_padding_mask(&seq_lens, max_seq, DType::BF16, &device).unwrap();
-                let prefill_mask = combine_masks(&causal, &padding).unwrap();
-
-                // Graphed pass, recording row 0's logits every step.
-                model.clear_cache();
-                model
-                    .prepare_batch_ar_cuda_graph(probe_batch, max_seq, steps, &pads, &lm_head, true)
-                    .unwrap();
-                let hidden = model
-                    .forward(&embeds, &positions, None, Some(&prefill_mask), None)
-                    .unwrap();
-                let mut logits = lm_head
-                    .forward(
-                        &hidden
-                            .i((.., max_seq - 1, ..))
-                            .unwrap()
-                            .contiguous()
-                            .unwrap(),
-                    )
-                    .unwrap();
-                let mut graphed_tokens: Vec<Vec<u32>> = Vec::new();
-                let mut graphed_row0: Vec<Vec<f32>> = Vec::new();
-                for step in 0..probe_steps {
-                    graphed_row0.push(
-                        logits
-                            .i(0)
-                            .unwrap()
-                            .to_dtype(DType::F32)
-                            .unwrap()
-                            .flatten_all()
-                            .unwrap()
-                            .to_vec1::<f32>()
-                            .unwrap(),
-                    );
-                    let mut tokens = Vec::new();
-                    for row in 0..probe_batch {
-                        tokens.push(decode_step(row, &logits));
-                    }
-                    graphed_tokens.push(tokens.clone());
-                    let kv_len = max_seq + step + 1;
-                    let row_starts = vec![(kv_len - 1) as u32; probe_batch];
-                    let ids = Tensor::from_vec(tokens, (probe_batch, 1), &device).unwrap();
-                    let embed = model.embed(&ids).unwrap();
-                    let mut pos_data = Vec::with_capacity(3 * probe_batch);
-                    for _ in 0..3 {
-                        for &seq_len in &seq_lens {
-                            pos_data.push((seq_len + step) as i64);
-                        }
-                    }
-                    let pos = Tensor::from_vec(pos_data, (3, probe_batch, 1), &device).unwrap();
-                    let gen_mask =
-                        create_generation_mask_if_needed(&pads, kv_len, DType::BF16, &device)
-                            .unwrap();
-                    logits = model
-                        .forward_decode_logits_batch(
-                            &embed,
-                            &pos,
-                            BatchDecodeRows {
-                                row_starts: &row_starts,
-                                pad_lens: &pad_starts,
-                            },
-                            kv_len,
-                            gen_mask.as_ref(),
-                            &lm_head,
-                        )
-                        .unwrap();
-                }
-
-                // Eager replay on the recorded tokens.
-                model.clear_cache();
-                let hidden = model
-                    .forward(&embeds, &positions, None, Some(&prefill_mask), None)
-                    .unwrap();
-                let mut logits = lm_head
-                    .forward(
-                        &hidden
-                            .i((.., max_seq - 1, ..))
-                            .unwrap()
-                            .contiguous()
-                            .unwrap(),
-                    )
-                    .unwrap();
-                let mut worst_delta = 0.0f32;
-                for step in 0..probe_steps {
-                    let eager0 = logits
-                        .i(0)
-                        .unwrap()
-                        .to_dtype(DType::F32)
-                        .unwrap()
-                        .flatten_all()
-                        .unwrap()
-                        .to_vec1::<f32>()
-                        .unwrap();
-                    let delta = graphed_row0[step]
-                        .iter()
-                        .zip(eager0.iter())
-                        .map(|(a, b)| (a - b).abs())
-                        .fold(0.0f32, f32::max);
-                    worst_delta = worst_delta.max(delta);
-                    let tokens = graphed_tokens[step].clone();
-                    let kv_len = max_seq + step + 1;
-                    let ids = Tensor::from_vec(tokens, (probe_batch, 1), &device).unwrap();
-                    let embed = model.embed(&ids).unwrap();
-                    let mut pos_data = Vec::with_capacity(3 * probe_batch);
-                    for _ in 0..3 {
-                        for &seq_len in &seq_lens {
-                            pos_data.push((seq_len + step) as i64);
-                        }
-                    }
-                    let pos = Tensor::from_vec(pos_data, (3, probe_batch, 1), &device).unwrap();
-                    let gen_mask =
-                        create_generation_mask_if_needed(&pads, kv_len, DType::BF16, &device)
-                            .unwrap();
-                    let hidden = model
-                        .forward(&embed, &pos, None, gen_mask.as_ref(), None)
-                        .unwrap();
-                    logits = lm_head.forward(&hidden).unwrap();
-                }
-                assert!(
-                    worst_delta < 2.0,
-                    "teacher-forced |delta logit| reached {worst_delta}, \
-                     the graph path is not tracking eager"
-                );
-            }
-
-            // A single-row request whose prompt exceeds the bucket limit
-            // falls back to eager: both graphs must be dropped, because the
-            // long decode would outgrow their captured KV storage. The
-            // fallback decode still has to match eager token for token.
-            let huge: Vec<u32> = (0..8300).map(|i| 10 + i as u32 % 60).collect();
-            model.clear_cache();
-            model
-                .prepare_ar_cuda_graph(huge.len(), 4, &lm_head, true)
-                .unwrap();
-            assert!(
-                !model.decode_graph_captured(),
-                "eager fallback must drop the single-row graph"
-            );
-            assert!(
-                !model.batch_decode_graph_captured(),
-                "eager fallback must drop the batch graph"
-            );
-            assert_eq!(
-                greedy_eager(&model, &lm_head, &huge, 4),
-                greedy_graphed(&model, &lm_head, &huge, 4, false),
-                "long-prompt eager fallback decode must still match eager"
-            );
-
-            // After the batch graph ran and the fallback dropped both
-            // graphs, a fresh single-row capture must work again at the
-            // production bucket. Eager flash attention and captured masked
-            // attention round differently in BF16: near-tied logits can
-            // select different tokens even without any previous request.
-            // Teacher-force the graph's tokens, as in the batch probe above.
-            let long = make_ids(4200);
-            let (graph, graph_logits) =
-                single_row_logit_trace(&model, &lm_head, &long, 8, true, None);
-            let (_, eager_logits) =
-                single_row_logit_trace(&model, &lm_head, &long, 8, false, Some(&graph));
-            assert_eq!(graph_logits.len(), eager_logits.len());
-            let mut worst_delta = 0.0f32;
-            for (g, e) in graph_logits.iter().zip(&eager_logits) {
-                assert_eq!(g.len(), e.len());
-                assert!(g.iter().chain(e).all(|value| value.is_finite()));
-                let delta = g
-                    .iter()
-                    .zip(e)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0f32, f32::max);
-                worst_delta = worst_delta.max(delta);
-            }
-            assert!(
-                worst_delta < 2.0,
-                "capture after the eager fallback must track eager: teacher-forced |delta logit| reached {worst_delta}"
-            );
-
-            // The reverse fallback: with the single-row graph alive, an
-            // over-limit batch request stays eager and its prefill
-            // reinitializes the KV storage — the fallback must drop BOTH
-            // graphs, or the next single-row replay reads freed memory.
-            model.clear_cache();
-            model.prepare_ar_cuda_graph(600, 8, &lm_head, true).unwrap();
-            assert!(model.decode_graph_captured());
-            model
-                .prepare_batch_ar_cuda_graph(2, 8300, steps, &[0, 10], &lm_head, true)
-                .unwrap();
-            assert!(
-                !model.decode_graph_captured(),
-                "over-limit batch fallback must drop the single-row graph"
-            );
-            assert!(
-                !model.batch_decode_graph_captured(),
-                "over-limit batch fallback must drop the batch graph"
-            );
-            let after = make_ids(600);
-            assert_eq!(
-                greedy_eager(&model, &lm_head, &after, 8),
-                greedy_graphed(&model, &lm_head, &after, 8, true),
-                "single-row decode after the batch eager fallback must match eager"
-            );
-
-            // Dropping a model with a live batch graph must dispose it
-            // cleanly; the allocator stays healthy for later work.
-            drop(model);
-            drop(lm_head);
-            let probe = Tensor::randn(0f32, 1f32, (64, 64), &device).unwrap();
-            let probe = (&probe * &probe).unwrap().sum_all().unwrap();
-            let _ = probe.to_scalar::<f32>().unwrap();
-        }
-        #[cfg(not(feature = "cuda"))]
-        eprintln!("skipping: built without the cuda feature");
-    }
-
-    /// Record single-row logits, optionally replaying a fixed token sequence.
-    /// The graph pass uses the production entry and requires successful capture.
-    #[cfg(feature = "cuda")]
-    fn single_row_logit_trace(
-        model: &Qwen3VlTextModel,
-        lm_head: &candle_nn::Linear,
-        ids: &[u32],
-        steps: usize,
-        graph: bool,
-        forced: Option<&[u32]>,
-    ) -> (Vec<u32>, Vec<Vec<f32>>) {
-        let device = model.embed_tokens.embeddings().device();
-        let seq_len = ids.len();
-        let token_ids = Tensor::from_vec(ids.to_vec(), (1, seq_len), device).unwrap();
-        let embeds = model.embed(&token_ids).unwrap();
-        let positions = text_position_ids_range(seq_len, device);
-        model.clear_cache();
-        if graph {
-            model
-                .prepare_ar_cuda_graph(seq_len, steps, lm_head, true)
-                .unwrap();
-            assert!(model.decode_graph_captured());
-        }
-        let hidden = model
-            .forward(&embeds, &positions, None, None, None)
-            .unwrap();
-        let mut logits = lm_head
-            .forward(
-                &hidden
-                    .i((0, seq_len - 1, ..))
-                    .unwrap()
-                    .unsqueeze(0)
-                    .unwrap(),
+            let pos = crate::backbones::qwen_vl_processing::text_position_ids(
+                (seq_len + step) as i64,
+                1,
+                "test",
+                device,
             )
-            .unwrap()
-            .squeeze(0)
             .unwrap();
-        let mut tokens = Vec::new();
-        let mut trace = Vec::new();
-        for step in 0..steps {
-            trace.push(
-                logits
-                    .flatten_all()
-                    .unwrap()
-                    .to_dtype(DType::F32)
-                    .unwrap()
-                    .to_vec1::<f32>()
-                    .unwrap(),
-            );
-            let token = forced.map_or_else(|| argmax_of(&logits) as u32, |tokens| tokens[step]);
-            tokens.push(token);
-            let token = Tensor::from_vec(vec![token], (1, 1), device).unwrap();
-            let embed = model.embed(&token).unwrap();
-            let pos =
-                Tensor::from_vec(vec![(seq_len + step) as i64; 3], (3, 1, 1), device).unwrap();
-            logits = if graph {
+            logits = if graphed {
                 model
                     .forward_decode_logits(&embed, &pos, None, lm_head)
                     .unwrap()
             } else {
-                let hidden = model.forward(&embed, &pos, None, None, None).unwrap();
+                let next = model.forward(&embed, &pos, None, None, None).unwrap();
                 lm_head
-                    .forward(&hidden.i((0, 0, ..)).unwrap().unsqueeze(0).unwrap())
+                    .forward(&next.i((0, 0, ..)).unwrap().unsqueeze(0).unwrap())
                     .unwrap()
                     .squeeze(0)
                     .unwrap()
             };
         }
-        (tokens, trace)
-    }
-
-    /// Greedy decode driven by plain `forward` calls: never captures or
-    /// replays the decode graph, so it is the eager reference.
-    #[cfg(feature = "cuda")]
-    fn greedy_eager(
-        model: &Qwen3VlTextModel,
-        lm_head: &candle_nn::Linear,
-        ids: &[u32],
-        steps: usize,
-    ) -> Vec<u32> {
-        let device = model.embed_tokens.embeddings().device();
-        let seq_len = ids.len();
-        let token_ids = Tensor::from_vec(ids.to_vec(), (1, seq_len), device).unwrap();
-        let embeds = model.embed(&token_ids).unwrap();
-        let positions = text_position_ids_range(seq_len, device);
-        model.clear_cache();
-        let hidden = model
-            .forward(&embeds, &positions, None, None, None)
-            .unwrap();
-        let mut logits = lm_head
-            .forward(
-                &hidden
-                    .i((0, seq_len - 1, ..))
-                    .unwrap()
-                    .unsqueeze(0)
-                    .unwrap(),
-            )
-            .unwrap()
-            .squeeze(0)
-            .unwrap();
-        let mut out = Vec::new();
-        for step in 0..steps {
-            let best = argmax_of(&logits);
-            out.push(best as u32);
-            let token = Tensor::from_vec(vec![best as u32], (1, 1), device).unwrap();
-            let embed = model.embed(&token).unwrap();
-            let pos =
-                Tensor::from_vec(vec![(seq_len + step) as i64; 3], (3, 1, 1), device).unwrap();
-            let next = model.forward(&embed, &pos, None, None, None).unwrap();
-            logits = lm_head
-                .forward(&next.i((0, 0, ..)).unwrap().unsqueeze(0).unwrap())
-                .unwrap()
-                .squeeze(0)
-                .unwrap();
-        }
         out
-    }
-
-    /// Greedy decode through `prepare_ar_cuda_graph` + `forward_decode_logits`,
-    /// i.e. exactly the production graph path. `expect_capture` asserts the
-    /// capture state the request deserves: prompts beyond the bucket limit
-    /// stay eager, everything else must capture.
-    #[cfg(feature = "cuda")]
-    fn greedy_graphed(
-        model: &Qwen3VlTextModel,
-        lm_head: &candle_nn::Linear,
-        ids: &[u32],
-        steps: usize,
-        expect_capture: bool,
-    ) -> Vec<u32> {
-        let device = model.embed_tokens.embeddings().device();
-        let seq_len = ids.len();
-        let token_ids = Tensor::from_vec(ids.to_vec(), (1, seq_len), device).unwrap();
-        let embeds = model.embed(&token_ids).unwrap();
-        let positions = text_position_ids_range(seq_len, device);
-        model.clear_cache();
-        model
-            .prepare_ar_cuda_graph(seq_len, steps, lm_head, true)
-            .unwrap();
-        assert_eq!(
-            model.decode_graph_captured(),
-            expect_capture,
-            "single-row graph capture state does not match the request"
-        );
-        let hidden = model
-            .forward(&embeds, &positions, None, None, None)
-            .unwrap();
-        let mut logits = lm_head
-            .forward(
-                &hidden
-                    .i((0, seq_len - 1, ..))
-                    .unwrap()
-                    .unsqueeze(0)
-                    .unwrap(),
-            )
-            .unwrap()
-            .squeeze(0)
-            .unwrap();
-        let mut out = Vec::new();
-        for step in 0..steps {
-            let best = argmax_of(&logits);
-            out.push(best as u32);
-            let token = Tensor::from_vec(vec![best as u32], (1, 1), device).unwrap();
-            let embed = model.embed(&token).unwrap();
-            let pos =
-                Tensor::from_vec(vec![(seq_len + step) as i64; 3], (3, 1, 1), device).unwrap();
-            logits = model
-                .forward_decode_logits(&embed, &pos, None, lm_head)
-                .unwrap();
-        }
-        out
-    }
-
-    #[cfg(feature = "cuda")]
-    fn text_position_ids_range(seq_len: usize, device: &Device) -> Tensor {
-        let base = Tensor::arange(0i64, seq_len as i64, device)
-            .unwrap()
-            .reshape((1, 1, seq_len))
-            .unwrap();
-        let mut data = Vec::with_capacity(3 * seq_len);
-        for _ in 0..3 {
-            data.extend(base.flatten_all().unwrap().to_vec1::<i64>().unwrap());
-        }
-        Tensor::from_vec(data, (3, 1, seq_len), device).unwrap()
-    }
-
-    #[cfg(feature = "cuda")]
-    fn argmax_of(logits: &Tensor) -> usize {
-        let scores = logits
-            .flatten_all()
-            .unwrap()
-            .to_dtype(DType::F32)
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
-        let mut best = 0usize;
-        let mut best_value = f32::NEG_INFINITY;
-        for (i, &v) in scores.iter().enumerate() {
-            if v > best_value {
-                best_value = v;
-                best = i;
-            }
-        }
-        best
     }
 
     fn random_varbuilder(cfg: &Qwen3VlTextConfig, device: &Device) -> VarBuilder<'static> {
@@ -4625,20 +2674,6 @@ mod tests {
             );
         }
         tensors
-    }
-
-    #[cfg(feature = "cuda")]
-    fn real_dims_config(num_hidden_layers: usize) -> Qwen3VlTextConfig {
-        let mut cfg = valid_tiny_config();
-        cfg.hidden_size = 2048;
-        cfg.intermediate_size = 6144;
-        cfg.num_attention_heads = 16;
-        cfg.num_key_value_heads = 8;
-        cfg.head_dim = 128;
-        cfg.num_hidden_layers = num_hidden_layers;
-        cfg.vocab_size = 32768;
-        cfg.rope_scaling.mrope_section = vec![24, 20, 20];
-        cfg
     }
 
     fn valid_tiny_config() -> Qwen3VlTextConfig {

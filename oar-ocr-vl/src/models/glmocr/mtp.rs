@@ -8,11 +8,10 @@ use super::config::GlmOcrTextConfig;
 use super::text::{GlmOcrTextDecoderLayer, GlmOcrTextRotaryEmbedding};
 use crate::error::Error;
 use crate::runtime::decoder_graph::{
-    CudaGraphDrainGuard, CudaGraphKvLengths, DecoderCudaGraph, DecoderGraphInputs,
-    capture_decoder_graph, cuda_graph_error, drop_and_drain,
+    CudaGraphDrainGuard, DecoderCudaGraph, MtpGraphInputs, capture_decoder_graph,
 };
 use crate::utils::candle_to_ocr_inference;
-use candle_core::{D, DType, Device, Tensor};
+use candle_core::{D, DType, Tensor};
 use candle_nn::{
     Embedding, Linear, Module, RmsNorm, VarBuilder, embedding, linear_no_bias, rms_norm,
 };
@@ -34,35 +33,6 @@ pub(super) struct GlmOcrMtpModel {
     // Must stay the last field: it drops last and drains CUDA errors the
     // other fields' frees may stash (see CudaGraphDrainGuard).
     _drain_guard: CudaGraphDrainGuard,
-}
-
-/// Inputs of the MTP draft graph: the sampled token, the previous step's
-/// hidden state, its positions, and the shared length tensors.
-#[cfg(feature = "cuda")]
-struct MtpGraphInputs {
-    token: Tensor,
-    previous_hidden: Tensor,
-    positions: Tensor,
-    query_lengths: Tensor,
-    kv_lengths: CudaGraphKvLengths,
-}
-
-#[cfg(feature = "cuda")]
-impl DecoderGraphInputs for MtpGraphInputs {
-    fn dispose(self, device: &Device) {
-        let Self {
-            token,
-            previous_hidden,
-            positions,
-            query_lengths,
-            kv_lengths,
-        } = self;
-        drop_and_drain(kv_lengths, device);
-        drop_and_drain(query_lengths, device);
-        drop_and_drain(positions, device);
-        drop_and_drain(previous_hidden, device);
-        drop_and_drain(token, device);
-    }
 }
 
 impl GlmOcrMtpModel {
@@ -282,30 +252,20 @@ impl GlmOcrMtpModel {
         if !device.is_cuda() {
             return Ok(());
         }
-        let query_len = 1;
-        self.layer.prepare_dynamic_cache(query_len, cache_len)?;
+        self.layer.prepare_dynamic_cache(1, cache_len)?;
         let hidden_size = self
             .embed_tokens
             .embeddings()
             .dim(1)
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "MTP graph hidden size", e))?;
-        let device = self.embed_tokens.embeddings().device();
-        let inputs = MtpGraphInputs {
-            token: Tensor::zeros((1, 1), DType::U32, device)
-                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "MTP graph token", e))?,
-            previous_hidden: Tensor::zeros(
-                (1, 1, hidden_size),
-                self.embed_tokens.embeddings().dtype(),
-                device,
-            )
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "MTP graph hidden input", e))?,
-            positions: Tensor::zeros((3, 1, 1), DType::I64, device)
-                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "MTP graph positions", e))?,
-            query_lengths: Tensor::new(&[0u32, 1u32], device)
-                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "MTP query lengths", e))?,
-            kv_lengths: CudaGraphKvLengths::new(query_len, device)
-                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "MTP KV lengths", e))?,
-        };
+        let inputs = MtpGraphInputs::new(
+            "GLM-OCR",
+            hidden_size,
+            self.embed_tokens.embeddings().dtype(),
+            3,
+            DType::I64,
+            device,
+        )?;
         let graph =
             capture_decoder_graph(device, "GLM-OCR", self, inputs, Self::graph_body, cache_len)?;
         self.clear_kv_cache();
@@ -343,36 +303,15 @@ impl GlmOcrMtpModel {
             self.invalidate_cuda_graph();
             return Ok(None);
         }
-        if input_id.shape() != captured.inputs.token.shape()
-            || previous_hidden_state.shape() != captured.inputs.previous_hidden.shape()
-            || position_ids.shape() != captured.inputs.positions.shape()
-        {
+        if !captured.replay_mtp(
+            "GLM-OCR",
+            input_id,
+            previous_hidden_state,
+            position_ids,
+            kv_len,
+        )? {
             return Ok(None);
         }
-        captured
-            .inputs
-            .token
-            .slice_set(input_id, 0, 0)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "copy MTP token", e))?;
-        captured
-            .inputs
-            .previous_hidden
-            .slice_set(previous_hidden_state, 0, 0)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "copy MTP hidden", e))?;
-        captured
-            .inputs
-            .positions
-            .slice_set(position_ids, 0, 0)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "copy MTP positions", e))?;
-        captured
-            .inputs
-            .kv_lengths
-            .update(kv_len)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "update MTP KV lengths", e))?;
-        captured
-            .graph
-            .launch()
-            .map_err(|e| cuda_graph_error("GLM-OCR", "launch MTP CUDA graph", e))?;
         self.layer.set_kv_cache_len(kv_len)?;
         Ok(Some((
             captured.outputs[0].clone(),

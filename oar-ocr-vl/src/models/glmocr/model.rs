@@ -4,6 +4,9 @@ use super::mtp::GlmOcrMtpModel;
 use super::processing::{GlmOcrImageInputs, preprocess_image};
 use super::text::GlmOcrTextModel;
 use super::vision::GlmOcrVisionModel;
+use crate::backbones::qwen_vl_processing::build_mrope_position_ids;
+#[cfg(feature = "cuda")]
+use crate::backbones::qwen_vl_processing::text_position_ids;
 use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::CudaGraphDrainGuard;
@@ -307,14 +310,16 @@ impl GlmOcr {
 
             let seq_len = input_ids.len();
             let inputs_embeds = self.prepare_inputs(&input_ids, &image_inputs)?;
-            let (position_ids, max_pos) = build_position_ids(
+            let (position_ids, rope_delta) = build_mrope_position_ids(
                 &input_ids,
-                image_inputs.grid_thw,
+                &[image_inputs.grid_thw],
                 self.cfg.vision_config.spatial_merge_size,
                 self.image_token_id,
+                None,
+                true,
+                "GLM-OCR",
                 &self.device,
             )?;
-            let rope_delta = max_pos + 1 - seq_len as i64;
 
             self.text.clear_kv_cache();
             #[cfg(feature = "cuda")]
@@ -428,7 +433,9 @@ impl GlmOcr {
                 bitmap.mark(&token.flatten_all()?)?;
             }
             let embed = self.text.embed(&token)?;
-            let pos_ids = text_position_ids(pos + rope_delta, 1, &self.device)?;
+            let p = pos + rope_delta;
+            let pos_ids = Tensor::new(&[[[p]], [[p]], [[p]]], &self.device)
+                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "decode position ids", e))?;
             logits = self
                 .text
                 .forward_decode_logits(&embed, &pos_ids, &self.lm_head)?;
@@ -501,7 +508,7 @@ impl GlmOcr {
                     .map_err(|e| candle_to_ocr_inference("GLM-OCR", "MTP verification ids", e))?;
             let query_embeds = self.text.embed(&query)?;
             let query_positions =
-                text_position_ids(target_position, GLM_MTP_QUERY_LEN, &self.device)?;
+                text_position_ids(target_position, GLM_MTP_QUERY_LEN, "GLM-OCR", &self.device)?;
             let (target_hidden, target_logits) = self.text.forward_verification_logits(
                 &query_embeds,
                 &query_positions,
@@ -627,11 +634,9 @@ impl GlmOcr {
             if draft_tensors.len() == GLM_MTP_DRAFT_TOKENS {
                 break;
             }
-            let position = text_position_ids(
-                target_position + draft_tensors.len() as i64 - 1,
-                1,
-                &self.device,
-            )?;
+            let p = target_position + draft_tensors.len() as i64 - 1;
+            let position = Tensor::new(&[[[p]], [[p]], [[p]]], &self.device)
+                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "MTP position ids", e))?;
             let (next_hidden, next_token) = mtp.predict_single(&token, &hidden, &position)?;
             hidden = next_hidden;
             token = next_token
@@ -966,21 +971,6 @@ fn token_tensor(token: u32, device: &Device) -> Result<Tensor, Error> {
         })
 }
 
-fn text_position_ids(start: i64, len: usize, device: &Device) -> Result<Tensor, Error> {
-    let positions: Vec<i64> = (0..len).map(|offset| start + offset as i64).collect();
-    let mut data = Vec::with_capacity(3 * len);
-    data.extend_from_slice(&positions);
-    data.extend_from_slice(&positions);
-    data.extend_from_slice(&positions);
-    Tensor::from_vec(data, (3, 1, len), device).map_err(|e| {
-        candle_to_ocr_processing(
-            crate::error::ProcessingStage::TensorOperation,
-            "GLM-OCR: create text position ids",
-            e,
-        )
-    })
-}
-
 fn build_prompt(instruction: &str) -> String {
     format!(
         "[gMASK]<sop><|user|>\n<|begin_of_image|><|image|><|end_of_image|>{instruction}<|assistant|>\n"
@@ -1002,110 +992,6 @@ fn expand_image_tokens(prompt: &str, num_image_tokens: usize) -> Result<String, 
     let repeated = placeholder.repeat(num_image_tokens);
     let expanded = prompt.replacen("<|image|>", &repeated, 1);
     Ok(expanded.replace(placeholder, "<|image|>"))
-}
-
-/// Build position IDs tensor and compute max position value.
-///
-/// Returns `(position_ids, max_pos)` where `max_pos` is used to compute rope_delta.
-fn build_position_ids(
-    input_ids: &[u32],
-    grid_thw: (usize, usize, usize),
-    merge_size: usize,
-    image_token_id: u32,
-    device: &Device,
-) -> Result<(Tensor, i64), Error> {
-    let (mut pos_t, mut pos_h, mut pos_w) = (Vec::new(), Vec::new(), Vec::new());
-    let mut max_pos: i64 = -1;
-
-    let mut current = input_ids.first().copied().unwrap_or(image_token_id) == image_token_id;
-    let mut start = 0usize;
-    let mut groups = Vec::new();
-    for (i, &id) in input_ids.iter().enumerate() {
-        let is_image = id == image_token_id;
-        if i == 0 {
-            current = is_image;
-            continue;
-        }
-        if is_image != current {
-            groups.push((current, start, i));
-            start = i;
-            current = is_image;
-        }
-    }
-    groups.push((current, start, input_ids.len()));
-
-    let (grid_t, grid_h, grid_w) = grid_thw;
-    let llm_grid_h = grid_h / merge_size;
-    let llm_grid_w = grid_w / merge_size;
-    let llm_grid_t = grid_t;
-    let mut seen_image = false;
-
-    let expected_image_tokens = llm_grid_t * llm_grid_h * llm_grid_w;
-    for (is_image, s, e) in groups {
-        let st_idx = max_pos + 1;
-        if is_image {
-            if seen_image {
-                return Err(Error::InvalidInput {
-                    message: "GLM-OCR: multiple image groups in prompt are not supported"
-                        .to_string(),
-                });
-            }
-            seen_image = true;
-            let group_len = e - s;
-            if group_len != expected_image_tokens {
-                return Err(Error::InvalidInput {
-                    message: format!(
-                        "GLM-OCR: image token count ({group_len}) != expected ({expected_image_tokens})"
-                    ),
-                });
-            }
-            for t in 0..llm_grid_t {
-                for h in 0..llm_grid_h {
-                    for w in 0..llm_grid_w {
-                        pos_t.push(t as i64 + st_idx);
-                        pos_h.push(h as i64 + st_idx);
-                        pos_w.push(w as i64 + st_idx);
-                    }
-                }
-            }
-            let group_max = (llm_grid_t.max(llm_grid_h).max(llm_grid_w) as i64) - 1 + st_idx;
-            max_pos = group_max;
-        } else {
-            let len = e - s;
-            for i in 0..len {
-                let v = i as i64 + st_idx;
-                pos_t.push(v);
-                pos_h.push(v);
-                pos_w.push(v);
-            }
-            max_pos = st_idx + len as i64 - 1;
-        }
-    }
-
-    let seq_len = input_ids.len();
-    if pos_t.len() != seq_len {
-        return Err(Error::InvalidInput {
-            message: format!(
-                "GLM-OCR: position_ids length mismatch: {} vs {}",
-                pos_t.len(),
-                seq_len
-            ),
-        });
-    }
-
-    let mut data = Vec::with_capacity(3 * seq_len);
-    data.extend(pos_t);
-    data.extend(pos_h);
-    data.extend(pos_w);
-
-    let position_ids = Tensor::from_vec(data, (3, 1, seq_len), device).map_err(|e| {
-        candle_to_ocr_processing(
-            crate::error::ProcessingStage::TensorOperation,
-            "GLM-OCR: position_ids tensor",
-            e,
-        )
-    })?;
-    Ok((position_ids, max_pos))
 }
 
 #[cfg(test)]

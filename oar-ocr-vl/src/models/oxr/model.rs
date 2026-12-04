@@ -4,8 +4,7 @@ use super::processing::{self, IMAGE_BEGIN, MERGE_SIZE, OxrImageInputs};
 use super::vision::ImageEncoder;
 use crate::backbones::sdar::{SdarKvCache, SdarModel};
 use crate::runtime::checkpoint::{collect_safetensors, load_json_config};
-#[cfg(feature = "cuda")]
-use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32};
+use crate::runtime::sampling::{select_greedy_token as select_greedy, top3};
 use crate::{BatchResult, Error, RuntimeConfig};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use image::RgbImage;
@@ -435,43 +434,8 @@ impl Oxr {
     }
 }
 
-/// Match the stable lowest-index argmax used by the other greedy decoders.
 fn select_greedy_token(logits: &Tensor) -> Result<u32, Error> {
-    #[cfg(feature = "cuda")]
-    if logits.device().is_cuda() && matches!(logits.dtype(), DType::BF16 | DType::F32) {
-        let logits = logits
-            .reshape((1, logits.elem_count()))
-            .and_then(|logits| logits.contiguous())
-            .map_err(infer)?;
-        let tokens = match logits.dtype() {
-            DType::BF16 => logits.apply_op1_no_bwd(&ArgmaxFirstBf16),
-            DType::F32 => logits.apply_op1_no_bwd(&ArgmaxFirstF32),
-            _ => unreachable!("dtype checked above"),
-        }
-        .map_err(infer)?;
-        return tokens
-            .i(0)
-            .and_then(|token| token.to_scalar::<u32>())
-            .map_err(infer);
-    }
-
-    logits
-        .argmax(candle_core::D::Minus1)
-        .and_then(|token| token.to_scalar::<u32>())
-        .map_err(infer)
-}
-
-fn top3(scores: &[f32]) -> [(u32, f32); 3] {
-    let mut best = [(0, f32::NEG_INFINITY); 3];
-    for (id, &value) in scores.iter().enumerate() {
-        if let Some(rank) = best.iter().position(|&(_, v)| value > v) {
-            for index in (rank + 1..3).rev() {
-                best[index] = best[index - 1];
-            }
-            best[rank] = (id as u32, value);
-        }
-    }
-    best
+    select_greedy(logits, "OXR")
 }
 
 #[cfg(test)]

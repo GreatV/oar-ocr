@@ -10,15 +10,13 @@ use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::cuda::ArgmaxFirstBf16;
 #[cfg(feature = "cuda")]
-use crate::runtime::cuda::dynamic_kv::{
-    DynamicPagedKvAppend, FusedAddRmsNormBf16, FusedRmsNormRopeBf16, FusedRopeBf16,
-    FusedSiluMulBf16,
-};
+use crate::runtime::cuda::dynamic_kv::{DynamicPagedKvAppend, FusedRmsNormRopeBf16, FusedRopeBf16};
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
     CudaGraphDrainGuard, CudaGraphKvLengths, DecoderCudaGraph, DecoderGraphInputs,
     capture_decoder_graph, cuda_graph_error, drop_and_drain,
 };
+use crate::runtime::layers::{SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::rope_native;
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
 use candle_core::{D, DType, Device, Tensor};
@@ -662,68 +660,11 @@ impl DFlashAttention {
 }
 
 #[derive(Debug)]
-struct DFlashMlp {
-    gate_up_proj: Linear,
-    down_proj: Linear,
-    intermediate_size: usize,
-}
-
-impl DFlashMlp {
-    fn load(cfg: &DFlashConfig, vb: VarBuilder) -> Result<Self, Error> {
-        let gate_proj = linear_no_bias(cfg.hidden_size, cfg.intermediate_size, vb.pp("gate_proj"))
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "load gate_proj", e))?;
-        let up_proj = linear_no_bias(cfg.hidden_size, cfg.intermediate_size, vb.pp("up_proj"))
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "load up_proj", e))?;
-        let down_proj = linear_no_bias(cfg.intermediate_size, cfg.hidden_size, vb.pp("down_proj"))
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "load down_proj", e))?;
-        let gate_up_weight = Tensor::cat(&[gate_proj.weight(), up_proj.weight()], 0)
-            .and_then(|x| x.contiguous())
-            .map_err(|e| tensor_err("HunyuanOCR DFlash: fuse gate/up weights", e))?;
-        Ok(Self {
-            gate_up_proj: Linear::new(gate_up_weight, None),
-            down_proj,
-            intermediate_size: cfg.intermediate_size,
-        })
-    }
-
-    fn forward(&self, input: &Tensor) -> Result<Tensor, Error> {
-        let gate_up = self
-            .gate_up_proj
-            .forward(input)
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "MLP gate/up", e))?;
-        let gate = gate_up
-            .narrow(2, 0, self.intermediate_size)
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "MLP gate", e))?;
-        let up = gate_up
-            .narrow(2, self.intermediate_size, self.intermediate_size)
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "MLP up", e))?;
-        #[cfg(feature = "cuda")]
-        let hidden = if gate.device().is_cuda() && gate.dtype() == DType::BF16 {
-            gate.apply_op2_no_bwd(&up, &FusedSiluMulBf16)
-                .map_err(|e| tensor_err("HunyuanOCR DFlash: fused MLP SiLU*up", e))?
-        } else {
-            let gate = candle_nn::ops::silu(&gate)
-                .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "MLP SiLU", e))?;
-            (gate * up).map_err(|e| tensor_err("HunyuanOCR DFlash: MLP multiply", e))?
-        };
-        #[cfg(not(feature = "cuda"))]
-        let hidden = {
-            let gate = candle_nn::ops::silu(&gate)
-                .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "MLP SiLU", e))?;
-            (gate * up).map_err(|e| tensor_err("HunyuanOCR DFlash: MLP multiply", e))?
-        };
-        self.down_proj
-            .forward(&hidden)
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "MLP down", e))
-    }
-}
-
-#[derive(Debug)]
 struct DFlashLayer {
     input_layernorm: RmsNorm,
     self_attn: DFlashAttention,
     post_attention_layernorm: RmsNorm,
-    mlp: DFlashMlp,
+    mlp: SwiGluMlp,
 }
 
 impl DFlashLayer {
@@ -742,7 +683,8 @@ impl DFlashLayer {
             input_layernorm,
             self_attn: DFlashAttention::load(cfg, vb.pp("self_attn"))?,
             post_attention_layernorm,
-            mlp: DFlashMlp::load(cfg, vb.pp("mlp"))?,
+            mlp: SwiGluMlp::load(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp"))
+                .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "load mlp", e))?,
         })
     }
 
@@ -776,42 +718,15 @@ impl DFlashLayer {
 
     fn post_attention_eager(&self, hidden: &Tensor, attention: &Tensor) -> Result<Tensor, Error> {
         let attention = self.self_attn.project_attention_output(attention)?;
-        #[cfg(feature = "cuda")]
-        if hidden.device().is_cuda()
-            && hidden.dtype() == DType::BF16
-            && hidden.is_contiguous()
-            && attention.is_contiguous()
-        {
-            let packed = hidden
-                .apply_op3_no_bwd(
-                    &attention,
-                    self.post_attention_layernorm.weight(),
-                    &FusedAddRmsNormBf16 {
-                        eps: self.post_attention_layernorm.eps() as f32,
-                    },
-                )
-                .map_err(|e| {
-                    candle_to_ocr_inference("HunyuanOCR DFlash", "fused residual RMSNorm", e)
-                })?;
-            let residual = packed
-                .narrow(0, 0, 1)
-                .and_then(|x| x.squeeze(0))
-                .map_err(|e| tensor_err("HunyuanOCR DFlash: fused residual view", e))?;
-            let normed = packed
-                .narrow(0, 1, 1)
-                .and_then(|x| x.squeeze(0))
-                .map_err(|e| tensor_err("HunyuanOCR DFlash: fused RMSNorm view", e))?;
-            let mlp = self.mlp.forward(&normed)?;
-            return (residual + mlp).map_err(|e| tensor_err("HunyuanOCR DFlash: MLP residual", e));
-        }
-        let hidden = (hidden + attention)
-            .map_err(|e| tensor_err("HunyuanOCR DFlash: attention residual", e))?;
-        let normed = self
-            .post_attention_layernorm
-            .forward(&hidden)
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "post-attention norm", e))?;
-        let mlp = self.mlp.forward(&normed)?;
-        (hidden + mlp).map_err(|e| tensor_err("HunyuanOCR DFlash: MLP residual", e))
+        let (residual, normed) =
+            residual_rms_norm(hidden, &attention, &self.post_attention_layernorm).map_err(|e| {
+                candle_to_ocr_inference("HunyuanOCR DFlash", "post-attention norm", e)
+            })?;
+        let mlp = self
+            .mlp
+            .forward(&normed)
+            .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "MLP", e))?;
+        (residual + mlp).map_err(|e| tensor_err("HunyuanOCR DFlash: MLP residual", e))
     }
 
     #[cfg(feature = "cuda")]

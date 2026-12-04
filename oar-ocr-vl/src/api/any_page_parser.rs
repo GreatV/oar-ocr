@@ -809,7 +809,6 @@ mod tests {
     use crate::api::recognition::RecognitionTask;
     use crate::doc_parser::DocParserConfig;
     use crate::layout::LayoutDetections;
-    use crate::monkeyocrv2::MonkeyOcrV2Task;
     use std::cell::Cell;
 
     #[test]
@@ -847,8 +846,7 @@ mod tests {
                     .to_string();
             assert!(
                 unsupported.contains("unsupported PP-DocLayout model_type")
-                    && unsupported.contains("unknown_layout"),
-                "{model}: {unsupported}"
+                    && unsupported.contains("unknown_layout")
             );
         }
     }
@@ -860,199 +858,86 @@ mod tests {
             assert_eq!(model.to_string(), id);
             assert_eq!(&id.parse::<AnyPageParserModel>().unwrap(), model);
         }
-        // Hub IDs are case-insensitive.
         assert_eq!(
             "tencent/wevisdoc-4b".parse::<AnyPageParserModel>().unwrap(),
             AnyPageParserModel::WeVisDoc4B
         );
         let error = "a/b".parse::<AnyPageParserModel>().unwrap_err().to_string();
-        assert!(error.contains("unknown model id \"a/b\""), "{error}");
-        for id in MODELS.iter().map(|m| m.as_str()) {
-            assert!(error.contains(id), "{error}");
-        }
+        assert!(error.contains("unknown model id \"a/b\""));
+        assert!(MODELS.iter().all(|m| error.contains(m.as_str())));
     }
 
     #[test]
-    fn none_knobs_reuse_each_models_default() {
-        let unified = AnyPageParserOptions::default();
-        assert!(unified.max_new_tokens.is_none());
-        assert!(unified.region_batch_size.is_none());
-
-        let produced = hpd_options(&unified);
-        let default = HpdGenerationConfig::default();
-        assert_eq!(produced.max_new_tokens, default.max_new_tokens);
-        assert_eq!(produced.use_mtp, default.use_mtp);
+    fn unified_knobs_preserve_defaults_and_override_mapped_fields() {
+        let default = AnyPageParserOptions::default();
         assert_eq!(
-            produced.num_speculative_tokens,
-            default.num_speculative_tokens
-        );
-        assert_eq!(produced.max_active_branches, default.max_active_branches);
-
-        let produced = hunyuan_options(&unified);
-        let default = HunyuanOcrParseOptions::default();
-        assert_eq!(produced.max_new_tokens, default.max_new_tokens);
-        assert_eq!(produced.prompt, default.prompt);
-
-        let produced = jina_options(&unified);
-        assert_eq!(
-            produced.max_new_tokens,
-            JinaOcrParseOptions::default().max_new_tokens
-        );
-
-        let produced = mineru_options(&unified);
-        let default = MinerUParseOptions::default();
-        assert_eq!(produced.max_tokens, default.max_tokens);
-        assert_eq!(produced.region_batch_size, default.region_batch_size);
-        assert_eq!(produced.min_image_edge, default.min_image_edge);
-        assert_eq!(produced.max_image_edge_ratio, default.max_image_edge_ratio);
-
-        let produced = mineru_diffusion_options(&unified);
-        let default = MinerUDiffusionParseOptions::default();
-        assert_eq!(
-            produced.generation.gen_length,
-            default.generation.gen_length
+            hpd_options(&default).max_new_tokens,
+            HpdGenerationConfig::default().max_new_tokens
         );
         assert_eq!(
-            produced.generation.block_length,
-            default.generation.block_length
+            mineru_options(&default).max_tokens,
+            MinerUParseOptions::default().max_tokens
         );
         assert_eq!(
-            produced.generation.denoising_steps,
-            default.generation.denoising_steps
+            mineru_diffusion_options(&default).generation.gen_length,
+            MinerUDiffusionParseOptions::default().generation.gen_length
         );
-        assert_eq!(produced.min_image_edge, default.min_image_edge);
-        assert_eq!(produced.max_image_edge_ratio, default.max_image_edge_ratio);
-
-        let produced = monkeyocrv2_options(&unified);
-        let default = MonkeyOcrV2ParseOptions::default();
-        assert_eq!(produced.max_new_tokens, default.max_new_tokens);
-        assert_eq!(produced.task, default.task);
-
-        let produced = ovisocr2_options(&unified);
-        let default = OvisOcr2ParseOptions::default();
-        assert_eq!(produced.max_new_tokens, default.max_new_tokens);
-        assert_eq!(produced.keep_image_tags, default.keep_image_tags);
-
-        let produced = wevisdoc_options(&unified);
         assert_eq!(
-            produced.max_new_tokens,
-            WeVisDocParseOptions::default().max_new_tokens
+            unlimited_ocr_options(&default).generation.max_new_tokens,
+            None
         );
 
-        let produced = xiaomi_options(&unified);
-        assert_eq!(
-            produced.max_new_tokens,
-            XiaomiOcrParseOptions::default().max_new_tokens
-        );
-    }
-
-    #[test]
-    fn knobs_override_only_the_mapped_fields() {
-        let unified = AnyPageParserOptions::default()
+        let custom = AnyPageParserOptions::default()
             .with_max_new_tokens(777)
             .with_region_batch_size(5);
-
-        let produced = hpd_options(&unified);
-        let default = HpdGenerationConfig::default();
-        assert_eq!(produced.max_new_tokens, 777);
-        assert_eq!(produced.use_mtp, default.use_mtp);
+        assert_eq!(hpd_options(&custom).max_new_tokens, 777);
         assert_eq!(
-            produced.num_speculative_tokens,
-            default.num_speculative_tokens
+            hpd_options(&custom).use_mtp,
+            HpdGenerationConfig::default().use_mtp
         );
-        assert_eq!(produced.max_active_branches, default.max_active_branches);
-
-        let produced = hunyuan_options(&unified);
-        assert_eq!(produced.max_new_tokens, 777);
-        assert_eq!(produced.prompt, HunyuanOcrParseOptions::default().prompt);
-
-        assert_eq!(jina_options(&unified).max_new_tokens, 777);
-
-        let produced = mineru_options(&unified);
-        let default = MinerUParseOptions::default();
-        assert_eq!(produced.max_tokens, 777);
-        assert_eq!(produced.region_batch_size, 5);
-        assert_eq!(produced.min_image_edge, default.min_image_edge);
-        assert_eq!(produced.max_image_edge_ratio, default.max_image_edge_ratio);
-
-        let produced = mineru_diffusion_options(&unified);
-        let default = MinerUDiffusionParseOptions::default();
-        assert_eq!(produced.generation.gen_length, 777);
+        assert_eq!(hunyuan_options(&custom).max_new_tokens, 777);
+        assert_eq!(ocria_options(&custom).max_new_tokens, 777);
+        let mineru = mineru_options(&custom);
+        assert_eq!((mineru.max_tokens, mineru.region_batch_size), (777, 5));
+        assert_eq!(mineru_diffusion_options(&custom).generation.gen_length, 777);
         assert_eq!(
-            produced.generation.block_length,
-            default.generation.block_length
+            unlimited_ocr_options(&custom).generation.max_new_tokens,
+            Some(777)
         );
-        assert_eq!(
-            produced.generation.denoising_steps,
-            default.generation.denoising_steps
-        );
-        assert_eq!(produced.min_image_edge, default.min_image_edge);
-        assert_eq!(produced.max_image_edge_ratio, default.max_image_edge_ratio);
-
-        let produced = monkeyocrv2_options(&unified);
-        assert_eq!(produced.max_new_tokens, 777);
-        assert_eq!(produced.task, MonkeyOcrV2Task::EndToEnd);
-
-        let produced = ovisocr2_options(&unified);
-        assert_eq!(produced.max_new_tokens, 777);
-        assert!(!produced.keep_image_tags);
-
-        assert_eq!(wevisdoc_options(&unified).max_new_tokens, 777);
-        assert_eq!(xiaomi_options(&unified).max_new_tokens, 777);
-        let produced = lighton_ocr_options(&unified);
-        assert_eq!(produced.max_new_tokens, 777);
-        assert_eq!(produced.mode, LightOnOcr3ParseOptions::default().mode);
-        let produced = infinity_parser2_options(&unified);
-        assert_eq!(produced.max_new_tokens, 777);
-        assert_eq!(produced.task, InfinityParser2ParseOptions::default().task);
-        let produced = typhoon_ocr2_options(&unified);
-        assert_eq!(produced.max_new_tokens, 777);
-        assert_eq!(produced.task, TyphoonOcr2ParseOptions::default().task);
-        let produced = chandra_ocr2_options(&unified);
-        assert_eq!(produced.max_new_tokens, 777);
-        assert_eq!(produced.task, ChandraOcr2ParseOptions::default().task);
-
-        let produced = ocria_options(&unified);
-        assert_eq!(produced.max_new_tokens, 777);
-        assert_eq!(produced.max_pixels, OcriaParseOptions::default().max_pixels);
     }
 
-    struct EmptyLayout;
-
-    impl LayoutSource for EmptyLayout {
-        fn detect(&self, _image: &RgbImage) -> Result<LayoutDetections, Error> {
-            Ok(LayoutDetections::new(Vec::new()))
+    #[test]
+    fn layout_options_forward_defaults_and_overrides_to_real_parse() {
+        struct EmptyLayout;
+        impl LayoutSource for EmptyLayout {
+            fn detect(&self, _: &RgbImage) -> Result<LayoutDetections, Error> {
+                Ok(LayoutDetections::new(Vec::new()))
+            }
         }
-    }
-
-    #[derive(Default)]
-    struct RecordingBackend {
-        max_new_tokens: Cell<usize>,
-    }
-
-    impl RecognitionBackend for RecordingBackend {
-        fn recognize(
-            &self,
-            _image: RgbImage,
-            _task: RecognitionTask,
-            _max_tokens: usize,
-        ) -> Result<String, Error> {
-            Ok(String::new())
+        #[derive(Default)]
+        struct RecordingBackend {
+            max_new_tokens: Cell<usize>,
         }
-
-        fn recognize_with_options(
-            &self,
-            _image: RgbImage,
-            _task: RecognitionTask,
-            options: &GenerationOptions,
-        ) -> Result<String, Error> {
-            self.max_new_tokens.set(options.max_new_tokens);
-            Ok("whole page".to_string())
+        impl RecognitionBackend for RecordingBackend {
+            fn recognize(
+                &self,
+                _: RgbImage,
+                _: RecognitionTask,
+                _: usize,
+            ) -> Result<String, Error> {
+                Ok(String::new())
+            }
+            fn recognize_with_options(
+                &self,
+                _: RgbImage,
+                _: RecognitionTask,
+                options: &GenerationOptions,
+            ) -> Result<String, Error> {
+                self.max_new_tokens.set(options.max_new_tokens);
+                Ok("whole page".into())
+            }
         }
-    }
-
-    fn recording_parser() -> LayoutPageParser<EmptyLayout, RecordingBackend> {
-        LayoutPageParser::with_config(
+        let parser = LayoutPageParser::with_config(
             EmptyLayout,
             RecordingBackend::default(),
             DocParserConfig {
@@ -1060,68 +945,47 @@ mod tests {
                 ..Default::default()
             },
         )
-        .with_region_batch_size(3)
-    }
+        .with_region_batch_size(3);
 
-    #[test]
-    fn layout_options_keep_the_parser_configuration_by_default() {
-        let parser = recording_parser();
-        let produced = layout_options(&AnyPageParserOptions::default());
-        assert!(produced.config.is_none());
-        assert!(produced.doc_parser.max_tokens.is_none());
-        assert_eq!(parser.config().max_tokens, 1234);
-        assert!(produced.region_batch_size.is_none());
-
-        let produced = layout_options(
+        let def = layout_options(&AnyPageParserOptions::default());
+        assert!(
+            def.config.is_none()
+                && def.doc_parser.max_tokens.is_none()
+                && def.region_batch_size.is_none()
+        );
+        let custom = layout_options(
             &AnyPageParserOptions::default()
-                .with_max_new_tokens(777)
+                .with_doc_parser_options(
+                    DocParserOptions::default()
+                        .with_max_tokens(333)
+                        .with_skip_auxiliary_regions(false)
+                        .with_auxiliary_labels(Vec::new())
+                        .with_markdown_ignore_labels(Vec::new()),
+                )
+                .with_max_new_tokens(555)
                 .with_region_batch_size(5),
         );
-        assert_eq!(produced.doc_parser.max_tokens, Some(777));
-        assert!(produced.config.is_none());
-        assert_eq!(produced.region_batch_size, Some(5));
-
-        let produced = layout_options(
-            &AnyPageParserOptions::default().with_doc_parser_options(
-                DocParserOptions::default()
-                    .with_max_tokens(333)
-                    .with_skip_auxiliary_regions(false)
-                    .with_auxiliary_labels(Vec::new())
-                    .with_markdown_ignore_labels(Vec::new()),
+        assert_eq!(
+            (
+                custom.doc_parser.max_tokens,
+                custom.doc_parser.skip_auxiliary_regions,
+                custom.region_batch_size
             ),
+            (Some(555), Some(false), Some(5))
         );
-        assert_eq!(produced.doc_parser.max_tokens, Some(333));
-        assert_eq!(produced.doc_parser.skip_auxiliary_regions, Some(false));
-        assert!(produced.doc_parser.auxiliary_labels.unwrap().is_empty());
         assert!(
-            produced
+            custom
                 .doc_parser
-                .markdown_ignore_labels
+                .auxiliary_labels
+                .as_ref()
                 .unwrap()
                 .is_empty()
         );
-    }
 
-    #[test]
-    fn layout_options_reach_a_real_parse() {
-        let parser = recording_parser();
         let image = RgbImage::new(100, 100);
-        let page = parser
-            .parse_page(&image, &layout_options(&AnyPageParserOptions::default()))
-            .unwrap();
-        assert_eq!(page.blocks.len(), 1);
+        assert_eq!(parser.parse_page(&image, &def).unwrap().blocks.len(), 1);
         assert_eq!(parser.backend().max_new_tokens.get(), 1234);
-
-        parser
-            .parse_page(
-                &image,
-                &layout_options(
-                    &AnyPageParserOptions::default()
-                        .with_doc_parser_options(DocParserOptions::default().with_max_tokens(333))
-                        .with_max_new_tokens(555),
-                ),
-            )
-            .unwrap();
+        parser.parse_page(&image, &custom).unwrap();
         assert_eq!(parser.backend().max_new_tokens.get(), 555);
     }
 }

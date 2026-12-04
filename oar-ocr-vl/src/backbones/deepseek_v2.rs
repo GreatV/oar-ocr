@@ -16,7 +16,9 @@ use crate::error::Error;
 use crate::runtime::attention::{RotaryEmbedding, flash_attention, scaled_dot_product_attention};
 use crate::runtime::cache::TrimmableKvCache;
 use crate::runtime::errors::candle_to_ocr_inference;
-use crate::runtime::layers::{ParallelLinear, residual_rms_norm, silu_mul};
+#[cfg(feature = "cuda")]
+use crate::runtime::layers::silu_mul;
+use crate::runtime::layers::{ParallelLinear, SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::rope_native;
 use candle_core::{DType, IndexOp, Tensor};
 use candle_nn::{
@@ -28,8 +30,8 @@ use std::cell::RefCell;
 use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
-    CudaGraphDrainGuard, CudaGraphInputs, CudaGraphKvLengths, DecoderCudaGraph,
-    capture_decoder_graph, cuda_graph_error, decoder_cache_capacity,
+    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, capture_decoder_graph,
+    decoder_cache_capacity,
 };
 #[cfg(feature = "cuda")]
 use candle_core::Device;
@@ -498,34 +500,6 @@ impl DeepSeekV2Attention {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct DenseMlp {
-    gate_up: ParallelLinear<2>,
-    down_proj: Linear,
-}
-
-impl DenseMlp {
-    fn load(hidden_size: usize, intermediate_size: usize, vb: VarBuilder) -> Result<Self, Error> {
-        Ok(Self {
-            gate_up: ParallelLinear::load(
-                hidden_size,
-                [
-                    ("gate_proj", intermediate_size),
-                    ("up_proj", intermediate_size),
-                ],
-                vb.clone(),
-            )?,
-            down_proj: linear_no_bias(intermediate_size, hidden_size, vb.pp("down_proj"))
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load down_proj", e))?,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
-        let [gate, up] = self.gate_up.forward(xs)?;
-        Ok(self.down_proj.forward(&silu_mul(&gate, &up)?)?)
-    }
-}
-
 /// Greedy FP32 routing over the stacked experts plus the always-on shared MLP.
 #[derive(Debug)]
 pub(crate) struct MoeFeedForward {
@@ -534,7 +508,7 @@ pub(crate) struct MoeFeedForward {
     gate_up_w: Tensor,
     /// Stacked down-projection weights, `(E, H, I)`.
     down_w: Tensor,
-    shared_experts: DenseMlp,
+    shared_experts: SwiGluMlp,
     top_k: usize,
     n_experts: usize,
     intermediate: usize,
@@ -581,7 +555,7 @@ impl MoeFeedForward {
         let refs: Vec<&Tensor> = down.iter().collect();
         let down_w = Tensor::stack(&refs, 0)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "stack MoE down", e))?;
-        let shared_experts = DenseMlp::load(
+        let shared_experts = SwiGluMlp::load(
             cfg.hidden_size,
             cfg.moe_intermediate_size * cfg.n_shared_experts,
             vb.pp("shared_experts"),
@@ -849,7 +823,7 @@ struct DecoderLayer {
 /// checkpoints that keep this MLP but replace the attention.
 #[derive(Debug)]
 pub(crate) enum FeedForward {
-    Dense(DenseMlp),
+    Dense(SwiGluMlp),
     Moe(MoeFeedForward),
 }
 
@@ -866,7 +840,7 @@ impl FeedForward {
         Ok(if is_moe {
             Self::Moe(MoeFeedForward::load(cfg, vb.pp("mlp"))?)
         } else {
-            Self::Dense(DenseMlp::load(
+            Self::Dense(SwiGluMlp::load(
                 cfg.hidden_size,
                 cfg.intermediate_size,
                 vb.pp("mlp"),
@@ -876,7 +850,7 @@ impl FeedForward {
 
     pub(crate) fn forward(&self, normalized: &Tensor) -> Result<Tensor, Error> {
         match self {
-            Self::Dense(mlp) => mlp.forward(normalized),
+            Self::Dense(mlp) => Ok(mlp.forward(normalized)?),
             Self::Moe(moe) => moe.forward(normalized),
         }
     }
@@ -1361,48 +1335,49 @@ impl DeepSeekV2TextModel {
     }
 
     #[cfg(feature = "cuda")]
+    fn capture_graph(
+        &self,
+        query_len: usize,
+        cache_len: usize,
+        lm_head: &Linear,
+        body: fn(&Self, &CudaGraphInputs) -> Result<Vec<Tensor>, Error>,
+    ) -> Result<Option<DecoderCudaGraph<CudaGraphInputs>>, Error> {
+        let embeddings = self.embed_tokens.embeddings();
+        let device = embeddings.device();
+        if !device.is_cuda() {
+            return Ok(None);
+        }
+        for layer in &self.layers {
+            layer.prepare_dynamic_cache(query_len, cache_len)?;
+        }
+        let hidden_size = embeddings
+            .dim(1)
+            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "graph hidden size", e))?;
+        let inputs = CudaGraphInputs::new(
+            MODEL_NAME,
+            hidden_size,
+            query_len,
+            1,
+            DType::U32,
+            embeddings.dtype(),
+            query_len,
+            None,
+            lm_head.clone(),
+            device,
+        )?;
+        let graph = capture_decoder_graph(device, MODEL_NAME, self, inputs, body, cache_len)?;
+        self.clear_kv_cache();
+        Ok(Some(graph))
+    }
+
+    #[cfg(feature = "cuda")]
     fn capture_cuda_graph(&self, cache_len: usize, lm_head: &Linear) -> Result<(), Error> {
         if self.decode_graph.borrow().is_some() {
             return Ok(());
         }
-        let device = self.embed_tokens.embeddings().device();
-        if !device.is_cuda() {
-            return Ok(());
+        if let Some(graph) = self.capture_graph(1, cache_len, lm_head, Self::decode_graph_body)? {
+            *self.decode_graph.borrow_mut() = Some(graph);
         }
-        let query_len = 1;
-        for layer in &self.layers {
-            layer.prepare_dynamic_cache(query_len, cache_len)?;
-        }
-        let hidden_size = self
-            .embed_tokens
-            .embeddings()
-            .dim(1)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "graph hidden size", e))?;
-        let inputs = CudaGraphInputs {
-            hidden: Tensor::zeros(
-                (1, query_len, hidden_size),
-                self.embed_tokens.embeddings().dtype(),
-                device,
-            )
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "graph hidden input", e))?,
-            positions: Tensor::zeros((1, 1, query_len), DType::U32, device)
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "graph position input", e))?,
-            query_lengths: Tensor::new(&[0u32, query_len as u32], device)
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "graph query lengths", e))?,
-            kv_lengths: CudaGraphKvLengths::new(query_len, device)
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "graph KV lengths", e))?,
-            lm_head: lm_head.clone(),
-        };
-        let graph = capture_decoder_graph(
-            device,
-            MODEL_NAME,
-            self,
-            inputs,
-            Self::decode_graph_body,
-            cache_len,
-        )?;
-        self.clear_kv_cache();
-        *self.decode_graph.borrow_mut() = Some(graph);
         Ok(())
     }
 
@@ -1430,46 +1405,38 @@ impl DeepSeekV2TextModel {
         query_len: usize,
         lm_head: &Linear,
     ) -> Result<(), Error> {
-        let device = self.embed_tokens.embeddings().device();
-        if !device.is_cuda() {
-            return Ok(());
+        if let Some(graph) =
+            self.capture_graph(query_len, cache_len, lm_head, Self::verification_graph_body)?
+        {
+            *self.verification_graph.borrow_mut() = Some(VerificationGraph { graph, query_len });
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn replay_captured_pair(
+        &self,
+        captured: &DecoderCudaGraph<CudaGraphInputs>,
+        inputs_embeds: &Tensor,
+        position_ids: &Tensor,
+        kv_len: usize,
+    ) -> Result<Option<(Tensor, Tensor)>, Error> {
+        if !captured.replay(MODEL_NAME, inputs_embeds, position_ids, kv_len)? {
+            return Ok(None);
         }
         for layer in &self.layers {
-            layer.prepare_dynamic_cache(query_len, cache_len)?;
+            layer.set_kv_cache_len(kv_len)?;
         }
-        let hidden_size = self
-            .embed_tokens
-            .embeddings()
-            .dim(1)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "graph hidden size", e))?;
-        let inputs = CudaGraphInputs {
-            hidden: Tensor::zeros(
-                (1, query_len, hidden_size),
-                self.embed_tokens.embeddings().dtype(),
-                device,
-            )
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "verification graph input", e))?,
-            positions: Tensor::zeros((1, 1, query_len), DType::U32, device).map_err(|e| {
-                candle_to_ocr_inference(MODEL_NAME, "verification graph positions", e)
-            })?,
-            query_lengths: Tensor::new(&[0u32, query_len as u32], device).map_err(|e| {
-                candle_to_ocr_inference(MODEL_NAME, "verification query lengths", e)
-            })?,
-            kv_lengths: CudaGraphKvLengths::new(query_len, device)
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "verification KV lengths", e))?,
-            lm_head: lm_head.clone(),
-        };
-        let graph = capture_decoder_graph(
-            device,
-            MODEL_NAME,
-            self,
-            inputs,
-            Self::verification_graph_body,
-            cache_len,
-        )?;
-        self.clear_kv_cache();
-        *self.verification_graph.borrow_mut() = Some(VerificationGraph { graph, query_len });
-        Ok(())
+        // Return owned copies: the next replay overwrites the captured output
+        // buffers, and callers keep hidden states across later replays.
+        Ok(Some((
+            captured.outputs[0]
+                .copy()
+                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy graph output 0", e))?,
+            captured.outputs[1]
+                .copy()
+                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy graph output 1", e))?,
+        )))
     }
 
     #[cfg(feature = "cuda")]
@@ -1488,44 +1455,7 @@ impl DeepSeekV2TextModel {
             self.invalidate_cuda_graph();
             return Ok(None);
         }
-        if inputs_embeds.shape() != captured.inputs.hidden.shape()
-            || position_ids.shape() != captured.inputs.positions.shape()
-        {
-            return Ok(None);
-        }
-        captured
-            .inputs
-            .hidden
-            .slice_set(inputs_embeds, 0, 0)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy graph hidden", e))?;
-        captured
-            .inputs
-            .positions
-            .slice_set(position_ids, 0, 0)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy graph positions", e))?;
-        captured
-            .inputs
-            .kv_lengths
-            .update(kv_len)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "update graph KV lengths", e))?;
-        captured
-            .graph
-            .launch()
-            .map_err(|e| cuda_graph_error(MODEL_NAME, "launch decoder CUDA graph", e))?;
-        for layer in &self.layers {
-            layer.set_kv_cache_len(kv_len)?;
-        }
-        // Return owned copies: the next replay overwrites the captured output
-        // buffers, and callers (the MTP cooldown) keep the hidden state across
-        // later replays.
-        Ok(Some((
-            captured.outputs[0]
-                .copy()
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy graph logits", e))?,
-            captured.outputs[1]
-                .copy()
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy graph hidden", e))?,
-        )))
+        self.replay_captured_pair(captured, inputs_embeds, position_ids, kv_len)
     }
 
     #[cfg(feature = "cuda")]
@@ -1539,47 +1469,12 @@ impl DeepSeekV2TextModel {
         let Some(captured) = captured_ref.as_ref() else {
             return Ok(None);
         };
-        let captured = &captured.graph;
-        if kv_len > captured.cache_len {
+        if kv_len > captured.graph.cache_len {
             drop(captured_ref);
             self.invalidate_cuda_graph();
             return Ok(None);
         }
-        if inputs_embeds.shape() != captured.inputs.hidden.shape()
-            || position_ids.shape() != captured.inputs.positions.shape()
-        {
-            return Ok(None);
-        }
-        captured
-            .inputs
-            .hidden
-            .slice_set(inputs_embeds, 0, 0)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy verification hidden", e))?;
-        captured
-            .inputs
-            .positions
-            .slice_set(position_ids, 0, 0)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy verification positions", e))?;
-        captured.inputs.kv_lengths.update(kv_len).map_err(|e| {
-            candle_to_ocr_inference(MODEL_NAME, "update verification KV lengths", e)
-        })?;
-        captured
-            .graph
-            .launch()
-            .map_err(|e| cuda_graph_error(MODEL_NAME, "launch verification CUDA graph", e))?;
-        for layer in &self.layers {
-            layer.set_kv_cache_len(kv_len)?;
-        }
-        // Owned copies, as in `replay_cuda_graph`: callers stash hidden rows
-        // for the next draft rebuild, past later replays.
-        Ok(Some((
-            captured.outputs[0]
-                .copy()
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy verification hidden", e))?,
-            captured.outputs[1]
-                .copy()
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy verification logits", e))?,
-        )))
+        self.replay_captured_pair(&captured.graph, inputs_embeds, position_ids, kv_len)
     }
 
     #[cfg(feature = "cuda")]
@@ -1747,7 +1642,7 @@ mod tests {
             gate_f32_t: Tensor::zeros((h, experts), DType::F32, &dev)?,
             gate_up_w: values(&[experts, 2 * i, h], 3)?,
             down_w: values(&[experts, h, i], 9)?,
-            shared_experts: DenseMlp::load(h, i, VarBuilder::zeros(DType::BF16, &dev)).unwrap(),
+            shared_experts: SwiGluMlp::load(h, i, VarBuilder::zeros(DType::BF16, &dev)).unwrap(),
             top_k: k,
             n_experts: experts,
             intermediate: i,

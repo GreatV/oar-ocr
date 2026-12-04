@@ -5,19 +5,20 @@ use crate::attention::{
 use crate::error::Error;
 use crate::runtime::cache::TrimmableKvCache;
 #[cfg(feature = "cuda")]
-use crate::runtime::cuda::dynamic_kv::{
-    DynamicKvAppend, FusedAddRmsNormBf16, FusedSiluMulBf16, FusedXdRope, FusedXdRopeRmsNormF16,
-};
+use crate::runtime::cuda::dynamic_kv::{DynamicKvAppend, FusedXdRope, FusedXdRopeRmsNormF16};
+#[cfg(any(feature = "cuda", test))]
+use crate::runtime::decoder_graph::decoder_cache_capacity;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
     CudaGraphDrainGuard, CudaGraphKvLengths, DecoderCudaGraph, DecoderGraphInputs,
     capture_decoder_graph, cuda_graph_error, decoder_attention_is_causal, drop_and_drain,
 };
+use crate::runtime::layers::{SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::apply_rotary_f32;
 use crate::utils::candle_to_ocr_inference;
 #[cfg(feature = "cuda")]
 use candle_core::Device;
-use candle_core::{D, Tensor};
+use candle_core::Tensor;
 use candle_nn::Module;
 use std::cell::RefCell;
 
@@ -30,78 +31,7 @@ fn target_cuda_graph_dtype_supported(dtype: candle_core::DType) -> bool {
 
 #[cfg(any(feature = "cuda", test))]
 fn ar_cuda_graph_capacity(prompt_len: usize, max_new_tokens: usize) -> Option<usize> {
-    if max_new_tokens == 0 || prompt_len >= DECODE_ROPE_CACHE_LEN {
-        return None;
-    }
-    let required = prompt_len
-        .saturating_add(max_new_tokens)
-        .min(DECODE_ROPE_CACHE_LEN);
-    Some(
-        required
-            .max(1)
-            .next_power_of_two()
-            .min(DECODE_ROPE_CACHE_LEN),
-    )
-}
-
-#[derive(Debug)]
-struct HunyuanMlp {
-    gate_up_proj: candle_nn::Linear,
-    down_proj: candle_nn::Linear,
-    intermediate_size: usize,
-}
-
-impl HunyuanMlp {
-    fn load(cfg: &HunyuanOcrConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
-        let gate_proj =
-            candle_nn::linear_no_bias(cfg.hidden_size, cfg.intermediate_size, vb.pp("gate_proj"))
-                .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "load gate_proj", e))?;
-        let up_proj =
-            candle_nn::linear_no_bias(cfg.hidden_size, cfg.intermediate_size, vb.pp("up_proj"))
-                .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "load up_proj", e))?;
-        let down_proj =
-            candle_nn::linear_no_bias(cfg.intermediate_size, cfg.hidden_size, vb.pp("down_proj"))
-                .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "load down_proj", e))?;
-        let gate_up_weight = Tensor::cat(&[gate_proj.weight(), up_proj.weight()], 0)
-            .and_then(|weight| weight.contiguous())
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "fuse gate/up weights", e))?;
-        Ok(Self {
-            gate_up_proj: candle_nn::Linear::new(gate_up_weight, None),
-            down_proj,
-            intermediate_size: cfg.intermediate_size,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
-        let gate_up = self
-            .gate_up_proj
-            .forward(xs)
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "mlp gate_up_proj", e))?;
-        let gate = gate_up
-            .narrow(D::Minus1, 0, self.intermediate_size)
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "mlp gate", e))?;
-        let up = gate_up
-            .narrow(D::Minus1, self.intermediate_size, self.intermediate_size)
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "mlp up", e))?;
-        #[cfg(feature = "cuda")]
-        let prod = if gate.device().is_cuda() && gate.dtype() == candle_core::DType::BF16 {
-            gate.apply_op2_no_bwd(&up, &FusedSiluMulBf16)
-                .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "fused mlp silu*up", e))?
-        } else {
-            let gate = candle_nn::ops::silu(&gate)
-                .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "mlp silu", e))?;
-            (&gate * &up).map_err(|e| candle_to_ocr_inference("HunyuanOCR", "mlp gate*up", e))?
-        };
-        #[cfg(not(feature = "cuda"))]
-        let prod = {
-            let gate = candle_nn::ops::silu(&gate)
-                .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "mlp silu", e))?;
-            (&gate * &up).map_err(|e| candle_to_ocr_inference("HunyuanOCR", "mlp gate*up", e))?
-        };
-        self.down_proj
-            .forward(&prod)
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "mlp down_proj", e))
-    }
+    decoder_cache_capacity(prompt_len, max_new_tokens, DECODE_ROPE_CACHE_LEN)
 }
 
 #[derive(Debug)]
@@ -611,7 +541,7 @@ impl DecoderGraphInputs for TargetGraphInputs {
 #[derive(Debug)]
 struct HunyuanDecoderLayer {
     self_attn: HunyuanAttention,
-    mlp: HunyuanMlp,
+    mlp: SwiGluMlp,
     input_layernorm: candle_nn::RmsNorm,
     post_attention_layernorm: candle_nn::RmsNorm,
 }
@@ -619,7 +549,8 @@ struct HunyuanDecoderLayer {
 impl HunyuanDecoderLayer {
     fn load(cfg: &HunyuanOcrConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
         let self_attn = HunyuanAttention::load(cfg, vb.pp("self_attn"))?;
-        let mlp = HunyuanMlp::load(cfg, vb.pp("mlp"))?;
+        let mlp = SwiGluMlp::load(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp"))
+            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "load mlp", e))?;
         let input_layernorm =
             candle_nn::rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))
                 .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "load input_layernorm", e))?;
@@ -687,43 +618,13 @@ impl HunyuanDecoderLayer {
         hidden_states: &Tensor,
         attention: &Tensor,
     ) -> Result<Tensor, Error> {
-        #[cfg(feature = "cuda")]
-        if hidden_states.device().is_cuda()
-            && hidden_states.dtype() == candle_core::DType::BF16
-            && hidden_states.is_contiguous()
-            && attention.is_contiguous()
-        {
-            let packed = hidden_states
-                .apply_op3_no_bwd(
-                    attention,
-                    self.post_attention_layernorm.weight(),
-                    &FusedAddRmsNormBf16 {
-                        eps: self.post_attention_layernorm.eps() as f32,
-                    },
-                )
-                .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "fused residual RMSNorm", e))?;
-            let residual = packed
-                .narrow(0, 0, 1)
-                .and_then(|x| x.squeeze(0))
-                .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "fused residual view", e))?;
-            let normalized = packed
-                .narrow(0, 1, 1)
-                .and_then(|x| x.squeeze(0))
-                .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "fused RMSNorm view", e))?;
-            let mlp_out = self.mlp.forward(&normalized)?;
-            return (&residual + &mlp_out)
-                .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "llm mlp residual add", e));
-        }
-        let hidden_states = (hidden_states + attention)
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "llm attn residual add", e))?;
-        let residual = hidden_states.clone();
-        let normalized = self
-            .post_attention_layernorm
-            .forward(&hidden_states)
-            .map_err(|e| {
-                candle_to_ocr_inference("HunyuanOCR", "llm post_attention_layernorm", e)
-            })?;
-        let mlp_out = self.mlp.forward(&normalized)?;
+        let (residual, normalized) =
+            residual_rms_norm(hidden_states, attention, &self.post_attention_layernorm)
+                .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "post-attention norm", e))?;
+        let mlp_out = self
+            .mlp
+            .forward(&normalized)
+            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "llm mlp", e))?;
         (&residual + &mlp_out)
             .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "llm mlp residual add", e))
     }

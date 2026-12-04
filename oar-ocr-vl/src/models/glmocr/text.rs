@@ -8,10 +8,9 @@ use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
 use crate::runtime::decoder_graph::decoder_cache_capacity;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
-    CudaGraphDrainGuard, CudaGraphInputs, CudaGraphKvLengths, DecoderCudaGraph,
-    capture_decoder_graph, cuda_graph_error,
+    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, capture_decoder_graph,
 };
-use crate::runtime::layers::{ParallelLinear, residual_rms_norm, silu_mul};
+use crate::runtime::layers::{ParallelLinear, SwiGluMlp, residual_rms_norm};
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
 use candle_core::{D, DType, Device, IndexOp, Tensor};
 use candle_nn::{
@@ -475,67 +474,6 @@ impl GlmOcrTextRotaryEmbedding {
 }
 
 #[derive(Debug, Clone)]
-struct GlmOcrTextMLP {
-    gate_up_proj: Linear,
-    down_proj: Linear,
-    activation_fn: candle_nn::Activation,
-}
-
-impl GlmOcrTextMLP {
-    fn load(cfg: &GlmOcrTextConfig, vb: VarBuilder) -> Result<Self, Error> {
-        let gate_up_proj = linear_no_bias(
-            cfg.hidden_size,
-            cfg.intermediate_size * 2,
-            vb.pp("mlp").pp("gate_up_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference("GLM-OCR", "text gate_up_proj", e))?;
-        let down_proj = linear_no_bias(
-            cfg.intermediate_size,
-            cfg.hidden_size,
-            vb.pp("mlp").pp("down_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference("GLM-OCR", "text down_proj", e))?;
-        Ok(Self {
-            gate_up_proj,
-            down_proj,
-            activation_fn: cfg.hidden_act,
-        })
-    }
-
-    fn forward(&self, hidden_states: &Tensor) -> Result<Tensor, Error> {
-        let up_states = self
-            .gate_up_proj
-            .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "text gate_up_proj forward", e))?;
-        let mut parts = up_states.chunk(2, D::Minus1).map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "GLM-OCR: gate_up_proj chunk",
-                e,
-            )
-        })?;
-        if parts.len() != 2 {
-            return Err(Error::InvalidInput {
-                message: format!(
-                    "GLM-OCR: expected 2 chunks from gate_up_proj, got {}",
-                    parts.len()
-                ),
-            });
-        }
-        let up_states = parts.pop().unwrap();
-        let gate = parts.pop().unwrap();
-        let up_states = if matches!(self.activation_fn, candle_nn::Activation::Silu) {
-            silu_mul(&gate, &up_states)?
-        } else {
-            (up_states * gate.apply(&self.activation_fn)?)?
-        };
-        self.down_proj
-            .forward(&up_states)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "text down_proj forward", e))
-    }
-}
-
-#[derive(Debug, Clone)]
 struct GlmOcrTextAttention {
     qkv: ParallelLinear<3>,
     o_proj: Linear,
@@ -864,7 +802,8 @@ impl GlmOcrTextAttention {
 #[derive(Debug, Clone)]
 pub(super) struct GlmOcrTextDecoderLayer {
     self_attn: GlmOcrTextAttention,
-    mlp: GlmOcrTextMLP,
+    mlp: SwiGluMlp,
+    mlp_act: candle_nn::Activation,
     input_layernorm: RmsNorm,
     post_attention_layernorm: RmsNorm,
     post_self_attn_layernorm: RmsNorm,
@@ -874,7 +813,8 @@ pub(super) struct GlmOcrTextDecoderLayer {
 impl GlmOcrTextDecoderLayer {
     pub(super) fn load(cfg: &GlmOcrTextConfig, vb: VarBuilder) -> Result<Self, Error> {
         let self_attn = GlmOcrTextAttention::load(cfg, vb.clone())?;
-        let mlp = GlmOcrTextMLP::load(cfg, vb.clone())?;
+        let mlp = SwiGluMlp::load_fused(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp"))
+            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "text mlp", e))?;
         let input_layernorm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "text input_layernorm", e))?;
         let post_attention_layernorm = rms_norm(
@@ -898,6 +838,7 @@ impl GlmOcrTextDecoderLayer {
         Ok(Self {
             self_attn,
             mlp,
+            mlp_act: cfg.hidden_act,
             input_layernorm,
             post_attention_layernorm,
             post_self_attn_layernorm,
@@ -908,10 +849,8 @@ impl GlmOcrTextDecoderLayer {
     fn finish(&self, residual: &Tensor, attention: &Tensor) -> Result<Tensor, Error> {
         let delta = self.post_self_attn_layernorm.forward(attention)?;
         let (sum, normed) = residual_rms_norm(residual, &delta, &self.post_attention_layernorm)?;
-        Ok((sum
-            + self
-                .post_mlp_layernorm
-                .forward(&self.mlp.forward(&normed)?)?)?)
+        let mlp = self.mlp.forward_with_activation(&normed, self.mlp_act)?;
+        Ok((sum + self.post_mlp_layernorm.forward(&mlp)?)?)
     }
 
     pub(super) fn forward(
@@ -1261,52 +1200,55 @@ impl GlmOcrTextModel {
     }
 
     #[cfg(feature = "cuda")]
+    fn capture_graph(
+        &self,
+        slot: &RefCell<Option<DecoderCudaGraph<CudaGraphInputs>>>,
+        query_len: usize,
+        cache_len: usize,
+        lm_head: &Linear,
+        body: fn(&Self, &CudaGraphInputs) -> Result<Vec<Tensor>, Error>,
+    ) -> Result<(), Error> {
+        let embeddings = self.embed_tokens.embeddings();
+        let device = embeddings.device();
+        if !device.is_cuda() {
+            return Ok(());
+        }
+        for layer in &self.layers {
+            layer.prepare_dynamic_cache(query_len, cache_len)?;
+        }
+        let hidden_size = embeddings
+            .dim(1)
+            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "graph hidden size", e))?;
+        let inputs = CudaGraphInputs::new(
+            "GLM-OCR",
+            hidden_size,
+            query_len,
+            3,
+            DType::I64,
+            embeddings.dtype(),
+            query_len,
+            None,
+            lm_head.clone(),
+            device,
+        )?;
+        let graph = capture_decoder_graph(device, "GLM-OCR", self, inputs, body, cache_len)?;
+        self.clear_kv_cache();
+        *slot.borrow_mut() = Some(graph);
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
     fn capture_cuda_graph(&self, cache_len: usize, lm_head: &Linear) -> Result<(), Error> {
         if self.decode_graph.borrow().is_some() {
             return Ok(());
         }
-        let device = self.embed_tokens.embeddings().device();
-        if !device.is_cuda() {
-            return Ok(());
-        }
-        let query_len = 1;
-        for layer in &self.layers {
-            layer
-                .self_attn
-                .prepare_dynamic_cache(query_len, cache_len)?;
-        }
-        let hidden_size = self
-            .embed_tokens
-            .embeddings()
-            .dim(1)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "graph hidden size", e))?;
-        let device = self.embed_tokens.embeddings().device();
-        let inputs = CudaGraphInputs {
-            hidden: Tensor::zeros(
-                (1, query_len, hidden_size),
-                self.embed_tokens.embeddings().dtype(),
-                device,
-            )
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "graph hidden input", e))?,
-            positions: Tensor::zeros((3, 1, query_len), DType::I64, device)
-                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "graph position input", e))?,
-            query_lengths: Tensor::new(&[0u32, query_len as u32], device)
-                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "graph query lengths", e))?,
-            kv_lengths: CudaGraphKvLengths::new(query_len, device)
-                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "graph KV lengths", e))?,
-            lm_head: lm_head.clone(),
-        };
-        let graph = capture_decoder_graph(
-            device,
-            "GLM-OCR",
-            self,
-            inputs,
-            Self::decode_graph_body,
+        self.capture_graph(
+            &self.decode_graph,
+            1,
             cache_len,
-        )?;
-        self.clear_kv_cache();
-        *self.decode_graph.borrow_mut() = Some(graph);
-        Ok(())
+            lm_head,
+            Self::decode_graph_body,
+        )
     }
 
     /// The captured decode step: a bare `fn` so the captured region can
@@ -1330,45 +1272,13 @@ impl GlmOcrTextModel {
         query_len: usize,
         lm_head: &Linear,
     ) -> Result<(), Error> {
-        let device = self.embed_tokens.embeddings().device();
-        if !device.is_cuda() {
-            return Ok(());
-        }
-        for layer in &self.layers {
-            layer.prepare_dynamic_cache(query_len, cache_len)?;
-        }
-        let hidden_size = self
-            .embed_tokens
-            .embeddings()
-            .dim(1)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "graph hidden size", e))?;
-        let device = self.embed_tokens.embeddings().device();
-        let inputs = CudaGraphInputs {
-            hidden: Tensor::zeros(
-                (1, query_len, hidden_size),
-                self.embed_tokens.embeddings().dtype(),
-                device,
-            )
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "verification graph input", e))?,
-            positions: Tensor::zeros((3, 1, query_len), DType::I64, device)
-                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "verification positions", e))?,
-            query_lengths: Tensor::new(&[0u32, query_len as u32], device)
-                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "verification query lengths", e))?,
-            kv_lengths: CudaGraphKvLengths::new(query_len, device)
-                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "verification KV lengths", e))?,
-            lm_head: lm_head.clone(),
-        };
-        let graph = capture_decoder_graph(
-            device,
-            "GLM-OCR",
-            self,
-            inputs,
-            Self::verification_graph_body,
+        self.capture_graph(
+            &self.verification_graph,
+            query_len,
             cache_len,
-        )?;
-        self.clear_kv_cache();
-        *self.verification_graph.borrow_mut() = Some(graph);
-        Ok(())
+            lm_head,
+            Self::verification_graph_body,
+        )
     }
 
     /// Capture the target hidden states and their logits for all proposal rows.
@@ -1388,13 +1298,14 @@ impl GlmOcrTextModel {
     }
 
     #[cfg(feature = "cuda")]
-    fn replay_cuda_graph(
+    fn replay_graph(
         &self,
+        slot: &RefCell<Option<DecoderCudaGraph<CudaGraphInputs>>>,
         inputs_embeds: &Tensor,
         position_ids: &Tensor,
         kv_len: usize,
-    ) -> Result<Option<Tensor>, Error> {
-        let captured_ref = self.decode_graph.borrow();
+    ) -> Result<Option<Vec<Tensor>>, Error> {
+        let captured_ref = slot.borrow();
         let Some(captured) = captured_ref.as_ref() else {
             return Ok(None);
         };
@@ -1403,34 +1314,25 @@ impl GlmOcrTextModel {
             self.invalidate_cuda_graph();
             return Ok(None);
         }
-        if inputs_embeds.shape() != captured.inputs.hidden.shape()
-            || position_ids.shape() != captured.inputs.positions.shape()
-        {
+        if !captured.replay("GLM-OCR", inputs_embeds, position_ids, kv_len)? {
             return Ok(None);
         }
-        captured
-            .inputs
-            .hidden
-            .slice_set(inputs_embeds, 0, 0)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "copy graph hidden", e))?;
-        captured
-            .inputs
-            .positions
-            .slice_set(position_ids, 0, 0)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "copy graph positions", e))?;
-        captured
-            .inputs
-            .kv_lengths
-            .update(kv_len)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "update graph KV lengths", e))?;
-        captured
-            .graph
-            .launch()
-            .map_err(|e| cuda_graph_error("GLM-OCR", "launch decoder CUDA graph", e))?;
         for layer in &self.layers {
             layer.set_kv_cache_len(kv_len)?;
         }
-        Ok(Some(captured.outputs[0].clone()))
+        Ok(Some(captured.outputs.clone()))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn replay_cuda_graph(
+        &self,
+        inputs_embeds: &Tensor,
+        position_ids: &Tensor,
+        kv_len: usize,
+    ) -> Result<Option<Tensor>, Error> {
+        Ok(self
+            .replay_graph(&self.decode_graph, inputs_embeds, position_ids, kv_len)?
+            .map(|mut out| out.swap_remove(0)))
     }
 
     #[cfg(feature = "cuda")]
@@ -1440,46 +1342,14 @@ impl GlmOcrTextModel {
         position_ids: &Tensor,
         kv_len: usize,
     ) -> Result<Option<(Tensor, Tensor)>, Error> {
-        let captured_ref = self.verification_graph.borrow();
-        let Some(captured) = captured_ref.as_ref() else {
-            return Ok(None);
-        };
-        if kv_len > captured.cache_len {
-            drop(captured_ref);
-            self.invalidate_cuda_graph();
-            return Ok(None);
-        }
-        if inputs_embeds.shape() != captured.inputs.hidden.shape()
-            || position_ids.shape() != captured.inputs.positions.shape()
-        {
-            return Ok(None);
-        }
-        captured
-            .inputs
-            .hidden
-            .slice_set(inputs_embeds, 0, 0)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "copy verification hidden", e))?;
-        captured
-            .inputs
-            .positions
-            .slice_set(position_ids, 0, 0)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "copy verification positions", e))?;
-        captured
-            .inputs
-            .kv_lengths
-            .update(kv_len)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "update verification KV lengths", e))?;
-        captured
-            .graph
-            .launch()
-            .map_err(|e| cuda_graph_error("GLM-OCR", "launch verification CUDA graph", e))?;
-        for layer in &self.layers {
-            layer.set_kv_cache_len(kv_len)?;
-        }
-        Ok(Some((
-            captured.outputs[0].clone(),
-            captured.outputs[1].clone(),
-        )))
+        Ok(self
+            .replay_graph(
+                &self.verification_graph,
+                inputs_embeds,
+                position_ids,
+                kv_len,
+            )?
+            .map(|out| (out[0].clone(), out[1].clone())))
     }
 
     #[cfg(feature = "cuda")]

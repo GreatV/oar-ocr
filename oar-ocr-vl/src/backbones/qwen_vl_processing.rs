@@ -326,6 +326,207 @@ fn preprocess_validated(
     })
 }
 
+/// Expand each occurrence of `image_token_id` in `input_ids` by the matching entry
+/// in `image_token_counts`.
+pub(crate) fn expand_image_tokens(
+    input_ids: &[u32],
+    image_token_id: u32,
+    image_token_counts: &[usize],
+    model: &str,
+) -> Result<Vec<u32>, Error> {
+    let extra: usize = image_token_counts
+        .iter()
+        .map(|&n| n.saturating_sub(1))
+        .sum();
+    let mut out = Vec::with_capacity(input_ids.len() + extra);
+    let mut idx = 0usize;
+    for &id in input_ids {
+        if id == image_token_id {
+            let count = image_token_counts
+                .get(idx)
+                .ok_or_else(|| Error::InvalidInput {
+                    message: format!("{model}: image token count mismatch"),
+                })?;
+            out.extend(std::iter::repeat_n(image_token_id, *count));
+            idx += 1;
+        } else {
+            out.push(id);
+        }
+    }
+    if idx != image_token_counts.len() {
+        return Err(Error::InvalidInput {
+            message: format!("{model}: image token count mismatch"),
+        });
+    }
+    Ok(out)
+}
+
+/// 3-axis `(3, 1, len)` text position IDs starting at `start`.
+pub(crate) fn text_position_ids(
+    start: i64,
+    len: usize,
+    model: &str,
+    device: &Device,
+) -> Result<Tensor, Error> {
+    let tensor = if len == 1 {
+        Tensor::new(start, device).and_then(|v| v.broadcast_as((3, 1, 1)))
+    } else {
+        let positions: Vec<i64> = (0..len).map(|offset| start + offset as i64).collect();
+        let mut data = Vec::with_capacity(3 * len);
+        data.extend_from_slice(&positions);
+        data.extend_from_slice(&positions);
+        data.extend_from_slice(&positions);
+        Tensor::from_vec(data, (3, 1, len), device)
+    };
+    tensor.map_err(|e| {
+        crate::runtime::errors::candle_to_ocr_processing(
+            crate::error::ProcessingStage::TensorOperation,
+            format!("{model}: create text position ids"),
+            e,
+        )
+    })
+}
+
+/// Multimodal 3-axis `(3, 1, seq_len)` M-RoPE position IDs and `rope_delta` for
+/// Qwen2-VL / Qwen2.5-VL / Qwen3-VL / Qwen3.5 / GLM-OCR prompts.
+///
+/// When `vision_tokens` is `Some((vision_start, video_token))`, verifies that
+/// every image span is preceded by `vision_start` and rejects `video_token` when
+/// supplied. When `advance_temporal` is `false` (Qwen2.5-VL), the temporal axis
+/// stays fixed at the image base position; otherwise it steps over `0..t`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_mrope_position_ids(
+    input_ids: &[u32],
+    image_grid_thw: &[(usize, usize, usize)],
+    spatial_merge_size: usize,
+    image_token_id: u32,
+    vision_tokens: Option<(u32, Option<u32>)>,
+    advance_temporal: bool,
+    model: &str,
+    device: &Device,
+) -> Result<(Tensor, i64), Error> {
+    if spatial_merge_size == 0 {
+        return Err(Error::Config {
+            message: format!("{model}: spatial_merge_size must be > 0"),
+        });
+    }
+    if let Some((vision_start, Some(video_token))) = vision_tokens
+        && input_ids
+            .windows(2)
+            .any(|pair| pair == [vision_start, video_token])
+    {
+        return Err(Error::InvalidInput {
+            message: format!("{model}: video inputs are not supported"),
+        });
+    }
+
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < input_ids.len() {
+        if input_ids[cursor] != image_token_id {
+            cursor += 1;
+            continue;
+        }
+        let start = cursor;
+        while cursor < input_ids.len() && input_ids[cursor] == image_token_id {
+            cursor += 1;
+        }
+        if let Some((vision_start, _)) = vision_tokens
+            && (start == 0 || input_ids[start - 1] != vision_start)
+        {
+            return Err(Error::InvalidInput {
+                message: format!("{model}: image tokens must follow <|vision_start|>"),
+            });
+        }
+        spans.push((start, cursor - start));
+    }
+
+    if spans.len() != image_grid_thw.len() {
+        return Err(Error::InvalidInput {
+            message: format!(
+                "{model}: image count mismatch between prompt ({}) and image_grid_thw ({})",
+                spans.len(),
+                image_grid_thw.len()
+            ),
+        });
+    }
+
+    let len = input_ids.len();
+    let mut axes: [Vec<i64>; 3] = std::array::from_fn(|_| Vec::with_capacity(len));
+    let mut pos_cursor = 0usize;
+    let mut position = 0i64;
+
+    for ((start, span_len), &(t, h, w)) in spans.into_iter().zip(image_grid_thw) {
+        if t == 0
+            || h == 0
+            || w == 0
+            || !h.is_multiple_of(spatial_merge_size)
+            || !w.is_multiple_of(spatial_merge_size)
+        {
+            return Err(Error::Config {
+                message: format!(
+                    "{model}: invalid image grid ({t}, {h}, {w}) for merge size {spatial_merge_size}"
+                ),
+            });
+        }
+        let llm_h = h / spatial_merge_size;
+        let llm_w = w / spatial_merge_size;
+        if span_len != t * llm_h * llm_w {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "{model}: image token count ({span_len}) != merged grid token count ({})",
+                    t * llm_h * llm_w
+                ),
+            });
+        }
+        for _ in pos_cursor..start {
+            for axis in &mut axes {
+                axis.push(position);
+            }
+            position += 1;
+        }
+        for tt in 0..t {
+            let t_pos = if advance_temporal {
+                position + tt as i64
+            } else {
+                position
+            };
+            for hh in 0..llm_h {
+                for ww in 0..llm_w {
+                    axes[0].push(t_pos);
+                    axes[1].push(position + hh as i64);
+                    axes[2].push(position + ww as i64);
+                }
+            }
+        }
+        let span_extent = if advance_temporal {
+            t.max(llm_h).max(llm_w)
+        } else {
+            1.max(llm_h).max(llm_w)
+        };
+        position += span_extent as i64;
+        pos_cursor = start + span_len;
+    }
+
+    for _ in pos_cursor..len {
+        for axis in &mut axes {
+            axis.push(position);
+        }
+        position += 1;
+    }
+
+    let rope_delta = position - len as i64;
+    let data: Vec<i64> = axes.into_iter().flatten().collect();
+    let position_ids = Tensor::from_vec(data, (3, 1, len), device).map_err(|e| {
+        crate::runtime::errors::candle_to_ocr_processing(
+            crate::error::ProcessingStage::TensorOperation,
+            format!("{model}: build position_ids tensor failed"),
+            e,
+        )
+    })?;
+    Ok((position_ids, rope_delta))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{QwenVlImageProcessorConfig, preprocess_images};
@@ -480,6 +681,84 @@ mod tests {
                 .to_string()
                 .contains("FixtureModel: height/width must be >= factor 32"),
             "unexpected error: {small}"
+        );
+    }
+
+    #[test]
+    fn expand_image_tokens_and_mrope_positions() {
+        assert_eq!(
+            super::expand_image_tokens(&[1, 2, 9, 3], 9, &[3], "test").unwrap(),
+            vec![1, 2, 9, 9, 9, 3]
+        );
+        assert!(super::expand_image_tokens(&[1, 9, 9], 9, &[3], "test").is_err());
+        assert!(super::expand_image_tokens(&[1, 2, 3], 9, &[1], "test").is_err());
+
+        // Text-only positions advance together with delta=0.
+        let (pos, delta) = super::build_mrope_position_ids(
+            &[7, 8, 9],
+            &[],
+            2,
+            99,
+            Some((90, Some(98))),
+            false,
+            "test",
+            &Device::Cpu,
+        )
+        .unwrap();
+        assert_eq!(
+            (pos.to_vec3::<i64>().unwrap()[0][0].as_slice(), delta),
+            (&[0, 1, 2][..], 0)
+        );
+
+        // 2 text + vision_start + 2x2 merged image + 1 trailing text -> delta = -2.
+        let ids = [7u32, 8, 90, 99, 99, 99, 99, 9];
+        let (pos, delta) = super::build_mrope_position_ids(
+            &ids,
+            &[(1, 4, 4)],
+            2,
+            99,
+            Some((90, Some(98))),
+            false,
+            "test",
+            &Device::Cpu,
+        )
+        .unwrap();
+        let v = pos.to_vec3::<i64>().unwrap();
+        assert_eq!(v[0][0], vec![0, 1, 2, 3, 3, 3, 3, 5]);
+        assert_eq!(v[1][0], vec![0, 1, 2, 3, 3, 4, 4, 5]);
+        assert_eq!(v[2][0], vec![0, 1, 2, 3, 4, 3, 4, 5]);
+        assert_eq!(delta, -2);
+
+        // Video tokens and image-count mismatch are rejected.
+        assert!(
+            super::build_mrope_position_ids(
+                &[90, 98],
+                &[(1, 4, 4)],
+                2,
+                99,
+                Some((90, Some(98))),
+                false,
+                "test",
+                &Device::Cpu
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("video")
+        );
+        assert!(
+            super::build_mrope_position_ids(
+                &[90, 99],
+                &[],
+                2,
+                99,
+                Some((90, Some(98))),
+                false,
+                "test",
+                &Device::Cpu
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("image count")
         );
     }
 }

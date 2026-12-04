@@ -19,47 +19,14 @@ use crate::backbones::deepseek_v2::{DeepSeekV2MtpBlock, DeepSeekV2TextConfig};
 use crate::error::Error;
 use crate::runtime::attention::RotaryEmbedding;
 #[cfg(feature = "cuda")]
-use crate::runtime::decoder_graph::{
-    CudaGraphKvLengths, DecoderCudaGraph, DecoderGraphInputs, capture_decoder_graph,
-    cuda_graph_error, drop_and_drain,
-};
+use crate::runtime::decoder_graph::{DecoderCudaGraph, MtpGraphInputs, capture_decoder_graph};
 use crate::runtime::errors::candle_to_ocr_inference;
 #[cfg(feature = "cuda")]
 use candle_core::DType;
-#[cfg(feature = "cuda")]
-use candle_core::Device;
 use candle_core::Tensor;
 use candle_nn::{Embedding, Linear, Module, RmsNorm, VarBuilder, linear_no_bias, rms_norm};
 #[cfg(feature = "cuda")]
 use std::cell::RefCell;
-
-/// Inputs the draft graph captures, named and typed.
-#[cfg(feature = "cuda")]
-struct MtpGraphInputs {
-    token: Tensor,
-    previous_hidden: Tensor,
-    positions: Tensor,
-    query_lengths: Tensor,
-    kv_lengths: CudaGraphKvLengths,
-}
-
-#[cfg(feature = "cuda")]
-impl DecoderGraphInputs for MtpGraphInputs {
-    fn dispose(self, device: &Device) {
-        let Self {
-            token,
-            previous_hidden,
-            positions,
-            query_lengths,
-            kv_lengths,
-        } = self;
-        drop_and_drain(kv_lengths, device);
-        drop_and_drain(query_lengths, device);
-        drop_and_drain(positions, device);
-        drop_and_drain(previous_hidden, device);
-        drop_and_drain(token, device);
-    }
-}
 
 #[derive(Debug)]
 pub(crate) struct JinaOcrMtp {
@@ -381,29 +348,20 @@ impl JinaOcrMtp {
         if !device.is_cuda() {
             return Ok(());
         }
-        let query_len = 1;
-        self.block.prepare_dynamic_cache(query_len, cache_len)?;
+        self.block.prepare_dynamic_cache(1, cache_len)?;
         let hidden_size = self
             .embed_tokens
             .embeddings()
             .dim(1)
             .map_err(|e| candle_to_ocr_inference("JinaOCR", "MTP graph hidden size", e))?;
-        let inputs = MtpGraphInputs {
-            token: Tensor::zeros((1, 1), DType::U32, device)
-                .map_err(|e| candle_to_ocr_inference("JinaOCR", "MTP graph token", e))?,
-            previous_hidden: Tensor::zeros(
-                (1, 1, hidden_size),
-                self.embed_tokens.embeddings().dtype(),
-                device,
-            )
-            .map_err(|e| candle_to_ocr_inference("JinaOCR", "MTP graph hidden input", e))?,
-            positions: Tensor::zeros((1, 1, 1), DType::U32, device)
-                .map_err(|e| candle_to_ocr_inference("JinaOCR", "MTP graph positions", e))?,
-            query_lengths: Tensor::new(&[0u32, 1u32], device)
-                .map_err(|e| candle_to_ocr_inference("JinaOCR", "MTP query lengths", e))?,
-            kv_lengths: CudaGraphKvLengths::new(query_len, device)
-                .map_err(|e| candle_to_ocr_inference("JinaOCR", "MTP KV lengths", e))?,
-        };
+        let inputs = MtpGraphInputs::new(
+            "JinaOCR",
+            hidden_size,
+            self.embed_tokens.embeddings().dtype(),
+            1,
+            DType::U32,
+            device,
+        )?;
         let graph = capture_decoder_graph(
             device,
             "JinaOCR",
@@ -434,36 +392,15 @@ impl JinaOcrMtp {
             self.invalidate_cuda_graph();
             return Ok(None);
         }
-        if input_id.shape() != captured.inputs.token.shape()
-            || previous_hidden_state.shape() != captured.inputs.previous_hidden.shape()
-            || position_ids.shape() != captured.inputs.positions.shape()
-        {
+        if !captured.replay_mtp(
+            "JinaOCR",
+            input_id,
+            previous_hidden_state,
+            position_ids,
+            kv_len,
+        )? {
             return Ok(None);
         }
-        captured
-            .inputs
-            .token
-            .slice_set(input_id, 0, 0)
-            .map_err(|e| candle_to_ocr_inference("JinaOCR", "copy MTP token", e))?;
-        captured
-            .inputs
-            .previous_hidden
-            .slice_set(previous_hidden_state, 0, 0)
-            .map_err(|e| candle_to_ocr_inference("JinaOCR", "copy MTP hidden", e))?;
-        captured
-            .inputs
-            .positions
-            .slice_set(position_ids, 0, 0)
-            .map_err(|e| candle_to_ocr_inference("JinaOCR", "copy MTP positions", e))?;
-        captured
-            .inputs
-            .kv_lengths
-            .update(kv_len)
-            .map_err(|e| candle_to_ocr_inference("JinaOCR", "update MTP KV lengths", e))?;
-        captured
-            .graph
-            .launch()
-            .map_err(|e| cuda_graph_error("JinaOCR", "launch MTP CUDA graph", e))?;
         self.block.set_kv_cache_len(kv_len)?;
         // Owned copies: the next replay overwrites the captured output
         // buffers, and the caller feeds this hidden state into that replay.
