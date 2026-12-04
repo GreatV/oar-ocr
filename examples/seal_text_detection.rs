@@ -169,7 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Run detection
     info!("Running seal text detection...");
     let start = Instant::now();
-    let output = match predictor.predict(images.clone()) {
+    let output = match predictor.predict(&images) {
         Ok(output) => output,
         Err(e) => {
             error!("Detection failed: {}", e);

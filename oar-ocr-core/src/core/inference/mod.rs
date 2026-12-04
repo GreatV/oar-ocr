@@ -29,10 +29,9 @@ pub use session::load_session;
 pub use tensor_output::TensorOutput;
 pub use thread_pool::OrtGlobalThreadPoolOptions;
 
-/// Core ONNX Runtime inference engine with support for pooling and configurable sessions.
+/// Core ONNX Runtime inference engine wrapping a configurable session.
 pub struct OrtInfer {
-    pub(self) sessions: Vec<Mutex<Session>>,
-    pub(self) next_idx: std::sync::atomic::AtomicUsize,
+    pub(self) session: Mutex<Session>,
     pub(self) input_name: String,
     pub(self) model_path: std::path::PathBuf,
     pub(self) model_name: String,
@@ -47,7 +46,6 @@ pub struct OrtInfer {
 impl std::fmt::Debug for OrtInfer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OrtInfer")
-            .field("sessions", &self.sessions.len())
             .field("input_name", &self.input_name)
             .field("model_path", &self.model_path)
             .field("model_name", &self.model_name)
@@ -62,21 +60,19 @@ impl OrtInfer {
         &self.input_name
     }
 
-    /// Gets a session from the pool.
-    pub fn get_session(&self, idx: usize) -> Result<std::sync::MutexGuard<'_, Session>, OCRError> {
-        self.sessions[idx % self.sessions.len()]
-            .lock()
-            .map_err(|_| OCRError::ConfigError {
-                message: "Failed to acquire session lock".to_string(),
-            })
+    /// Acquires the underlying ONNX Runtime session lock.
+    pub fn get_session(&self) -> Result<std::sync::MutexGuard<'_, Session>, OCRError> {
+        self.session.lock().map_err(|_| OCRError::ConfigError {
+            message: format!(
+                "Model '{}': failed to acquire session lock",
+                self.model_name
+            ),
+        })
     }
 
     /// Returns the declared input names from the model.
     pub fn input_names_from_model(&self) -> Vec<String> {
-        let Some(session_mutex) = self.sessions.first() else {
-            return Vec::new();
-        };
-        let Ok(session_guard) = session_mutex.lock() else {
+        let Ok(session_guard) = self.session.lock() else {
             return Vec::new();
         };
         session_guard
@@ -86,12 +82,11 @@ impl OrtInfer {
             .collect()
     }
 
-    /// Attempts to retrieve the primary input tensor shape from the first session.
+    /// Attempts to retrieve the primary input tensor shape from the session.
     ///
     /// Returns a vector of dimensions if available. Dynamic dimensions (e.g., -1) are returned as-is.
     pub fn primary_input_shape(&self) -> Option<Vec<i64>> {
-        let session_mutex = self.sessions.first()?;
-        let session_guard = session_mutex.lock().ok()?;
+        let session_guard = self.session.lock().ok()?;
         let input = session_guard.inputs().first()?;
         match input.dtype() {
             ValueType::Tensor { shape, .. } => Some(shape.iter().copied().collect()),
@@ -106,15 +101,9 @@ impl OrtInfer {
         self.run_options.as_ref()
     }
 
-    /// Returns the declared output names and tensor shapes from the first session.
-    ///
-    /// This is intended for model adapters that need to choose among multiple
-    /// ONNX outputs before interpreting tensors semantically.
+    /// Returns the declared output names and tensor shapes from the session.
     pub fn output_shapes(&self) -> Vec<(String, Vec<i64>)> {
-        let Some(session_mutex) = self.sessions.first() else {
-            return Vec::new();
-        };
-        let Ok(session_guard) = session_mutex.lock() else {
+        let Ok(session_guard) = self.session.lock() else {
             return Vec::new();
         };
         session_guard

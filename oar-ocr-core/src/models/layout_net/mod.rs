@@ -270,7 +270,7 @@ impl LayoutNetModel {
             "boxes" => Tensor::from_array(([1, n, 4], boxes)).map_err(input)?,
             "valid" => Tensor::from_array(([1, 2], vec![img.valid.0, img.valid.1])).map_err(input)?,
         ];
-        let mut session = self.inference.get_session(0)?;
+        let mut session = self.inference.get_session()?;
         let outputs = session
             .run(inputs)
             .map_err(|e| failed(&format!("failed to run on {n} units"), e))?;

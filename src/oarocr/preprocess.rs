@@ -12,9 +12,7 @@
 //!     - Corrected images are rotated to upright (0°) orientation.
 
 use oar_ocr_core::core::OCRError;
-use oar_ocr_core::core::traits::adapter::ModelAdapter;
-use oar_ocr_core::core::traits::task::ImageTaskInput;
-use oar_ocr_core::domain::adapters::{DocumentOrientationAdapter, UVDocRectifierAdapter};
+use oar_ocr_core::predictors::{DocumentOrientationPredictor, DocumentRectificationPredictor};
 use std::sync::Arc;
 
 /// Orientation correction metadata for a single image.
@@ -42,14 +40,14 @@ pub(crate) struct PreprocessResult {
 /// Shared document preprocessor (optional orientation + optional rectification).
 #[derive(Debug, Clone)]
 pub(crate) struct DocumentPreprocessor<'a> {
-    orientation_adapter: Option<&'a DocumentOrientationAdapter>,
-    rectification_adapter: Option<&'a UVDocRectifierAdapter>,
+    orientation_adapter: Option<&'a DocumentOrientationPredictor>,
+    rectification_adapter: Option<&'a DocumentRectificationPredictor>,
 }
 
 impl<'a> DocumentPreprocessor<'a> {
     pub(crate) fn new(
-        orientation_adapter: Option<&'a DocumentOrientationAdapter>,
-        rectification_adapter: Option<&'a UVDocRectifierAdapter>,
+        orientation_adapter: Option<&'a DocumentOrientationPredictor>,
+        rectification_adapter: Option<&'a DocumentRectificationPredictor>,
     ) -> Self {
         Self {
             orientation_adapter,
@@ -73,10 +71,9 @@ impl<'a> DocumentPreprocessor<'a> {
         let mut rectified_img: Option<Arc<image::RgbImage>> = None;
 
         if let Some(rectification_adapter) = self.rectification_adapter {
-            let input = ImageTaskInput::from_arc_images(vec![Arc::clone(&current_image)]);
-            let rect_output = rectification_adapter.execute(input, None)?;
+            let rect_output = rectification_adapter.predict_refs(&[current_image.as_ref()])?;
 
-            if let Some(rectified) = rect_output.rectified_images.into_iter().next() {
+            if let Some(rectified) = rect_output.images.into_iter().next() {
                 current_image = Arc::new(rectified);
                 rectified_img = Some(Arc::clone(&current_image));
             }
@@ -147,13 +144,12 @@ fn apply_orientation_from_class_id(
 /// fails to produce a classification, the original image is returned with `None`.
 pub(crate) fn correct_image_orientation(
     image: Arc<image::RgbImage>,
-    orientation_adapter: &DocumentOrientationAdapter,
+    orientation_adapter: &DocumentOrientationPredictor,
 ) -> Result<(Arc<image::RgbImage>, Option<OrientationCorrection>), OCRError> {
-    let input = ImageTaskInput::from_arc_images(vec![Arc::clone(&image)]);
-    let output = orientation_adapter.execute(input, None)?;
+    let output = orientation_adapter.predict_refs(&[image.as_ref()])?;
 
     let class_id = output
-        .classifications
+        .orientations
         .first()
         .and_then(|c| c.first())
         .map(|c| c.class_id);

@@ -224,7 +224,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Run formula recognition
     info!("Running formula recognition...");
     let start = Instant::now();
-    let output = predictor.predict(images.clone())?;
+    let output = predictor.predict(&images)?;
     let duration = start.elapsed();
 
     info!(

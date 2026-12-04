@@ -1,7 +1,6 @@
 use super::*;
 use crate::core::config::{
-    AUTO_DEVICE_CONFIG_ENTRY, COREML_CONFIG_ENTRY, OrtCoreMLConfig, OrtExecutionProvider,
-    OrtGraphOptimizationLevel as OG, OrtSessionConfig,
+    OrtCoreMLConfig, OrtExecutionProvider, OrtGraphOptimizationLevel as OG, OrtSessionConfig,
 };
 use ort::ep::ExecutionProviderDispatch;
 use ort::logging::LogLevel;
@@ -78,17 +77,11 @@ impl OrtInfer {
         }
         if let Some(entries) = &cfg.session_config_entries {
             for (key, value) in entries {
-                if key == COREML_CONFIG_ENTRY || key == AUTO_DEVICE_CONFIG_ENTRY {
-                    continue;
-                }
                 builder = builder.with_config_entry(key, value)?;
             }
         }
         if let Some(eps) = &cfg.execution_providers {
-            let coreml_config = cfg.coreml_config().map_err(|error| {
-                ort::Error::new(format!("invalid CoreML session configuration: {error}"))
-            })?;
-            let providers = Self::build_execution_providers(eps, coreml_config.as_ref())?;
+            let providers = Self::build_execution_providers(eps, cfg.coreml_config())?;
             if !providers.is_empty() {
                 builder = builder.with_execution_providers(providers)?;
             }

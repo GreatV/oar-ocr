@@ -1439,7 +1439,7 @@ fn run<R>(
     inputs: Inputs<'_>,
     read: impl FnOnce(SessionOutputs<'_>) -> ort::Result<R>,
 ) -> Result<R, OCRError> {
-    let mut session = model.get_session(0)?;
+    let mut session = model.get_session()?;
     // Keep the run options (CUDA arena shrinkage) that `OrtInfer` applies.
     let outputs = match model.run_options() {
         Some(options) => session.run_with_options(inputs, options),

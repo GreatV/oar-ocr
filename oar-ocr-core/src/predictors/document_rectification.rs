@@ -1,30 +1,51 @@
 //! Document Rectification Predictor
 //!
-//! This module provides a high-level API for document rectification (dewarp).
+//! Corrects geometric distortions in document images using UVDoc.
 
-use super::builder::PredictorBuilderState;
-use crate::TaskPredictorBuilder;
-use crate::core::OcrResult;
-use crate::core::traits::OrtConfigurable;
-use crate::core::traits::adapter::AdapterBuilder;
-use crate::core::traits::task::ImageTaskInput;
-use crate::domain::adapters::UVDocRectifierAdapterBuilder;
-use crate::domain::tasks::document_rectification::{
-    DocumentRectificationConfig, DocumentRectificationTask,
-};
-use crate::predictors::TaskPredictorCore;
 use image::RgbImage;
+use serde::{Deserialize, Serialize};
 
-/// Document rectification prediction result
+use crate::core::config::OrtSessionConfig;
+use crate::core::{ModelSource, OCRError, OcrResult};
+use crate::models::rectification::uvdoc::{UVDocModel, UVDocModelBuilder, UVDocPreprocessConfig};
+
+/// Configuration for document rectification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentRectificationConfig {
+    /// Expected input shape `[channels, height, width]` (`[3, 0, 0]` preserves input size).
+    pub rec_image_shape: [usize; 3],
+}
+
+impl Default for DocumentRectificationConfig {
+    fn default() -> Self {
+        Self {
+            rec_image_shape: [3, 0, 0],
+        }
+    }
+}
+
+impl DocumentRectificationConfig {
+    pub fn validate(&self) -> OcrResult<()> {
+        if self.rec_image_shape[0] == 0 {
+            return Err(OCRError::ConfigError {
+                message: "rec_image_shape channels must be greater than 0".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Document rectification prediction result.
 #[derive(Debug, Clone)]
 pub struct DocumentRectificationResult {
     /// Rectified images
     pub images: Vec<RgbImage>,
 }
 
-/// Document rectification predictor
+/// Document rectification predictor.
+#[derive(Debug)]
 pub struct DocumentRectificationPredictor {
-    core: TaskPredictorCore<DocumentRectificationTask>,
+    model: UVDocModel,
 }
 
 impl DocumentRectificationPredictor {
@@ -32,47 +53,76 @@ impl DocumentRectificationPredictor {
         DocumentRectificationPredictorBuilder::new()
     }
 
-    /// Predict document rectification for the given images.
-    pub fn predict(&self, images: Vec<RgbImage>) -> OcrResult<DocumentRectificationResult> {
-        let input = ImageTaskInput::new(images);
-        let output = self.core.predict(input)?;
+    pub fn recommended_batch_size(&self) -> usize {
+        8
+    }
+
+    /// Rectify the given document images.
+    pub fn predict(&self, images: &[RgbImage]) -> OcrResult<DocumentRectificationResult> {
+        self.predict_refs(&super::slice_refs(images))
+    }
+
+    /// Rectify borrowed document image references.
+    pub fn predict_refs(&self, images: &[&RgbImage]) -> OcrResult<DocumentRectificationResult> {
+        super::ensure_non_empty(images, "document rectification")?;
+        let output = self.model.forward_refs(images).map_err(|e| {
+            OCRError::adapter_execution_error(
+                "DocumentRectificationPredictor",
+                format!("model forward (batch_size={})", images.len()),
+                e,
+            )
+        })?;
         Ok(DocumentRectificationResult {
-            images: output.rectified_images,
+            images: output.images,
         })
     }
 }
 
-#[derive(TaskPredictorBuilder)]
-#[builder(config = DocumentRectificationConfig)]
+/// Builder for [`DocumentRectificationPredictor`].
+#[derive(Debug, Clone)]
 pub struct DocumentRectificationPredictorBuilder {
-    state: PredictorBuilderState<DocumentRectificationConfig>,
+    config: DocumentRectificationConfig,
+    ort_config: Option<OrtSessionConfig>,
 }
 
 impl DocumentRectificationPredictorBuilder {
     pub fn new() -> Self {
         Self {
-            state: PredictorBuilderState::new(DocumentRectificationConfig {
-                rec_image_shape: [3, 0, 0],
-            }),
+            config: DocumentRectificationConfig::default(),
+            ort_config: None,
         }
+    }
+
+    pub fn with_config(mut self, config: DocumentRectificationConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn with_ort_config(mut self, config: OrtSessionConfig) -> Self {
+        self.ort_config = Some(config);
+        self
+    }
+
+    pub fn input_shape(mut self, shape: [usize; 3]) -> Self {
+        self.config.rec_image_shape = shape;
+        self
     }
 
     pub fn build(
         self,
-        model_source: impl Into<crate::core::ModelSource>,
+        model_source: impl Into<ModelSource>,
     ) -> OcrResult<DocumentRectificationPredictor> {
-        let (config, ort_config) = self.state.into_parts();
-        let mut adapter_builder = UVDocRectifierAdapterBuilder::new().with_config(config.clone());
-
-        if let Some(ort_cfg) = ort_config {
-            adapter_builder = adapter_builder.with_ort_config(ort_cfg);
+        self.config.validate()?;
+        let model_source = super::resolve_model_source(model_source.into())?;
+        let preprocess = UVDocPreprocessConfig {
+            rec_image_shape: self.config.rec_image_shape,
+        };
+        let mut builder = UVDocModelBuilder::new().preprocess_config(preprocess);
+        if let Some(ort_cfg) = self.ort_config {
+            builder = builder.with_ort_config(ort_cfg);
         }
-
-        let adapter = super::build_adapter(adapter_builder, model_source)?;
-        let task = DocumentRectificationTask::new(config.clone());
-        Ok(DocumentRectificationPredictor {
-            core: TaskPredictorCore::new(adapter, task, config),
-        })
+        let model = builder.build(model_source)?;
+        Ok(DocumentRectificationPredictor { model })
     }
 }
 

@@ -162,7 +162,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Run detection
     info!("Running table cell detection...");
     let start = Instant::now();
-    let output = predictor.predict(images.clone())?;
+    let output = predictor.predict(&images)?;
     let elapsed = start.elapsed();
 
     info!("Detection completed in {:.2?}", elapsed);

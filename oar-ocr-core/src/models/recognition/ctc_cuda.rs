@@ -61,7 +61,7 @@ fn fits_device(batch: usize, time: usize, vocab: usize) -> bool {
 
 impl CtcReducer {
     pub(super) fn new(inference: &OrtInfer) -> Self {
-        let shape = inference.get_session(0).ok().and_then(|session| {
+        let shape = inference.get_session().ok().and_then(|session| {
             (session.outputs().len() == 1)
                 .then(|| output_shape(session.outputs()[0].dtype()))
                 .flatten()

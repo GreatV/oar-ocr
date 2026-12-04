@@ -73,10 +73,7 @@ impl OrtInfer {
         let Some(device) = self.cuda_device else {
             return Ok(None);
         };
-        let idx = self
-            .next_idx
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut session = self.get_session(idx)?;
+        let mut session = self.get_session()?;
         if session.outputs().len() != 1 {
             return Ok(None);
         }
@@ -199,20 +196,7 @@ impl OrtInfer {
         );
 
         // Acquire session lock (round-robin)
-        let idx = self
-            .next_idx
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % self.sessions.len();
-        let mut session_guard = self.sessions[idx]
-            .lock()
-            .map_err(|_| OCRError::InvalidInput {
-                message: format!(
-                    "Model '{}': Failed to acquire session lock for session {}/{}",
-                    self.model_name,
-                    idx,
-                    self.sessions.len()
-                ),
-            })?;
+        let mut session_guard = self.get_session()?;
 
         // Collect declared output names before running
         let output_names: Vec<String> = session_guard
@@ -340,20 +324,7 @@ impl OrtInfer {
             });
         }
 
-        let idx = self
-            .next_idx
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % self.sessions.len();
-        let mut session_guard = self.sessions[idx]
-            .lock()
-            .map_err(|_| OCRError::InvalidInput {
-                message: format!(
-                    "Model '{}': Failed to acquire session lock for session {}/{}",
-                    self.model_name,
-                    idx,
-                    self.sessions.len()
-                ),
-            })?;
+        let mut session_guard = self.get_session()?;
 
         if session_guard.outputs().is_empty() {
             return Err(OCRError::InvalidInput {
@@ -421,10 +392,7 @@ impl OrtInfer {
         &self,
         input: &ort::value::Tensor<f32>,
     ) -> Result<ort::value::Tensor<f32>, OCRError> {
-        let mut session = self.get_session(
-            self.next_idx
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        )?;
+        let mut session = self.get_session()?;
         let inputs =
             SessionInputs::ValueMap(vec![(Cow::Borrowed(self.input_name()), input.into())]);
         self.run_session(&mut session, inputs)

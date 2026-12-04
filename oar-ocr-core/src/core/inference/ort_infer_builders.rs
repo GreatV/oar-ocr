@@ -19,8 +19,7 @@ impl OrtInfer {
         let model_name = "unknown_model".to_string();
 
         Ok(OrtInfer {
-            sessions: vec![Mutex::new(session)],
-            next_idx: std::sync::atomic::AtomicUsize::new(0),
+            session: Mutex::new(session),
             input_name: input_name.unwrap_or("x").to_string(),
             model_path: source.display_path(),
             model_name,
@@ -80,8 +79,7 @@ impl OrtInfer {
             .filter(|&id| Self::session_has_cuda_allocator(&session, id));
 
         Ok(OrtInfer {
-            sessions: vec![Mutex::new(session)],
-            next_idx: std::sync::atomic::AtomicUsize::new(0),
+            session: Mutex::new(session),
             input_name: input_name.unwrap_or("x").to_string(),
             model_path: source.display_path(),
             model_name,

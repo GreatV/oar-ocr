@@ -6,10 +6,9 @@ use super::{
 };
 use super::{CtcDecoding, RecognitionPreprocessing};
 use image::{RgbImage, imageops};
-use oar_ocr_core::core::traits::{adapter::ModelAdapter, task::ImageTaskInput};
 use oar_ocr_core::{
     core::OCRError,
-    domain::adapters::TextRecognitionAdapter,
+    predictors::TextRecognitionPredictor,
     processors::{BoundingBox, raster},
 };
 use std::sync::Arc;
@@ -18,7 +17,7 @@ impl OAROCR {
     pub(super) fn recognize(
         &self,
         crops: &[Arc<RgbImage>],
-        model: &TextRecognitionAdapter,
+        model: &TextRecognitionPredictor,
     ) -> Result<Vec<Reading>, OCRError> {
         let batch_size = self
             .region_batch_size
@@ -56,9 +55,8 @@ impl OAROCR {
         let aspect = |i: usize| crops[i].width() as f32 / crops[i].height().max(1) as f32;
         let mut readings = vec![Reading::default(); crops.len()];
         for (ids, max_ratio) in model.recognition_batches(crops, batch_size) {
-            let input =
-                ImageTaskInput::from_arc_images(ids.iter().map(|&i| crops[i].clone()).collect());
-            let rec = model.execute(input, None)?;
+            let refs: Vec<&RgbImage> = ids.iter().map(|&i| crops[i].as_ref()).collect();
+            let rec = model.predict_refs(&refs)?;
             for (j, (&i, text)) in ids.iter().zip(rec.texts).enumerate() {
                 readings[i] = Reading {
                     text,

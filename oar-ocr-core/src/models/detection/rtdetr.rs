@@ -114,7 +114,7 @@ impl RTDetrModel {
         )?;
 
         let primary_output = inference
-            .get_session(0)?
+            .get_session()?
             .outputs()
             .iter()
             .position(|output| output.name() == "fetch_name_0")

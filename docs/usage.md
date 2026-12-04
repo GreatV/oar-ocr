@@ -147,7 +147,7 @@ let ocr = OAROCRBuilder::new(DET_MODEL, REC_MODEL, "")
     .build()?;
 ```
 
-In-memory sources skip auto-download resolution, and models that reference external-data sidecar files cannot be loaded this way. The same applies to the per-task predictors (`TextDetectionPredictorBuilder::build(...)` etc.), `OARStructureBuilder` model setters, and `AdapterBuilder::build(...)`.
+In-memory sources skip auto-download resolution, and models that reference external-data sidecar files cannot be loaded this way. The same applies to the per-task predictors (`TextDetectionPredictorBuilder::build(...)`, etc.) and `OARStructureBuilder` model setters.
 
 ### OARStructureBuilder - Document Structure Analysis
 

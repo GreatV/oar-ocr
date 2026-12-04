@@ -1,6 +1,6 @@
 //! Model inference configuration types and utilities.
 
-use super::errors::{ConfigError, ConfigValidator};
+use super::errors::ConfigError;
 use super::onnx::OrtSessionConfig;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -83,9 +83,32 @@ impl ModelInferenceConfig {
         self
     }
 
-    /// Validates the configuration.
+    /// Validates the batch size (if set) and that the model path exists (if set).
     pub fn validate(&self) -> Result<(), ConfigError> {
-        ConfigValidator::validate(self)
+        if let Some(batch_size) = self.batch_size {
+            if batch_size == 0 {
+                return Err(ConfigError::InvalidBatchSize);
+            }
+            if batch_size > 1000 {
+                return Err(ConfigError::BatchSizeTooLarge {
+                    actual: batch_size,
+                    max: 1000,
+                });
+            }
+        }
+        if let Some(model_path) = &self.model_path {
+            if !model_path.exists() {
+                return Err(ConfigError::ModelPathNotFound {
+                    path: model_path.to_path_buf(),
+                });
+            }
+            if !model_path.is_file() {
+                return Err(ConfigError::ModelPathNotFile {
+                    path: model_path.to_path_buf(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Merges in another config; its set fields override this one's.
@@ -118,32 +141,6 @@ impl ModelInferenceConfig {
         self.model_name
             .clone()
             .unwrap_or_else(|| "unnamed_model".to_string())
-    }
-}
-
-impl ConfigValidator for ModelInferenceConfig {
-    /// Validates the batch size (if set) and that the model path exists (if set).
-    fn validate(&self) -> Result<(), ConfigError> {
-        if let Some(batch_size) = self.batch_size {
-            self.validate_batch_size_with_limits(batch_size, 1000)?;
-        }
-
-        if let Some(model_path) = &self.model_path {
-            self.validate_model_path(model_path)?;
-        }
-
-        Ok(())
-    }
-
-    /// Returns the default configuration.
-    fn get_defaults() -> Self {
-        Self {
-            model_path: None,
-            model_name: Some("default_model".to_string()),
-            batch_size: Some(32),
-            enable_logging: Some(false),
-            ort_session: None,
-        }
     }
 }
 

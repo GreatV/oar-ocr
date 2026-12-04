@@ -1,33 +1,13 @@
 //! # OAR OCR Core
 //!
-//! Core types, models, and predictors for the OAR OCR library.
-//!
-//! This crate provides:
-//! - Error handling types
-//! - Domain types (layout elements, structure results, etc.)
-//! - Model implementations
-//! - Image processors
-//! - Task predictors
-//!
-//! ## Modules
-//!
-//! * [`core`] - Core traits, error handling, and inference
-//! * [`domain`] - OCR tasks, model adapters, text regions, and document structure
-//! * [`models`] - Model adapters for different OCR tasks
-//! * [`processors`] - Image processing utilities
-//! * [`utils`] - Utility functions for images and tensors
-//! * [`predictors`] - Task-specific predictor interfaces
+//! Core types, models, processors, and concrete predictors for the OAR OCR library.
 
-// Core modules
 pub mod core;
 pub mod domain;
 pub mod models;
 pub mod predictors;
 pub mod processors;
 pub mod utils;
-
-// Re-export derive macros for convenient use
-pub use oar_ocr_derive::{ConfigValidator, TaskPredictorBuilder};
 
 /// Prelude module for convenient imports.
 pub mod prelude {

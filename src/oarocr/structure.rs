@@ -5,32 +5,24 @@
 //! and optionally integrate OCR for text extraction.
 
 use super::builder_utils::{
-    apply_gpu_memory_budget, build_optional_adapter, default_cpu_region_batch_size,
-    resolve_device_batch_sizes, resolve_model_path, resolve_model_source,
+    apply_gpu_memory_budget, default_cpu_region_batch_size, resolve_device_batch_sizes,
+    resolve_model_path, resolve_model_source,
 };
 use crate::processors::BoundingBox;
 use oar_ocr_core::core::config::OrtSessionConfig;
-use oar_ocr_core::core::traits::OrtConfigurable;
-use oar_ocr_core::core::traits::adapter::{AdapterBuilder, ModelAdapter};
 use oar_ocr_core::core::{ModelSource, OCRError};
-use oar_ocr_core::domain::adapters::{
-    DocumentOrientationAdapter, DocumentOrientationAdapterBuilder, FormulaRecognitionAdapter,
-    LayoutDetectionAdapter, LayoutDetectionAdapterBuilder, PPFormulaNetAdapterBuilder,
-    SLANetWiredAdapterBuilder, SLANetWirelessAdapterBuilder, SealTextDetectionAdapter,
-    SealTextDetectionAdapterBuilder, TableCellDetectionAdapterBuilder,
-    TableClassificationAdapterBuilder, TextDetectionAdapter, TextDetectionAdapterBuilder,
-    TextLineOrientationAdapter, TextLineOrientationAdapterBuilder, TextRecognitionAdapter,
-    TextRecognitionAdapterBuilder, UVDocRectifierAdapter, UVDocRectifierAdapterBuilder,
-    UniMERNetAdapterBuilder,
-};
 use oar_ocr_core::domain::structure::{StructureResult, TableResult, TableType};
-pub use oar_ocr_core::domain::tasks::PageDeformation;
-use oar_ocr_core::domain::tasks::{
-    FormulaRecognitionConfig, LayoutDetectionConfig, TableCellDetectionConfig,
-    TableClassificationConfig, TableStructureRecognitionConfig, TextDetectionConfig,
-    TextRecognitionConfig,
+pub use oar_ocr_core::predictors::PageDeformation;
+use oar_ocr_core::predictors::{
+    DocumentOrientationPredictor, DocumentRectificationPredictor, FormulaModelKind,
+    FormulaRecognitionConfig, FormulaRecognitionPredictor, LayoutDetectionConfig,
+    LayoutDetectionElement, LayoutDetectionPredictor, LayoutModelConfig, MergeBboxMode,
+    SealTextDetectionPredictor, TableCellDetectionConfig, TableCellDetectionPredictor,
+    TableCellModelConfig, TableClassificationConfig, TableClassificationPredictor,
+    TableStructureRecognitionConfig, TableStructureRecognitionPredictorBuilder,
+    TextDetectionConfig, TextDetectionPredictor, TextLineOrientationPredictor,
+    TextRecognitionConfig, TextRecognitionPredictor,
 };
-use oar_ocr_core::predictors::FormulaModelKind;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -54,25 +46,25 @@ const TEXT_BOX_SPLIT_IOA_THRESHOLD: f32 = 0.3;
 #[derive(Debug)]
 struct StructurePipeline {
     // Document preprocessing (optional)
-    document_orientation_adapter: Option<DocumentOrientationAdapter>,
-    rectification_adapter: Option<UVDocRectifierAdapter>,
+    document_orientation_adapter: Option<DocumentOrientationPredictor>,
+    rectification_adapter: Option<DocumentRectificationPredictor>,
 
     // Layout analysis (required)
-    layout_detection_adapter: LayoutDetectionAdapter,
+    layout_detection_adapter: LayoutDetectionPredictor,
 
     // Region detection for hierarchical ordering (optional, PP-DocBlockLayout)
-    region_detection_adapter: Option<LayoutDetectionAdapter>,
+    region_detection_adapter: Option<LayoutDetectionPredictor>,
 
     tables: super::table_analyzer::TableAnalyzer,
 
-    formula_recognition_adapter: Option<FormulaRecognitionAdapter>,
+    formula_recognition_adapter: Option<FormulaRecognitionPredictor>,
 
-    seal_text_detection_adapter: Option<SealTextDetectionAdapter>,
+    seal_text_detection_adapter: Option<SealTextDetectionPredictor>,
 
     // OCR integration (optional)
-    text_detection_adapter: Option<TextDetectionAdapter>,
-    text_line_orientation_adapter: Option<TextLineOrientationAdapter>,
-    text_recognition_adapter: Option<TextRecognitionAdapter>,
+    text_detection_adapter: Option<TextDetectionPredictor>,
+    text_line_orientation_adapter: Option<TextLineOrientationPredictor>,
+    text_recognition_adapter: Option<TextRecognitionPredictor>,
 
     // Batch sizes for image-level and region-level processing.
     image_batch_size: Option<usize>,
@@ -202,38 +194,15 @@ fn default_layout_detection_config(model_name: &str) -> LayoutDetectionConfig {
 }
 
 /// Resolves a `layout_model_name` preset, falling back to PP-DocLayout_plus-L.
-fn layout_model_config_for(name: &str) -> oar_ocr_core::domain::adapters::LayoutModelConfig {
-    use oar_ocr_core::domain::adapters::LayoutModelConfig;
-    // Match presets case- and separator-insensitively so the documented
-    // forms (e.g. `PicoDet-L_layout_17cls`, `RT-DETR-H_layout_17cls`,
-    // `PP-DocLayout_plus-L`) resolve correctly. Mirrors the normalization
-    // used by `region_model_name` below.
-    match name.to_lowercase().replace('-', "_").as_str() {
-        "picodet_layout_1x" => LayoutModelConfig::picodet_layout_1x(),
-        "picodet_layout_1x_table" => LayoutModelConfig::picodet_layout_1x_table(),
-        "picodet_s_layout_3cls" => LayoutModelConfig::picodet_s_layout_3cls(),
-        "picodet_l_layout_3cls" => LayoutModelConfig::picodet_l_layout_3cls(),
-        "picodet_s_layout_17cls" => LayoutModelConfig::picodet_s_layout_17cls(),
-        "picodet_l_layout_17cls" => LayoutModelConfig::picodet_l_layout_17cls(),
-        "rt_detr_h_layout_3cls" => LayoutModelConfig::rtdetr_h_layout_3cls(),
-        "rt_detr_h_layout_17cls" => LayoutModelConfig::rtdetr_h_layout_17cls(),
-        "pp_docblocklayout" => LayoutModelConfig::pp_docblocklayout(),
-        "pp_doclayout_s" => LayoutModelConfig::pp_doclayout_s(),
-        "pp_doclayout_m" => LayoutModelConfig::pp_doclayout_m(),
-        "pp_doclayout_l" => LayoutModelConfig::pp_doclayout_l(),
-        "pp_doclayout_plus_l" => LayoutModelConfig::pp_doclayout_plus_l(),
-        "pp_doclayoutv2" | "pp_doclayout_v2" => LayoutModelConfig::pp_doclayoutv2(),
-        "pp_doclayoutv3" | "pp_doclayout_v3" => LayoutModelConfig::pp_doclayoutv3(),
-        "pp_doclayoutv4" | "pp_doclayout_v4" => LayoutModelConfig::pp_doclayoutv4(),
-        _ => {
-            tracing::warn!(
-                requested = %name,
-                "Unknown --layout-model-name preset; falling back to PP-DocLayout_plus-L. \
-                 This may apply the wrong class labels/preprocessing for your model."
-            );
-            LayoutModelConfig::pp_doclayout_plus_l()
-        }
-    }
+fn layout_model_config_for(name: &str) -> LayoutModelConfig {
+    LayoutModelConfig::from_name(name).unwrap_or_else(|| {
+        tracing::warn!(
+            requested = %name,
+            "Unknown --layout-model-name preset; falling back to PP-DocLayout_plus-L. \
+             This may apply the wrong class labels/preprocessing for your model."
+        );
+        LayoutModelConfig::pp_doclayout_plus_l()
+    })
 }
 
 /// Turns CUDA arena shrinkage on for a CUDA session config unless the caller
@@ -903,38 +872,30 @@ impl OARStructureBuilder {
             })
             .transpose()?;
 
-        fn build_adapter<B: AdapterBuilder + OrtConfigurable>(
-            mut builder: B,
-            source: &ModelSource,
-            task: Option<&B::Config>,
-            ort: Option<&OrtSessionConfig>,
-        ) -> Result<B::Adapter, OCRError>
-        where
-            B::Config: Clone,
-        {
-            if let Some(task) = task {
-                builder = builder.with_config(task.clone());
-            }
-            if let Some(ort) = ort {
-                builder = builder.with_ort_config(ort.clone());
-            }
-            builder.build(source)
-        }
-
         let ort = self.ort_session_config.as_ref();
-        let document_orientation_adapter = build_optional_adapter(
-            self.document_orientation_model.as_ref(),
-            ort,
-            DocumentOrientationAdapterBuilder::new,
-        )?;
-        let rectification_adapter = build_optional_adapter(
-            self.document_rectification_model.as_ref(),
-            ort,
-            UVDocRectifierAdapterBuilder::new,
-        )?;
+        let document_orientation_adapter = self
+            .document_orientation_model
+            .as_ref()
+            .map(|src| {
+                let mut b = DocumentOrientationPredictor::builder();
+                if let Some(ort) = ort {
+                    b = b.with_ort_config(ort.clone());
+                }
+                b.build(src)
+            })
+            .transpose()?;
+        let rectification_adapter = self
+            .document_rectification_model
+            .as_ref()
+            .map(|src| {
+                let mut b = DocumentRectificationPredictor::builder();
+                if let Some(ort) = ort {
+                    b = b.with_ort_config(ort.clone());
+                }
+                b.build(src)
+            })
+            .transpose()?;
 
-        use crate::domain::adapters::LayoutModelConfig;
-        use crate::domain::tasks::layout_detection::MergeBboxMode;
         let model = self
             .layout_model_name
             .as_deref()
@@ -943,45 +904,61 @@ impl OARStructureBuilder {
         let config = self
             .layout_detection_config
             .unwrap_or_else(|| default_layout_detection_config(&model.model_name));
-        let layout_detection_adapter = build_adapter(
-            LayoutDetectionAdapterBuilder::new()
-                .model_config(model)
-                .with_config(config),
-            &self.layout_detection_model,
-            None,
-            ort,
-        )?;
-        let region_detection_adapter =
-            build_optional_adapter(self.region_detection_model.as_ref(), ort, || {
+        let mut layout_builder = LayoutDetectionPredictor::builder()
+            .model_config(model)
+            .with_config(config);
+        if let Some(ort) = ort {
+            layout_builder = layout_builder.with_ort_config(ort.clone());
+        }
+        let layout_detection_adapter = layout_builder.build(&self.layout_detection_model)?;
+
+        let region_detection_adapter = self
+            .region_detection_model
+            .as_ref()
+            .map(|src| {
                 // PP-DocBlockLayout is the region detector for every preset.
                 let cfg = LayoutDetectionConfig {
                     class_merge_modes: Some([("region".to_string(), MergeBboxMode::Small)].into()),
                     ..Default::default()
                 };
-                LayoutDetectionAdapterBuilder::new()
+                let mut b = LayoutDetectionPredictor::builder()
                     .model_config(LayoutModelConfig::pp_docblocklayout())
-                    .with_config(cfg)
-            })?;
+                    .with_config(cfg);
+                if let Some(ort) = ort {
+                    b = b.with_ort_config(ort.clone());
+                }
+                b.build(src)
+            })
+            .transpose()?;
+
         let table_classification_adapter = self
             .table_classification_model
             .as_ref()
             .map(|source| {
-                build_adapter(
-                    TableClassificationAdapterBuilder::new(),
-                    source,
-                    self.table_classification_config.as_ref(),
-                    ort,
-                )
+                let mut b = TableClassificationPredictor::builder();
+                if let Some(cfg) = &self.table_classification_config {
+                    b = b.with_config(cfg.clone());
+                }
+                if let Some(ort) = ort {
+                    b = b.with_ort_config(ort.clone());
+                }
+                b.build(source)
             })
             .transpose()?;
-        let table_orientation_adapter = build_optional_adapter(
-            self.table_orientation_model.as_ref(),
-            ort,
-            DocumentOrientationAdapterBuilder::new,
-        )?;
+
+        let table_orientation_adapter = self
+            .table_orientation_model
+            .as_ref()
+            .map(|src| {
+                let mut b = DocumentOrientationPredictor::builder();
+                if let Some(ort) = ort {
+                    b = b.with_ort_config(ort.clone());
+                }
+                b.build(src)
+            })
+            .transpose()?;
 
         let build_cells = |source: Option<&ModelSource>, kind, name: Option<&String>| {
-            use oar_ocr_core::domain::adapters::table_cell_detection_adapter::TableCellModelConfig;
             source
                 .map(|source| {
                     let mut model = if kind == TableType::Wireless {
@@ -992,12 +969,14 @@ impl OARStructureBuilder {
                     if let Some(name) = name {
                         model.model_name.clone_from(name);
                     }
-                    build_adapter(
-                        TableCellDetectionAdapterBuilder::new().model_config(model),
-                        source,
-                        self.table_cell_detection_config.as_ref(),
-                        ort,
-                    )
+                    let mut b = TableCellDetectionPredictor::builder().model_config(model);
+                    if let Some(cfg) = &self.table_cell_detection_config {
+                        b = b.with_config(cfg.clone());
+                    }
+                    if let Some(ort) = ort {
+                        b = b.with_ort_config(ort.clone());
+                    }
+                    b.build(source)
                 })
                 .transpose()
         };
@@ -1024,20 +1003,22 @@ impl OARStructureBuilder {
                     let dict = self.table_structure_dict_path.as_ref().ok_or_else(|| {
                         OCRError::config_error_detailed(component, MISSING_DICT.to_string())
                     })?;
-                    let cfg = self.table_structure_recognition_config.as_ref();
-                    if kind == TableType::Wireless {
-                        let mut builder = SLANetWirelessAdapterBuilder::new().dict_path(dict);
-                        if let Some(name) = name {
-                            builder = builder.model_name(name);
-                        }
-                        build_adapter(builder, source, cfg, ort)
+                    let mut builder = if kind == TableType::Wireless {
+                        TableStructureRecognitionPredictorBuilder::wireless()
                     } else {
-                        let mut builder = SLANetWiredAdapterBuilder::new().dict_path(dict);
-                        if let Some(name) = name {
-                            builder = builder.model_name(name);
-                        }
-                        build_adapter(builder, source, cfg, ort)
+                        TableStructureRecognitionPredictorBuilder::wired()
                     }
+                    .dict_path(dict);
+                    if let Some(name) = name {
+                        builder = builder.model_name(name);
+                    }
+                    if let Some(cfg) = &self.table_structure_recognition_config {
+                        builder = builder.with_config(cfg.clone());
+                    }
+                    if let Some(ort) = ort {
+                        builder = builder.with_ort_config(ort.clone());
+                    }
+                    builder.build(source)
                 })
                 .transpose()
         };
@@ -1079,39 +1060,42 @@ impl OARStructureBuilder {
                         "Tokenizer path is required for formula recognition".to_string(),
                     )
                 })?;
-                let config = self.formula_recognition_config.as_ref();
-                let session = self.formula_ort_session_config.as_ref().or(ort);
-                match self
+                let kind = self
                     .formula_recognition_type
                     .as_ref()
                     .and_then(|kind| kind.as_ref().ok())
-                {
-                    Some(FormulaModelKind::PPFormulaNet) => build_adapter(
-                        PPFormulaNetAdapterBuilder::new().tokenizer_path(tokenizer),
-                        source,
-                        config,
-                        session,
-                    ),
-                    Some(FormulaModelKind::UniMERNet) => build_adapter(
-                        UniMERNetAdapterBuilder::new().tokenizer_path(tokenizer),
-                        source,
-                        config,
-                        session,
-                    ),
-                    None => Err(OCRError::config_error_detailed(
-                        "formula_recognition",
-                        "Formula model kind is required".to_string(),
-                    )),
+                    .copied()
+                    .ok_or_else(|| {
+                        OCRError::config_error_detailed(
+                            "formula_recognition",
+                            "Formula model kind is required".to_string(),
+                        )
+                    })?;
+                let mut builder = FormulaRecognitionPredictor::builder()
+                    .model_kind(kind)
+                    .tokenizer_path(tokenizer);
+                if let Some(config) = &self.formula_recognition_config {
+                    builder = builder.with_config(config.clone());
                 }
+                if let Some(session) = self.formula_ort_session_config.as_ref().or(ort) {
+                    builder = builder.with_ort_config(session.clone());
+                }
+                builder.build(source)
             })
             .transpose()?;
-        let seal_text_detection_adapter = build_optional_adapter(
-            self.seal_text_detection_model.as_ref(),
-            ort,
-            SealTextDetectionAdapterBuilder::new,
-        )?;
+        let seal_text_detection_adapter = self
+            .seal_text_detection_model
+            .as_ref()
+            .map(|src| {
+                let mut b = SealTextDetectionPredictor::builder();
+                if let Some(ort) = ort {
+                    b = b.with_ort_config(ort.clone());
+                }
+                b.build(src)
+            })
+            .transpose()?;
 
-        // Build text detection adapter if enabled.
+        // Build text detection predictor if enabled.
         //
         // PP-StructureV3 overall OCR uses DB preprocess with:
         // - limit_side_len=736
@@ -1120,7 +1104,7 @@ impl OARStructureBuilder {
         // We fill these defaults here (only for the structure pipeline) unless the caller
         // explicitly overrides them via `text_detection_config`.
         let text_detection_adapter = if let Some(ref model_path) = self.text_detection_model {
-            let mut builder = TextDetectionAdapterBuilder::new();
+            let mut builder = TextDetectionPredictor::builder();
 
             // Table-heavy documents are sensitive to detection fragmentation.
             // Match PaddleX's lower table-scene threshold when users don't override config.
@@ -1145,47 +1129,46 @@ impl OARStructureBuilder {
                 .get_or_insert(crate::processors::LimitType::Min);
             effective_cfg.max_side_len.get_or_insert(4000);
             builder = builder.with_config(effective_cfg);
-
-            // Label the detector with the caller-provided preset name (e.g.
-            // `PP-OCRv5_server_det`) for logs/errors. Detection behavior is
-            // driven by the config and ONNX model, not the name.
-            if let Some(ref name) = self.text_detection_model_name {
-                builder = builder.model_name(name.clone());
+            if let Some(ort) = ort {
+                builder = builder.with_ort_config(ort.clone());
             }
 
-            Some(build_adapter(builder, model_path, None, ort)?)
+            Some(builder.build(model_path)?)
         } else {
             None
         };
 
-        let text_line_orientation_adapter = build_optional_adapter(
-            self.text_line_orientation_model.as_ref(),
-            ort,
-            TextLineOrientationAdapterBuilder::new,
-        )?;
-        // Build text recognition adapter if enabled
+        let text_line_orientation_adapter = self
+            .text_line_orientation_model
+            .as_ref()
+            .map(|src| {
+                let mut b = TextLineOrientationPredictor::builder();
+                if let Some(ort) = ort {
+                    b = b.with_ort_config(ort.clone());
+                }
+                b.build(src)
+            })
+            .transpose()?;
+
+        // Build text recognition predictor if enabled
         let text_recognition_adapter = if let Some(ref model_path) = self.text_recognition_model {
             let dict = char_dict.ok_or_else(|| OCRError::InvalidInput {
                 message: "Character dictionary is required for text recognition".to_string(),
             })?;
 
-            // Parse dict into Vec<String> - one character per line
             let char_vec: Vec<String> = dict.lines().map(|s| s.to_string()).collect();
 
-            let mut builder = TextRecognitionAdapterBuilder::new()
+            let mut builder = TextRecognitionPredictor::builder()
                 .with_width_bucketing(self.recognition_width_bucketing)
                 .character_dict(char_vec);
-
-            if let Some(ref name) = self.text_recognition_model_name {
-                builder = builder.model_name(name.clone());
+            if let Some(cfg) = &self.text_recognition_config {
+                builder = builder.with_config(cfg.clone());
+            }
+            if let Some(ort) = ort {
+                builder = builder.with_ort_config(ort.clone());
             }
 
-            Some(build_adapter(
-                builder,
-                model_path,
-                self.text_recognition_config.as_ref(),
-                ort,
-            )?)
+            Some(builder.build(model_path)?)
         } else {
             None
         };
@@ -1415,7 +1398,7 @@ impl DetectionStructure {
     }
 
     fn layout_elements_from_detection(
-        elements: &[oar_ocr_core::domain::tasks::LayoutDetectionElement],
+        elements: &[LayoutDetectionElement],
     ) -> Vec<crate::domain::structure::LayoutElement> {
         use oar_ocr_core::domain::structure::LayoutElementType;
 
@@ -1447,10 +1430,9 @@ impl DetectionStructure {
         text_regions: &mut Vec<crate::oarocr::TextRegion>,
         layout_elements: &[crate::domain::structure::LayoutElement],
         page_image: &image::RgbImage,
-        text_recognition_adapter: &TextRecognitionAdapter,
+        text_recognition_adapter: &TextRecognitionPredictor,
         region_batch_size: usize,
     ) -> Result<(), OCRError> {
-        use oar_ocr_core::core::traits::task::ImageTaskInput;
         use oar_ocr_core::domain::structure::LayoutElementType;
         use oar_ocr_core::processors::BoundingBox;
         use oar_ocr_core::utils::BBoxCrop;
@@ -1515,11 +1497,8 @@ impl DetectionStructure {
             let mut rec_texts: Vec<String> = Vec::with_capacity(crops.len());
             let mut rec_scores: Vec<f32> = Vec::with_capacity(crops.len());
 
-            let mut crops = crops.into_iter().peekable();
-            while crops.peek().is_some() {
-                let rec_input =
-                    ImageTaskInput::new(crops.by_ref().take(region_batch_size.max(1)).collect());
-                let rec_result = text_recognition_adapter.execute(rec_input, None)?;
+            for chunk in crops.chunks(region_batch_size.max(1)) {
+                let rec_result = text_recognition_adapter.predict(chunk)?;
                 rec_texts.extend(rec_result.texts);
                 rec_scores.extend(rec_result.scores);
             }
@@ -1616,7 +1595,7 @@ impl DetectionStructure {
         tables: &[TableResult],
         text_regions: &mut Vec<crate::oarocr::TextRegion>,
         page_image: &image::RgbImage,
-        text_recognition_adapter: &TextRecognitionAdapter,
+        text_recognition_adapter: &TextRecognitionPredictor,
         batch_size: usize,
     ) -> Result<(), OCRError> {
         use oar_ocr_core::processors::BoundingBox;
@@ -1696,20 +1675,18 @@ impl DetectionStructure {
         pages: &mut [Result<PreparedPage, OCRError>],
     ) -> Result<(), OCRError> {
         use crate::domain::structure::RegionBlock;
-        use oar_ocr_core::core::traits::task::ImageTaskInput;
-        let input =
-            || ImageTaskInput::from_arc_images(chunk.iter().map(|(_, img)| img.clone()).collect());
+        let refs: Vec<&image::RgbImage> = chunk.iter().map(|(_, img)| img.as_ref()).collect();
         let layout = self
             .pipeline
             .layout_detection_adapter
-            .execute_detailed(input(), None)?;
+            .predict_detailed_refs(&refs)?;
         let regions = self
             .pipeline
             .region_detection_adapter
             .as_ref()
             .and_then(|adapter| {
                 adapter
-                    .execute(input(), None)
+                    .predict_refs(&refs)
                     .inspect_err(|err| tracing::warn!("Region detection failed: {err}"))
                     .ok()
             });
@@ -1746,7 +1723,6 @@ impl DetectionStructure {
         page_image: &image::RgbImage,
         layout_elements: &mut Vec<crate::domain::structure::LayoutElement>,
     ) -> Result<(), OCRError> {
-        use oar_ocr_core::core::traits::task::ImageTaskInput;
         use oar_ocr_core::domain::structure::{LayoutElement, LayoutElementType};
         use oar_ocr_core::utils::BBoxCrop;
 
@@ -1776,8 +1752,7 @@ impl DetectionStructure {
             return Ok(());
         }
 
-        let input = ImageTaskInput::new(seal_crops);
-        let seal_result = seal_adapter.execute(input, None)?;
+        let seal_result = seal_adapter.predict(&seal_crops)?;
 
         for ((dx, dy), detections) in crop_offsets.iter().zip(seal_result.detections) {
             for detection in detections {
@@ -2043,7 +2018,6 @@ impl DetectionStructure {
         batch_detection: bool,
     ) {
         use crate::oarocr::processors::{EdgeProcessor, TextCroppingProcessor};
-        use oar_ocr_core::core::traits::task::ImageTaskInput;
         use std::sync::Arc;
 
         let Some(ref text_detection_adapter) = self.pipeline.text_detection_adapter else {
@@ -2075,14 +2049,14 @@ impl DetectionStructure {
                 .filter_map(|(idx, page)| Some((idx, page.as_ref().ok()?)))
                 .collect();
             for chunk in valid_pages.chunks(image_batch_size) {
-                let images = chunk
+                let images: Vec<_> = chunk
                     .iter()
                     .map(|(_, page)| {
                         self.detection_image(&page.current_image, &page.layout_elements)
                     })
                     .collect();
-                match text_detection_adapter.execute(ImageTaskInput::from_arc_images(images), None)
-                {
+                let image_refs: Vec<_> = images.iter().map(AsRef::as_ref).collect();
+                match text_detection_adapter.predict_refs(&image_refs) {
                     Ok(output) => {
                         for ((idx, _), detections) in chunk.iter().zip(output.detections) {
                             batched_detection_boxes[*idx] =
@@ -2111,9 +2085,7 @@ impl DetectionStructure {
                 let ocr_image =
                     self.detection_image(&prepared.current_image, &prepared.layout_elements);
 
-                let det_result = match text_detection_adapter
-                    .execute(ImageTaskInput::from_arc_images(vec![ocr_image]), None)
-                {
+                let det_result = match text_detection_adapter.predict_refs(&[ocr_image.as_ref()]) {
                     Ok(result) => result,
                     Err(err) => {
                         prepared_pages[page_idx] = Err(err);
@@ -2196,11 +2168,10 @@ impl DetectionStructure {
         if !crops.is_empty() {
             if let Some(ref tlo_adapter) = self.pipeline.text_line_orientation_adapter {
                 let t_tlo = Instant::now();
-                let input = ImageTaskInput::from_arc_images(crops.clone());
-                match tlo_adapter.execute(input, None) {
+                let crop_refs: Vec<_> = crops.iter().map(AsRef::as_ref).collect();
+                match tlo_adapter.predict_refs(&crop_refs) {
                     Ok(tlo_result) => {
-                        for (crop, classifications) in
-                            crops.iter_mut().zip(tlo_result.classifications)
+                        for (crop, classifications) in crops.iter_mut().zip(tlo_result.orientations)
                         {
                             if let Some(top_cls) = classifications.first()
                                 && top_cls.class_id == 1
@@ -2221,10 +2192,8 @@ impl DetectionStructure {
 
             let t_recognition = Instant::now();
             for (indices, _) in text_recognition_adapter.recognition_batches(&crops, batch_size) {
-                let input = ImageTaskInput::from_arc_images(
-                    indices.iter().map(|&i| crops[i].clone()).collect(),
-                );
-                match text_recognition_adapter.execute(input, None) {
+                let refs: Vec<_> = indices.iter().map(|&i| crops[i].as_ref()).collect();
+                match text_recognition_adapter.predict_refs(&refs) {
                     Ok(output) => {
                         for (i, (text, score)) in indices
                             .into_iter()
@@ -2295,7 +2264,6 @@ impl DetectionStructure {
         images: Vec<image::RgbImage>,
         batched: bool,
     ) -> Vec<Result<StructureDetailedResult, OCRError>> {
-        use oar_ocr_core::core::traits::task::ImageTaskInput;
         use oar_ocr_core::domain::structure::FormulaResult;
         use oar_ocr_core::utils::BBoxCrop;
 
@@ -2392,18 +2360,11 @@ impl DetectionStructure {
 
             if !all_crops.is_empty() {
                 let batch_size = formula_adapter.recommended_batch_size().max(1);
-                let mut remaining_crops = all_crops.into_iter();
-                let mut meta_offset = 0;
-
-                loop {
-                    let chunk_vec: Vec<_> = remaining_crops.by_ref().take(batch_size).collect();
-                    let chunk_len = chunk_vec.len();
-                    if chunk_len == 0 {
-                        break;
-                    }
-
-                    let chunk_meta = &crop_meta[meta_offset..meta_offset + chunk_len];
-                    match formula_adapter.execute(ImageTaskInput::new(chunk_vec), None) {
+                for (chunk, chunk_meta) in all_crops
+                    .chunks(batch_size)
+                    .zip(crop_meta.chunks(batch_size))
+                {
+                    match formula_adapter.predict(chunk) {
                         Ok(formula_output) => {
                             for ((page_idx, bbox), (formula_text, score)) in
                                 chunk_meta.iter().cloned().zip(
@@ -2432,7 +2393,6 @@ impl DetectionStructure {
                             tracing::warn!("Batch formula recognition failed: {}", err);
                         }
                     }
-                    meta_offset += chunk_len;
                 }
             }
         }

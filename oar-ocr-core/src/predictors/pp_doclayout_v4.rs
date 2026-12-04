@@ -5,7 +5,7 @@
 //! quad path of `LayoutAnalysisProcess.apply` in `layout_analysis/processors.py`
 //! (Copyright PaddlePaddle Authors, Apache-2.0).
 
-use crate::domain::tasks::MergeBboxMode;
+use crate::predictors::MergeBboxMode;
 use std::collections::HashMap;
 
 /// Settings for one image's post-processing.

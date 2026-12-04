@@ -1,31 +1,53 @@
 //! Table Structure Recognition Predictor
 //!
-//! This module provides a high-level API for table structure recognition.
+//! Recognizes table structure as HTML tokens and cell bounding boxes using SLANet / SLANeXt.
 
-use super::builder::PredictorBuilderState;
-use crate::TaskPredictorBuilder;
-use crate::core::OcrResult;
-use crate::core::errors::OCRError;
-use crate::core::traits::OrtConfigurable;
-use crate::core::traits::task::ImageTaskInput;
-use crate::domain::adapters::{SLANetWiredAdapterBuilder, SLANetWirelessAdapterBuilder};
-use crate::domain::tasks::table_structure_recognition::{
-    TableStructureRecognitionConfig, TableStructureRecognitionTask,
-};
-use crate::predictors::TaskPredictorCore;
-use image::RgbImage;
 use std::path::{Path, PathBuf};
 
-/// Table structure recognition prediction result
+use image::RgbImage;
+use serde::{Deserialize, Serialize};
+
+use crate::core::config::OrtSessionConfig;
+use crate::core::{ModelSource, OCRError, OcrResult};
+use crate::models::recognition::{SLANetModel, SLANetModelBuilder};
+use crate::processors::TableStructureDecode;
+
+/// Configuration for table structure recognition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableStructureRecognitionConfig {
+    /// Minimum structure confidence score threshold (default: 0.5)
+    pub score_threshold: f32,
+    /// Maximum number of structure tokens per table (default: 500)
+    pub max_structure_length: usize,
+}
+
+impl Default for TableStructureRecognitionConfig {
+    fn default() -> Self {
+        Self {
+            score_threshold: 0.5,
+            max_structure_length: 500,
+        }
+    }
+}
+
+impl TableStructureRecognitionConfig {
+    pub fn validate(&self) -> OcrResult<()> {
+        super::validate_unit_range("score_threshold", self.score_threshold)?;
+        super::validate_min_usize("max_structure_length", self.max_structure_length, 1)
+    }
+}
+
+/// Table structure recognition prediction result.
 #[derive(Debug, Clone)]
 pub struct TableStructureRecognitionResult {
-    /// Recognized table structures in HTML format (one per image)
+    /// Recognized table structures as HTML token sequences (one per image)
     pub structures: Vec<Vec<String>>,
     /// Bounding boxes for table cells as 8-point coordinates (one per image)
     pub bboxes: Vec<Vec<Vec<f32>>>,
+    /// Mean structure confidence score per image
+    pub structure_scores: Vec<f32>,
 }
 
-/// Supported table structure model families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TableStructureModelFamily {
     Wired,
@@ -33,10 +55,7 @@ enum TableStructureModelFamily {
 }
 
 impl TableStructureModelFamily {
-    /// `Wired` carries the 512×512 default that matches SLANeXt ONNX exports;
-    /// `Wireless` carries the 488×488 default that matches PaddleX's
-    /// `ResizeTableImage(max_len=488)+PaddingTableImage(488,488)` pipeline used
-    /// by both SLANet and SLANet_plus.
+    /// `Wired` carries the 512x512 default (SLANeXt); `Wireless` carries 488x488 (SLANet/SLANet_plus).
     fn from_model_name(model_name: &str) -> Option<Self> {
         match model_name {
             "SLANeXt_wired" | "SLANeXt_wireless" => Some(Self::Wired),
@@ -57,54 +76,183 @@ impl TableStructureModelFamily {
             None
         }
     }
+
+    fn default_input_shape(self) -> (u32, u32) {
+        match self {
+            Self::Wired => TableStructureRecognitionPredictor::DEFAULT_INPUT_SHAPE,
+            Self::Wireless => TableStructureRecognitionPredictor::DEFAULT_WIRELESS_INPUT_SHAPE,
+        }
+    }
 }
 
-/// Table structure recognition predictor
+/// Table structure recognition predictor backed by SLANet / SLANeXt.
+#[derive(Debug)]
 pub struct TableStructureRecognitionPredictor {
-    core: TaskPredictorCore<TableStructureRecognitionTask>,
+    model: SLANetModel,
+    decoder: TableStructureDecode,
+    config: TableStructureRecognitionConfig,
 }
 
 impl TableStructureRecognitionPredictor {
+    /// Default input shape for wired table structure recognition (SLANeXt).
+    pub const DEFAULT_INPUT_SHAPE: (u32, u32) = (512, 512);
+    /// Default input shape for wireless table structure recognition (SLANet / SLANet_plus).
+    pub const DEFAULT_WIRELESS_INPUT_SHAPE: (u32, u32) = (488, 488);
+
     pub fn builder() -> TableStructureRecognitionPredictorBuilder {
         TableStructureRecognitionPredictorBuilder::new()
     }
 
-    /// Predict table structures in the given images.
-    pub fn predict(&self, images: Vec<RgbImage>) -> OcrResult<TableStructureRecognitionResult> {
-        let input = ImageTaskInput::new(images);
-        let output = self.core.predict(input)?;
+    pub fn recommended_batch_size(&self) -> usize {
+        8
+    }
+
+    /// Predict table structures for the given images.
+    pub fn predict(&self, images: &[RgbImage]) -> OcrResult<TableStructureRecognitionResult> {
+        self.predict_refs(&super::slice_refs(images))
+    }
+
+    /// Predict table structures for borrowed image references.
+    pub fn predict_refs(&self, images: &[&RgbImage]) -> OcrResult<TableStructureRecognitionResult> {
+        super::ensure_non_empty(images, "table structure recognition")?;
+        let num_images = images.len();
+
+        let model_output = self.model.forward_refs(images).map_err(|e| {
+            OCRError::adapter_execution_error(
+                "TableStructureRecognitionPredictor",
+                format!("model forward (batch_size={num_images})"),
+                e,
+            )
+        })?;
+
+        let decode_output = self
+            .decoder
+            .decode(
+                &model_output.structure_logits,
+                &model_output.bbox_preds,
+                &model_output.shape_info,
+            )
+            .map_err(|e| {
+                OCRError::adapter_execution_error("TableStructureRecognitionPredictor", "decode", e)
+            })?;
+
+        let mut structures = Vec::with_capacity(num_images);
+        let mut bboxes = Vec::with_capacity(num_images);
+        let mut structure_scores = Vec::with_capacity(num_images);
+
+        for img_idx in 0..num_images {
+            let structure_tokens =
+                decode_output.structure_tokens.get(img_idx).ok_or_else(|| {
+                    OCRError::InvalidInput {
+                        message: format!("No structure tokens decoded for image {img_idx}"),
+                    }
+                })?;
+            let image_bboxes =
+                decode_output
+                    .bboxes
+                    .get(img_idx)
+                    .ok_or_else(|| OCRError::InvalidInput {
+                        message: format!("No bboxes decoded for image {img_idx}"),
+                    })?;
+            let structure_score = decode_output
+                .structure_scores
+                .get(img_idx)
+                .copied()
+                .unwrap_or(0.0);
+
+            if structure_score < self.config.score_threshold {
+                tracing::warn!(
+                    "Image {}: Structure score {:.3} below threshold {:.3}, keeping result",
+                    img_idx,
+                    structure_score,
+                    self.config.score_threshold
+                );
+            }
+
+            let trimmed_tokens: Vec<String> = structure_tokens
+                .iter()
+                .take(self.config.max_structure_length)
+                .cloned()
+                .collect();
+            let trimmed_len = trimmed_tokens.len();
+            if trimmed_len < structure_tokens.len() {
+                tracing::warn!(
+                    "Image {}: Structure tokens {} exceed max {}, truncating output",
+                    img_idx,
+                    structure_tokens.len(),
+                    self.config.max_structure_length
+                );
+            }
+
+            let bbox: Vec<Vec<f32>> = image_bboxes
+                .iter()
+                .take(trimmed_len)
+                .map(|coords| coords.to_vec())
+                .collect();
+
+            structures.push(trimmed_tokens);
+            bboxes.push(bbox);
+            structure_scores.push(structure_score);
+        }
+
         Ok(TableStructureRecognitionResult {
-            structures: output.structures,
-            bboxes: output.bboxes,
+            structures,
+            bboxes,
+            structure_scores,
         })
     }
 }
 
-#[derive(TaskPredictorBuilder)]
-#[builder(config = TableStructureRecognitionConfig)]
+/// Builder for [`TableStructureRecognitionPredictor`].
+#[derive(Debug, Clone)]
 pub struct TableStructureRecognitionPredictorBuilder {
-    state: PredictorBuilderState<TableStructureRecognitionConfig>,
+    config: TableStructureRecognitionConfig,
+    ort_config: Option<OrtSessionConfig>,
     dict_path: Option<PathBuf>,
     model_name: Option<String>,
-    /// Custom input shape (height, width). If None, uses adapter default.
     input_shape: Option<(u32, u32)>,
+    family_override: Option<TableStructureModelFamily>,
 }
 
 impl TableStructureRecognitionPredictorBuilder {
+    const SUPPORTED_MODEL_NAMES: &'static [&'static str] =
+        &["SLANeXt_wired", "SLANeXt_wireless", "SLANet", "SLANet_plus"];
+
     pub fn new() -> Self {
         Self {
-            state: PredictorBuilderState::new(TableStructureRecognitionConfig {
-                score_threshold: 0.5,
-                max_structure_length: 500,
-            }),
+            config: TableStructureRecognitionConfig::default(),
+            ort_config: None,
             dict_path: None,
             model_name: None,
             input_shape: None,
+            family_override: None,
         }
     }
 
+    pub fn wired() -> Self {
+        let mut b = Self::new();
+        b.family_override = Some(TableStructureModelFamily::Wired);
+        b
+    }
+
+    pub fn wireless() -> Self {
+        let mut b = Self::new();
+        b.family_override = Some(TableStructureModelFamily::Wireless);
+        b
+    }
+
+    pub fn with_config(mut self, config: TableStructureRecognitionConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn with_ort_config(mut self, config: OrtSessionConfig) -> Self {
+        self.ort_config = Some(config);
+        self
+    }
+
     pub fn score_threshold(mut self, threshold: f32) -> Self {
-        self.state.config_mut().score_threshold = threshold;
+        self.config.score_threshold = threshold;
         self
     }
 
@@ -113,22 +261,11 @@ impl TableStructureRecognitionPredictorBuilder {
         self
     }
 
-    /// Sets the table structure model preset name.
-    ///
-    /// Supported names:
-    /// - `SLANeXt_wired`
-    /// - `SLANeXt_wireless`
-    /// - `SLANet`
-    /// - `SLANet_plus`
     pub fn model_name(mut self, name: impl Into<String>) -> Self {
         self.model_name = Some(name.into());
         self
     }
 
-    /// Sets the input shape for the model.
-    ///
-    /// If not set, the input shape will be auto-detected from the ONNX model.
-    /// Example ONNX shapes: SLANeXt_wired=512×512, SLANet_plus=488×488.
     pub fn input_shape(mut self, height: u32, width: u32) -> Self {
         self.input_shape = Some((height, width));
         self
@@ -136,21 +273,15 @@ impl TableStructureRecognitionPredictorBuilder {
 
     pub fn build(
         self,
-        model_source: impl Into<crate::core::ModelSource>,
+        model_source: impl Into<ModelSource>,
     ) -> OcrResult<TableStructureRecognitionPredictor> {
-        let Self {
-            state,
-            dict_path,
-            model_name,
-            input_shape,
-        } = self;
-        let (config, ort_config) = state.into_parts();
-        let dict_path = dict_path.ok_or_else(|| {
+        self.config.validate()?;
+        let dict_path = self.dict_path.ok_or_else(|| {
             OCRError::missing_field("dict_path", "TableStructureRecognitionPredictor")
         })?;
-        let model_source = model_source.into();
+        let model_source = super::resolve_model_source(model_source.into())?;
 
-        let model_family = if let Some(name) = model_name.as_deref() {
+        let family = if let Some(name) = self.model_name.as_deref() {
             TableStructureModelFamily::from_model_name(name).ok_or_else(|| {
                 OCRError::ConfigError {
                     message: format!(
@@ -160,6 +291,8 @@ impl TableStructureRecognitionPredictorBuilder {
                     ),
                 }
             })?
+        } else if let Some(family) = self.family_override {
+            family
         } else {
             model_source
                 .as_path()
@@ -168,56 +301,24 @@ impl TableStructureRecognitionPredictorBuilder {
         };
 
         let dict_path = super::resolve_asset_path(&dict_path)?;
+        let input_size = self
+            .input_shape
+            .unwrap_or_else(|| family.default_input_shape());
 
-        let adapter = match model_family {
-            TableStructureModelFamily::Wired => {
-                let mut adapter_builder = SLANetWiredAdapterBuilder::new()
-                    .with_config(config.clone())
-                    .dict_path(dict_path.clone());
+        let mut model_builder = SLANetModelBuilder::new().input_size(input_size);
+        if let Some(ort_cfg) = self.ort_config {
+            model_builder =
+                model_builder.with_ort_config(super::prefer_heuristic_cudnn_search(ort_cfg));
+        }
+        let model = model_builder.build(model_source)?;
+        let decoder = TableStructureDecode::from_dict_path(&dict_path)?;
 
-                if let Some(name) = model_name.as_deref() {
-                    adapter_builder = adapter_builder.model_name(name);
-                }
-
-                if let Some((h, w)) = input_shape {
-                    adapter_builder = adapter_builder.input_shape((h, w));
-                }
-
-                if let Some(ort_cfg) = ort_config.clone() {
-                    adapter_builder = adapter_builder.with_ort_config(ort_cfg);
-                }
-
-                super::build_adapter(adapter_builder, model_source)?
-            }
-            TableStructureModelFamily::Wireless => {
-                let mut adapter_builder = SLANetWirelessAdapterBuilder::new()
-                    .with_config(config.clone())
-                    .dict_path(dict_path);
-
-                if let Some(name) = model_name.as_deref() {
-                    adapter_builder = adapter_builder.model_name(name);
-                }
-
-                if let Some((h, w)) = input_shape {
-                    adapter_builder = adapter_builder.input_shape((h, w));
-                }
-
-                if let Some(ort_cfg) = ort_config {
-                    adapter_builder = adapter_builder.with_ort_config(ort_cfg);
-                }
-
-                super::build_adapter(adapter_builder, model_source)?
-            }
-        };
-        let task = TableStructureRecognitionTask::new(config.clone());
         Ok(TableStructureRecognitionPredictor {
-            core: TaskPredictorCore::new(adapter, task, config),
+            model,
+            decoder,
+            config: self.config,
         })
     }
-
-    /// Supported table structure model names.
-    const SUPPORTED_MODEL_NAMES: &'static [&'static str] =
-        &["SLANeXt_wired", "SLANeXt_wireless", "SLANet", "SLANet_plus"];
 }
 
 impl Default for TableStructureRecognitionPredictorBuilder {
@@ -232,7 +333,7 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn test_model_family_from_model_name() {
+    fn test_model_family_resolution() {
         assert_eq!(
             TableStructureModelFamily::from_model_name("SLANeXt_wired"),
             Some(TableStructureModelFamily::Wired)
@@ -246,10 +347,6 @@ mod tests {
             Some(TableStructureModelFamily::Wireless)
         );
         assert_eq!(TableStructureModelFamily::from_model_name("unknown"), None);
-    }
-
-    #[test]
-    fn test_model_family_detect_from_path() {
         assert_eq!(
             TableStructureModelFamily::detect_from_path(Path::new("slanet_plus.onnx")),
             Some(TableStructureModelFamily::Wireless)

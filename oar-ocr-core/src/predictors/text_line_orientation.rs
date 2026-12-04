@@ -1,72 +1,111 @@
 //! Text Line Orientation Predictor
 //!
-//! This module provides a high-level API for text line orientation classification.
+//! Classifies text line orientation (0° or 180°) using PP-LCNet.
 
-use super::builder::PredictorBuilderState;
-use crate::TaskPredictorBuilder;
-use crate::core::OcrResult;
-use crate::core::traits::OrtConfigurable;
-use crate::core::traits::task::ImageTaskInput;
-use crate::domain::adapters::TextLineOrientationAdapterBuilder;
-use crate::domain::tasks::document_orientation::Classification;
-use crate::domain::tasks::text_line_orientation::{
-    TextLineOrientationConfig, TextLineOrientationTask,
-};
-use crate::predictors::TaskPredictorCore;
 use image::RgbImage;
+use serde::{Deserialize, Serialize};
 
-/// Text line orientation prediction result
+use super::classifier::{Classification, PplcnetClassifier};
+use crate::core::config::OrtSessionConfig;
+use crate::core::{ModelSource, OcrResult};
+
+/// Configuration for text line orientation classification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextLineOrientationConfig {
+    /// Minimum confidence score threshold (default: 0.5)
+    pub score_threshold: f32,
+    /// Number of top predictions to return (default: 2)
+    pub topk: usize,
+}
+
+impl Default for TextLineOrientationConfig {
+    fn default() -> Self {
+        Self {
+            score_threshold: 0.5,
+            topk: 2,
+        }
+    }
+}
+
+impl TextLineOrientationConfig {
+    pub fn validate(&self) -> OcrResult<()> {
+        super::validate_unit_range("score_threshold", self.score_threshold)?;
+        super::validate_min_usize("topk", self.topk, 1)
+    }
+}
+
+/// Text line orientation prediction result.
 #[derive(Debug, Clone)]
 pub struct TextLineOrientationResult {
     /// Orientation classifications for each input image
     pub orientations: Vec<Vec<Classification>>,
 }
 
-/// Text line orientation predictor
+/// Text line orientation predictor.
+#[derive(Debug)]
 pub struct TextLineOrientationPredictor {
-    core: TaskPredictorCore<TextLineOrientationTask>,
+    classifier: PplcnetClassifier,
 }
 
 impl TextLineOrientationPredictor {
+    /// Default input shape for PP-LCNet text line orientation models.
+    pub const DEFAULT_INPUT_SHAPE: (u32, u32) = (80, 160);
+
     pub fn builder() -> TextLineOrientationPredictorBuilder {
         TextLineOrientationPredictorBuilder::new()
     }
 
-    /// Predict text line orientations in the given images.
-    pub fn predict(&self, images: Vec<RgbImage>) -> OcrResult<TextLineOrientationResult> {
-        let input = ImageTaskInput::new(images);
-        let output = self.core.predict(input)?;
+    pub fn recommended_batch_size(&self) -> usize {
+        64
+    }
+
+    /// Predict text line orientations for the given images.
+    pub fn predict(&self, images: &[RgbImage]) -> OcrResult<TextLineOrientationResult> {
+        self.predict_refs(&super::slice_refs(images))
+    }
+
+    /// Predict text line orientations for borrowed image references.
+    pub fn predict_refs(&self, images: &[&RgbImage]) -> OcrResult<TextLineOrientationResult> {
         Ok(TextLineOrientationResult {
-            orientations: output.classifications,
+            orientations: self.classifier.classify(images)?,
         })
     }
 }
 
-#[derive(TaskPredictorBuilder)]
-#[builder(config = TextLineOrientationConfig)]
+/// Builder for [`TextLineOrientationPredictor`].
+#[derive(Debug, Clone)]
 pub struct TextLineOrientationPredictorBuilder {
-    state: PredictorBuilderState<TextLineOrientationConfig>,
+    config: TextLineOrientationConfig,
+    ort_config: Option<OrtSessionConfig>,
     input_shape: (u32, u32),
 }
 
 impl TextLineOrientationPredictorBuilder {
     pub fn new() -> Self {
         Self {
-            state: PredictorBuilderState::new(TextLineOrientationConfig {
-                score_threshold: 0.5,
-                topk: 2,
-            }),
-            input_shape: (192, 48),
+            config: TextLineOrientationConfig::default(),
+            ort_config: None,
+            input_shape: TextLineOrientationPredictor::DEFAULT_INPUT_SHAPE,
         }
     }
 
+    pub fn with_config(mut self, config: TextLineOrientationConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn with_ort_config(mut self, config: OrtSessionConfig) -> Self {
+        self.ort_config = Some(config);
+        self
+    }
+
     pub fn score_threshold(mut self, threshold: f32) -> Self {
-        self.state.config_mut().score_threshold = threshold;
+        self.config.score_threshold = threshold;
         self
     }
 
     pub fn topk(mut self, k: usize) -> Self {
-        self.state.config_mut().topk = k;
+        self.config.topk = k;
         self
     }
 
@@ -77,23 +116,20 @@ impl TextLineOrientationPredictorBuilder {
 
     pub fn build(
         self,
-        model_source: impl Into<crate::core::ModelSource>,
+        model_source: impl Into<ModelSource>,
     ) -> OcrResult<TextLineOrientationPredictor> {
-        let Self { state, input_shape } = self;
-        let (config, ort_config) = state.into_parts();
-        let mut adapter_builder = TextLineOrientationAdapterBuilder::new()
-            .with_config(config.clone())
-            .input_shape(input_shape);
-
-        if let Some(ort_cfg) = ort_config {
-            adapter_builder = adapter_builder.with_ort_config(ort_cfg);
-        }
-
-        let adapter = super::build_adapter(adapter_builder, model_source)?;
-        let task = TextLineOrientationTask::new(config.clone());
-        Ok(TextLineOrientationPredictor {
-            core: TaskPredictorCore::new(adapter, task, config),
-        })
+        self.config.validate()?;
+        let labels = ["0", "180"].into_iter().map(str::to_owned).collect();
+        let classifier = PplcnetClassifier::build(
+            model_source.into(),
+            self.ort_config,
+            self.input_shape,
+            true,
+            labels,
+            self.config.topk,
+            "text line orientation classification",
+        )?;
+        Ok(TextLineOrientationPredictor { classifier })
     }
 }
 

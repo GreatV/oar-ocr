@@ -149,10 +149,10 @@ use clap::Parser;
 use image::RgbImage;
 use oar_ocr::core::OrtGlobalThreadPoolOptions;
 use oar_ocr::domain::structure::TableType;
-use oar_ocr::domain::tasks::{
+use oar_ocr::oarocr::OARStructureBuilder;
+use oar_ocr::predictors::{
     FormulaRecognitionConfig, LayoutDetectionConfig, TextDetectionConfig, TextRecognitionConfig,
 };
-use oar_ocr::oarocr::OARStructureBuilder;
 use oar_ocr::processors::LimitType;
 use std::path::PathBuf;
 use std::sync::Arc;
