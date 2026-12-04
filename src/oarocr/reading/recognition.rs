@@ -6,10 +6,7 @@ use super::{
 };
 use super::{CtcDecoding, RecognitionPreprocessing};
 use image::{RgbImage, imageops};
-use oar_ocr_core::core::{
-    constants::DEFAULT_REC_IMAGE_SHAPE,
-    traits::{adapter::ModelAdapter, task::ImageTaskInput},
-};
+use oar_ocr_core::core::traits::{adapter::ModelAdapter, task::ImageTaskInput};
 use oar_ocr_core::{
     core::OCRError,
     domain::adapters::TextRecognitionAdapter,
@@ -57,12 +54,8 @@ impl OAROCR {
                 .collect());
         }
         let aspect = |i: usize| crops[i].width() as f32 / crops[i].height().max(1) as f32;
-        let mut indices: Vec<_> = (0..crops.len()).collect();
-        indices.sort_by(|&a, &b| aspect(a).total_cmp(&aspect(b)));
         let mut readings = vec![Reading::default(); crops.len()];
-        for ids in indices.chunks(batch_size) {
-            let base = DEFAULT_REC_IMAGE_SHAPE[2] as f32 / DEFAULT_REC_IMAGE_SHAPE[1] as f32;
-            let max_ratio = ids.iter().fold(base, |acc, &i| acc.max(aspect(i)));
+        for (ids, max_ratio) in model.recognition_batches(crops, batch_size) {
             let input =
                 ImageTaskInput::from_arc_images(ids.iter().map(|&i| crops[i].clone()).collect());
             let rec = model.execute(input, None)?;

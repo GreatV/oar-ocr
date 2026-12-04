@@ -153,7 +153,14 @@ impl ModelAdapter for TableCellDetectionAdapter {
                     num_classes: self.model_config.num_classes,
                 };
                 let (output, img_shapes) = model
-                    .forward(input.into_owned_images(), &postprocess_config)
+                    .forward_rgb(
+                        input
+                            .images
+                            .iter()
+                            .map(|img| std::borrow::Cow::Borrowed(img.as_ref()))
+                            .collect(),
+                        &postprocess_config,
+                    )
                     .map_err(|e| {
                         OCRError::adapter_execution_error(
                             "TableCellDetectionAdapter",
@@ -234,7 +241,7 @@ impl TableCellDetectionAdapterBuilder {
         let inference = if ort_config.is_some() {
             use crate::core::config::ModelInferenceConfig;
             let common_config = ModelInferenceConfig {
-                ort_session: ort_config,
+                ort_session: ort_config.map(super::prefer_heuristic_cudnn_search),
                 ..Default::default()
             };
             OrtInfer::from_config(&common_config, model_source, None)?

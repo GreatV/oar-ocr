@@ -148,6 +148,7 @@ pub struct OAROCRBuilder {
     ort_session_config: Option<OrtSessionConfig>,
     text_detection_config: Option<TextDetectionConfig>,
     text_recognition_config: Option<TextRecognitionConfig>,
+    recognition_width_bucketing: bool,
     image_batch_size: Option<usize>,
     region_batch_size: Option<usize>,
     gpu_memory_budget: Option<usize>,
@@ -255,6 +256,7 @@ impl OAROCRBuilder {
             ort_session_config: None,
             text_detection_config: None,
             text_recognition_config: None,
+            recognition_width_bucketing: false,
             image_batch_size: None,
             region_batch_size: None,
             gpu_memory_budget: None,
@@ -597,6 +599,13 @@ impl OAROCRBuilder {
         self
     }
 
+    /// Group dynamic-width CRNN inputs into 64-pixel widths to reuse convolution shapes.
+    /// This is opt-in because additional right padding can change CTC scores and text.
+    pub fn with_recognition_width_bucketing(mut self, enable: bool) -> Self {
+        self.recognition_width_bucketing = enable;
+        self
+    }
+
     /// Adds document image orientation classification to the pipeline.
     ///
     /// This component detects and corrects document orientation before text detection.
@@ -745,7 +754,6 @@ impl OAROCRBuilder {
     ///
     /// This instantiates all adapters and returns an `OAROCR` instance ready for prediction.
     pub fn build(mut self) -> Result<OAROCR, OCRError> {
-        apply_gpu_memory_budget(self.ort_session_config.as_mut(), self.gpu_memory_budget)?;
         if let Some(size) = self.image_batch_size {
             Self::validate_batch_size("image_batch_size", size)?;
         }
@@ -763,6 +771,7 @@ impl OAROCRBuilder {
         // models regress beyond four on Windows. Accelerators retain their
         // throughput-oriented adapter defaults (8 detection / 64 recognition).
         self.ort_session_config = self.ort_session_config.map(OrtSessionConfig::resolve_auto);
+        apply_gpu_memory_budget(self.ort_session_config.as_mut(), self.gpu_memory_budget)?;
         let cpu_region_batch_size =
             default_cpu_region_batch_size(Some(&text_recognition_model), None);
         let (image_batch_size, region_batch_size) = resolve_device_batch_sizes(
@@ -822,6 +831,7 @@ impl OAROCRBuilder {
         // Build text recognition adapter (required)
         let build_recognizer = |source, dict| {
             let mut builder = TextRecognitionAdapterBuilder::new()
+                .with_width_bucketing(self.recognition_width_bucketing)
                 .character_dict(dict)
                 .return_word_box(self.return_word_box);
             if let Some(config) = &self.ort_session_config {

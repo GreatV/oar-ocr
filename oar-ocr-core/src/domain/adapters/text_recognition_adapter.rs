@@ -139,6 +139,7 @@ impl_adapter_builder! {
         preprocess_config: CRNNPreprocessConfig = CRNNPreprocessConfig::default(),
         character_dict: Option<Vec<String>> = None,
         return_word_box: bool = false,
+        align_width: bool = false,
         model_name_override: Option<String> = None,
     },
 
@@ -171,6 +172,13 @@ impl_adapter_builder! {
             self
         }
 
+        /// Enable 64-pixel width buckets for dynamic-width CRNN models.
+        /// Added padding may change recognition scores and text.
+        pub fn with_width_bucketing(mut self, enable: bool) -> Self {
+            self.align_width = enable;
+            self
+        }
+
         /// Sets the maximum image width.
         pub fn max_img_w(mut self, max_img_w: usize) -> Self {
             self.preprocess_config.max_img_w = Some(max_img_w);
@@ -192,7 +200,7 @@ impl_adapter_builder! {
             })?;
 
         // Build the CRNN model
-        let mut model_builder = CRNNModelBuilder::new().preprocess_config(builder.preprocess_config);
+        let mut model_builder = CRNNModelBuilder::new().preprocess_config(builder.preprocess_config).with_width_bucketing(builder.align_width);
 
         if let Some(character_dict) = builder.character_dict {
             model_builder = model_builder.character_dict(character_dict);
@@ -216,6 +224,47 @@ impl_adapter_builder! {
 }
 
 impl TextRecognitionAdapter {
+    /// Plan ratio-sorted batches and report each batch's padded aspect ratio for word boxes.
+    pub fn recognition_batches(
+        &self,
+        crops: &[std::sync::Arc<image::RgbImage>],
+        limit: usize,
+    ) -> Vec<(Vec<usize>, f32)> {
+        self.model
+            .batches(crops, limit, false)
+            .into_iter()
+            .map(|ids| {
+                let last = &crops[*ids.last().unwrap()];
+                let ratio = last.width() as f32 / last.height().max(1) as f32;
+                (ids, self.model.padded_ratio(ratio))
+            })
+            .collect()
+    }
+
+    /// Batch crops formerly recognized individually, returning each text and score
+    /// at its original index. Default padding preserves each singleton tensor width.
+    pub fn recognize_independent(
+        &self,
+        crops: &[std::sync::Arc<image::RgbImage>],
+        limit: usize,
+    ) -> Result<Vec<(String, f32)>, OCRError> {
+        use crate::core::traits::task::ImageTaskInput;
+        let mut readings = vec![(String::new(), 0.); crops.len()];
+        for indices in self.model.batches(crops, limit, true) {
+            let input = ImageTaskInput::from_arc_images(
+                indices.iter().map(|&i| crops[i].clone()).collect(),
+            );
+            let output = self.execute(input, None)?;
+            for (i, reading) in indices
+                .into_iter()
+                .zip(output.texts.into_iter().zip(output.scores))
+            {
+                readings[i] = reading;
+            }
+        }
+        Ok(readings)
+    }
+
     /// Recognize line crops with the selected pixel normalization and CTC run policy.
     pub fn read_lines(
         &self,

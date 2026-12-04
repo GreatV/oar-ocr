@@ -82,7 +82,6 @@ pub fn argmax(row: &[f32]) -> Option<(usize, f32)> {
 
 // Scalar reference implementations: the active fallback when `simd` is off, and
 // the oracle for the parity tests.
-#[cfg(any(not(feature = "simd"), test))]
 #[inline]
 fn normalize_chw_scalar(
     rgb: &[u8],
@@ -135,6 +134,7 @@ fn argmax_scalar(row: &[f32]) -> Option<(usize, f32)> {
 // SIMD implementations (feature = "simd").
 
 #[cfg(feature = "simd")]
+#[multiversion::multiversion(targets("x86_64+avx2+fma", "x86_64+sse4.2", "aarch64+neon"))]
 fn normalize_chw_simd(
     rgb: &[u8],
     width: usize,
@@ -144,45 +144,36 @@ fn normalize_chw_simd(
     beta: &[f32; 3],
     out: &mut [f32],
 ) {
-    let plane = width * height;
-    for c in 0..3 {
-        let dst = &mut out[c * plane..c * plane + plane];
-        normalize_plane_simd(rgb, src_channels[c], alpha[c], beta[c], dst);
-    }
-}
-
-/// Fills one contiguous CHW plane: `dst[p] = rgb[p * 3 + sc] as f32 * a + b`.
-///
-/// The strided u8 gather is scalar (3-channel deinterleave has no portable SIMD
-/// gather), but the `* a + b` arithmetic and the store run 8 lanes wide. Uses a
-/// plain multiply-add (not `mul_add`) to stay bit-identical to the scalar path.
-#[cfg(feature = "simd")]
-#[multiversion::multiversion(targets("x86_64+avx2+fma", "x86_64+sse4.2", "aarch64+neon"))]
-fn normalize_plane_simd(rgb: &[u8], sc: usize, a: f32, b: f32, dst: &mut [f32]) {
     use wide::f32x8;
-
-    let va = f32x8::splat(a);
-    let vb = f32x8::splat(b);
-    let (chunks, remainder) = dst.as_chunks_mut::<8>();
-    let mut p = 0usize;
-    for chunk in chunks {
-        let gathered = [
-            rgb[p * 3 + sc] as f32,
-            rgb[(p + 1) * 3 + sc] as f32,
-            rgb[(p + 2) * 3 + sc] as f32,
-            rgb[(p + 3) * 3 + sc] as f32,
-            rgb[(p + 4) * 3 + sc] as f32,
-            rgb[(p + 5) * 3 + sc] as f32,
-            rgb[(p + 6) * 3 + sc] as f32,
-            rgb[(p + 7) * 3 + sc] as f32,
-        ];
-        let v = f32x8::new(gathered) * va + vb;
-        *chunk = v.to_array();
-        p += 8;
+    let plane = width * height;
+    if !matches!(src_channels, [0, 1, 2] | [2, 1, 0]) {
+        return normalize_chw_scalar(rgb, width, height, src_channels, alpha, beta, out);
     }
-    for d in remainder {
-        *d = rgb[p * 3 + sc] as f32 * a + b;
-        p += 1;
+
+    // Route the three output planes once, keeping input channel indices constant in the loop.
+    let (first, rest) = out[..3 * plane].split_at_mut(plane);
+    let (green, last) = rest.split_at_mut(plane);
+    let (red, blue) = if src_channels[0] == 0 {
+        (first, last)
+    } else {
+        (last, first)
+    };
+    let [red_scale, green_scale, blue_scale] = src_channels.map(|c| alpha[c]);
+    let [red_bias, green_bias, blue_bias] = src_channels.map(|c| beta[c]);
+    let (red, red_tail) = red.as_chunks_mut::<8>();
+    let (green, green_tail) = green.as_chunks_mut::<8>();
+    let (blue, blue_tail) = blue.as_chunks_mut::<8>();
+    let pixels = rgb[..3 * plane].as_chunks::<3>().0;
+    let (blocks, tail) = pixels.as_chunks::<8>();
+    for (((block, red), green), blue) in blocks.iter().zip(red).zip(green).zip(blue) {
+        *red = (f32x8::new(block.map(|p| p[0] as f32)) * red_scale + red_bias).to_array();
+        *green = (f32x8::new(block.map(|p| p[1] as f32)) * green_scale + green_bias).to_array();
+        *blue = (f32x8::new(block.map(|p| p[2] as f32)) * blue_scale + blue_bias).to_array();
+    }
+    for (((pixel, red), green), blue) in tail.iter().zip(red_tail).zip(green_tail).zip(blue_tail) {
+        *red = pixel[0] as f32 * red_scale + red_bias;
+        *green = pixel[1] as f32 * green_scale + green_bias;
+        *blue = pixel[2] as f32 * blue_scale + blue_bias;
     }
 }
 
@@ -282,7 +273,15 @@ fn reduce_max_simd(row: &[f32]) -> f32 {
 // CRNN recognition normalize: `(v / 255.0 - 0.5) / 0.5` in BGR order.
 
 /// BGR source-channel order for the CRNN tensor (destination channel 0 uses source B, etc.).
-const CRNN_SRC: [usize; 3] = [2, 1, 0];
+const CRNN_NORMALIZED: [f32; 256] = {
+    let mut values = [0.; 256];
+    let mut i = 0;
+    while i < values.len() {
+        values[i] = (i as f32 / 255. - 0.5) / 0.5;
+        i += 1;
+    }
+    values
+};
 
 /// Fills a CRNN CHW input tensor from a resized RGB crop.
 ///
@@ -304,57 +303,42 @@ pub fn normalize_crnn_chw_into(
     dst: &mut [f32],
 ) {
     let plane = img_h * tensor_width;
-    for (c, &sc) in CRNN_SRC.iter().enumerate() {
-        let cbase = c * plane;
-        for y in 0..img_h {
-            let src_row = &rgb[y * resized_w * 3..y * resized_w * 3 + resized_w * 3];
-            let row_off = cbase + y * tensor_width;
-            let dst_row = &mut dst[row_off..row_off + resized_w];
-            #[cfg(feature = "simd")]
-            crnn_row_simd(src_row, sc, dst_row);
-            #[cfg(not(feature = "simd"))]
-            crnn_row_scalar(src_row, sc, dst_row);
+    let (b, rest) = dst.split_at_mut(plane);
+    let (g, r) = rest.split_at_mut(plane);
+    for y in 0..img_h {
+        let start = y * tensor_width;
+        for (x, &[red, green, blue]) in rgb[y * resized_w * 3..(y + 1) * resized_w * 3]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            b[start + x] = CRNN_NORMALIZED[blue as usize];
+            g[start + x] = CRNN_NORMALIZED[green as usize];
+            r[start + x] = CRNN_NORMALIZED[red as usize];
         }
     }
 }
 
-// Fallback when `simd` is off. The CRNN parity test uses an independent
-// full-tensor oracle rather than this per-row helper, so it is not needed in
-// `simd` test builds.
-#[cfg(not(feature = "simd"))]
-#[inline]
-fn crnn_row_scalar(src_row: &[u8], sc: usize, dst_row: &mut [f32]) {
-    for (x, d) in dst_row.iter_mut().enumerate() {
-        *d = (src_row[x * 3 + sc] as f32 / 255.0 - 0.5) / 0.5;
-    }
-}
-
-#[cfg(feature = "simd")]
-#[multiversion::multiversion(targets("x86_64+avx2+fma", "x86_64+sse4.2", "aarch64+neon"))]
-fn crnn_row_simd(src_row: &[u8], sc: usize, dst_row: &mut [f32]) {
-    use wide::f32x8;
-
-    let (chunks, remainder) = dst_row.as_chunks_mut::<8>();
-    let mut x = 0usize;
-    for chunk in chunks {
-        let g = [
-            src_row[x * 3 + sc] as f32,
-            src_row[(x + 1) * 3 + sc] as f32,
-            src_row[(x + 2) * 3 + sc] as f32,
-            src_row[(x + 3) * 3 + sc] as f32,
-            src_row[(x + 4) * 3 + sc] as f32,
-            src_row[(x + 5) * 3 + sc] as f32,
-            src_row[(x + 6) * 3 + sc] as f32,
-            src_row[(x + 7) * 3 + sc] as f32,
-        ];
-        // Exact `(v / 255.0 - 0.5) / 0.5`, lane-wise.
-        let v = (f32x8::new(g) / 255.0 - 0.5) / 0.5;
-        *chunk = v.to_array();
-        x += 8;
-    }
-    for d in remainder {
-        *d = (src_row[x * 3 + sc] as f32 / 255.0 - 0.5) / 0.5;
-        x += 1;
+/// Strict DB threshold. Unordered comparisons (NaNs) produce background.
+#[cfg_attr(
+    feature = "simd",
+    multiversion::multiversion(targets("x86_64+avx2+fma", "x86_64+sse4.2", "aarch64+neon"))
+)]
+pub(super) fn threshold_row(src: &[f32], threshold: f32, dst: &mut [u8]) {
+    #[cfg(feature = "simd")]
+    let (src, dst) = {
+        use wide::{bytemuck::cast, f32x8};
+        let (blocks, tail) = src.as_chunks::<8>();
+        let (out, rest) = dst.as_chunks_mut::<8>();
+        for (block, out) in blocks.iter().zip(out) {
+            let mask: [u32; 8] = cast(f32x8::new(*block).simd_gt(f32x8::splat(threshold)));
+            *out = mask.map(|lane| lane as u8);
+        }
+        (tail, rest)
+    };
+    for (&v, pixel) in src.iter().zip(dst) {
+        *pixel = if v > threshold { 255 } else { 0 };
     }
 }
 
@@ -406,12 +390,12 @@ mod tests {
     }
 
     #[test]
-    fn chw_simd_matches_scalar_rgb_and_bgr() {
+    fn chw_simd_matches_scalar_channel_orders() {
         let (w, h) = (37, 19); // not a multiple of 8 -> exercises the tail
         let rgb = make_rgb(w, h);
         let alpha = [1.0 / 255.0, 0.5, 2.0];
         let beta = [-0.485, 0.1, -1.0];
-        for src in [[0, 1, 2], [2, 1, 0]] {
+        for src in [[0, 1, 2], [2, 1, 0], [1, 1, 0]] {
             let mut a = vec![0.0f32; w * h * 3];
             let mut b = vec![0.0f32; w * h * 3];
             normalize_chw_scalar(&rgb, w, h, src, &alpha, &beta, &mut a);

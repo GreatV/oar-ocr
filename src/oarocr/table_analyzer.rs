@@ -385,7 +385,7 @@ impl<'a> TableAnalyzer<'a> {
 
         let (table_type, classification_confidence) =
             if let Some(cls_adapter) = self.table_classification_adapter {
-                let input = ImageTaskInput::new(vec![(*table_for_recognition).clone()]);
+                let input = ImageTaskInput::from_arc_images(vec![table_for_recognition.clone()]);
                 if let Ok(cls_result) = cls_adapter.execute(input, None)
                     && let Some(classifications) = cls_result.classifications.first()
                     && let Some(top_cls) = classifications.first()
@@ -484,7 +484,7 @@ impl<'a> TableAnalyzer<'a> {
 
         match structure_adapter {
             Some(adapter) => {
-                let input = ImageTaskInput::new(vec![(*table_for_recognition).clone()]);
+                let input = ImageTaskInput::from_arc_images(vec![table_for_recognition.clone()]);
                 match adapter.execute(input, None) {
                     Ok(table_result) => {
                         if let Some((structure, bboxes, structure_score)) = table_result
@@ -586,7 +586,7 @@ impl<'a> TableAnalyzer<'a> {
         let mut detected_bboxes_crop: Vec<BoundingBox> = Vec::new();
         let mut detected_scores: Vec<f32> = Vec::new();
         if let Some(cell_detection_adapter) = cell_adapter {
-            let cell_input = ImageTaskInput::new(vec![(*table_for_recognition).clone()]);
+            let cell_input = ImageTaskInput::from_arc_images(vec![table_for_recognition.clone()]);
             if let Ok(cell_result) = cell_detection_adapter.execute(cell_input, None)
                 && let Some(detected_cells) = cell_result.cells.first()
             {

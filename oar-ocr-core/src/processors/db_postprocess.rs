@@ -197,6 +197,9 @@ impl DBPostProcess {
         let width = pred.shape()[1] as u32;
         let mut mask_img = image::GrayImage::new(width, height);
         let buf: &mut [u8] = mask_img.as_mut();
+        if width == 0 {
+            return mask_img;
+        }
         let row_bytes = width as usize;
 
         // Fill the mask row by row. Pick between serial and parallel branches
@@ -208,9 +211,7 @@ impl DBPostProcess {
             // When the row is contiguous (typical row-major `pred`), iterate it
             // as a slice so the compiler can drop bounds checks and vectorize.
             if let Some(slice) = pred_row.as_slice() {
-                for (dst, &val) in row.iter_mut().zip(slice) {
-                    *dst = if val > thresh { 255 } else { 0 };
-                }
+                super::simd::threshold_row(slice, thresh, row);
             } else {
                 for (x, dst) in row.iter_mut().enumerate() {
                     *dst = if pred_row[x] > thresh { 255 } else { 0 };

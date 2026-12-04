@@ -197,6 +197,7 @@ pub struct OARStructureBuilder {
     formula_recognition_config: Option<FormulaRecognitionConfig>,
     text_detection_config: Option<TextDetectionConfig>,
     text_recognition_config: Option<TextRecognitionConfig>,
+    recognition_width_bucketing: bool,
 
     // Batch sizes
     image_batch_size: Option<usize>,
@@ -320,6 +321,7 @@ impl OARStructureBuilder {
             formula_recognition_config: None,
             text_detection_config: None,
             text_recognition_config: None,
+            recognition_width_bucketing: false,
             image_batch_size: None,
             region_batch_size: None,
             gpu_memory_budget: None,
@@ -511,6 +513,13 @@ impl OARStructureBuilder {
     /// throughput-oriented default.
     pub fn region_batch_size(mut self, size: usize) -> Self {
         self.region_batch_size = Some(size);
+        self
+    }
+
+    /// Group dynamic-width CRNN inputs into 64-pixel widths to reuse convolution shapes.
+    /// This is opt-in because additional right padding can change CTC scores and text.
+    pub fn with_recognition_width_bucketing(mut self, enable: bool) -> Self {
+        self.recognition_width_bucketing = enable;
         self
     }
 
@@ -851,12 +860,6 @@ impl OARStructureBuilder {
                 inner: StructureKind::TextLayout(Box::new(structure)),
             });
         }
-        for config in [
-            self.ort_session_config.as_mut(),
-            self.formula_ort_session_config.as_mut(),
-        ] {
-            apply_gpu_memory_budget(config, self.gpu_memory_budget)?;
-        }
         for (component, selection) in [
             ("table_cell_detection", &self.table_cell_detection_type),
             (
@@ -891,22 +894,6 @@ impl OARStructureBuilder {
             Self::validate_batch_size("region_batch_size", size)?;
         }
 
-        // The structure pipeline keeps a dozen CUDA sessions resident, each with
-        // its own memory arena sized to the largest crop it has seen; together
-        // they reach ~19 GB on a multi-page PDF and OOM 16 GB cards. Returning
-        // idle arena memory after each run keeps the peak near 9 GB with
-        // byte-identical output, so it is the default here unless the caller
-        // chose explicitly.
-        for config in [
-            self.ort_session_config.as_mut(),
-            self.formula_ort_session_config.as_mut(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            default_arena_shrinkage(config);
-        }
-
         // PP-FormulaNet's CUDA autoregressive Loop races on EP arena buffers when
         // its `session.run()`s interleave with other models' (onnxruntime#4829),
         // garbling later formulas. The fix is `CUDA_LAUNCH_BLOCKING=1`, but it
@@ -938,6 +925,22 @@ impl OARStructureBuilder {
         self.formula_ort_session_config = self
             .formula_ort_session_config
             .map(OrtSessionConfig::resolve_auto);
+
+        // The structure pipeline keeps a dozen CUDA sessions resident, each with
+        // its own memory arena sized to the largest crop it has seen; together
+        // they reach ~19 GB on a multi-page PDF and OOM 16 GB cards. Returning
+        // idle arena memory after each run keeps the peak near 9 GB with
+        // byte-identical output, so it is the default here unless the caller
+        // chose explicitly.
+        for mut config in [
+            self.ort_session_config.as_mut(),
+            self.formula_ort_session_config.as_mut(),
+        ] {
+            if let Some(cfg) = config.as_deref_mut() {
+                default_arena_shrinkage(cfg);
+            }
+            apply_gpu_memory_budget(config, self.gpu_memory_budget)?;
+        }
 
         // Resolve every model/dict/tokenizer path through the auto-download
         // cache when the `auto-download` feature is enabled. With the feature
@@ -1481,7 +1484,9 @@ impl OARStructureBuilder {
             // Parse dict into Vec<String> - one character per line
             let char_vec: Vec<String> = dict.lines().map(|s| s.to_string()).collect();
 
-            let mut builder = TextRecognitionAdapterBuilder::new().character_dict(char_vec);
+            let mut builder = TextRecognitionAdapterBuilder::new()
+                .with_width_bucketing(self.recognition_width_bucketing)
+                .character_dict(char_vec);
 
             if let Some(ref config) = self.text_recognition_config {
                 builder = builder.with_config(config.clone());
@@ -1862,10 +1867,10 @@ impl DetectionStructure {
             let mut rec_texts: Vec<String> = Vec::with_capacity(crops.len());
             let mut rec_scores: Vec<f32> = Vec::with_capacity(crops.len());
 
-            for batch_start in (0..crops.len()).step_by(region_batch_size.max(1)) {
-                let batch_end = (batch_start + region_batch_size).min(crops.len());
-                let batch: Vec<_> = crops[batch_start..batch_end].to_vec();
-                let rec_input = ImageTaskInput::new(batch);
+            let mut crops = crops.into_iter().peekable();
+            while crops.peek().is_some() {
+                let rec_input =
+                    ImageTaskInput::new(crops.by_ref().take(region_batch_size.max(1)).collect());
                 let rec_result = text_recognition_adapter.execute(rec_input, None)?;
                 rec_texts.extend(rec_result.texts);
                 rec_scores.extend(rec_result.scores);
@@ -1905,59 +1910,41 @@ impl DetectionStructure {
 
         // 2) Layout-bbox fallback OCR for blocks with no matched text.
         // Prefer region blocks for hierarchy if present, but OCR fallback is driven by layout boxes.
-        let mut fallback_blocks = 0usize;
-        for elem in layout_elements.iter() {
-            if is_excluded_layout(elem.element_type) {
+        let overlaps = |a: &BoundingBox, b: &BoundingBox| {
+            a.x_max().min(b.x_max()) - a.x_min().max(b.x_min()) > min_pixels
+                && a.y_max().min(b.y_max()) - a.y_min().max(b.y_min()) > min_pixels
+        };
+        let mut crops = Vec::new();
+        let mut boxes = Vec::new();
+        for elem in layout_elements {
+            if is_excluded_layout(elem.element_type)
+                || matches!(
+                    elem.element_type,
+                    LayoutElementType::Image | LayoutElementType::Chart
+                )
+                || text_regions.iter().any(|r| {
+                    r.text.as_ref().is_some_and(|s| !s.is_empty())
+                        && overlaps(&r.bounding_box, &elem.bbox)
+                })
+            {
                 continue;
             }
-            if matches!(
-                elem.element_type,
-                LayoutElementType::Image | LayoutElementType::Chart
-            ) {
-                continue;
+            if let Ok(crop) = BBoxCrop::crop_bounding_box(page_image, &elem.bbox) {
+                crops.push(Arc::new(crop));
+                boxes.push(&elem.bbox);
             }
-
-            let mut has_text = false;
-            for region in text_regions.iter() {
-                if !region.text.as_ref().map(|t| !t.is_empty()).unwrap_or(false) {
-                    continue;
-                }
-                let inter_x_min = region.bounding_box.x_min().max(elem.bbox.x_min());
-                let inter_y_min = region.bounding_box.y_min().max(elem.bbox.y_min());
-                let inter_x_max = region.bounding_box.x_max().min(elem.bbox.x_max());
-                let inter_y_max = region.bounding_box.y_max().min(elem.bbox.y_max());
-                if inter_x_max - inter_x_min > min_pixels && inter_y_max - inter_y_min > min_pixels
-                {
-                    has_text = true;
-                    break;
-                }
-            }
-
-            if has_text {
-                continue;
-            }
-            fallback_blocks += 1;
-
-            // Crop layout bbox and run recognition.
-            if let Ok(crop_img) = BBoxCrop::crop_bounding_box(page_image, &elem.bbox) {
-                let rec_input = ImageTaskInput::new(vec![crop_img]);
-                let rec_result = text_recognition_adapter.execute(rec_input, None)?;
-                if let (Some(text), Some(score)) =
-                    (rec_result.texts.first(), rec_result.scores.first())
-                    && !text.is_empty()
-                {
-                    let crop_box = elem.bbox.clone();
-                    text_regions.push(crate::oarocr::TextRegion {
-                        bounding_box: crop_box.clone(),
-                        dt_poly: Some(crop_box.clone()),
-                        rec_poly: Some(crop_box),
-                        text: Some(Arc::from(text.as_str())),
-                        confidence: Some(*score),
-                        orientation_angle: None,
-                        word_boxes: None,
-                        label: None,
-                    });
-                }
+        }
+        let fallback_blocks = crops.len();
+        let original_len = text_regions.len();
+        let readings = text_recognition_adapter.recognize_independent(&crops, region_batch_size)?;
+        for (bbox, (text, score)) in boxes.into_iter().zip(readings) {
+            // Earlier successful fallbacks suppress overlapping blocks in layout order.
+            if !text.is_empty()
+                && !text_regions[original_len..]
+                    .iter()
+                    .any(|r| overlaps(&r.bounding_box, bbox))
+            {
+                text_regions.push(Self::recognized_region(bbox.clone(), text, score));
             }
         }
 
@@ -1975,6 +1962,18 @@ impl DetectionStructure {
         Ok(())
     }
 
+    fn recognized_region(
+        bbox: crate::processors::BoundingBox,
+        text: String,
+        score: f32,
+    ) -> crate::oarocr::TextRegion {
+        let mut region =
+            crate::oarocr::TextRegion::with_recognition(bbox, Some(text.into()), Some(score));
+        region.dt_poly = Some(region.bounding_box.clone());
+        region.rec_poly = Some(region.bounding_box.clone());
+        region
+    }
+
     /// Split OCR bounding boxes based on table cell boundaries when they span multiple cells.
     ///
     /// This mirrors `split_ocr_bboxes_by_table_cells`:
@@ -1987,8 +1986,8 @@ impl DetectionStructure {
         text_regions: &mut Vec<crate::oarocr::TextRegion>,
         page_image: &image::RgbImage,
         text_recognition_adapter: &TextRecognitionAdapter,
+        batch_size: usize,
     ) -> Result<(), OCRError> {
-        use oar_ocr_core::core::traits::task::ImageTaskInput;
         use oar_ocr_core::processors::BoundingBox;
 
         // Collect all cell boxes in [x1, y1, x2, y2] format
@@ -2113,8 +2112,9 @@ impl DetectionStructure {
         let k_min_cells = 2usize;
         let overlap_threshold = CELL_OVERLAP_IOU_THRESHOLD;
 
-        let mut new_regions: Vec<crate::oarocr::TextRegion> =
-            Vec::with_capacity(text_regions.len());
+        let mut crops = Vec::new();
+        let mut destinations = Vec::new();
+        let mut new_regions = Vec::with_capacity(text_regions.len());
 
         for region in text_regions.iter() {
             let ocr_box = [
@@ -2128,7 +2128,7 @@ impl DetectionStructure {
 
             // If OCR box does not span multiple cells, keep as-is
             if overlapping_cells.len() < k_min_cells {
-                new_regions.push(region.clone());
+                new_regions.push(Some(region.clone()));
                 continue;
             }
 
@@ -2173,44 +2173,35 @@ impl DetectionStructure {
                 let crop =
                     image::imageops::crop_imm(page_image, x1u, y1u, crop_w, crop_h).to_image();
 
-                let rec_input = ImageTaskInput::new(vec![crop]);
-                let rec_result = text_recognition_adapter.execute(rec_input, None)?;
-                if let (Some(text), Some(score)) =
-                    (rec_result.texts.first(), rec_result.scores.first())
-                    && !text.is_empty()
-                {
-                    let bbox = BoundingBox::from_coords(
-                        box_coords[0],
-                        box_coords[1],
-                        box_coords[2],
-                        box_coords[3],
-                    );
-                    new_regions.push(crate::oarocr::TextRegion {
-                        bounding_box: bbox.clone(),
-                        dt_poly: Some(bbox.clone()),
-                        rec_poly: Some(bbox),
-                        text: Some(Arc::from(text.as_str())),
-                        confidence: Some(*score),
-                        orientation_angle: None,
-                        word_boxes: None,
-                        label: None,
-                    });
-                }
+                let bbox = BoundingBox::from_coords(
+                    box_coords[0],
+                    box_coords[1],
+                    box_coords[2],
+                    box_coords[3],
+                );
+                destinations.push((new_regions.len(), bbox));
+                crops.push(Arc::new(crop));
+                new_regions.push(None);
             }
         }
-
-        *text_regions = new_regions;
+        let readings = text_recognition_adapter.recognize_independent(&crops, batch_size)?;
+        for ((i, bbox), (text, score)) in destinations.into_iter().zip(readings) {
+            if !text.is_empty() {
+                new_regions[i] = Some(Self::recognized_region(bbox, text, score));
+            }
+        }
+        *text_regions = new_regions.into_iter().flatten().collect();
         Ok(())
     }
 
     fn detect_layout_and_regions(
         &self,
-        page_image: &image::RgbImage,
+        page_image: &Arc<image::RgbImage>,
     ) -> Result<DetectedLayout, OCRError> {
         use oar_ocr_core::core::traits::task::ImageTaskInput;
         use oar_ocr_core::domain::structure::RegionBlock;
 
-        let input = ImageTaskInput::new(vec![page_image.clone()]);
+        let input = ImageTaskInput::from_arc_images(vec![Arc::clone(page_image)]);
         let t_layout = Instant::now();
         let layout_result = self
             .pipeline
@@ -2227,7 +2218,7 @@ impl DetectionStructure {
 
         let mut detected_region_blocks: Option<Vec<RegionBlock>> = None;
         if let Some(ref region_adapter) = self.pipeline.region_detection_adapter {
-            let region_input = ImageTaskInput::new(vec![page_image.clone()]);
+            let region_input = ImageTaskInput::from_arc_images(vec![Arc::clone(page_image)]);
             let t_region = Instant::now();
             if let Ok(region_result) = region_adapter.execute(region_input, None)
                 && let Some(region_elements) = region_result.elements.first()
@@ -2517,9 +2508,28 @@ impl DetectionStructure {
         }
     }
 
+    fn detection_image(
+        &self,
+        image: &Arc<image::RgbImage>,
+        layout: &[crate::domain::structure::LayoutElement],
+    ) -> Arc<image::RgbImage> {
+        let mut image = Arc::clone(image);
+        if self.pipeline.formula_recognition_adapter.is_some() {
+            let boxes: Vec<_> = layout
+                .iter()
+                .filter(|e| e.element_type.is_formula())
+                .map(|e| e.bbox.clone())
+                .collect();
+            if !boxes.is_empty() {
+                crate::utils::mask_regions(Arc::make_mut(&mut image), &boxes, [255, 255, 255]);
+            }
+        }
+        image
+    }
+
     fn run_overall_ocr(
         &self,
-        page_image: &image::RgbImage,
+        page_image: &Arc<image::RgbImage>,
         layout_elements: &[crate::domain::structure::LayoutElement],
         region_blocks: Option<&[crate::domain::structure::RegionBlock]>,
     ) -> Result<Vec<crate::oarocr::TextRegion>, OCRError> {
@@ -2539,21 +2549,9 @@ impl DetectionStructure {
         // Mask formula regions before text detection only when formula
         // recognition is enabled. With formula recognition disabled, PaddleX
         // keeps formula-like regions in overall OCR output.
-        let mut ocr_image = page_image.clone();
-        if self.pipeline.formula_recognition_adapter.is_some() {
-            let mask_bboxes: Vec<crate::processors::BoundingBox> = layout_elements
-                .iter()
-                .filter(|e| e.element_type.is_formula())
-                .map(|e| e.bbox.clone())
-                .collect();
-
-            if !mask_bboxes.is_empty() {
-                crate::utils::mask_regions(&mut ocr_image, &mask_bboxes, [255, 255, 255]);
-            }
-        }
-
-        // Text detection (on masked image).
-        let input = ImageTaskInput::new(vec![ocr_image.clone()]);
+        let input = ImageTaskInput::from_arc_images(vec![
+            self.detection_image(page_image, layout_elements),
+        ]);
         let t_text_det = Instant::now();
         let det_result = text_detection_adapter.execute(input, None)?;
         let text_det_dur = t_text_det.elapsed();
@@ -2692,15 +2690,14 @@ impl DetectionStructure {
             use crate::oarocr::processors::{EdgeProcessor, TextCroppingProcessor};
 
             let processor = TextCroppingProcessor::new(true);
-            let cropped =
-                processor.process((Arc::new(page_image.clone()), detection_boxes.clone()))?;
+            let cropped = processor.process((Arc::clone(page_image), detection_boxes.clone()))?;
 
-            let mut cropped_images: Vec<image::RgbImage> = Vec::new();
+            let mut cropped_images: Vec<Arc<image::RgbImage>> = Vec::new();
             let mut valid_indices: Vec<usize> = Vec::new();
 
             for (idx, crop_result) in cropped.into_iter().enumerate() {
                 if let Some(img) = crop_result {
-                    cropped_images.push((*img).clone());
+                    cropped_images.push(img);
                     valid_indices.push(idx);
                 }
             }
@@ -2708,7 +2705,7 @@ impl DetectionStructure {
             if !cropped_images.is_empty() {
                 // PaddleX applies textline orientation in detection order first.
                 if let Some(ref tlo_adapter) = self.pipeline.text_line_orientation_adapter {
-                    let tlo_input = ImageTaskInput::new(cropped_images.clone());
+                    let tlo_input = ImageTaskInput::from_arc_images(cropped_images.clone());
                     match tlo_adapter.execute(tlo_input, None) {
                         Ok(tlo_result) => {
                             for (i, classifications) in
@@ -2720,8 +2717,9 @@ impl DetectionStructure {
                                 if let Some(top_cls) = classifications.first()
                                     && top_cls.class_id == 1
                                 {
-                                    cropped_images[i] =
-                                        image::imageops::rotate180(&cropped_images[i]);
+                                    cropped_images[i] = Arc::new(image::imageops::rotate180(
+                                        cropped_images[i].as_ref(),
+                                    ));
                                 }
                             }
                         }
@@ -2734,17 +2732,6 @@ impl DetectionStructure {
                     }
                 }
 
-                let mut items: Vec<(usize, f32, image::RgbImage)> = valid_indices
-                    .into_iter()
-                    .zip(cropped_images)
-                    .map(|(det_idx, img)| {
-                        let wh_ratio = img.width() as f32 / img.height().max(1) as f32;
-                        (det_idx, wh_ratio, img)
-                    })
-                    .collect();
-
-                items.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
                 let batch_size = self
                     .pipeline
                     .region_batch_size
@@ -2755,25 +2742,16 @@ impl DetectionStructure {
                 let mut rec_batches = 0usize;
                 let t_text_rec = Instant::now();
 
-                let mut remaining_items = items.into_iter();
-                loop {
-                    let batch_items: Vec<_> = remaining_items.by_ref().take(batch_size).collect();
-                    if batch_items.is_empty() {
-                        break;
-                    }
-
-                    let mut det_indices: Vec<usize> = Vec::with_capacity(batch_items.len());
-                    let mut rec_imgs: Vec<image::RgbImage> = Vec::with_capacity(batch_items.len());
-                    for (det_idx, _ratio, img) in batch_items {
-                        det_indices.push(det_idx);
-                        rec_imgs.push(img);
-                    }
-
-                    let rec_input = ImageTaskInput::new(rec_imgs);
+                for (indices, _) in
+                    text_recognition_adapter.recognition_batches(&cropped_images, batch_size)
+                {
+                    let rec_input = ImageTaskInput::from_arc_images(
+                        indices.iter().map(|&i| cropped_images[i].clone()).collect(),
+                    );
                     rec_batches += 1;
                     match text_recognition_adapter.execute(rec_input, None) {
                         Ok(rec_result) => {
-                            for ((det_idx, text), score) in det_indices
+                            for ((index, text), score) in indices
                                 .into_iter()
                                 .zip(rec_result.texts)
                                 .zip(rec_result.scores)
@@ -2781,7 +2759,9 @@ impl DetectionStructure {
                                 if text.is_empty() {
                                     continue;
                                 }
-                                if let Some(slot) = recognized_by_det_idx.get_mut(det_idx) {
+                                if let Some(slot) =
+                                    recognized_by_det_idx.get_mut(valid_indices[index])
+                                {
                                     *slot = Some((text, score));
                                 }
                             }
@@ -2792,7 +2772,7 @@ impl DetectionStructure {
                         Err(err) => {
                             tracing::warn!(
                                 "Text recognition batch failed for {} crops and will be skipped: {}",
-                                det_indices.len(),
+                                indices.len(),
                                 err
                             );
                         }
@@ -3007,6 +2987,9 @@ impl DetectionStructure {
                 &mut text_regions,
                 &current_image,
                 text_rec_adapter,
+                self.pipeline
+                    .region_batch_size
+                    .unwrap_or_else(|| text_rec_adapter.recommended_batch_size()),
             )?;
         }
 
@@ -3104,7 +3087,7 @@ impl DetectionStructure {
         // Construct and return result
         // Ensure rectified_img is always set for markdown image extraction
         // If no rectification was applied, use current_image
-        let final_image = rectified_img.unwrap_or_else(|| Arc::new((*current_image).clone()));
+        let final_image = rectified_img.unwrap_or(current_image);
         let mut result = StructureResult {
             input_path: Arc::from("memory"),
             index: 0,
@@ -3184,16 +3167,10 @@ impl DetectionStructure {
             recognized: Vec<Option<(String, f32)>>,
         }
 
-        struct RecItem {
-            page_idx: usize,
-            det_idx: usize,
-            wh_ratio: f32,
-            image: Arc<image::RgbImage>,
-        }
-
         let mut page_states: Vec<Option<PageOcrState>> =
             (0..prepared_pages.len()).map(|_| None).collect();
-        let mut rec_items: Vec<RecItem> = Vec::new();
+        let mut crops = Vec::new();
+        let mut crop_locations = Vec::new();
         let cropper = TextCroppingProcessor::new(true);
         let mut batched_detection_boxes: Vec<Option<Vec<crate::processors::BoundingBox>>> =
             (0..prepared_pages.len()).map(|_| None).collect();
@@ -3206,18 +3183,8 @@ impl DetectionStructure {
                 continue;
             };
 
-            let mut ocr_image = (*prepared.current_image).clone();
-            if self.pipeline.formula_recognition_adapter.is_some() {
-                let mask_bboxes: Vec<crate::processors::BoundingBox> = prepared
-                    .layout_elements
-                    .iter()
-                    .filter(|e| e.element_type.is_formula())
-                    .map(|e| e.bbox.clone())
-                    .collect();
-                if !mask_bboxes.is_empty() {
-                    crate::utils::mask_regions(&mut ocr_image, &mask_bboxes, [255, 255, 255]);
-                }
-            }
+            let ocr_image =
+                self.detection_image(&prepared.current_image, &prepared.layout_elements);
 
             det_page_indices.push(page_idx);
             det_images.push(ocr_image);
@@ -3234,7 +3201,9 @@ impl DetectionStructure {
             if batch_page_indices.is_empty() {
                 break;
             }
-            match text_detection_adapter.execute(ImageTaskInput::new(batch_images), None) {
+            match text_detection_adapter
+                .execute(ImageTaskInput::from_arc_images(batch_images), None)
+            {
                 Ok(det_result) => {
                     for (offset, detections) in det_result.detections.into_iter().enumerate() {
                         let page_idx = batch_page_indices[offset];
@@ -3263,21 +3232,11 @@ impl DetectionStructure {
             {
                 boxes
             } else {
-                let mut ocr_image = (*prepared.current_image).clone();
-                if self.pipeline.formula_recognition_adapter.is_some() {
-                    let mask_bboxes: Vec<crate::processors::BoundingBox> = prepared
-                        .layout_elements
-                        .iter()
-                        .filter(|e| e.element_type.is_formula())
-                        .map(|e| e.bbox.clone())
-                        .collect();
-                    if !mask_bboxes.is_empty() {
-                        crate::utils::mask_regions(&mut ocr_image, &mask_bboxes, [255, 255, 255]);
-                    }
-                }
+                let ocr_image =
+                    self.detection_image(&prepared.current_image, &prepared.layout_elements);
 
                 let det_result = match text_detection_adapter
-                    .execute(ImageTaskInput::new(vec![ocr_image]), None)
+                    .execute(ImageTaskInput::from_arc_images(vec![ocr_image]), None)
                 {
                     Ok(result) => result,
                     Err(err) => {
@@ -3400,13 +3359,8 @@ impl DetectionStructure {
                             let Some(img) = crop_result else {
                                 continue;
                             };
-                            let wh_ratio = img.width() as f32 / img.height().max(1) as f32;
-                            rec_items.push(RecItem {
-                                page_idx,
-                                det_idx,
-                                wh_ratio,
-                                image: img,
-                            });
+                            crops.push(img);
+                            crop_locations.push((page_idx, det_idx));
                         }
                     }
                     Err(err) => {
@@ -3422,24 +3376,19 @@ impl DetectionStructure {
 
         let mut tlo_ms = 0.0;
         let mut recognition_ms = 0.0;
-        if !rec_items.is_empty() {
+        if !crops.is_empty() {
             if let Some(ref tlo_adapter) = self.pipeline.text_line_orientation_adapter {
                 let t_tlo = Instant::now();
-                let input = ImageTaskInput::from_arc_images(
-                    rec_items
-                        .iter()
-                        .map(|item| Arc::clone(&item.image))
-                        .collect(),
-                );
+                let input = ImageTaskInput::from_arc_images(crops.clone());
                 match tlo_adapter.execute(input, None) {
                     Ok(tlo_result) => {
-                        for (item, classifications) in
-                            rec_items.iter_mut().zip(tlo_result.classifications)
+                        for (crop, classifications) in
+                            crops.iter_mut().zip(tlo_result.classifications)
                         {
                             if let Some(top_cls) = classifications.first()
                                 && top_cls.class_id == 1
                             {
-                                item.image = Arc::new(image::imageops::rotate180(&*item.image));
+                                *crop = Arc::new(image::imageops::rotate180(crop.as_ref()));
                             }
                         }
                     }
@@ -3453,12 +3402,6 @@ impl DetectionStructure {
                 tlo_ms = t_tlo.elapsed().as_secs_f64() * 1000.0;
             }
 
-            rec_items.sort_by(|a, b| {
-                a.wh_ratio
-                    .partial_cmp(&b.wh_ratio)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-
             let batch_size = self
                 .pipeline
                 .region_batch_size
@@ -3466,37 +3409,30 @@ impl DetectionStructure {
                 .max(1);
 
             let t_recognition = Instant::now();
-            let mut start = 0usize;
-            while start < rec_items.len() {
-                let end = (start + batch_size).min(rec_items.len());
-                let chunk = &rec_items[start..end];
-                let rec_input = ImageTaskInput::from_arc_images(
-                    chunk.iter().map(|item| Arc::clone(&item.image)).collect(),
+            for (indices, _) in text_recognition_adapter.recognition_batches(&crops, batch_size) {
+                let input = ImageTaskInput::from_arc_images(
+                    indices.iter().map(|&i| crops[i].clone()).collect(),
                 );
-                match text_recognition_adapter.execute(rec_input, None) {
-                    Ok(rec_result) => {
-                        for (i, item) in chunk.iter().enumerate() {
-                            let text = rec_result.texts.get(i).cloned().unwrap_or_default();
-                            if text.is_empty() {
-                                continue;
-                            }
-                            let score = rec_result.scores.get(i).copied().unwrap_or(0.0);
-                            if let Some(Some(state)) = page_states.get_mut(item.page_idx)
-                                && let Some(slot) = state.recognized.get_mut(item.det_idx)
+                match text_recognition_adapter.execute(input, None) {
+                    Ok(output) => {
+                        for (i, (text, score)) in indices
+                            .into_iter()
+                            .zip(output.texts.into_iter().zip(output.scores))
+                        {
+                            let (page, det) = crop_locations[i];
+                            if !text.is_empty()
+                                && let Some(state) = &mut page_states[page]
                             {
-                                *slot = Some((text, score));
+                                state.recognized[det] = Some((text, score));
                             }
                         }
                     }
-                    Err(err) => {
-                        tracing::warn!(
-                            "Text recognition batch failed for {} crops and will be skipped: {}",
-                            end - start,
-                            err
-                        );
-                    }
+                    Err(err) => tracing::warn!(
+                        "Text recognition batch failed for {} crops and will be skipped: {}",
+                        indices.len(),
+                        err
+                    ),
                 }
-                start = end;
             }
             recognition_ms = t_recognition.elapsed().as_secs_f64() * 1000.0;
         }
