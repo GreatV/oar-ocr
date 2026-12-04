@@ -4,6 +4,9 @@
 //! a different layer stack. This module centralizes the storage lifetime and
 //! cache-bucket rules that must remain identical across those implementations.
 
+#[cfg(feature = "cuda")]
+pub(crate) mod slots;
+
 /// Select a bounded power-of-two KV-cache bucket for single-token decoding.
 ///
 /// Returning `None` means the request should stay on the eager path. A request

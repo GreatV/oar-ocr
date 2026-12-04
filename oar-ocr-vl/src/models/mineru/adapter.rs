@@ -71,6 +71,10 @@ impl RecognitionBackend for MinerU {
             .collect())
     }
 
+    fn recommended_region_batch_size(&self) -> usize {
+        self.preferred_batch_size()
+    }
+
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
             table_output_is_otsl: true,

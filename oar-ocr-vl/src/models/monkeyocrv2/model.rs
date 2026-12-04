@@ -53,6 +53,8 @@ impl MonkeyOcrV2Task {
 
 /// Candle-native MonkeyOCRv2-S/B-Parsing model (Monkey ViT-S/B + Qwen3-0.6B).
 pub struct MonkeyOcrV2 {
+    #[cfg(feature = "cuda")]
+    ar_graph: Option<std::sync::Mutex<ArGraph>>,
     device: Device,
     dtype: DType,
     cfg: MonkeyOcrV2Config,
@@ -65,6 +67,27 @@ pub struct MonkeyOcrV2 {
     pub(super) two_stage_parsing: bool,
     pub(super) dewarp: Option<super::MonkeyOcrV2Dewarp>,
     dewarp_dir: std::path::PathBuf,
+    #[cfg(feature = "cuda")]
+    _drain_guard: crate::runtime::decoder_graph::CudaGraphDrainGuard,
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+struct ArGraph(Option<crate::runtime::decoder_graph::slots::SlotGraph>);
+
+// SAFETY: CUDA graph handles may move across threads when externally serialized.
+// MonkeyOcrV2 holds the mutex for capture, all slot writes and all replays of a
+// request. Cudarc launches on the owning stream and binds its device context.
+#[cfg(feature = "cuda")]
+unsafe impl Send for ArGraph {}
+
+#[cfg(feature = "cuda")]
+impl Drop for ArGraph {
+    fn drop(&mut self) {
+        if let Some(graph) = self.0.take() {
+            graph.dispose();
+        }
+    }
 }
 
 impl MonkeyOcrV2 {
@@ -122,6 +145,10 @@ impl MonkeyOcrV2 {
             None
         };
         Ok(Self {
+            #[cfg(feature = "cuda")]
+            ar_graph: Some(Default::default()),
+            #[cfg(feature = "cuda")]
+            _drain_guard: crate::runtime::decoder_graph::CudaGraphDrainGuard::new(&device),
             dewarp,
             dewarp_dir: model_dir.to_path_buf(),
             device,
@@ -135,6 +162,25 @@ impl MonkeyOcrV2 {
             image_token_id,
             two_stage_parsing: true,
         })
+    }
+
+    /// Enable or disable persistent CUDA graphs for causal text decoding.
+    pub fn with_cuda_graphs(self, enabled: bool) -> Self {
+        #[cfg(feature = "cuda")]
+        {
+            let mut model = self;
+            if enabled {
+                model.ar_graph.get_or_insert_with(Default::default);
+            } else {
+                model.ar_graph = None;
+            }
+            model
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = enabled;
+            self
+        }
     }
 
     /// Enable or disable full-page dewarp. Disabling releases the networks.
@@ -245,6 +291,34 @@ impl MonkeyOcrV2 {
         )?;
         let inputs_embeds = self.prepare_inputs(input_ids, &image_inputs)?;
         let positions: Vec<i64> = (0..input_ids.len() as i64).collect();
+        #[cfg(feature = "cuda")]
+        if let Some(graph) = &self.ar_graph {
+            let mut guard = graph
+                .lock()
+                .map_err(|_| Error::config("MonkeyOCRv2 graph mutex poisoned"))?;
+            if self
+                .text
+                .prepare_ar_cuda_graph(&mut guard.0, positions.len(), max_new_tokens)?
+            {
+                let graph = guard.0.as_ref().expect("graph prepared");
+                let pos = Tensor::from_slice(&positions, (1, 1, positions.len()), &self.device)?;
+                let mut logits = graph.prefill(&self.text, 0, &inputs_embeds, &pos)?;
+                let mut generated = Vec::new();
+                for step in 0..max_new_tokens {
+                    let token = select_greedy_token(&logits)?;
+                    if self.stop_token_ids.contains(&token) {
+                        break;
+                    }
+                    generated.push(token);
+                    if generated.len() == max_new_tokens {
+                        break;
+                    }
+                    let position = (positions.len() + step) as u32;
+                    logits = graph.decode(&[token, position, 0, position + 1])?.get(0)?;
+                }
+                return Ok(generated);
+            }
+        }
         let mut cache = SdarKvCache::new(self.text.num_layers());
         let hidden = self
             .text

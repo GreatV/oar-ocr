@@ -141,7 +141,7 @@ impl CustomOp1 for ArgmaxFirstBf16 {
         builder.arg(&partial_values);
         builder.arg(&partial_indices);
         builder.arg(&output);
-        candle_core::builder_arg!(builder, PARTITIONS_PER_ROW as u32, rows as u32);
+        candle_core::builder_arg!(builder, PARTITIONS_PER_ROW as u32, rows as u32, 0u32);
         unsafe {
             builder.launch(LaunchConfig {
                 grid_dim: (rows as u32, 1, 1),

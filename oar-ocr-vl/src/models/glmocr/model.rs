@@ -398,27 +398,21 @@ impl GlmOcr {
         let mut generated = Vec::with_capacity(max_new_tokens);
         let mut history = prompt_ids.to_vec();
 
+        #[cfg(feature = "cuda")]
+        let bitmap = if step_top.is_none() {
+            RepetitionHistory::new(&logits, prompt_ids, self.repetition_penalty)?
+        } else {
+            None
+        };
         for (step, pos) in (seq_len as i64..).take(max_new_tokens).enumerate() {
-            let adjusted = penalize_logits(&logits, &history, self.repetition_penalty)?;
-            if let Some(step_top) = step_top.as_deref_mut() {
-                step_top.push(top3(&adjusted).map_err(|e| {
-                    candle_to_ocr_processing(
-                        crate::error::ProcessingStage::TensorOperation,
-                        "GLM-OCR: trace logits",
-                        e,
-                    )
-                })?);
-            }
-            let tok = adjusted
-                .argmax(D::Minus1)
-                .and_then(|t| t.to_scalar::<u32>())
-                .map_err(|e| {
-                    candle_to_ocr_processing(
-                        crate::error::ProcessingStage::TensorOperation,
-                        "GLM-OCR: argmax",
-                        e,
-                    )
-                })?;
+            let tok = select_ar_token(
+                &logits,
+                &history,
+                self.repetition_penalty,
+                step_top.as_deref_mut(),
+                #[cfg(feature = "cuda")]
+                bitmap.as_ref(),
+            )?;
             if self.eos_token_ids.contains(&tok) {
                 break;
             }
@@ -429,6 +423,10 @@ impl GlmOcr {
             }
 
             let token = token_tensor(tok, &self.device)?;
+            #[cfg(feature = "cuda")]
+            if let Some(bitmap) = &bitmap {
+                bitmap.mark(&token.flatten_all()?)?;
+            }
             let embed = self.text.embed(&token)?;
             let pos_ids = text_position_ids(pos + rope_delta, 1, &self.device)?;
             logits = self
@@ -456,20 +454,12 @@ impl GlmOcr {
                 e,
             )
         })?;
-        let mut current_token = penalize_logits(
-            &self.logits_from_hidden(&last)?,
-            prompt_ids,
-            self.repetition_penalty,
-        )?
-        .argmax(D::Minus1)
-        .and_then(|token| token.to_scalar::<u32>())
-        .map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "GLM-OCR: initial MTP target argmax",
-                e,
-            )
-        })?;
+        let logits = self.logits_from_hidden(&last)?;
+        let bitmap = RepetitionHistory::new(&logits, prompt_ids, self.repetition_penalty)?;
+        let mut current_token = match &bitmap {
+            Some(bitmap) => bitmap.select(&logits)?,
+            None => logits.argmax(D::Minus1)?.to_scalar()?,
+        };
         if max_new_tokens == 0 || self.eos_token_ids.contains(&current_token) {
             return Ok(Vec::new());
         }
@@ -512,43 +502,23 @@ impl GlmOcr {
             let query_embeds = self.text.embed(&query)?;
             let query_positions =
                 text_position_ids(target_position, GLM_MTP_QUERY_LEN, &self.device)?;
-            let (target_hidden, _unpenalized_tokens) = self.text.forward_verification_tokens(
+            let (target_hidden, target_logits) = self.text.forward_verification_logits(
                 &query_embeds,
                 &query_positions,
                 &self.lm_head,
             )?;
-            // Captured verification returns unpenalized argmax IDs. Reproject
-            // its hidden states and apply the same target policy as AR, with
-            // each row seeing only its preceding proposal prefix.
-            let target_logits = self
-                .lm_head
-                .forward(&target_hidden)
-                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "penalized MTP projection", e))?;
-            let mut target_tokens = Vec::with_capacity(GLM_MTP_QUERY_LEN);
-            let mut history = prompt_ids.to_vec();
-            history.extend_from_slice(&generated);
-            for row in 0..GLM_MTP_QUERY_LEN {
-                let logits = target_logits
-                    .i((0, row, ..))
-                    .map_err(|e| candle_to_ocr_inference("GLM-OCR", "MTP penalty row", e))?;
-                let token = penalize_logits(&logits, &history, self.repetition_penalty)?
-                    .argmax(D::Minus1)
-                    .and_then(|t| t.to_scalar::<u32>())
-                    .map_err(|e| candle_to_ocr_inference("GLM-OCR", "penalized MTP argmax", e))?;
-                target_tokens.push(token);
-                if let Some(&draft) = drafts.get(row) {
-                    history.push(draft);
+            let query_tokens = query.flatten_all()?;
+            let target_tokens = match &bitmap {
+                Some(bitmap) => {
+                    bitmap.mark(&query_tokens.narrow(0, 0, 1)?)?;
+                    bitmap.verify(
+                        &target_logits,
+                        &query_tokens.narrow(0, 1, GLM_MTP_DRAFT_TOKENS)?,
+                    )?
                 }
+                None => target_logits.argmax(D::Minus1)?,
             }
-            if target_tokens.len() != GLM_MTP_QUERY_LEN {
-                return Err(Error::InvalidInput {
-                    message: format!(
-                        "GLM-OCR: verification returned {} tokens, expected {}",
-                        target_tokens.len(),
-                        GLM_MTP_QUERY_LEN
-                    ),
-                });
-            }
+            .to_vec1::<u32>()?;
 
             rounds += 1;
             let mut accepted = 0usize;
@@ -573,6 +543,11 @@ impl GlmOcr {
             }
 
             let next_token = target_tokens[accepted];
+            if let Some(bitmap) = &bitmap
+                && accepted > 0
+            {
+                bitmap.mark(&query_tokens.narrow(0, 1, accepted)?)?;
+            }
             let keep = accepted + 1;
 
             // Target verification writes the whole block. Retain only the
@@ -853,12 +828,86 @@ impl GlmOcr {
     }
 }
 
-fn penalize_logits(logits: &Tensor, history: &[u32], penalty: f32) -> Result<Tensor, Error> {
+#[cfg(feature = "cuda")]
+struct RepetitionHistory {
+    seen: Tensor,
+    penalty: f32,
+}
+
+#[cfg(feature = "cuda")]
+impl RepetitionHistory {
+    fn new(logits: &Tensor, prompt: &[u32], penalty: f32) -> Result<Option<Self>, Error> {
+        if penalty == 1. || !logits.device().is_cuda() || logits.dtype() != DType::BF16 {
+            return Ok(None);
+        }
+        validate_penalty(penalty)?;
+        let seen = Tensor::zeros(logits.elem_count(), DType::U8, logits.device())?;
+        let history = Self { seen, penalty };
+        history.mark(&Tensor::new(prompt, logits.device())?)?;
+        Ok(Some(history))
+    }
+
+    fn mark(&self, ids: &Tensor) -> candle_core::Result<()> {
+        self.seen.inplace_op2(
+            ids,
+            &crate::runtime::cuda::dynamic_kv::MarkRepetitionHistoryU8,
+        )
+    }
+
+    fn select(&self, logits: &Tensor) -> candle_core::Result<u32> {
+        let tokens = logits
+            .reshape((1, self.seen.elem_count()))?
+            .apply_op2_no_bwd(
+                &self.seen.unsqueeze(0)?,
+                &crate::runtime::cuda::dynamic_kv::RepetitionArgmaxBf16 {
+                    penalty: self.penalty,
+                    candle_ties: true,
+                },
+            )?;
+        tokens.get(0)?.to_scalar()
+    }
+
+    fn verify(&self, logits: &Tensor, proposals: &Tensor) -> candle_core::Result<Tensor> {
+        logits.apply_op3_no_bwd(
+            &self.seen,
+            proposals,
+            &crate::runtime::cuda::dynamic_kv::DFlashRepetitionArgmaxBf16 {
+                penalty: self.penalty,
+                candle_ties: true,
+            },
+        )
+    }
+}
+
+fn select_ar_token(
+    logits: &Tensor,
+    history: &[u32],
+    penalty: f32,
+    trace: Option<&mut Vec<[(u32, f32); 3]>>,
+    #[cfg(feature = "cuda")] bitmap: Option<&RepetitionHistory>,
+) -> Result<u32, Error> {
+    #[cfg(feature = "cuda")]
+    if let Some(bitmap) = bitmap {
+        return Ok(bitmap.select(logits)?);
+    }
+    let adjusted = penalize_logits(logits, history, penalty)?;
+    if let Some(trace) = trace {
+        trace.push(top3(&adjusted)?);
+    }
+    Ok(adjusted.argmax(D::Minus1)?.to_scalar()?)
+}
+
+fn validate_penalty(penalty: f32) -> Result<(), Error> {
     if !penalty.is_finite() || penalty <= 0. {
         return Err(Error::invalid_input(
             "GLM-OCR repetition penalty must be finite and positive",
         ));
     }
+    Ok(())
+}
+
+fn penalize_logits(logits: &Tensor, history: &[u32], penalty: f32) -> Result<Tensor, Error> {
+    validate_penalty(penalty)?;
     if penalty == 1. {
         return Ok(logits.clone());
     }
@@ -1076,5 +1125,62 @@ mod repetition_tests {
             .to_vec1::<f32>()
             .unwrap();
         assert_eq!(proposal[2], 1.9 / 1.1);
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+    #[test]
+    fn mtp_bitmap_matches_rowwise_penalty_and_candle_ties() -> Result<(), Error> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let vocab = 4099;
+        let mut scores = vec![-10f32; 5 * vocab];
+        for row in 0..5 {
+            // Different lanes and partitions have tied maxima in row zero.
+            let r = &mut scores[row * vocab..(row + 1) * vocab];
+            r[1] = 4.;
+            r[1025] = 4.;
+            r[2048] = 4.;
+            if row > 0 {
+                r[1] = 4.5;
+                r[32] = 4.;
+            }
+            if row == 3 {
+                // Candle discards the whole subtree rooted at lane 1, including
+                // its high-scoring sibling and later values from the same lane.
+                r[1] = f32::NAN;
+                r[513] = 100.;
+                r[1025] = 200.;
+            }
+            if row == 4 {
+                r.fill(-4.);
+                r[1] = -1.;
+                r[32] = -1.125;
+            }
+        }
+        let logits = Tensor::from_vec(scores, (5, vocab), &device)?.to_dtype(DType::BF16)?;
+        let drafts = [1u32, 32, 1, 7];
+        let proposals = Tensor::new(&drafts, &device)?;
+        for penalty in [1.25, 0.75] {
+            let mut history = vec![3u32, 3, 7];
+            let bitmap = RepetitionHistory::new(&logits.get(0)?, &history, penalty)?.unwrap();
+            let tokens = bitmap.verify(&logits, &proposals)?.to_vec1::<u32>()?;
+            for (row, &token) in tokens.iter().enumerate() {
+                let scores = logits.get(row)?;
+                let expected = penalize_logits(&scores, &history, penalty)?
+                    .argmax(D::Minus1)?
+                    .to_scalar::<u32>()?;
+                assert_eq!(token, expected, "MTP row {row}");
+                assert_eq!(bitmap.select(&scores)?, expected, "AR row {row}");
+                if let Some(&next) = drafts.get(row) {
+                    history.push(next);
+                    bitmap.mark(&proposals.narrow(0, row, 1)?)?;
+                }
+            }
+        }
+        Ok(())
     }
 }

@@ -306,7 +306,14 @@ fn dflash_argmax_with_repetition_penalty(
     logits
         .reshape((rows, vocab_size))
         .and_then(|logits| {
-            logits.apply_op3_no_bwd(history, proposals, &DFlashRepetitionArgmaxBf16 { penalty })
+            logits.apply_op3_no_bwd(
+                history,
+                proposals,
+                &DFlashRepetitionArgmaxBf16 {
+                    penalty,
+                    candle_ties: false,
+                },
+            )
         })
         .and_then(|tokens| tokens.to_vec1::<u32>())
         .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "penalized argmax", e))
@@ -335,7 +342,15 @@ fn argmax_with_device_repetition_history(
         .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "device penalty vocab", e))?;
     logits
         .reshape((1, vocab_size))
-        .and_then(|logits| logits.apply_op2_no_bwd(history, &RepetitionArgmaxBf16 { penalty }))
+        .and_then(|logits| {
+            logits.apply_op2_no_bwd(
+                history,
+                &RepetitionArgmaxBf16 {
+                    penalty,
+                    candle_ties: false,
+                },
+            )
+        })
         .and_then(|tokens| tokens.i(0))
         .and_then(|tokens| tokens.to_scalar::<u32>())
         .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "device penalized argmax", e))
