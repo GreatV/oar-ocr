@@ -67,11 +67,11 @@ impl<L: LayoutSource, B: RecognitionBackend> LayoutPageParser<L, B> {
         let config = DocParser::new(&backend).config().clone();
         Self {
             layout,
+            region_batch_size: backend.recommended_region_batch_size().max(1),
             backend,
             config,
             config_override: None,
             options: DocParserOptions::default(),
-            region_batch_size: 1,
             page_preprocessor: None,
         }
     }
@@ -80,11 +80,11 @@ impl<L: LayoutSource, B: RecognitionBackend> LayoutPageParser<L, B> {
     pub fn with_config(layout: L, backend: B, config: DocParserConfig) -> Self {
         Self {
             layout,
+            region_batch_size: backend.recommended_region_batch_size().max(1),
             backend,
             config: config.clone(),
             config_override: Some(config),
             options: DocParserOptions::default(),
-            region_batch_size: 1,
             page_preprocessor: None,
         }
     }

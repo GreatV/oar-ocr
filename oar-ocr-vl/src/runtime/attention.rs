@@ -574,6 +574,44 @@ pub(crate) fn dynamic_decode_mask(
 }
 
 #[cfg(feature = "cuda")]
+pub(crate) fn dynamic_batch_decode_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    lengths: &Tensor,
+    scaling: f64,
+) -> Result<Tensor> {
+    if !matches!(q.dim(3)?, 64 | 128 | 256) || !flash_attention_dtype_supported(q.dtype()) {
+        let batch = q.dim(0)?;
+        let ends = lengths.reshape((batch, 1, 1, 1))?;
+        let slots = Tensor::arange(0u32, k.dim(2)? as u32, q.device())?.reshape((1, 1, 1, ()))?;
+        let fill = masked_score(q.dtype());
+        let mask = slots
+            .broadcast_lt(&ends)?
+            .to_dtype(q.dtype())?
+            .affine(-fill, fill)?;
+        let output = scaled_dot_product_attention_gqa(
+            q,
+            k,
+            v,
+            Some(&mask),
+            scaling,
+            false,
+            q.dim(1)? / k.dim(1)?,
+        )?;
+        return output.broadcast_mul(&ends.gt(0u32)?.to_dtype(q.dtype())?);
+    }
+    q.contiguous()?.apply_op3_no_bwd(
+        k,
+        v,
+        &super::cuda::dynamic_kv::FlashDecodeGqa {
+            lengths,
+            scale: scaling as f32,
+        },
+    )
+}
+
+#[cfg(feature = "cuda")]
 pub(crate) fn dynamic_decode_attention(
     q: &Tensor,
     k: &Tensor,
@@ -593,6 +631,9 @@ pub(crate) fn dynamic_decode_attention(
             false,
             q.dim(1)? / k.dim(1)?,
         );
+    }
+    if q.dim(2)? == 1 {
+        return dynamic_batch_decode_attention(q, k, v, &kv_lengths.narrow(0, 1, 1)?, scaling);
     }
     let as_tokens = |x: &Tensor| x.squeeze(0)?.transpose(0, 1);
     let query_len = q.dim(2)?;

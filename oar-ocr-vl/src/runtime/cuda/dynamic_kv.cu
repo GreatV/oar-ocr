@@ -962,6 +962,7 @@ extern "C" __global__ void append_kv_batch_bf16(
   const uint32_t token = within_head / head_dim;
   const uint32_t lane = within_head - token * head_dim;
   const uint32_t start = row_starts[flat_head / num_heads];
+  if (start >= cache_len || token >= cache_len - start) return;
   cache[(flat_head * cache_len + start + token) * head_dim + lane] =
       source[index];
 }
@@ -987,6 +988,109 @@ extern "C" __global__ void append_kv_batch_f16(
   const uint32_t token = within_head / head_dim;
   const uint32_t lane = within_head - token * head_dim;
   const uint32_t start = row_starts[flat_head / num_heads];
+  if (start >= cache_len || token >= cache_len - start) return;
   cache[(flat_head * cache_len + start + token) * head_dim + lane] =
       source[index];
 }
+
+// Each warp streams a disjoint subsequence. Lanes own columns of the value
+// accumulator, so neither the scores nor the expanded GQA heads go to memory.
+template<typename T, int D>
+__device__ __forceinline__ void flash_decode_split(
+    const T* q, const T* keys, const T* values, const uint32_t* lengths,
+    float* partials, unsigned heads, unsigned kv_heads, unsigned capacity, float scale,
+    float (&local)[4][258]) {
+  const unsigned row = blockIdx.x, batch = row / heads;
+  const unsigned kv_head = (row % heads) / (heads / kv_heads);
+  const unsigned length = min(lengths[batch], capacity);
+  const unsigned span = (length + gridDim.y - 1) / gridDim.y;
+  const unsigned begin = blockIdx.y * span, end = min(begin + span, length);
+  const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const size_t base = (size_t(batch) * kv_heads + kv_head) * capacity * D;
+  float query[D / 32], acc[D / 32] = {};
+#pragma unroll
+  for (int i = 0; i < D / 32; ++i)
+    query[i] = float(q[size_t(row) * D + i * 32 + lane]);
+  float m = -CUDART_INF_F, l = 0.f;
+  for (unsigned token = begin + warp; token < end; token += 4) {
+    const size_t offset = base + size_t(token) * D + lane;
+    float dot = 0.f;
+#pragma unroll
+    for (int i = 0; i < D / 32; ++i)
+      dot = fmaf(query[i], float(keys[offset + i * 32]), dot);
+    const float score = warp_sum(dot) * scale;
+    const float next = fmaxf(m, score);
+    const float old = expf(m - next), weight = expf(score - next);
+    l = fmaf(old, l, weight);
+#pragma unroll
+    for (int i = 0; i < D / 32; ++i)
+      acc[i] = fmaf(weight, float(values[offset + i * 32]), old * acc[i]);
+    m = next;
+  }
+#pragma unroll
+  for (int i = 0; i < D / 32; ++i)
+    local[warp][i * 32 + lane] = acc[i];
+  if (lane == 0) { local[warp][D] = m; local[warp][D + 1] = l; }
+  __syncthreads();
+  float max_score = -CUDART_INF_F;
+#pragma unroll
+  for (int w = 0; w < 4; ++w) max_score = fmaxf(max_score, local[w][D]);
+  float* out = partials + (size_t(row) * gridDim.y + blockIdx.y) * (D + 2);
+  for (unsigned col = threadIdx.x; col < D; col += blockDim.x) {
+    float sum = 0.f, mass = 0.f;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      const float factor = local[w][D + 1] == 0.f ? 0.f : expf(local[w][D] - max_score);
+      sum = fmaf(factor, local[w][col], sum);
+      mass = fmaf(factor, local[w][D + 1], mass);
+    }
+    out[2 + col] = sum;
+    if (col == 0) { out[0] = max_score; out[1] = mass; }
+  }
+}
+
+template<typename T>
+__device__ __forceinline__ void flash_decode_combine(
+    const float* partials, T* out, unsigned splits) {
+  const unsigned d = blockDim.x;
+  const float* p = partials + size_t(blockIdx.x) * splits * (d + 2);
+  // At most 32 splits. Compute their common weights once, including the
+  // all-empty row, before the columns combine the value accumulators.
+  __shared__ float weights[32];
+  __shared__ float total_mass;
+  if (threadIdx.x < 32) {
+    const unsigned lane = threadIdx.x;
+    const float* part = p + min(lane, splits - 1) * (d + 2);
+    const float mass = lane < splits ? part[1] : 0.f;
+    float maximum = mass > 0.f ? part[0] : -CUDART_INF_F;
+#pragma unroll
+    for (unsigned stride = 16; stride; stride /= 2)
+      maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, stride));
+    const float factor = mass > 0.f ? expf(part[0] - maximum) : 0.f;
+    weights[lane] = factor;
+    const float sum = warp_sum(factor * mass);
+    if (lane == 0) total_mass = sum;
+  }
+  __syncthreads();
+  float acc = 0.f;
+  for (unsigned s = 0; s < splits; ++s, p += d + 2)
+    acc = fmaf(weights[s], p[2 + threadIdx.x], acc);
+  out[size_t(blockIdx.x) * d + threadIdx.x] = T(total_mass == 0.f ? 0.f : acc / total_mass);
+}
+
+#define FLASH_DECODE_KERNELS(name, T)                                          \
+extern "C" __global__ void flash_decode_gqa_split_##name(                     \
+    const T* q, const T* k, const T* v, const uint32_t* lens, float* parts,   \
+    unsigned heads, unsigned kv_heads, unsigned capacity, unsigned d, float scale) { \
+  __shared__ float local[4][258];                                              \
+  if (d == 64) flash_decode_split<T,64>(q,k,v,lens,parts,heads,kv_heads,capacity,scale,local); \
+  else if (d == 128) flash_decode_split<T,128>(q,k,v,lens,parts,heads,kv_heads,capacity,scale,local); \
+  else flash_decode_split<T,256>(q,k,v,lens,parts,heads,kv_heads,capacity,scale,local); \
+}                                                                              \
+extern "C" __global__ void flash_decode_gqa_combine_##name(                   \
+    const float* parts, T* out, unsigned splits) {                             \
+  flash_decode_combine(parts, out, splits);                                    \
+}
+FLASH_DECODE_KERNELS(bf16, __nv_bfloat16)
+FLASH_DECODE_KERNELS(f16, half)
+#undef FLASH_DECODE_KERNELS

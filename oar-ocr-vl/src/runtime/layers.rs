@@ -38,7 +38,7 @@ impl ConvNormRelu {
     }
 }
 
-/// Bias-free projections with a common input. CUDA consumes the concatenated
+/// Projections with a common input. CUDA consumes the concatenated
 /// matrix in one GEMM. The eager CPU/Metal path keeps its original GEMM shapes.
 #[derive(Clone, Debug)]
 pub(crate) enum ParallelLinear<const N: usize> {
@@ -48,23 +48,38 @@ pub(crate) enum ParallelLinear<const N: usize> {
 
 impl<const N: usize> ParallelLinear<N> {
     pub(crate) fn load(input: usize, parts: [(&str, usize); N], vb: VarBuilder) -> Result<Self> {
-        let weights = parts
-            .iter()
-            .map(|(name, width)| {
-                candle_nn::linear_no_bias(input, *width, vb.pp(*name)).map(|l| l.weight().clone())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let weights = weights.try_into().expect("one weight per projection");
-        if vb.device().is_cuda() {
-            Self::pack(&weights, parts.map(|(_, width)| width))
-        } else {
-            Ok(Self::Separate(weights.map(|w| Linear::new(w, None))))
-        }
+        Self::load_with_bias(input, parts, false, vb)
     }
 
-    fn pack(weights: &[Tensor; N], widths: [usize; N]) -> Result<Self> {
+    pub(crate) fn load_with_bias(
+        input: usize,
+        parts: [(&str, usize); N],
+        bias: bool,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        let linears = parts
+            .iter()
+            .map(|(name, width)| candle_nn::linear_b(input, *width, bias, vb.pp(*name)))
+            .collect::<Result<Vec<_>>>()?;
+        let linears: [Linear; N] = linears.try_into().expect("one linear per projection");
+        if !vb.device().is_cuda() {
+            return Ok(Self::Separate(linears));
+        }
+        let weights = linears.each_ref().map(Linear::weight);
+        let bias = if bias {
+            Some(Tensor::cat(
+                &linears.each_ref().map(|l| l.bias().expect("loaded bias")),
+                0,
+            )?)
+        } else {
+            None
+        };
+        Self::pack(&weights, bias, parts.map(|(_, width)| width))
+    }
+
+    fn pack(weights: &[&Tensor; N], bias: Option<Tensor>, widths: [usize; N]) -> Result<Self> {
         Ok(Self::Packed {
-            linear: Linear::new(Tensor::cat(weights, 0)?, None),
+            linear: Linear::new(Tensor::cat(weights, 0)?, bias),
             widths,
         })
     }
@@ -142,7 +157,7 @@ mod tests {
     fn packed_projection_slices_match_individual_linears() -> Result<()> {
         let dev = &Device::Cpu;
         let widths = [6, 4, 2, 2];
-        let weights = std::array::from_fn(|i| {
+        let weights: [Tensor; 4] = std::array::from_fn(|i| {
             let n = widths[i];
             let start = (i * 32) as f32;
             Tensor::arange(start, start + (n * 3) as f32, dev)
@@ -151,7 +166,7 @@ mod tests {
                 .unwrap()
         });
         let xs = Tensor::arange(0f32, 18f32, dev)?.reshape((2, 3, 3))?;
-        let outputs = ParallelLinear::pack(&weights, widths)?.forward(&xs)?;
+        let outputs = ParallelLinear::pack(&weights.each_ref(), None, widths)?.forward(&xs)?;
         for (out, weight) in outputs.iter().zip(weights) {
             let expected = Linear::new(weight, None).forward(&xs)?;
             assert_eq!(out.dims(), expected.dims());

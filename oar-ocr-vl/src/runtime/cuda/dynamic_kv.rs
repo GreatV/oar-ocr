@@ -7,6 +7,131 @@ use candle_core::{
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/oar_vl_kernels.ptx"));
 const PARTITIONS_PER_ROW: usize = 8;
 
+/// Device lengths are an additional, read-only graph input. Keeping the view
+/// also preserves the offset of a single-row cumulative-end tensor.
+pub(crate) struct FlashDecodeGqa<'a> {
+    pub lengths: &'a candle_core::Tensor,
+    pub scale: f32,
+}
+
+impl CustomOp3 for FlashDecodeGqa<'_> {
+    fn name(&self) -> &'static str {
+        "flash-decode-gqa"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("split-KV decode requires CUDA")
+    }
+
+    fn cuda_fwd(
+        &self,
+        q: &candle_core::CudaStorage,
+        ql: &Layout,
+        k: &candle_core::CudaStorage,
+        kl: &Layout,
+        v: &candle_core::CudaStorage,
+        vl: &Layout,
+    ) -> Result<(candle_core::CudaStorage, Shape)> {
+        use candle_core::cuda_backend::{
+            WrapErr,
+            cudarc::driver::{LaunchConfig, PushKernelArg},
+        };
+        let (batch, heads, seq, d) = ql.shape().dims4()?;
+        let (kb, kv_heads, capacity, kd) = kl.shape().dims4()?;
+        if batch == 0
+            || heads == 0
+            || kb != batch
+            || kv_heads == 0
+            || !heads.is_multiple_of(kv_heads)
+            || seq != 1
+            || !matches!(d, 64 | 128 | 256)
+            || kd != d
+            || capacity == 0
+            || kl.shape() != vl.shape()
+            || self.lengths.dims() != [batch]
+            || ![ql, kl, vl, self.lengths.layout()]
+                .iter()
+                .all(|l| l.is_contiguous())
+            || !self
+                .lengths
+                .device()
+                .same_device(&candle_core::Device::Cuda(q.device().clone()))
+        {
+            candle_core::bail!(
+                "invalid split-KV inputs: {:?} {:?} {:?} {:?}",
+                ql.shape(),
+                kl.shape(),
+                vl.shape(),
+                self.lengths.shape()
+            )
+        }
+        let device = q.device().clone();
+        let (storage, layout) = self.lengths.storage_and_layout();
+        let candle_core::Storage::Cuda(storage) = &*storage else {
+            candle_core::bail!("expected CUDA lengths")
+        };
+        let lengths = storage
+            .as_cuda_slice::<u32>()?
+            .slice(layout.start_offset()..);
+        let rows = batch * heads;
+        let splits = 128usize.div_ceil(rows).min(32).min(capacity.div_ceil(64));
+        let mut parts = unsafe { device.alloc::<f32>(rows * splits * (d + 2)) }?;
+        let config = |blocks, y, threads| LaunchConfig {
+            grid_dim: (blocks, y, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        macro_rules! launch {
+            ($ty:ty, $suffix:literal) => {{
+                let q = q.as_cuda_slice::<$ty>()?.slice(ql.start_offset()..);
+                let k = k.as_cuda_slice::<$ty>()?.slice(kl.start_offset()..);
+                let v = v.as_cuda_slice::<$ty>()?.slice(vl.start_offset()..);
+                let split = device.get_or_load_custom_func(
+                    concat!("flash_decode_gqa_split_", $suffix),
+                    CUDA_KERNEL_MODULE,
+                    PTX,
+                )?;
+                let mut args = split.builder();
+                args.arg(&q).arg(&k).arg(&v).arg(&lengths).arg(&mut parts);
+                candle_core::builder_arg!(
+                    args,
+                    heads as u32,
+                    kv_heads as u32,
+                    capacity as u32,
+                    d as u32,
+                    self.scale
+                );
+                unsafe { args.launch(config(rows as u32, splits as u32, 128)) }.w()?;
+                let mut output = unsafe { device.alloc::<$ty>(rows * d) }?;
+                let combine = device.get_or_load_custom_func(
+                    concat!("flash_decode_gqa_combine_", $suffix),
+                    CUDA_KERNEL_MODULE,
+                    PTX,
+                )?;
+                let mut args = combine.builder();
+                args.arg(&parts).arg(&mut output);
+                candle_core::builder_arg!(args, splits as u32);
+                unsafe { args.launch(config(rows as u32, 1, d as u32)) }.w()?;
+                candle_core::CudaStorage::wrap_cuda_slice(output, device)
+            }};
+        }
+        let storage = match q.dtype() {
+            candle_core::DType::BF16 => launch!(half::bf16, "bf16"),
+            candle_core::DType::F16 => launch!(half::f16, "f16"),
+            _ => candle_core::bail!("split-KV decode requires BF16 or F16"),
+        };
+        Ok((storage, ql.shape().clone()))
+    }
+}
+
 pub(crate) struct DynamicKvAppend {
     pub query_len: usize,
     pub cache_len: usize,
@@ -1285,6 +1410,76 @@ mod tests {
     use super::*;
     use crate::runtime::cuda::ArgmaxFirstBf16;
     use candle_core::{DType, Device, Tensor};
+
+    #[test]
+    fn split_decode_matches_f32_gqa_for_ragged_prefixes() -> Result<()> {
+        use crate::runtime::attention::{
+            dynamic_batch_decode_attention, scaled_dot_product_attention_gqa,
+        };
+        let device = Device::new_cuda(0)?;
+        let capacity = 2048;
+        let lengths = [0u32, 1, 7, 65, 513, 2048];
+        for dtype in [DType::BF16, DType::F16] {
+            for batch in [1, 2, 4, 8] {
+                for dim in [64, 128, 256] {
+                    let shape = (batch, 2, capacity, dim);
+                    let k = Tensor::randn(0f32, 1., shape, &device)?.to_dtype(dtype)?;
+                    let v = Tensor::randn(0f32, 1., shape, &device)?.to_dtype(dtype)?;
+                    for groups in [1, 2, 4, 8] {
+                        let q = Tensor::randn(0f32, 2., (batch, 2 * groups, 1, dim), &device)?
+                            .to_dtype(dtype)?;
+                        let scale = (dim as f64).sqrt().recip();
+                        for base in (0..lengths.len()).step_by(batch) {
+                            let lens: Vec<_> = (0..batch)
+                                .map(|row| lengths[(base + row) % lengths.len()])
+                                .collect();
+                            // Include a nonzero storage offset, as for [0, end] graph inputs.
+                            let ends =
+                                Tensor::new([&[0u32][..], lens.as_slice()].concat(), &device)?
+                                    .narrow(0, 1, batch)?;
+                            let out = dynamic_batch_decode_attention(&q, &k, &v, &ends, scale)?
+                                .to_dtype(DType::F32)?;
+                            for (row, &end) in lens.iter().enumerate() {
+                                let actual = out.get(row)?.flatten_all()?.to_vec1::<f32>()?;
+                                if end == 0 {
+                                    assert!(actual.iter().all(|&x| x == 0.));
+                                    continue;
+                                }
+                                let prefix = |x: &Tensor| {
+                                    x.narrow(0, row, 1)?
+                                        .narrow(2, 0, end as usize)?
+                                        .to_dtype(DType::F32)
+                                };
+                                let expected = scaled_dot_product_attention_gqa(
+                                    &q.narrow(0, row, 1)?.to_dtype(DType::F32)?,
+                                    &prefix(&k)?,
+                                    &prefix(&v)?,
+                                    None,
+                                    scale,
+                                    false,
+                                    groups,
+                                )?
+                                .flatten_all()?
+                                .to_vec1::<f32>()?;
+                                let epsilon = if dtype == DType::BF16 {
+                                    1. / 128.
+                                } else {
+                                    1. / 1024.
+                                };
+                                for (x, y) in actual.into_iter().zip(expected) {
+                                    assert!(
+                                        (x - y).abs() <= epsilon * y.abs() + 0.00005,
+                                        "{dtype:?} B={batch} D={dim} groups={groups} length={end}: {x} vs {y}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "cuda")]
     #[test]
