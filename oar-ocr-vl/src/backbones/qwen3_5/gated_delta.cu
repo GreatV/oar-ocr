@@ -145,3 +145,159 @@ QWEN35_DEFINE_GATED_DELTA_KERNEL(gated_delta_rule_f16, half)
 QWEN35_DEFINE_GATED_DELTA_KERNEL(gated_delta_rule_f32, float)
 
 #undef QWEN35_DEFINE_GATED_DELTA_KERNEL
+
+namespace {
+template<typename T> __device__ T gd_exp(T x) { return hexp(x); }
+template<> __device__ float gd_exp(float x) { return expf(x); }
+
+// Each thread owns eight state values for the whole sequence. Each block
+// owns sixteen disjoint V columns, so no other block touches its state.
+template<typename T>
+__device__ void gd_tiled(float* state, const T* mixed, const T* proj,
+                         const float* params, float* prefill, unsigned seq,
+                         unsigned heads, unsigned key_heads, size_t channel_stride) {
+  constexpr int D = 128;
+  const unsigned head = blockIdx.x % heads, batch = blockIdx.x / heads;
+  const unsigned key_head = head / (heads / key_heads);
+  const unsigned tid = threadIdx.x, lane = tid % 16, group = tid / 16;
+  const unsigned col = blockIdx.y * 16 + lane;
+  const size_t channels = (2 * key_heads + heads) * D;
+  const size_t width = channels + heads * (D + 2);
+  float* matrix = state + size_t(blockIdx.x) * (D + 1) * D;
+  float s[8];
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) s[i] = matrix[(group + 16 * i) * D + col];
+
+  __shared__ float q[D], k[D], qnorm[D], knorm[D], decay, beta;
+  __shared__ float tile[D][17], delta[16];
+  for (unsigned token = 0; token < seq; ++token) {
+    const size_t row = size_t(batch) * seq + token;
+    const T* x = mixed + row * channels * channel_stride;
+    if (tid < D) {
+      q[tid] = float(x[(key_head * D + tid) * channel_stride]);
+      k[tid] = float(x[((key_heads + key_head) * D + tid) * channel_stride]);
+      qnorm[tid] = q[tid] * q[tid];
+      knorm[tid] = k[tid] * k[tid];
+    }
+    if (tid == 0) {
+      const T* ba = proj + row * width + channels + heads * D;
+      const float a = float(ba[heads + head]) + params[head];
+      const float softplus = fmaxf(a, 0.f) + logf(1.f + expf(-fabsf(a)));
+      decay = expf(params[heads + head] * softplus);
+      beta = float(T(1.f) / (T(1.f) + gd_exp(-ba[head])));
+    }
+    __syncthreads();
+    for (int stride = D / 2; stride >= 32; stride /= 2) {
+      if (tid < stride) {
+        qnorm[tid] += qnorm[tid + stride];
+        knorm[tid] += knorm[tid + stride];
+      }
+      __syncthreads();
+    }
+    if (tid < 32) {
+      float nq = qnorm[tid], nk = knorm[tid];
+      for (int step = 16; step; step /= 2) {
+        nq += __shfl_down_sync(0xffffffff, nq, step);
+        nk += __shfl_down_sync(0xffffffff, nk, step);
+      }
+      if (!tid) {
+        qnorm[0] = rsqrtf(nq + 1.e-6f) * rsqrtf(float(D));
+        knorm[0] = rsqrtf(nk + 1.e-6f);
+      }
+    }
+    __syncthreads();
+    if (tid < D) { q[tid] *= qnorm[0]; k[tid] *= knorm[0]; }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      s[i] *= decay;
+      tile[group + 16 * i][lane] = s[i];
+    }
+    __syncthreads();
+    // Preserve the original kernel's FMA order in both dot products. A
+    // reduction of sixteen independently rounded partial sums changes the
+    // recurrent state, and that error carries into every subsequent token.
+    if (!group) {
+      float mem = 0.f;
+      for (int r = 0; r < D; ++r) mem = fmaf(tile[r][lane], k[r], mem);
+      const float v = float(x[((2 * key_heads + head) * D + col) * channel_stride]);
+      delta[lane] = (v - mem) * beta;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int r = group + 16 * i;
+      s[i] = fmaf(k[r], delta[lane], s[i]);
+      tile[r][lane] = s[i];
+    }
+    __syncthreads();
+    if (!group) {
+      float out = 0.f;
+      for (int r = 0; r < D; ++r) out = fmaf(tile[r][lane], q[r], out);
+      if (seq == 1) matrix[D * D + col] = out;
+      else prefill[(row * heads + head) * D + col] = out;
+    }
+    __syncthreads();
+  }
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) matrix[(group + 16 * i) * D + col] = s[i];
+}
+
+template<typename T>
+__device__ void gd_conv_step(T* state, const T* proj, const float* weight,
+                             unsigned channels, unsigned taps, size_t width, size_t count) {
+  const size_t id = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (id >= count) return;
+  const unsigned channel = id % channels;
+  T* window = state + id * (taps + 1);
+  float products[8] = {};
+  #pragma unroll
+  for (unsigned i = 0; i < 8; ++i) {
+    if (i < taps) {
+      const T sample = i + 1 < taps ? window[i + 1] : proj[(id / channels) * width + channel];
+      window[i] = sample;
+      products[i] = float(sample) * weight[channel * taps + i];
+    }
+  }
+  // Same power-of-two sum tree as Candle's cached depthwise step.
+  #pragma unroll
+  for (int stride = 4; stride; stride /= 2) {
+    #pragma unroll
+    for (int i = 0; i < stride; ++i) products[i] += products[i + stride];
+  }
+  const T x = T(products[0]);
+  window[taps] = x / (T(1.f) + gd_exp(-x));
+}
+
+template<typename T>
+__device__ void gd_norm_gate(T* out, const float* core, const T* proj, const T* weight,
+                             unsigned heads, unsigned channels, unsigned seq, float eps) {
+  constexpr unsigned D = 128;
+  const size_t row = blockIdx.x, lane = threadIdx.x;
+  // Decode core is a view of the extra row of each persistent state matrix.
+  const float* x = core + row * (seq == 1 ? (D + 1) * D : D);
+  const size_t width = channels + heads * (D + 2);
+  const T* z = proj + row / heads * width + channels + (row % heads) * D;
+  float sum = 0.f;
+  for (unsigned col = lane; col < D; col += 32) {
+    const float v = float(T(x[col]));
+    sum = fmaf(v, v, sum);
+  }
+  for (int mask = 16; mask; mask /= 2) sum += __shfl_xor_sync(0xffffffff, sum, mask);
+  const float scale = rsqrtf(sum / float(D) + eps);
+  for (unsigned col = lane; col < D; col += 32) {
+    const T norm = T(scale * float(T(x[col])) * float(weight[col]));
+    const float gate = float(z[col]);
+    out[row * D + col] = T(float(norm) * (gate / (1.f + expf(-gate))));
+  }
+}
+} // namespace
+
+#define GD_KERNELS(suffix, T) \
+extern "C" __global__ void gd_tiled_##suffix(float* state, const T* x, const T* proj, const float* params, float* out, unsigned seq, unsigned heads, unsigned keys, size_t stride) { gd_tiled(state, x, proj, params, out, seq, heads, keys, stride); } \
+extern "C" __global__ void gd_conv_##suffix(T* state, const T* proj, const float* w, unsigned channels, unsigned taps, size_t width, size_t count) { gd_conv_step(state, proj, w, channels, taps, width, count); } \
+extern "C" __global__ void gd_norm_##suffix(T* out, const float* core, const T* proj, const T* w, unsigned heads, unsigned channels, unsigned seq, float eps) { gd_norm_gate(out, core, proj, w, heads, channels, seq, eps); }
+
+GD_KERNELS(bf16, __nv_bfloat16)
+GD_KERNELS(f16, half)
+GD_KERNELS(f32, float)
+#undef GD_KERNELS

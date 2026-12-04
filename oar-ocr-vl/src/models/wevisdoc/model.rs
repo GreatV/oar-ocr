@@ -14,9 +14,7 @@ use super::processing::{
 };
 use crate::backbones::qwen3_vl::{DeepstackVisualEmbeds, Qwen3VlTextModel, Qwen3VlVisionModel};
 use crate::error::Error;
-use crate::runtime::attention::{
-    create_generation_mask_if_needed, decode_position_buffer, row_flash_attention_available,
-};
+use crate::runtime::attention::{create_generation_mask_if_needed, row_flash_attention_available};
 use crate::runtime::checkpoint::{collect_safetensors, load_optional_json_config};
 #[cfg(feature = "cuda")]
 use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32};
@@ -622,8 +620,8 @@ impl WeVisDoc {
             let decode_ids = Tensor::from_vec(next_tokens, (batch_size, 1), &self.device)
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "create decode tokens", e))?;
             let embeds = self.text.embed(&decode_ids)?;
-            let pos_data = decode_position_buffer(&positions, 3);
-            let pos = Tensor::from_vec(pos_data, (3, batch_size, 1), &self.device)
+            let pos = Tensor::from_slice(&positions, (1, batch_size, 1), &self.device)
+                .and_then(|pos| pos.broadcast_as((3, batch_size, 1)))
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "create decode positions", e))?;
             kv_len += 1;
             // The padded prefill filled [0, max_seq) for every row, so each
@@ -1006,13 +1004,15 @@ fn build_position_ids(
 }
 
 fn text_position_ids(position: i64, device: &Device) -> Result<Tensor, Error> {
-    Tensor::from_vec(vec![position; 3], (3, 1, 1), device).map_err(|e| {
-        candle_to_ocr_processing(
-            crate::error::ProcessingStage::TensorOperation,
-            format!("{MODEL_NAME}: create decode position ids"),
-            e,
-        )
-    })
+    Tensor::new(position, device)
+        .and_then(|value| value.broadcast_as((3, 1, 1)))
+        .map_err(|e| {
+            candle_to_ocr_processing(
+                crate::error::ProcessingStage::TensorOperation,
+                format!("{MODEL_NAME}: create decode position ids"),
+                e,
+            )
+        })
 }
 
 /// Longest token cycle at the tail of `tokens`, reported as

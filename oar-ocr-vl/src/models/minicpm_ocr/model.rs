@@ -365,8 +365,9 @@ impl MiniCpmOcr {
                 .map_err(infer)
                 .and_then(|ids| self.text.embed(&ids))?;
             let position = (prompt_len + step) as i64;
-            let position_ids =
-                Tensor::from_vec(vec![position; 3], (3, 1, 1), &self.device).map_err(infer)?;
+            let position_ids = Tensor::new(position, &self.device)?
+                .broadcast_as((3, 1, 1))
+                .map_err(infer)?;
             logits =
                 match self
                     .text

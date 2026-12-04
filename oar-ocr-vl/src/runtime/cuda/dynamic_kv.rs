@@ -806,6 +806,76 @@ impl CustomOp3 for FusedRmsNormRopeBf16 {
     }
 }
 
+pub(crate) struct AdditiveRms {
+    pub eps: f32,
+}
+
+impl CustomOp2 for AdditiveRms {
+    fn name(&self) -> &'static str {
+        "qwen35-additive-rms"
+    }
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("fused additive RMSNorm requires CUDA")
+    }
+    fn cuda_fwd(
+        &self,
+        x: &candle_core::CudaStorage,
+        xl: &Layout,
+        w: &candle_core::CudaStorage,
+        wl: &Layout,
+    ) -> Result<(candle_core::CudaStorage, Shape)> {
+        use candle_core::cuda_backend::WrapErr;
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        let cols = wl.shape().dims1()?;
+        if cols == 0
+            || xl.dims().last() != Some(&cols)
+            || !xl.is_contiguous()
+            || !wl.is_contiguous()
+        {
+            candle_core::bail!("invalid additive RMSNorm layout")
+        }
+        let count = xl.shape().elem_count();
+        let dev = x.device().clone();
+        let func = dev.get_or_load_custom_func(
+            &format!("additive_rms_{}", x.dtype().as_str()),
+            CUDA_KERNEL_MODULE,
+            PTX,
+        )?;
+        let w = w.as_cuda_slice::<f32>()?.slice(wl.start_offset()..);
+        macro_rules! launch {
+            ($ty:ty) => {{
+                let input = x.as_cuda_slice::<$ty>()?.slice(xl.start_offset()..);
+                let mut out = unsafe { dev.alloc::<$ty>(count) }?;
+                let mut args = func.builder();
+                args.arg(&input).arg(&w).arg(&mut out);
+                candle_core::builder_arg!(args, cols as u32, self.eps);
+                unsafe {
+                    args.launch(LaunchConfig {
+                        grid_dim: ((count / cols).try_into()?, 1, 1),
+                        block_dim: (cols.min(1024).next_power_of_two() as u32, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .w()?;
+                candle_core::CudaStorage::wrap_cuda_slice(out, dev)
+            }};
+        }
+        let out = match x.dtype() {
+            candle_core::DType::BF16 => launch!(half::bf16),
+            candle_core::DType::F16 => launch!(half::f16),
+            candle_core::DType::F32 => launch!(f32),
+            dtype => candle_core::bail!("unsupported additive RMSNorm dtype {dtype:?}"),
+        };
+        Ok((out, xl.shape().clone()))
+    }
+}
+
 impl CustomOp3 for FusedAddRmsNormBf16 {
     fn name(&self) -> &'static str {
         "hunyuan-fused-add-rmsnorm-bf16"
@@ -846,9 +916,9 @@ impl CustomOp3 for FusedAddRmsNormBf16 {
         let ncols = *dims
             .last()
             .ok_or_else(|| candle_core::Error::Msg("RMSNorm input is scalar".into()))?;
-        if ncols != 1024 || weight_layout.shape().dims1()? != ncols {
+        if ncols == 0 || weight_layout.shape().dims1()? != ncols {
             candle_core::bail!(
-                "fused add+RMSNorm requires hidden width 1024, got input={:?} weight={:?}",
+                "fused add+RMSNorm requires matching row and weight widths, got input={:?} weight={:?}",
                 input_layout.shape(),
                 weight_layout.shape()
             )
@@ -858,23 +928,47 @@ impl CustomOp3 for FusedAddRmsNormBf16 {
         let device = input.device().clone();
         let input = input.as_cuda_slice::<half::bf16>()?;
         let delta = delta.as_cuda_slice::<half::bf16>()?;
-        let weight = weight.as_cuda_slice::<half::bf16>()?;
+        let additive = weight.dtype() == candle_core::DType::F32;
         let input = input.slice(input_layout.start_offset()..);
         let delta = delta.slice(delta_layout.start_offset()..);
-        let weight = weight.slice(weight_layout.start_offset()..);
         let output = unsafe { device.alloc::<half::bf16>(2 * element_count) }?;
-        let function =
-            device.get_or_load_custom_func("add_rmsnorm_bf16", CUDA_KERNEL_MODULE, PTX)?;
+        let function = device.get_or_load_custom_func(
+            if additive {
+                "add_additive_rms_bf16"
+            } else {
+                "add_rmsnorm_bf16"
+            },
+            CUDA_KERNEL_MODULE,
+            PTX,
+        )?;
         let mut builder = function.builder();
         builder.arg(&input);
         builder.arg(&delta);
-        builder.arg(&weight);
+        let start = weight_layout.start_offset();
+        let (scale_f32, scale_bf16);
+        if additive {
+            scale_f32 = weight.as_cuda_slice::<f32>()?.slice(start..);
+            builder.arg(&scale_f32);
+        } else {
+            scale_bf16 = weight.as_cuda_slice::<half::bf16>()?.slice(start..);
+            builder.arg(&scale_bf16);
+        }
         builder.arg(&output);
         candle_core::builder_arg!(builder, ncols as u32, self.eps);
         unsafe {
             builder.launch(LaunchConfig {
                 grid_dim: (rows as u32, 1, 1),
-                block_dim: (ncols as u32, 1, 1),
+                block_dim: (
+                    if additive {
+                        ncols.min(1024).next_power_of_two() as u32
+                    } else if ncols < 1024 {
+                        32
+                    } else {
+                        1024
+                    },
+                    1,
+                    1,
+                ),
                 shared_mem_bytes: 0,
             })
         }
@@ -1193,6 +1287,52 @@ mod tests {
     use candle_core::{DType, Device, Tensor};
 
     #[cfg(feature = "cuda")]
+    #[test]
+    fn residual_norm_matches_separate_ops_for_qwen_widths() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        for width in [128usize, 1024, 1536, 2560] {
+            let x = Tensor::arange(0u32, (2 * width) as u32, &device)?
+                .to_dtype(DType::F32)?
+                .affine(0.001, -0.75)?
+                .to_dtype(DType::BF16)?
+                .reshape((2, width))?;
+            let delta = x.affine(-0.3, 0.12)?;
+            let w = Tensor::arange(0u32, width as u32, &device)?
+                .to_dtype(DType::F32)?
+                .affine(0.00001, -0.003)?
+                .to_dtype(DType::BF16)?;
+            let sum = (&x + &delta)?;
+            for additive in [false, true] {
+                let (scale, reference) = if additive {
+                    let scale = (w.to_dtype(DType::F32)? + 1.)?;
+                    let f = sum.to_dtype(DType::F32)?;
+                    let rms = (f.sqr()?.mean_keepdim(1)? + 1.0e-6)?.sqrt()?;
+                    let norm = f
+                        .broadcast_div(&rms)?
+                        .broadcast_mul(&scale)?
+                        .to_dtype(DType::BF16)?;
+                    (scale, norm)
+                } else {
+                    (w.clone(), candle_nn::ops::rms_norm(&sum, &w, 1.0e-6)?)
+                };
+                let pair =
+                    x.apply_op3_no_bwd(&delta, &scale, &FusedAddRmsNormBf16 { eps: 1.0e-6 })?;
+                for (out, expected) in [(pair.get(0)?, &sum), (pair.get(1)?, &reference)] {
+                    assert_eq!(
+                        out.ne(expected)?
+                            .to_dtype(DType::U32)?
+                            .sum_all()?
+                            .to_scalar::<u32>()?,
+                        0
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn deterministic_bf16_argmax_keeps_first_index() -> Result<()> {
         let Ok(device) = Device::new_cuda(0) else {
