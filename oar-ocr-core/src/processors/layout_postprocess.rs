@@ -4,14 +4,14 @@
 //! PicoDet, RT-DETR, and PP-DocLayout series models.
 
 use crate::domain::tasks::MergeBboxMode;
-use crate::processors::{BoundingBox, ImageScaleInfo, Point};
+use crate::processors::{BoundingBox, ImageScaleInfo};
 use ndarray::{ArrayView3, Axis};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
 type LayoutPostprocessOutput = (Vec<Vec<BoundingBox>>, Vec<Vec<usize>>, Vec<Vec<f32>>);
-type NmsResult = (Vec<BoundingBox>, Vec<usize>, Vec<f32>, Vec<(f32, f32)>);
+type Detections = (Vec<BoundingBox>, Vec<usize>, Vec<f32>);
 
 /// Layout detection post-processor for models like PicoDet and RT-DETR.
 ///
@@ -69,30 +69,20 @@ impl LayoutPostProcess {
         // (parsing, NMS, score thresholding) is dominated by CPU work, so
         // we fan it out across cores. The threads only read shared state
         // (model_type strings, thresholds) which is immutable.
-        let per_image: Vec<(Vec<BoundingBox>, Vec<usize>, Vec<f32>)> = (0..n)
+        (0..n)
             .into_par_iter()
             .map(|batch_idx| {
                 let img_shape = &img_shapes[batch_idx];
                 let pred = predictions.index_axis(Axis(0), batch_idx);
-                match self.model_type.as_str() {
-                    "picodet" => self.process_picodet(pred, img_shape),
-                    "rtdetr" => self.process_rtdetr(pred, img_shape),
-                    "pp-doclayout" => self.process_pp_doclayout(pred, img_shape),
-                    _ => self.process_standard(pred, img_shape),
+                if self.model_type == "pp-doclayout" {
+                    self.process_pp_doclayout(pred, img_shape)
+                } else {
+                    self.process_picodet(pred, img_shape)
                 }
             })
-            .collect();
-
-        let mut all_boxes = Vec::with_capacity(n);
-        let mut all_classes = Vec::with_capacity(n);
-        let mut all_scores = Vec::with_capacity(n);
-        for (b, c, s) in per_image {
-            all_boxes.push(b);
-            all_classes.push(c);
-            all_scores.push(s);
-        }
-
-        (all_boxes, all_classes, all_scores)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect()
     }
 
     /// Process PicoDet model output.
@@ -100,24 +90,15 @@ impl LayoutPostProcess {
         &self,
         predictions: ArrayView3<f32>,
         img_shape: &ImageScaleInfo,
-    ) -> (Vec<BoundingBox>, Vec<usize>, Vec<f32>) {
+    ) -> Detections {
         let mut boxes = Vec::new();
         let mut classes = Vec::new();
         let mut scores = Vec::new();
 
-        let orig_width = img_shape.src_w;
-        let orig_height = img_shape.src_h;
-        let shape = predictions.shape();
-        if shape.len() != 3 || shape[2] == 0 {
+        let feature_dim = predictions.shape()[2];
+        if feature_dim == 0 {
             return (boxes, classes, scores);
         }
-
-        let total_boxes = shape[0] * shape[1];
-        if total_boxes == 0 {
-            return (boxes, classes, scores);
-        }
-
-        let feature_dim = shape[2];
         let data: Cow<'_, [f32]> = match predictions.as_slice() {
             Some(slice) => Cow::Borrowed(slice),
             None => {
@@ -131,93 +112,37 @@ impl LayoutPostProcess {
             }
         };
 
-        for box_idx in 0..total_boxes {
-            let start = box_idx * feature_dim;
-            let end = start + feature_dim;
-
-            if end > data.len() {
-                break;
-            }
-
-            let row = &data[start..end];
-            if feature_dim == 4 + self.num_classes {
-                // Format: [x1, y1, x2, y2, scores...]
-                let (max_class, max_score) = row[4..].iter().enumerate().fold(
-                    (0usize, f32::NEG_INFINITY),
-                    |(best_cls, best_score), (cls_idx, &score)| {
-                        if score > best_score {
-                            (cls_idx, score)
-                        } else {
-                            (best_cls, best_score)
-                        }
+        for row in data
+            .chunks_exact(feature_dim)
+            .take(predictions.len() / feature_dim)
+        {
+            let (class, score, x1, y1, x2, y2) = if feature_dim == 4 + self.num_classes {
+                // Keep the first maximum, including the original all-negative score behavior.
+                let (class, score) = row[4..].iter().enumerate().fold(
+                    (0, f32::NEG_INFINITY),
+                    |best, (i, &score)| {
+                        if score > best.1 { (i, score) } else { best }
                     },
                 );
-
-                if max_score < self.score_threshold {
+                (class, score, row[0], row[1], row[2], row[3])
+            } else if let Some(prediction) = self.parse_compact_prediction(row) {
+                if prediction.0 >= self.num_classes {
                     continue;
                 }
-
-                let (sx1, sy1, sx2, sy2) = self.convert_bbox_coords(
-                    row[0],
-                    row[1],
-                    row[2],
-                    row[3],
-                    orig_width,
-                    orig_height,
-                );
-
-                if !Self::is_valid_box(sx1, sy1, sx2, sy2) {
-                    continue;
-                }
-
-                let bbox = BoundingBox::new(vec![
-                    Point::new(sx1, sy1),
-                    Point::new(sx2, sy1),
-                    Point::new(sx2, sy2),
-                    Point::new(sx1, sy2),
-                ]);
-
+                prediction
+            } else {
+                continue;
+            };
+            if score < self.score_threshold {
+                continue;
+            }
+            if let Some(bbox) = Self::scaled_box(x1, y1, x2, y2, img_shape) {
                 boxes.push(bbox);
-                classes.push(max_class);
-                scores.push(max_score);
-            } else if feature_dim >= 6
-                && let Some((class_id, score, x1, y1, x2, y2)) = self.parse_compact_prediction(row)
-            {
-                if score < self.score_threshold || class_id >= self.num_classes {
-                    continue;
-                }
-
-                let (sx1, sy1, sx2, sy2) =
-                    self.convert_bbox_coords(x1, y1, x2, y2, orig_width, orig_height);
-
-                if !Self::is_valid_box(sx1, sy1, sx2, sy2) {
-                    continue;
-                }
-
-                let bbox = BoundingBox::new(vec![
-                    Point::new(sx1, sy1),
-                    Point::new(sx2, sy1),
-                    Point::new(sx2, sy2),
-                    Point::new(sx1, sy2),
-                ]);
-
-                boxes.push(bbox);
-                classes.push(class_id);
+                classes.push(class);
                 scores.push(score);
             }
         }
-
-        self.apply_nms(boxes, classes, scores)
-    }
-
-    /// Process RT-DETR model output.
-    fn process_rtdetr(
-        &self,
-        predictions: ArrayView3<f32>,
-        img_shape: &ImageScaleInfo,
-    ) -> (Vec<BoundingBox>, Vec<usize>, Vec<f32>) {
-        // RT-DETR has similar output format to PicoDet
-        self.process_picodet(predictions, img_shape)
+        self.apply_nms(boxes, classes, scores, &[])
     }
 
     /// Process PP-DocLayout model output.
@@ -234,194 +159,72 @@ impl LayoutPostProcess {
         predictions: ArrayView3<f32>,
         img_shape: &ImageScaleInfo,
     ) -> (Vec<BoundingBox>, Vec<usize>, Vec<f32>) {
-        // PP-DocLayout outputs in [num_boxes, 1, N] format
-        // where N is 6 or 8 depending on model version
-        let shape = predictions.shape();
-
+        let (rows, width, features) = predictions.dim();
         let mut boxes = Vec::new();
         let mut classes = Vec::new();
         let mut scores = Vec::new();
-        let mut reading_orders: Vec<(f32, f32)> = Vec::new();
-
-        // Guard against unexpected/under-width model output before indexing
-        // `[box_idx, 0, 0..=5]` (and `..=7` for the 8-dim variant). Mirrors the
-        // shape validation in `process_picodet`.
-        if shape.len() != 3 || shape[1] == 0 || shape[2] < 6 {
+        let mut reading_order = Vec::new();
+        if width == 0 || features < 6 {
             return (boxes, classes, scores);
         }
-
-        let num_boxes = shape[0];
-        let feature_dim = shape[2];
-
-        let orig_width = img_shape.src_w;
-        let orig_height = img_shape.src_h;
-
-        let has_reading_order = feature_dim == 8;
-
-        // Extract predictions
-        for box_idx in 0..num_boxes {
-            // predictions is [num_boxes, 1, N], so we use 3D indexing [box_idx, 0, i]
-            let class_id = predictions[[box_idx, 0, 0]] as i32;
-            let score = predictions[[box_idx, 0, 1]];
-            let x1 = predictions[[box_idx, 0, 2]];
-            let y1 = predictions[[box_idx, 0, 3]];
-            let x2 = predictions[[box_idx, 0, 4]];
-            let y2 = predictions[[box_idx, 0, 5]];
-
-            // Extract reading order info if available (8-dim format)
-            // Default to (0, box_idx) for 6-dim format to maintain original order
-            let reading_order = if has_reading_order {
-                (predictions[[box_idx, 0, 6]], predictions[[box_idx, 0, 7]])
-            } else {
-                (0.0, box_idx as f32)
-            };
-
-            // Filter by threshold and valid class
-            if score < self.score_threshold
-                || class_id < 0
-                || (class_id as usize) >= self.num_classes
-            {
+        for i in 0..rows {
+            let row: ndarray::ArrayView1<'_, f32> = predictions.slice(ndarray::s![i, 0, ..]);
+            let class = row[0] as i32;
+            let score = row[1];
+            if score < self.score_threshold || class < 0 || class as usize >= self.num_classes {
                 continue;
             }
-
-            // PP-DocLayout-style models may emit either absolute pixel coords or normalized coords.
-            // Use the same normalization heuristic as other detectors for robustness.
-            let (sx1, sy1, sx2, sy2) =
-                self.convert_bbox_coords(x1, y1, x2, y2, orig_width, orig_height);
-            if !Self::is_valid_box(sx1, sy1, sx2, sy2) {
-                continue;
+            if let Some(bbox) = Self::scaled_box(row[2], row[3], row[4], row[5], img_shape) {
+                boxes.push(bbox);
+                classes.push(class as usize);
+                scores.push(score);
+                if features == 8 {
+                    reading_order.push((row[6], row[7]));
+                }
             }
-
-            let bbox = BoundingBox::new(vec![
-                Point::new(sx1, sy1),
-                Point::new(sx2, sy1),
-                Point::new(sx2, sy2),
-                Point::new(sx1, sy2),
-            ]);
-
-            boxes.push(bbox);
-            classes.push(class_id as usize);
-            scores.push(score);
-            reading_orders.push(reading_order);
         }
-
-        // Apply NMS with reading order preservation
-        let (filtered_boxes, filtered_classes, filtered_scores, filtered_reading_orders) =
-            self.apply_nms_with_reading_order(boxes, classes, scores, reading_orders);
-
-        // Sort by reading order if we have 8-dim format
-        if has_reading_order && !filtered_boxes.is_empty() {
-            let mut indices: Vec<usize> = (0..filtered_boxes.len()).collect();
-            indices.sort_by(|&i, &j| {
-                let (col_i, row_i) = filtered_reading_orders[i];
-                let (col_j, row_j) = filtered_reading_orders[j];
-                // Sort by col_index ascending, then row_index ascending
-                // Use total_cmp to handle NaN/infinity values gracefully
-                col_i
-                    .total_cmp(&col_j)
-                    .then_with(|| row_i.total_cmp(&row_j))
-            });
-
-            let sorted_boxes = indices.iter().map(|&i| filtered_boxes[i].clone()).collect();
-            let sorted_classes = indices.iter().map(|&i| filtered_classes[i]).collect();
-            let sorted_scores = indices.iter().map(|&i| filtered_scores[i]).collect();
-
-            (sorted_boxes, sorted_classes, sorted_scores)
-        } else {
-            (filtered_boxes, filtered_classes, filtered_scores)
-        }
+        self.apply_nms(boxes, classes, scores, &reading_order)
     }
 
-    /// Apply NMS with reading order preservation.
-    fn apply_nms_with_reading_order(
-        &self,
-        boxes: Vec<BoundingBox>,
-        classes: Vec<usize>,
-        scores: Vec<f32>,
-        reading_orders: Vec<(f32, f32)>,
-    ) -> NmsResult {
-        if boxes.is_empty() {
-            return (boxes, classes, scores, reading_orders);
-        }
-
-        let keep = self.compute_nms_keep_indices(&boxes, &classes, &scores);
-
-        let filtered_boxes: Vec<BoundingBox> = keep.iter().map(|&i| boxes[i].clone()).collect();
-        let filtered_classes: Vec<usize> = keep.iter().map(|&i| classes[i]).collect();
-        let filtered_scores: Vec<f32> = keep.iter().map(|&i| scores[i]).collect();
-        let filtered_reading_orders: Vec<(f32, f32)> =
-            keep.iter().map(|&i| reading_orders[i]).collect();
-
-        (
-            filtered_boxes,
-            filtered_classes,
-            filtered_scores,
-            filtered_reading_orders,
-        )
-    }
-
-    /// Process standard detection model output.
-    fn process_standard(
-        &self,
-        predictions: ArrayView3<f32>,
-        img_shape: &ImageScaleInfo,
-    ) -> (Vec<BoundingBox>, Vec<usize>, Vec<f32>) {
-        self.process_picodet(predictions, img_shape)
+    fn scaled_box(
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        shape: &ImageScaleInfo,
+    ) -> Option<BoundingBox> {
+        let (x1, y1, x2, y2) = Self::convert_bbox_coords(x1, y1, x2, y2, shape.src_w, shape.src_h);
+        Self::is_valid_box(x1, y1, x2, y2).then(|| BoundingBox::from_coords(x1, y1, x2, y2))
     }
 
     fn parse_compact_prediction(&self, row: &[f32]) -> Option<(usize, f32, f32, f32, f32, f32)> {
         if row.len() < 6 {
             return None;
         }
-
-        // Format: [class_id, score, x1, y1, x2, y2]
-        let score_is_valid = if self.model_type == "rtdetr" {
-            row[1].is_finite()
-        } else {
-            Self::is_valid_score(row[1])
-        };
-
-        if score_is_valid && Self::is_valid_class(row[0], self.num_classes) {
-            let class_id = row[0].round() as i32;
-            if class_id >= 0 {
-                let score = self.adjust_score(row[1]);
-                return Some((class_id as usize, score, row[2], row[3], row[4], row[5]));
+        // Try class/score/coords, coords/score/class, then score/class/coords in model order.
+        for (class, score, coords) in [(0, 1, 2), (5, 4, 0), (1, 0, 2)] {
+            let score = row[score];
+            let valid_score = if self.model_type == "rtdetr" {
+                score.is_finite()
+            } else {
+                Self::is_valid_score(score)
+            };
+            if valid_score && Self::is_valid_class(row[class], self.num_classes) {
+                let b = &row[coords..];
+                return Some((
+                    row[class].round() as usize,
+                    self.adjust_score(score),
+                    b[0],
+                    b[1],
+                    b[2],
+                    b[3],
+                ));
             }
         }
-
-        // Alternate format: [x1, y1, x2, y2, score, class_id]
-        let score_is_valid = if self.model_type == "rtdetr" {
-            row[4].is_finite()
-        } else {
-            Self::is_valid_score(row[4])
-        };
-        if score_is_valid && Self::is_valid_class(row[5], self.num_classes) {
-            let class_id = row[5].round() as i32;
-            if class_id >= 0 {
-                let score = self.adjust_score(row[4]);
-                return Some((class_id as usize, score, row[0], row[1], row[2], row[3]));
-            }
-        }
-
-        // Alternate format: [score, class_id, x1, y1, x2, y2]
-        let score_is_valid = if self.model_type == "rtdetr" {
-            row[0].is_finite()
-        } else {
-            Self::is_valid_score(row[0])
-        };
-        if score_is_valid && Self::is_valid_class(row[1], self.num_classes) {
-            let class_id = row[1].round() as i32;
-            if class_id >= 0 {
-                let score = self.adjust_score(row[0]);
-                return Some((class_id as usize, score, row[2], row[3], row[4], row[5]));
-            }
-        }
-
         None
     }
 
-    fn convert_bbox_coords(
-        &self,
+    pub(crate) fn convert_bbox_coords(
         x1: f32,
         y1: f32,
         x2: f32,
@@ -453,7 +256,7 @@ impl LayoutPostProcess {
         }
     }
 
-    fn is_valid_box(x1: f32, y1: f32, x2: f32, y2: f32) -> bool {
+    pub(crate) fn is_valid_box(x1: f32, y1: f32, x2: f32, y2: f32) -> bool {
         x2 > x1 && y2 > y1 && x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite()
     }
 
@@ -552,71 +355,22 @@ impl LayoutPostProcess {
         boxes: Vec<BoundingBox>,
         classes: Vec<usize>,
         scores: Vec<f32>,
-    ) -> (Vec<BoundingBox>, Vec<usize>, Vec<f32>) {
-        if boxes.is_empty() {
-            return (boxes, classes, scores);
+        reading_order: &[(f32, f32)],
+    ) -> Detections {
+        let mut keep = self.compute_nms_keep_indices(&boxes, &classes, &scores);
+        if !reading_order.is_empty() {
+            keep.sort_by(|&i, &j| {
+                let (col, row) = reading_order[i];
+                let (next_col, next_row) = reading_order[j];
+                col.total_cmp(&next_col)
+                    .then_with(|| row.total_cmp(&next_row))
+            });
         }
-
-        let keep = self.compute_nms_keep_indices(&boxes, &classes, &scores);
-
         let filtered_boxes: Vec<BoundingBox> = keep.iter().map(|&i| boxes[i].clone()).collect();
         let filtered_classes: Vec<usize> = keep.iter().map(|&i| classes[i]).collect();
         let filtered_scores: Vec<f32> = keep.iter().map(|&i| scores[i]).collect();
 
         (filtered_boxes, filtered_classes, filtered_scores)
-    }
-
-    /// Calculate Intersection over Union between two bounding boxes.
-    #[allow(dead_code)]
-    fn calculate_iou(&self, box1: &BoundingBox, box2: &BoundingBox) -> f32 {
-        // Get bounding rectangle for box1
-        let (x1_min, y1_min, x1_max, y1_max) = self.get_bbox_bounds(box1);
-
-        // Get bounding rectangle for box2
-        let (x2_min, y2_min, x2_max, y2_max) = self.get_bbox_bounds(box2);
-
-        // Calculate intersection
-        let x_min = x1_min.max(x2_min);
-        let y_min = y1_min.max(y2_min);
-        let x_max = x1_max.min(x2_max);
-        let y_max = y1_max.min(y2_max);
-
-        if x_max <= x_min || y_max <= y_min {
-            return 0.0;
-        }
-
-        let intersection = (x_max - x_min) * (y_max - y_min);
-        let area1 = (x1_max - x1_min) * (y1_max - y1_min);
-        let area2 = (x2_max - x2_min) * (y2_max - y2_min);
-        let union = area1 + area2 - intersection;
-
-        if union > 0.0 {
-            intersection / union
-        } else {
-            0.0
-        }
-    }
-
-    /// Get the minimum and maximum coordinates from a bounding box.
-    #[allow(dead_code)]
-    fn get_bbox_bounds(&self, bbox: &BoundingBox) -> (f32, f32, f32, f32) {
-        if bbox.points.is_empty() {
-            return (0.0, 0.0, 0.0, 0.0);
-        }
-
-        let mut x_min = f32::INFINITY;
-        let mut y_min = f32::INFINITY;
-        let mut x_max = f32::NEG_INFINITY;
-        let mut y_max = f32::NEG_INFINITY;
-
-        for point in &bbox.points {
-            x_min = x_min.min(point.x);
-            y_min = y_min.min(point.y);
-            x_max = x_max.max(point.x);
-            y_max = y_max.max(point.y);
-        }
-
-        (x_min, y_min, x_max, y_max)
     }
 }
 
@@ -649,35 +403,34 @@ pub fn unclip_boxes(
                 .and_then(|ratios| ratios.get(&class_id).copied())
                 .unwrap_or((width_ratio, height_ratio));
 
-            // Skip if ratios are 1.0 (no change)
-            if (w_ratio - 1.0).abs() < 1e-6 && (h_ratio - 1.0).abs() < 1e-6 {
-                return bbox.clone();
-            }
-
-            // Get current bounds in a single pass
-            let (x_min, y_min, x_max, y_max) = bbox.aabb();
-
-            // Calculate center and dimensions
-            let width = x_max - x_min;
-            let height = y_max - y_min;
-            let center_x = x_min + width * 0.5;
-            let center_y = y_min + height * 0.5;
-
-            // Apply ratio
-            let new_width = width * w_ratio;
-            let new_height = height * h_ratio;
-            let half_new_w = new_width * 0.5;
-            let half_new_h = new_height * 0.5;
-
-            // Calculate new bounds
-            let new_x_min = center_x - half_new_w;
-            let new_y_min = center_y - half_new_h;
-            let new_x_max = center_x + half_new_w;
-            let new_y_max = center_y + half_new_h;
-
-            BoundingBox::from_coords(new_x_min, new_y_min, new_x_max, new_y_max)
+            unclip_box(bbox.clone(), w_ratio, h_ratio)
         })
         .collect()
+}
+
+pub(crate) fn unclip_box(bbox: BoundingBox, w_ratio: f32, h_ratio: f32) -> BoundingBox {
+    // Skip if ratios are 1.0 (no change)
+    if (w_ratio - 1.0).abs() < 1e-6 && (h_ratio - 1.0).abs() < 1e-6 {
+        return bbox;
+    }
+
+    // Get current bounds in a single pass
+    let (x_min, y_min, x_max, y_max) = bbox.aabb();
+
+    // Calculate center and dimensions
+    let width = x_max - x_min;
+    let height = y_max - y_min;
+    let center_x = x_min + width * 0.5;
+    let center_y = y_min + height * 0.5;
+
+    let half_w = width * w_ratio * 0.5;
+    let half_h = height * h_ratio * 0.5;
+    BoundingBox::from_coords(
+        center_x - half_w,
+        center_y - half_h,
+        center_x + half_w,
+        center_y + half_h,
+    )
 }
 
 /// Merge two bounding boxes according to the specified mode.
@@ -697,30 +450,15 @@ pub fn merge_boxes(box1: &BoundingBox, box2: &BoundingBox, mode: MergeBboxMode) 
     let area2 = (x2_max - x2_min) * (y2_max - y2_min);
 
     match mode {
-        MergeBboxMode::Large => {
-            // Keep the larger bounding box
-            if area1 >= area2 {
-                box1.clone()
-            } else {
-                box2.clone()
-            }
-        }
-        MergeBboxMode::Small => {
-            // Keep the smaller bounding box
-            if area1 <= area2 {
-                box1.clone()
-            } else {
-                box2.clone()
-            }
-        }
-        MergeBboxMode::Union => {
-            // Merge to union of bounding boxes
-            let union_x_min = x1_min.min(x2_min);
-            let union_y_min = y1_min.min(y2_min);
-            let union_x_max = x1_max.max(x2_max);
-            let union_y_max = y1_max.max(y2_max);
-            BoundingBox::from_coords(union_x_min, union_y_min, union_x_max, union_y_max)
-        }
+        MergeBboxMode::Large if area1 >= area2 => box1.clone(),
+        MergeBboxMode::Small if area1 <= area2 => box1.clone(),
+        MergeBboxMode::Small | MergeBboxMode::Large => box2.clone(),
+        MergeBboxMode::Union => BoundingBox::from_coords(
+            x1_min.min(x2_min),
+            y1_min.min(y2_min),
+            x1_max.max(x2_max),
+            y1_max.max(y2_max),
+        ),
     }
 }
 
@@ -761,10 +499,7 @@ pub fn apply_nms_with_merge(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let mut result_boxes = Vec::new();
-    let mut result_classes = Vec::new();
-    let mut result_scores = Vec::new();
-    let mut result_order_indices = Vec::new();
+    let mut merged = Vec::new();
     let mut processed = vec![false; boxes.len()];
 
     for &i in &indices {
@@ -791,7 +526,7 @@ pub fn apply_nms_with_merge(
         // Find overlapping boxes of the same class and merge them
         for &j in &indices {
             if i != j && !processed[j] && classes[i] == classes[j] {
-                let iou = calculate_iou_static(&merged_box, &boxes[j]);
+                let iou = merged_box.iou(&boxes[j]);
                 if iou > nms_threshold {
                     // Merge the boxes
                     merged_box = merge_boxes(&merged_box, &boxes[j], merge_mode);
@@ -802,69 +537,17 @@ pub fn apply_nms_with_merge(
             }
         }
 
-        result_boxes.push(merged_box);
-        result_classes.push(classes[i]);
-        result_scores.push(best_score);
-        result_order_indices.push(order_idx);
+        merged.push((order_idx, merged_box, classes[i], best_score));
     }
 
-    // First, apply max_detections limit based on score (NMS already processed in score order,
-    // so result_* vectors are implicitly score-ordered). This ensures we keep the highest-scoring
-    // detections rather than earliest ones.
-    let take_count = max_detections.min(result_boxes.len());
-
-    // Preserve input ordering for downstream consumers (e.g., PP-DocLayoutV2 reading-order output).
-    // We keep the score-based selection above, but sort the top-N merged results by the earliest
-    // original index in each merged group.
-    let mut merged: Vec<(usize, BoundingBox, usize, f32)> = result_order_indices
-        .into_iter()
-        .zip(result_boxes)
-        .zip(result_classes)
-        .zip(result_scores)
-        .map(|(((order, bbox), class_id), score)| (order, bbox, class_id, score))
-        .take(take_count) // Apply max_detections limit BEFORE reordering
-        .collect();
-
+    // Keep the highest scores, then restore their input reading order.
+    merged.truncate(max_detections);
     merged.sort_by_key(|(a, _, _, _)| *a);
 
-    let mut final_boxes = Vec::new();
-    let mut final_classes = Vec::new();
-    let mut final_scores = Vec::new();
-
-    for (_, bbox, class_id, score) in merged {
-        final_boxes.push(bbox);
-        final_classes.push(class_id);
-        final_scores.push(score);
-    }
-
-    (final_boxes, final_classes, final_scores)
-}
-
-/// Calculate IoU between two bounding boxes (standalone function).
-fn calculate_iou_static(box1: &BoundingBox, box2: &BoundingBox) -> f32 {
-    let (x1_min, y1_min, x1_max, y1_max) = box1.aabb();
-    let (x2_min, y2_min, x2_max, y2_max) = box2.aabb();
-
-    // Calculate intersection
-    let x_min = x1_min.max(x2_min);
-    let y_min = y1_min.max(y2_min);
-    let x_max = x1_max.min(x2_max);
-    let y_max = y1_max.min(y2_max);
-
-    if x_max <= x_min || y_max <= y_min {
-        return 0.0;
-    }
-
-    let intersection = (x_max - x_min) * (y_max - y_min);
-    let area1 = (x1_max - x1_min) * (y1_max - y1_min);
-    let area2 = (x2_max - x2_min) * (y2_max - y2_min);
-    let union = area1 + area2 - intersection;
-
-    if union > 0.0 {
-        intersection / union
-    } else {
-        0.0
-    }
+    merged
+        .into_iter()
+        .map(|(_, bbox, class, score)| (bbox, class, score))
+        .collect()
 }
 
 impl Default for LayoutPostProcess {
@@ -892,28 +575,12 @@ mod tests {
 
     #[test]
     fn test_iou_calculation() {
-        let processor = LayoutPostProcess::default();
-
-        // Two identical boxes should have IoU = 1.0
-        let box1 = BoundingBox::new(vec![
-            Point::new(0.0, 0.0),
-            Point::new(100.0, 0.0),
-            Point::new(100.0, 100.0),
-            Point::new(0.0, 100.0),
-        ]);
-        let box2 = box1.clone();
-
-        assert_eq!(processor.calculate_iou(&box1, &box2), 1.0);
-
-        // Non-overlapping boxes should have IoU = 0.0
-        let box3 = BoundingBox::new(vec![
-            Point::new(200.0, 200.0),
-            Point::new(300.0, 200.0),
-            Point::new(300.0, 300.0),
-            Point::new(200.0, 300.0),
-        ]);
-
-        assert_eq!(processor.calculate_iou(&box1, &box3), 0.0);
+        let bbox = BoundingBox::from_coords(0., 0., 100., 100.);
+        assert_eq!(bbox.iou(&bbox), 1.);
+        assert_eq!(
+            bbox.iou(&BoundingBox::from_coords(200., 200., 300., 300.)),
+            0.
+        );
     }
 
     #[test]

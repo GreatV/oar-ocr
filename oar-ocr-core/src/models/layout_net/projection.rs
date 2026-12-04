@@ -11,23 +11,7 @@ pub struct TextItem {
     pub width: f32,
     pub height: f32,
     pub rotation: f32,
-    pub font_name: Option<String>,
-    pub font_size: Option<f32>,
-    pub font_height: Option<f32>,
-    pub font_weight: Option<i32>,
-    pub font_flags: Option<i32>,
-    pub font_is_buggy: bool,
-    pub has_unicode_map_error: bool,
-    pub followed_by_space: bool,
-    pub confidence: Option<f32>,
-    pub link: Option<String>,
-    pub strike: bool,
-    pub underline: bool,
-    pub sup: bool,
-    pub sub: bool,
-    pub style_pieces: Vec<TextItem>,
-    pub script_geom: Option<(f32, f32)>,
-    pub math: bool,
+    pub font_size: f32,
     pub ocr_faint: bool,
 }
 
@@ -59,88 +43,49 @@ enum SnapKind {
     Center,
 }
 
-struct LineRange {
-    start: usize,
-    end: usize,
-}
+type LineRange = std::ops::Range<usize>;
 
 fn compute_median_textbox_size(items: &[ProjectedTextItem]) -> (f32, f32) {
     if items.is_empty() {
-        return (0.0, 0.0);
+        return (0., 0.);
     }
-
-    // Match TS behavior: median width is computed as average character width.
-    let mut widths: Vec<f32> = items
+    fn median(mut values: Vec<f32>) -> f32 {
+        if values.is_empty() {
+            return 1.;
+        }
+        values.sort_by(f32::total_cmp);
+        let mid = values.len() / 2;
+        if values.len().is_multiple_of(2) {
+            (values[mid - 1] + values[mid]) / 2.
+        } else {
+            values[mid]
+        }
+    }
+    let widths = items
         .iter()
-        .filter_map(|item| {
-            if item.item.width <= 0.0 {
-                return None;
-            }
-            let char_len = item.item.text.chars().count();
-            if char_len == 0 {
-                return None;
-            }
-            Some(item.item.width / char_len as f32)
-        })
-        .collect();
-    let mut heights: Vec<f32> = items
-        .iter()
-        .filter_map(|item| {
-            if item.item.height > 0.0 {
-                Some(item.item.height)
-            } else {
+        .filter_map(|p| {
+            let n = p.item.text.chars().count();
+            if p.item.width <= 0. || n == 0 {
                 None
+            } else {
+                Some(p.item.width / n as f32)
             }
         })
         .collect();
-
-    if widths.is_empty() {
-        widths.push(1.0);
-    }
-    if heights.is_empty() {
-        heights.push(1.0);
-    }
-
-    widths.sort_by(|a, b| a.total_cmp(b));
-    heights.sort_by(|a, b| a.total_cmp(b));
-
-    let width_mid = widths.len() / 2;
-    let height_mid = heights.len() / 2;
-
-    let median_width = if widths.len().is_multiple_of(2) {
-        (widths[width_mid - 1] + widths[width_mid]) / 2.0
-    } else {
-        widths[width_mid]
-    };
-
-    let median_height = if heights.len().is_multiple_of(2) {
-        (heights[height_mid - 1] + heights[height_mid]) / 2.0
-    } else {
-        heights[height_mid]
-    };
-
-    (median_width, median_height)
+    let heights = items
+        .iter()
+        .map(|p| p.item.height)
+        .filter(|&h| h > 0.)
+        .collect();
+    (median(widths), median(heights))
 }
 
 fn canonical_rotation(rotation: f32) -> i32 {
     let r = rotation.rem_euclid(360.0);
 
-    let candidates = [0.0f32, 90.0, 180.0, 270.0];
-    let mut best = 0.0f32;
-    let mut best_delta = f32::INFINITY;
-    for c in candidates {
-        // Circular angular distance, so rotations just under 360° are treated
-        // as near 0° (e.g. 359° is 1° from upright, not 89° from 270°).
-        let raw = (r - c).abs();
-        let delta = raw.min(360.0 - raw);
-        if delta < best_delta {
-            best_delta = delta;
-            best = c;
-        }
-    }
-
-    if best_delta <= 2.0 {
-        best as i32
+    let nearest = (r / 90.).round() * 90.;
+    if (r - nearest).abs() <= 2. {
+        (nearest as i32) % 360
     } else {
         r.round() as i32
     }
@@ -192,51 +137,34 @@ fn handle_rotation_reading_order(items: &mut [ProjectedTextItem], page_height: f
                 .map(|idx| items[*idx].item.height)
                 .fold(0.0f32, |a, b| a.max(b));
             let gap_threshold = max_h * 3.0;
-            let mut cluster: Vec<usize> = vec![group[0]];
-            for i in 1..group.len() {
-                let prev_bottom = items[group[i - 1]].item.y + items[group[i - 1]].item.height;
-                let cur_top = items[group[i]].item.y;
-                if cur_top - prev_bottom > gap_threshold {
-                    bbox_groups.push(std::mem::take(&mut cluster));
-                }
-                cluster.push(group[i]);
-            }
-            if !cluster.is_empty() {
-                bbox_groups.push(cluster);
-            }
+            bbox_groups.extend(
+                group
+                    .chunk_by(|&a, &b| {
+                        let previous = &items[a].item;
+                        let gap = items[b].item.y - (previous.y + previous.height);
+                        gap.partial_cmp(&gap_threshold) != Some(std::cmp::Ordering::Greater)
+                    })
+                    .map(<[usize]>::to_vec),
+            );
         } else {
             bbox_groups.push(group);
         }
     }
 
-    // Sort each subgroup by y.
-    for group in &mut bbox_groups {
-        group.sort_by(|a, b| items[*a].item.y.total_cmp(&items[*b].item.y));
-    }
-
-    // Groups are already y-sorted. Break x ties by their topmost item,
-    // then by that item's input index for coincident groups.
+    // Ties go to the topmost item, then to its original input index.
+    let min_x = |group: &[usize]| {
+        group
+            .iter()
+            .map(|&i| items[i].item.x)
+            .fold(f32::INFINITY, f32::min)
+    };
     bbox_groups.sort_by(|a, b| {
-        let min_x_a = a
-            .iter()
-            .map(|idx| items[*idx].item.x)
-            .fold(f32::INFINITY, |acc, v| acc.min(v));
-        let min_x_b = b
-            .iter()
-            .map(|idx| items[*idx].item.x)
-            .fold(f32::INFINITY, |acc, v| acc.min(v));
-        min_x_a
-            .total_cmp(&min_x_b)
+        min_x(a)
+            .total_cmp(&min_x(b))
             .then_with(|| items[a[0]].item.y.total_cmp(&items[b[0]].item.y))
             .then_with(|| a[0].cmp(&b[0]))
     });
-
-    for group_idx in 0..bbox_groups.len() {
-        let group = bbox_groups[group_idx].clone();
-        if group.is_empty() {
-            continue;
-        }
-
+    for (group_idx, group) in bbox_groups.iter().enumerate() {
         let group_rotation = canonical_rotation(items[group[0]].item.rotation);
         if group_rotation != 90 && group_rotation != 270 {
             continue;
@@ -264,64 +192,31 @@ fn handle_rotation_reading_order(items: &mut [ProjectedTextItem], page_height: f
         // Check if non-rotated/other-rotated items visually overlap or are near this group.
         // Use a proximity margin so rotated labels in diagrams (e.g. pin diagrams)
         // that are close to but don't strictly overlap non-rotated items are kept inline.
-        let mut global_overlap = false;
-        'outer: for (other_idx, other_bbox) in items.iter().enumerate() {
-            let other_rot = canonical_rotation(other_bbox.item.rotation);
-            if other_rot == group_rotation {
-                continue;
-            }
-
-            for group_item_idx in &group {
-                if *group_item_idx == other_idx {
-                    continue;
-                }
-                let b = &items[*group_item_idx].item;
-                let o = &other_bbox.item;
-                // Proximity margin: use the max height of both items
-                let margin = b.height.max(o.height);
-                // Proper range overlap with margin on y-axis
-                let x_overlap = b.x < o.x + o.width && b.x + b.width > o.x;
-                let y_overlap = b.y < o.y + o.height + margin && b.y + b.height + margin > o.y;
-                if x_overlap && y_overlap {
-                    global_overlap = true;
-                    break 'outer;
-                }
-            }
-        }
+        let global_overlap = items.iter().any(|other| {
+            let o = &other.item;
+            canonical_rotation(o.rotation) != group_rotation
+                && group.iter().any(|&i| {
+                    let b = &items[i].item;
+                    let margin = b.height.max(o.height);
+                    b.x < o.x + o.width
+                        && b.x + b.width > o.x
+                        && b.y < o.y + o.height + margin
+                        && b.y + b.height + margin > o.y
+                })
+        });
 
         if global_overlap && !long_span {
-            // For 90/270° groups kept inline, compute a common y from the
-            // group's average vertical midpoint so all labels land on one row.
-            // Keep original w/h to preserve x-spacing between labels.
-            if group_rotation == 90 || group_rotation == 270 {
-                let avg_cy: f32 = group
-                    .iter()
-                    .map(|idx| items[*idx].item.y + items[*idx].item.height / 2.0)
-                    .sum::<f32>()
-                    / group.len() as f32;
-                let avg_w: f32 = group.iter().map(|idx| items[*idx].item.width).sum::<f32>()
-                    / group.len() as f32;
-                let common_y = avg_cy - avg_w / 2.0;
-
-                for idx in &group {
-                    if items[*idx].d != 0.0 {
-                        items[*idx].item.y += items[*idx].d;
-                        items[*idx].d = 0.0;
-                    }
-                    items[*idx].item.y = common_y;
-                    items[*idx].item.height = avg_w;
-                    items[*idx].item.rotation = 0.0;
-                    items[*idx].rotated = true;
-                }
-            } else {
-                for idx in &group {
-                    if items[*idx].d != 0.0 {
-                        items[*idx].item.y += items[*idx].d;
-                        items[*idx].d = 0.0;
-                    }
-                    items[*idx].item.rotation = 0.0;
-                    items[*idx].rotated = true;
-                }
+            let avg_cy = group
+                .iter()
+                .map(|&i| items[i].item.y + items[i].item.height / 2.)
+                .sum::<f32>()
+                / group.len() as f32;
+            let avg_w =
+                group.iter().map(|&i| items[i].item.width).sum::<f32>() / group.len() as f32;
+            for &i in group {
+                items[i].item.y = avg_cy - avg_w / 2.;
+                items[i].item.height = avg_w;
+                items[i].d = 0.;
             }
         } else {
             let group_max_x = group
@@ -339,38 +234,16 @@ fn handle_rotation_reading_order(items: &mut [ProjectedTextItem], page_height: f
                 delta_y = previous_group_max_y + page_height;
             }
 
-            if group_rotation == 90 {
-                for idx in &group {
-                    let new_x = items[*idx].item.y.round();
-                    let new_y = items[*idx].item.x + delta_y;
-                    let new_w = items[*idx].item.height;
-                    let new_h = items[*idx].item.width;
-                    items[*idx].item.x = new_x;
-                    items[*idx].item.y = new_y;
-                    items[*idx].item.width = new_w;
-                    items[*idx].item.height = new_h;
-                    items[*idx].item.rotation = 0.0;
-                    items[*idx].rotated = true;
-                }
-            }
-
-            if group_rotation == 270 {
-                let max_y = group
-                    .iter()
-                    .map(|idx| items[*idx].item.y + items[*idx].item.height)
-                    .fold(f32::NEG_INFINITY, |acc, v| acc.max(v));
-                for idx in &group {
-                    let new_x = (max_y - items[*idx].item.y - items[*idx].item.height).round();
-                    let new_y = items[*idx].item.x + delta_y;
-                    let new_w = items[*idx].item.height;
-                    let new_h = items[*idx].item.width;
-                    items[*idx].item.x = new_x;
-                    items[*idx].item.y = new_y;
-                    items[*idx].item.width = new_w;
-                    items[*idx].item.height = new_h;
-                    items[*idx].item.rotation = 0.0;
-                    items[*idx].rotated = true;
-                }
+            for &i in group {
+                let it = &mut items[i].item;
+                let x = if group_rotation == 90 {
+                    it.y
+                } else {
+                    group_max_y - it.y - it.height
+                };
+                it.y = it.x + delta_y;
+                it.x = x.round();
+                std::mem::swap(&mut it.width, &mut it.height);
             }
 
             // Push later groups just below the block. `delta_y` already includes
@@ -397,122 +270,42 @@ fn handle_rotation_reading_order(items: &mut [ProjectedTextItem], page_height: f
                 }
             }
         }
-    }
-
-    // Handle 180-degree rotation conservatively.
-    // Unlike TS, we don't have extractor-provided rx/ry fields, so normalize to unrotated
-    // and preserve local ordering by x.
-    for group in &bbox_groups {
-        if group.is_empty() {
-            continue;
-        }
-        let rotation = canonical_rotation(items[group[0]].item.rotation);
-        if rotation == 180 {
-            let mut sorted = group.clone();
-            sorted.sort_by(|a, b| items[*a].item.x.total_cmp(&items[*b].item.x));
-            for idx in sorted {
-                items[idx].item.rotation = 0.0;
-                items[idx].rotated = true;
-            }
+        for &i in group {
+            items[i].item.rotation = 0.;
+            items[i].rotated = true;
         }
     }
 
+    for it in items
+        .iter_mut()
+        .filter(|it| canonical_rotation(it.item.rotation) == 180)
+    {
+        it.item.rotation = 0.;
+        it.rotated = true;
+    }
     items.sort_by(|a, b| a.item.y.total_cmp(&b.item.y));
 }
 
-// Three distinct baselines support native gutter numbering. This recurrence
-// threshold is a layout heuristic. Isolated footers are exempted independently.
-const MIN_GUTTER_ROWS: usize = 3;
-
-/// Candidate numbers use the existing two-column gutter tolerances: their center
-/// is strictly between 5 pt left and 20 pt right of the page midpoint, and their
-/// width is below 15 pt. These are layout heuristics, not PDF format limits.
-///
-/// Keep one or two ASCII digits, optionally followed by an OCR `O` for zero.
-/// The three-character limit allows that suffix after two digits. Footer
-/// detection below uses the same horizontal band but requires actual digits.
+/// One or two ASCII digits, optionally followed by an OCR "O", in the narrow central gutter.
 fn is_gutter_number_candidate(item: &ProjectedTextItem, page_width: f32) -> bool {
     let center = item.item.x + item.item.width * 0.5;
-    let chars: Vec<_> = item.item.text.trim().chars().collect();
-    if !(center > page_width * 0.5 - 5.0
+    let text = item.item.text.trim();
+    let digits = text.strip_suffix('O').unwrap_or(text).as_bytes();
+    center > page_width * 0.5 - 5.0
         && center < page_width * 0.5 + 20.0
-        && item.item.width < 15.0)
-        || chars.is_empty()
-        || chars.len() > 3
-    {
-        return false;
-    }
-    let mut digits = 0;
-    for (idx, c) in chars.iter().enumerate() {
-        if c.is_ascii_digit() {
-            digits += 1;
-        } else if *c != 'O' || idx != chars.len() - 1 {
-            return false;
-        }
-    }
-    (1..=2).contains(&digits)
+        && item.item.width < 15.0
+        && (1..=2).contains(&digits.len())
+        && digits.iter().all(u8::is_ascii_digit)
 }
 
-/// Text on both sides of a separated number is direct evidence that it occupies
-/// the space between columns, even without a repeated vertical sequence.
-/// Half the smaller glyph height is the existing same-baseline tolerance; using
-/// the smaller height prevents a tall font box from spanning adjacent rows.
-fn between_text_on_baseline(items: &[ProjectedTextItem], idx: usize) -> bool {
-    let number = &items[idx].item;
-    let mut left = false;
-    let mut right = false;
-    for (j, other) in items.iter().enumerate() {
-        let text = &other.item;
-        if j == idx
-            || text.text.trim().is_empty()
-            || (text.y - number.y).abs() > number.height.min(text.height) * 0.5
-        {
-            continue;
-        }
-        left |= text.x + text.width <= number.x;
-        right |= text.x >= number.x + number.width;
-    }
-    left && right
-}
-
-fn clean_projected_items(items: &mut Vec<ProjectedTextItem>, page_width: f32, page_height: f32) {
-    // Apply the native recurrence requirement after grid rendering. Preserve
-    // the earlier OCR/baseline flags and the existing same-line body-text guard.
-
-    let mut has_non_margin_by_line: HashMap<i32, bool> = HashMap::new();
-    for item in items.iter() {
-        let line_key = item.item.y.round() as i32;
-        if !item.is_margin_line_number {
-            has_non_margin_by_line.insert(line_key, true);
-        }
-    }
-
-    let likely_margin = |item: &ProjectedTextItem| {
-        item.is_margin_line_number || is_gutter_number_candidate(item, page_width)
-    };
-    // Keep the gutter heuristic's row count unchanged for body numbers.
-    // Isolated footers are exempted at removal, regardless of that count.
-    let rows: HashSet<_> = items
+fn clean_projected_items(items: &mut Vec<ProjectedTextItem>) {
+    // Isolated footers are never marked. A marked number survives only alongside other content.
+    let content_rows: HashSet<_> = items
         .iter()
-        .filter(|item| likely_margin(item))
-        .map(|item| item.item.y.round() as i32)
+        .filter(|p| !p.is_margin_line_number)
+        .map(|p| p.item.y.round() as i32)
         .collect();
-    let footers: HashSet<_> = (0..items.len())
-        .filter(|&i| isolated_numeric_footer(items, i, page_width, page_height))
-        .collect();
-    let mut idx = 0;
-    items.retain(|item| {
-        let footer = footers.contains(&idx);
-        idx += 1;
-        let line_has_content = has_non_margin_by_line
-            .get(&(item.item.y.round() as i32))
-            .copied()
-            .unwrap_or(false);
-        footer
-            || (rows.len() < MIN_GUTTER_ROWS && !item.is_margin_line_number)
-            || !likely_margin(item)
-            || line_has_content
-    });
+    items.retain(|p| !p.is_margin_line_number || content_rows.contains(&(p.item.y.round() as i32)));
 }
 
 fn form_lines(
@@ -521,7 +314,6 @@ fn form_lines(
     median_height: f32,
     page_width: f32,
     page_height: f32,
-    style_runs: bool,
 ) -> Vec<Vec<ProjectedTextItem>> {
     // Y-tolerance for sorting: items within this threshold are considered same line
     let y_sort_tolerance: f32 = (median_height * 0.5).max(5.0);
@@ -557,19 +349,8 @@ fn form_lines(
                 is_gutter_number_candidate(&items[i], page_width) && !abuts_neighbour(items, i)
             })
             .collect();
-        let rows: HashSet<_> = margin_idxs
-            .iter()
-            .map(|&i| items[i].item.y.round() as i32)
-            .collect();
         for i in margin_idxs {
-            // Exempt the footer before flagging. Preserve existing OCR gutter
-            // filtering: short OCR numerals may be recognition noise. Native
-            // digits need repeated rows or text on both sides.
-            if !isolated_numeric_footer(items, i, page_width, page_height)
-                && (items[i].item.confidence.is_some()
-                    || rows.len() >= MIN_GUTTER_ROWS
-                    || between_text_on_baseline(items, i))
-            {
+            if !isolated_numeric_footer(items, i, page_width, page_height) {
                 items[i].is_margin_line_number = true;
             }
         }
@@ -577,104 +358,17 @@ fn form_lines(
 
     // Sort by y then x. Snap y to a grid so items on the same visual line
     // get identical keys — this keeps the comparator transitive (total order).
-    let snap_y = |y: f32| -> i64 {
-        if y_sort_tolerance > 0.0 {
-            (y / y_sort_tolerance).round() as i64
-        } else {
-            (y * 1000.0).round() as i64
-        }
-    };
+    let snap_y = |y: f32| (y / y_sort_tolerance).round() as i64;
     items.sort_by(|a, b| {
         let ya = snap_y(a.item.y);
         let yb = snap_y(b.item.y);
         ya.cmp(&yb).then_with(|| a.item.x.total_cmp(&b.item.x))
     });
 
-    // Keep bidirectional ordering and punctuation on the established grid path.
-    let use_native_gaps = !items
-        .iter()
-        .any(|p| p.item.text.chars().any(bidi::is_rtl_char));
-
-    const WORD_GAP_ALIGNMENT_TOLERANCE: f32 = 0.1;
-    // Sheared boxes can hide small word spaces. Only subpixel residuals bridge
-    // those gaps, while upright text keeps the existing 0.1 pt merge allowance.
-    const GLYPH_GAP_HEIGHT_RATIO: f32 = 0.001;
-    const GLYPH_OVERLAP_HEIGHT_RATIO: f32 = 0.04;
-
-    fn gap_height(a: &ProjectedTextItem, b: &ProjectedTextItem) -> f32 {
-        let height = |p: &ProjectedTextItem| p.item.font_height.unwrap_or(p.orig_height);
-        height(a).min(height(b)).max(0.0)
-    }
-
-    /// Measure aligned native Latin runs before whole-point width rounding.
-    /// OCR, scripts and unreliable font mappings retain their grid checks.
-    fn native_gap(a: &ProjectedTextItem, b: &ProjectedTextItem) -> Option<f32> {
-        let latin = |p: &ProjectedTextItem| {
-            !(p.rotated
-                || p.item.confidence.is_some()
-                || p.item.font_is_buggy
-                || p.item.has_unicode_map_error
-                || p.item.sup
-                || p.item.sub
-                || p.item.script_geom.is_some())
-                && p.item.text.chars().filter(|c| c.is_alphabetic()).all(
-                    |c| matches!(c as u32, 0x0000..=0x024F | 0x1E00..=0x1EFF | 0xFB00..=0xFB06),
-                )
-        };
-        if !latin(a)
-            || !latin(b)
-            || a.item.font_size != b.item.font_size
-            || a.item.font_height != b.item.font_height
-            || (a.orig_y - b.orig_y).abs() > WORD_GAP_ALIGNMENT_TOLERANCE
-            || (a.orig_height - b.orig_height).abs() > WORD_GAP_ALIGNMENT_TOLERANCE
-        {
-            return None;
-        }
-        let gap = b.orig_x - (a.orig_x + a.orig_width);
-        // Monospace and sheared boxes can overlap across genuine word spaces.
-        if gap < 0.0
-            && (is_mono_item(&a.item)
-                || is_mono_item(&b.item)
-                || canonical_rotation(a.item.rotation) != 0
-                || canonical_rotation(b.item.rotation) != 0)
-        {
-            return None;
-        }
-        (gap >= -(gap_height(a, b) * GLYPH_OVERLAP_HEIGHT_RATIO).min(0.5)).then_some(gap)
-    }
-
-    fn can_merge(
-        prev: &ProjectedTextItem,
-        cur: &ProjectedTextItem,
-        y_tolerance: f32,
-        h_tolerance: f32,
-        use_native_gaps: bool,
-    ) -> bool {
-        // A script run shares its host's line band. Keep it separate until script flagging
-        // can preserve it as a styled piece, even when its grid gap is zero.
-        if prev.item.script_geom.is_some() || cur.item.script_geom.is_some() {
-            return false;
-        }
-        if (cur.item.y - prev.item.y).abs() <= y_tolerance
-            && (cur.item.height - prev.item.height).abs() <= h_tolerance
-        {
-            // This early merge keeps one style. Preserve its grid behavior across style changes.
-            let measured = (use_native_gaps && same_emphasis(&prev.item, &cur.item))
-                .then(|| native_gap(prev, cur))
-                .flatten();
-            let delta_x = measured.unwrap_or(cur.item.x - (prev.item.x + prev.item.width));
-            let max_gap = if measured.is_some()
-                && (canonical_rotation(prev.item.rotation) != 0
-                    || canonical_rotation(cur.item.rotation) != 0)
-            {
-                (gap_height(prev, cur) * GLYPH_GAP_HEIGHT_RATIO).min(0.1)
-            } else {
-                0.1
-            };
-            return (-0.5..0.0).contains(&delta_x) || (0.0..max_gap).contains(&delta_x);
-        }
-
-        false
+    fn can_merge(prev: &TextItem, cur: &TextItem) -> bool {
+        (cur.y - prev.y).abs() <= 0.1
+            && (cur.height - prev.height).abs() <= 0.1
+            && (-0.5..0.1).contains(&(cur.x - (prev.x + prev.width)))
     }
 
     fn merge_bbox(prev: &ProjectedTextItem, cur: &ProjectedTextItem) -> (f32, f32, f32, f32) {
@@ -697,51 +391,14 @@ fn form_lines(
         prev.orig_height = y2 - y1;
     }
 
-    // Every joiner must leave the merged item with `next`'s trailing-space
-    // state; a stale flag would add a space later. The line pass joins
-    // through here; the bbox pass below appends in stream order.
-    fn append_text(prev: &mut ProjectedTextItem, next: &ProjectedTextItem, sep: &str) {
-        join_in_reading_order(&mut prev.item.text, &next.item.text, sep);
-        prev.item.followed_by_space = next.item.followed_by_space;
-    }
-
-    fn trailing_sep(prev: &ProjectedTextItem) -> &'static str {
-        if prev.item.followed_by_space { " " } else { "" }
-    }
-
-    // Merge continuous bbox items in a single linear pass.
-    let merge_y_tolerance = 0.1;
-    let merge_h_tolerance = 0.1;
-
     let mut merged_items: Vec<ProjectedTextItem> = Vec::with_capacity(items.len());
     for cur in items.drain(..) {
-        let should_merge = merged_items
-            .last()
-            .map(|prev| {
-                can_merge(
-                    prev,
-                    &cur,
-                    merge_y_tolerance,
-                    merge_h_tolerance,
-                    use_native_gaps,
-                )
-            })
-            .unwrap_or(false);
-
-        if should_merge {
-            if let Some(prev) = merged_items.last_mut() {
-                let merged = merge_bbox(prev, &cur);
-                if prev.item.followed_by_space && !prev.item.text.ends_with(' ') {
-                    prev.item.text.push(' ');
-                }
-                prev.item.text.push_str(&cur.item.text);
-                prev.item.followed_by_space = cur.item.followed_by_space;
-                prev.item.x = merged.0;
-                prev.item.y = merged.1;
-                prev.item.width = merged.2;
-                prev.item.height = merged.3;
-                merge_orig_bbox(prev, &cur);
-            }
+        if let Some(prev) = merged_items.last_mut()
+            && can_merge(&prev.item, &cur.item)
+        {
+            (prev.item.x, prev.item.y, prev.item.width, prev.item.height) = merge_bbox(prev, &cur);
+            prev.item.text.push_str(&cur.item.text);
+            merge_orig_bbox(prev, &cur);
         } else {
             merged_items.push(cur);
         }
@@ -756,55 +413,22 @@ fn form_lines(
     let mut current_line_max_y = f32::NEG_INFINITY;
     for item in items.drain(..) {
         if !current_line.is_empty() {
-            let mut line_collide = false;
-            for line_item in current_line.iter() {
-                let overlap_length = (line_item.item.x + line_item.item.width)
-                    .min(item.item.x + item.item.width)
-                    - line_item.item.x.max(item.item.x);
+            let line_collide = current_line.iter().any(|p| {
+                let right = (p.item.x + p.item.width).min(item.item.x + item.item.width);
+                right - p.item.x.max(item.item.x) > 5.0_f32.max(median_width / 3.0)
+            });
+            let margin_mismatch =
+                current_line.iter().any(|p| p.is_margin_line_number) != item.is_margin_line_number;
+            let y_within_tolerance = item.rotated
+                && (item.item.y - current_line_min_y).abs() < (median_height * 2.0).max(20.0);
 
-                if overlap_length > f32::max(5.0, median_width / 3.0) {
-                    line_collide = true;
-                    break;
-                }
-            }
-
-            // Don't merge margin line numbers with regular content
-            let cur_line_has_margin = current_line.iter().any(|i| i.is_margin_line_number);
-            let cur_item_has_margin = item.is_margin_line_number;
-            let margin_mismatch = cur_line_has_margin != cur_item_has_margin;
-
-            // For rotated text, use y-tolerance based merging since heights may be inconsistent
-            let y_tolerance_merge = if item.rotated {
-                (median_height * 2.0).max(20.0)
-            } else {
-                0.0
-            };
-            let y_within_tolerance =
-                item.rotated && (item.item.y - current_line_min_y).abs() < y_tolerance_merge;
-
-            // Prevent "snowball" effect: when two columns have slightly offset
-            // y-values, the line range keeps expanding as items from alternating
-            // columns are added, merging multiple visual rows into one mega-line.
-            // Cap the line height to a reasonable multiple of median text height.
             let proposed_min_y = current_line_min_y.min(item.item.y);
             let proposed_max_y = current_line_max_y.max(item.item.y + item.item.height);
-            // too_tall threshold: prefer the smallest *trusted* item height
-            // already in the current line as the line-height baseline. PDFium
-            // reports inflated em-box heights for items with matrix-baked
-            // sizing (fs=1.0); using the global `median_height` then permits
-            // a real heading row to absorb the next visual row below it.
-            // Falls back to median_height when no smaller anchor is available.
+            // Prevent staggered columns from growing the line beyond its smallest reliable height.
             let line_anchor_h = current_line
                 .iter()
-                .filter_map(|i| {
-                    if matches!(i.item.font_size, Some(fs) if fs > 1.5)
-                        || i.item.height < median_height
-                    {
-                        Some(i.item.height)
-                    } else {
-                        None
-                    }
-                })
+                .filter(|p| p.item.font_size > 1.5 || p.item.height < median_height)
+                .map(|p| p.item.height)
                 .fold(f32::INFINITY, f32::min);
             let too_tall_threshold = if line_anchor_h.is_finite() {
                 (line_anchor_h * 1.8).max(median_height * 0.6)
@@ -821,20 +445,16 @@ fn form_lines(
                         && item.item.y + item.item.height * 0.5 <= current_line_max_y)
                     || (item.item.y >= current_line_min_y && item.item.y <= current_line_max_y))
             {
-                current_line_min_y = current_line_min_y.min(item.item.y);
-                current_line_max_y = current_line_max_y.max(item.item.y + item.item.height);
+                current_line_min_y = proposed_min_y;
+                current_line_max_y = proposed_max_y;
                 current_line.push(item);
-            } else {
-                lines.push(std::mem::take(&mut current_line));
-                current_line_min_y = item.item.y;
-                current_line_max_y = item.item.y + item.item.height;
-                current_line.push(item);
+                continue;
             }
-        } else {
-            current_line_min_y = item.item.y;
-            current_line_max_y = item.item.y + item.item.height;
-            current_line.push(item);
+            lines.push(std::mem::take(&mut current_line));
         }
+        current_line_min_y = item.item.y;
+        current_line_max_y = item.item.y + item.item.height;
+        current_line.push(item);
     }
 
     if !current_line.is_empty() {
@@ -846,19 +466,8 @@ fn form_lines(
         line.sort_by(|a, b| a.item.x.total_cmp(&b.item.x));
     }
 
-    for line in lines.iter_mut() {
-        mark_script_items(line);
-    }
-
     // sort lines by y
-    lines.sort_by(|a, b| {
-        let ay = a.first().map(|v| v.item.y).unwrap_or(f32::INFINITY);
-        let by = b.first().map(|v| v.item.y).unwrap_or(f32::INFINITY);
-        ay.total_cmp(&by)
-    });
-
-    // merge 'words'
-    const MERGE_THRESHOLD: f32 = 1.0;
+    lines.sort_by(|a, b| a[0].item.y.total_cmp(&b[0].item.y));
 
     fn looks_like_table_number(text: &str) -> bool {
         // Strip trailing statistical-significance markers ("0.77**", "0.31 *")
@@ -910,101 +519,34 @@ fn form_lines(
                     && looks_like_table_number(&item.item.text);
 
                 let delta_x = item.item.x - prev.item.x - prev.item.width;
-                // Don't merge items with noticeably different y positions (>1.5px).
-                // Items on the same baseline typically differ by <0.5px.
-                let y_diff = (item.item.y - prev.item.y).abs();
-                let y_compatible = y_diff <= 1.5;
-
-                // Decimal-fragment continuation: PDFium sometimes emits the
-                // fractional part of a number ("15.6", "200.4") as a separate,
-                // x-contiguous run beginning with the decimal point (".6").
-                // `both_are_numbers` below treats them as two distinct table
-                // values and keeps them apart, leaving "15 .6" in the rendered
-                // cell and injecting a spurious column track between them. A
-                // real pair of adjacent table numbers always has a visible
-                // inter-cell gap, never a digit butted directly against a
-                // leading-decimal run, so this is safe to join silently.
+                let y_compatible = (item.item.y - prev.item.y).abs() <= 1.5;
+                let last = prev.item.text.chars().next_back();
+                let mut next = item.item.text.chars();
+                let first = next.next();
+                // A contiguous decimal suffix belongs to the preceding numeric cell.
                 let is_decimal_continuation = y_compatible
                     && (-2.0..=1.0).contains(&delta_x)
-                    && prev
-                        .item
-                        .text
-                        .chars()
-                        .last()
-                        .is_some_and(|c| c.is_ascii_digit())
-                    && {
-                        let mut cs = item.item.text.chars();
-                        cs.next() == Some('.') && cs.next().is_some_and(|c| c.is_ascii_digit())
-                    };
-                if is_decimal_continuation {
-                    // Markdown renders the pieces, so a numeric suffix must join both views.
-                    if style_runs
-                        && (!prev.item.style_pieces.is_empty()
-                            || !same_emphasis(&prev.item, &item.item))
-                    {
-                        record_style_piece(&mut prev.item, &item.item, "");
-                    }
-                    prev.item.width = item.item.x + item.item.width - prev.item.x;
-                    append_text(prev, &item, "");
-                    merge_orig_bbox(prev, &item);
-                    continue;
-                }
-
-                // Word-boundary guard: when prev ends with an alphabetic
-                // character and item starts with one, a positive delta_x is
-                // very likely a missing-space gap (PDFium omitted the space
-                // glyph between two words), not a deliberate silent join.
-                // Silent-merging here fuses "of the" → "ofthe". Skip the
-                // silent path so the items stay separate and the line
-                // builder inserts a space based on `gap > space_threshold`.
-                // Punctuation joins (`Standards`+`.`, `width`+`)`, etc.)
-                // and overlapping/negative-gap merges still go through.
-                let gap = use_native_gaps
-                    .then(|| native_gap(prev, &item))
-                    .flatten()
-                    .unwrap_or(delta_x);
-                let alpha_alpha_gap = gap > 0.0
-                    && prev
-                        .item
-                        .text
-                        .chars()
-                        .last()
-                        .is_some_and(|c| c.is_alphabetic())
-                    && item
-                        .item
-                        .text
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_alphabetic());
-                // Items merge whatever their emphasis, so lines, tables and blocks see the same
-                // items in every output; for markdown a merge across an emphasis change keeps
-                // the pieces, so each renders in its own style (`record_style_piece`).
-                let keep_pieces = style_runs
-                    && (!prev.item.style_pieces.is_empty()
-                        || !same_emphasis(&prev.item, &item.item));
-                if y_compatible
-                    && !both_are_numbers
-                    && !alpha_alpha_gap
-                    && delta_x <= MERGE_THRESHOLD
+                    && last.is_some_and(|c| c.is_ascii_digit())
+                    && first == Some('.')
+                    && next.next().is_some_and(|c| c.is_ascii_digit());
+                let alpha_alpha_gap = delta_x > 0.0
+                    && last.is_some_and(char::is_alphabetic)
+                    && first.is_some_and(char::is_alphabetic);
+                let separator = if is_decimal_continuation
+                    || (y_compatible && !both_are_numbers && !alpha_alpha_gap && delta_x <= 1.0)
                 {
-                    let sep = trailing_sep(prev);
-                    if keep_pieces {
-                        record_style_piece(&mut prev.item, &item.item, sep);
-                    }
+                    Some("")
+                } else if y_compatible
+                    && !both_are_numbers
+                    && delta_x < prev.item.width / prev.item.text.chars().count().max(1) as f32
+                {
+                    Some(" ")
+                } else {
+                    None
+                };
+                if let Some(separator) = separator {
                     prev.item.width = item.item.x + item.item.width - prev.item.x;
-                    append_text(prev, &item, sep);
-                    merge_orig_bbox(prev, &item);
-                    continue;
-                }
-
-                let prev_len = prev.item.text.chars().count().max(1) as f32;
-                let avg_char_width = prev.item.width / prev_len;
-                if y_compatible && !both_are_numbers && delta_x < avg_char_width {
-                    if keep_pieces {
-                        record_style_piece(&mut prev.item, &item.item, " ");
-                    }
-                    prev.item.width = item.item.x + item.item.width - prev.item.x;
-                    append_text(prev, &item, " ");
+                    join_in_reading_order(&mut prev.item.text, &item.item.text, separator);
                     merge_orig_bbox(prev, &item);
                     continue;
                 }
@@ -1109,16 +651,12 @@ fn representative_line_metrics(
     let min_representative = global_median_height * 0.5;
     let has_representative = line.iter().any(|b| b.item.height >= min_representative);
 
-    let top = line
+    let (top, bottom) = line
         .iter()
         .filter(|b| !has_representative || b.item.height >= min_representative)
-        .map(|b| b.item.y)
-        .fold(f32::INFINITY, f32::min);
-    let bottom = line
-        .iter()
-        .filter(|b| !has_representative || b.item.height >= min_representative)
-        .map(|b| b.item.y + b.item.height)
-        .fold(f32::NEG_INFINITY, f32::max);
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(top, bottom), b| {
+            (top.min(b.item.y), bottom.max(b.item.y + b.item.height))
+        });
     (top, bottom, bottom - top)
 }
 
@@ -1126,9 +664,7 @@ fn representative_line_metrics(
 struct BoxMeta {
     left_anchor: Option<i32>,
     right_anchor: Option<i32>,
-    center_anchor: Option<i32>,
     snap: Option<SnapKind>,
-    force_unsnapped: bool,
     // Recorded only when projection signals are collected: which block the item sits in,
     // whether that block rendered as flowing prose, and how many items share each of its
     // anchors (0 = no anchor of that kind).
@@ -1150,38 +686,28 @@ fn anchor_to_x(key: i32) -> f32 {
 fn merge_nearby_anchor_groups(collection: &mut HashMap<i32, Vec<(usize, usize)>>) {
     const MERGE_TOLERANCE: i32 = 8; // 2 units in quarter-point anchor key space
 
-    let sorted_keys: Vec<i32> = {
-        let mut keys: Vec<i32> = collection.keys().copied().collect();
-        keys.sort_unstable();
-        keys
-    };
-
-    for (i, anchor) in sorted_keys.iter().enumerate() {
-        if !collection.contains_key(anchor) {
-            continue;
-        }
-        for next_anchor in sorted_keys.iter().skip(i + 1) {
-            if !collection.contains_key(next_anchor) {
+    let mut keys: Vec<_> = collection.keys().copied().collect();
+    keys.sort_unstable();
+    for (i, &anchor) in keys.iter().enumerate() {
+        for &next in &keys[i + 1..] {
+            let Some(current) = collection.get(&anchor) else {
+                break;
+            };
+            if next.abs_diff(anchor) > MERGE_TOLERANCE as u32 {
+                break;
+            }
+            let Some(neighbor) = collection.get(&next) else {
                 continue;
-            }
-            if next_anchor - anchor > MERGE_TOLERANCE {
+            };
+            let (keep, drop) = if neighbor.len() > current.len() {
+                (next, anchor)
+            } else {
+                (anchor, next)
+            };
+            let members = collection.remove(&drop).unwrap();
+            collection.get_mut(&keep).unwrap().extend(members);
+            if drop == anchor {
                 break;
-            }
-
-            let current_len = collection.get(anchor).map(|v| v.len()).unwrap_or(0);
-            let next_len = collection.get(next_anchor).map(|v| v.len()).unwrap_or(0);
-
-            if next_len > current_len {
-                if let Some(cur_items) = collection.remove(anchor)
-                    && let Some(next_items) = collection.get_mut(next_anchor)
-                {
-                    next_items.extend(cur_items);
-                }
-                break;
-            } else if let Some(next_items) = collection.remove(next_anchor)
-                && let Some(cur_items) = collection.get_mut(anchor)
-            {
-                cur_items.extend(next_items);
             }
         }
     }
@@ -1190,45 +716,27 @@ fn merge_nearby_anchor_groups(collection: &mut HashMap<i32, Vec<(usize, usize)>>
 /// Segments page lines into blocks separated by double blank lines.
 fn segment_blocks(lines: &[Vec<ProjectedTextItem>]) -> Vec<LineRange> {
     let mut blocks = Vec::new();
-    let mut empty_count = 0usize;
-    let mut start: Option<usize> = None;
-
-    for (line_idx, line) in lines.iter().enumerate() {
+    let mut start = None;
+    let mut blanks = 0;
+    for (i, line) in lines.iter().enumerate() {
         if line.is_empty() {
-            empty_count += 1;
-            if empty_count > 1 {
-                if let Some(s) = start {
-                    // Include the trailing double-blank at the end of the block
-                    blocks.push(LineRange {
-                        start: s,
-                        end: line_idx + 1,
-                    });
-                }
-                start = None;
+            blanks += 1;
+            if blanks == 2
+                && let Some(s) = start.take()
+            {
+                blocks.push(s..i + 1);
             }
         } else {
-            empty_count = 0;
-            if start.is_none() {
-                start = Some(line_idx);
-            }
+            start.get_or_insert(i);
+            blanks = 0;
         }
     }
-
     if let Some(s) = start {
-        blocks.push(LineRange {
-            start: s,
-            end: lines.len(),
-        });
+        blocks.push(s..lines.len());
     }
-
-    // If no blocks found, treat entire page as one block
     if blocks.is_empty() && !lines.is_empty() {
-        blocks.push(LineRange {
-            start: 0,
-            end: lines.len(),
-        });
+        blocks.push(0..lines.len());
     }
-
     blocks
 }
 
@@ -1238,37 +746,18 @@ fn extract_block_anchors(
     lines: &[Vec<ProjectedTextItem>],
     block: &LineRange,
 ) -> (AnchorMap, AnchorMap, AnchorMap) {
-    let mut anchor_left: AnchorMap = HashMap::new();
-    let mut anchor_right: AnchorMap = HashMap::new();
-    let mut anchor_center: AnchorMap = HashMap::new();
-
-    for (line_idx, line) in lines.iter().enumerate().take(block.end).skip(block.start) {
-        for (box_idx, bbox) in line.iter().enumerate() {
-            // Skip rotated items from anchor detection — their coordinates are
-            // transformed and would create spurious column anchors that stretch
-            // the layout. They'll render as floating items at their natural positions.
-            if bbox.rotated {
-                continue;
+    let mut anchors = [AnchorMap::new(), AnchorMap::new(), AnchorMap::new()];
+    for (li, line) in lines.iter().enumerate().take(block.end).skip(block.start) {
+        for (bi, bbox) in line.iter().enumerate().filter(|(_, b)| !b.rotated) {
+            let item = &bbox.item;
+            let edges = [item.x, item.x + item.width, item.x + item.width * 0.5];
+            for (groups, x) in anchors.iter_mut().zip(edges) {
+                groups.entry(anchor_key(x)).or_default().push((li, bi));
             }
-            let left_key = anchor_key(bbox.item.x);
-            let right_key = anchor_key(bbox.item.x + bbox.item.width);
-            let center_key = anchor_key(bbox.item.x + bbox.item.width * 0.5);
-            anchor_left
-                .entry(left_key)
-                .or_default()
-                .push((line_idx, box_idx));
-            anchor_right
-                .entry(right_key)
-                .or_default()
-                .push((line_idx, box_idx));
-            anchor_center
-                .entry(center_key)
-                .or_default()
-                .push((line_idx, box_idx));
         }
     }
-
-    (anchor_left, anchor_right, anchor_center)
+    let [left, right, center] = anchors;
+    (left, right, center)
 }
 
 /// Remove vertically isolated items from anchor groups.
@@ -1290,29 +779,15 @@ fn delta_min_filter(
         });
 
         let mut keep = vec![false; members.len()];
-        for i in 0..members.len() {
-            let y_cur = lines[members[i].0][members[i].1].item.y;
-            if i > 0 {
-                let y_prev = lines[members[i - 1].0][members[i - 1].1].item.y;
-                if y_cur - y_prev < max_delta {
-                    keep[i] = true;
-                    keep[i - 1] = true;
-                }
-            }
-            if i + 1 < members.len() {
-                let y_next = lines[members[i + 1].0][members[i + 1].1].item.y;
-                if y_next - y_cur < max_delta {
-                    keep[i] = true;
-                }
+        for (i, pair) in members.windows(2).enumerate() {
+            let [(a, b), (c, d)] = [pair[0], pair[1]];
+            if lines[c][d].item.y - lines[a][b].item.y < max_delta {
+                keep[i] = true;
+                keep[i + 1] = true;
             }
         }
-
-        let mut idx = 0;
-        members.retain(|_| {
-            let k = keep[idx];
-            idx += 1;
-            k
-        });
+        let mut mask = keep.into_iter();
+        members.retain(|_| mask.next().unwrap());
     }
 
     collection.retain(|_, v| !v.is_empty());
@@ -1324,57 +799,21 @@ fn intercept_filter(
     collection: &mut HashMap<i32, Vec<(usize, usize)>>,
     lines: &[Vec<ProjectedTextItem>],
 ) {
-    let anchors_to_remove: Vec<i32> = collection
-        .iter()
-        .filter_map(|(anchor_key_val, members)| {
-            if members.len() < 2 {
-                return None;
-            }
-
-            let anchor_x = anchor_to_x(*anchor_key_val);
-            let mut any_pair_clear = false;
-
-            for i in 1..members.len() {
-                let y1 = lines[members[i - 1].0][members[i - 1].1].item.y;
-                let y2 = lines[members[i].0][members[i].1].item.y;
-                let (y_min, y_max) = if y1 < y2 { (y1, y2) } else { (y2, y1) };
-
-                let mut intercepted = false;
-                for line in lines.iter() {
-                    if line.is_empty() {
-                        continue;
-                    }
-                    let line_y = line[0].item.y;
-                    if line_y > y_min && line_y < y_max {
-                        for item in line {
-                            if item.item.x < anchor_x && item.item.x + item.item.width > anchor_x {
-                                intercepted = true;
-                                break;
-                            }
-                        }
-                        if intercepted {
-                            break;
-                        }
-                    }
-                }
-
-                if !intercepted {
-                    any_pair_clear = true;
-                    break;
-                }
-            }
-
-            if !any_pair_clear {
-                Some(*anchor_key_val)
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    for key in anchors_to_remove {
-        collection.remove(&key);
-    }
+    collection.retain(|&key, members| {
+        let x = anchor_to_x(key);
+        members.len() < 2
+            || members.windows(2).any(|pair| {
+                let [(a, b), (c, d)] = [pair[0], pair[1]];
+                let (y1, y2) = (lines[a][b].item.y, lines[c][d].item.y);
+                !lines.iter().any(|line| {
+                    line.first()
+                        .is_some_and(|p| p.item.y > y1.min(y2) && p.item.y < y1.max(y2))
+                        && line
+                            .iter()
+                            .any(|p| p.item.x < x && p.item.x + p.item.width > x)
+                })
+            })
+    });
 }
 
 /// Try to align floating bboxes (not in any surviving anchor) to nearby anchors
@@ -1386,10 +825,7 @@ fn try_align_floating(
     anchored: &HashSet<(usize, usize)>,
     margin: f32,
     ref_x_fn: fn(&TextItem) -> f32,
-    anchor_key_fn: fn(&TextItem) -> i32,
 ) {
-    let mut additions: Vec<(i32, (usize, usize))> = Vec::new();
-
     for line_idx in block.start..block.end {
         for box_idx in 0..lines[line_idx].len() {
             if anchored.contains(&(line_idx, box_idx)) {
@@ -1407,25 +843,13 @@ fn try_align_floating(
             let mut candidate_anchor: Option<i32> = None;
             let mut prev_diff = margin + 1.0;
 
-            let adj_lines: [Option<usize>; 2] = [
-                if line_idx > block.start {
-                    Some(line_idx - 1)
-                } else {
-                    None
-                },
-                if line_idx + 1 < block.end {
-                    Some(line_idx + 1)
-                } else {
-                    None
-                },
+            let neighbors = [
+                line_idx.checked_sub(1).filter(|&i| i >= block.start),
+                (line_idx + 1 < block.end).then_some(line_idx + 1),
             ];
-
-            for adj_opt in &adj_lines {
-                let Some(adj_line_idx) = adj_opt else {
-                    continue;
-                };
-                for adj_box in &lines[*adj_line_idx] {
-                    let cand_key = anchor_key_fn(&adj_box.item);
+            for adj in neighbors.into_iter().flatten() {
+                for adj_box in &lines[adj] {
+                    let cand_key = anchor_key(ref_x_fn(&adj_box.item));
                     if !target.contains_key(&cand_key) {
                         continue;
                     }
@@ -1438,17 +862,8 @@ fn try_align_floating(
             }
 
             if let Some(key) = candidate_anchor {
-                additions.push((key, (line_idx, box_idx)));
+                target.get_mut(&key).unwrap().push((line_idx, box_idx));
             }
-        }
-    }
-
-    // Apply additions after iteration to avoid borrow conflicts
-    for (key, item) in additions {
-        if let Some(members) = target.get_mut(&key)
-            && !members.contains(&item)
-        {
-            members.push(item);
         }
     }
 }
@@ -1458,21 +873,12 @@ fn try_align_floating(
 /// layouts where the absolute column gap is below the threshold but is
 /// clearly an outlier relative to other gaps on the line.
 fn line_has_column_gap(line: &[ProjectedTextItem], median_width: f32, page_width: f32) -> bool {
-    if line.len() < 2 {
-        return false;
-    }
     let midpoint = page_width * 0.5;
-    for i in 1..line.len() {
-        let prev_end = line[i - 1].item.x + line[i - 1].item.width;
-        let cur_start = line[i].item.x;
-        let gap = cur_start - prev_end;
-        // A gap is a column separator if it's large enough (>2x median char width)
-        // AND items on either side span across the page midpoint.
-        if gap > median_width * 2.0 && prev_end < midpoint && cur_start > midpoint {
-            return true;
-        }
-    }
-    false
+    line.windows(2).any(|pair| {
+        let end = pair[0].item.x + pair[0].item.width;
+        let start = pair[1].item.x;
+        start - end > median_width * 2.0 && end < midpoint && start > midpoint
+    })
 }
 
 /// Check if a block of lines is flowing paragraph text (vs structured/tabular).
@@ -1513,240 +919,9 @@ fn is_flowing_text_block(
         }
     }
 
-    if non_empty_lines < FLOWING_MIN_LINES {
-        return false;
-    }
-
-    // If multiple lines have column gaps, this is a multi-column block,
-    // not flowing text.
-    if column_gap_lines >= 2 {
-        return false;
-    }
-
-    (wide_lines as f32 / non_empty_lines as f32) > FLOWING_WIDE_LINE_THRESHOLD
-}
-
-/// PDF font descriptor flag bits we care about.
-/// See PDF spec §9.8.2 (table 123).
-const PDF_FONT_FLAG_FIXED_PITCH: i32 = 1; // bit 1
-const PDF_FONT_FLAG_ITALIC: i32 = 64; // bit 7
-const PDF_FONT_FLAG_FORCE_BOLD: i32 = 262144; // bit 19
-
-/// Font-name substrings that indicate bold weight.
-const BOLD_NAME_HINTS: &[&str] = &["Bold", "Black", "Heavy", "Semibold", "Demibold"];
-/// Font-name substrings that indicate italic / oblique slant.
-const ITALIC_NAME_HINTS: &[&str] = &["Italic", "Oblique"];
-/// Font-name substrings that indicate a monospaced typeface.
-const MONO_NAME_HINTS: &[&str] = &[
-    "Courier",
-    "Mono",
-    "Consolas",
-    "Menlo",
-    "Source Code",
-    "Inconsolata",
-    "Hack",
-    "Fira Code",
-];
-
-fn name_contains_any(name: &str, hints: &[&str]) -> bool {
-    hints.iter().any(|h| name.contains(h))
-}
-
-/// Flag the line's short items set clearly smaller than its body text and raised above its
-/// baseline (superscripts: footnote markers, ordinals) or dropped below it (subscripts). The
-/// body is the line's tallest-run text by character count; OCR and math items are left alone
-/// (OCR boxes are too loose to tell a raised glyph from jitter).
-fn mark_script_items(line: &mut [ProjectedTextItem]) {
-    let native = |p: &ProjectedTextItem| p.item.confidence.is_none() && !p.item.math;
-    // an item's own glyph box: a run split off at a size step carries its host's band
-    let geom = |it: &TextItem| it.script_geom.unwrap_or((it.y, it.height));
-    let mut hs: Vec<(f32, usize)> = line
-        .iter()
-        .filter(|p| native(p) && geom(&p.item).1 > 0.0)
-        .map(|p| {
-            (
-                geom(&p.item).1,
-                p.item.text.chars().filter(|c| !c.is_whitespace()).count(),
-            )
-        })
-        .collect();
-    let total: usize = hs.iter().map(|h| h.1).sum();
-    if total < 4 {
-        return;
-    }
-    hs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (mut acc, mut body_h) = (0, 0.0);
-    for (h, n) in hs {
-        acc += n;
-        if acc * 2 >= total {
-            body_h = h;
-            break;
-        }
-    }
-    let mut bottoms: Vec<f32> = line
-        .iter()
-        .filter(|p| native(p) && geom(&p.item).1 >= body_h * 0.9)
-        .map(|p| geom(&p.item).0 + geom(&p.item).1)
-        .collect();
-    if bottoms.is_empty() || body_h <= 0.0 {
-        return;
-    }
-    bottoms.sort_by(f32::total_cmp);
-    let base = bottoms[bottoms.len() / 2];
-    for p in line.iter_mut().filter(|p| native(p)) {
-        let it = &mut p.item;
-        let n = it.text.trim().chars().count();
-        let (gy, gh) = geom(it);
-        if n == 0 || n > 6 || gh > body_h * 0.78 {
-            continue;
-        }
-        let bottom = gy + gh;
-        if bottom <= base - body_h * 0.2 {
-            it.sup = true;
-        } else if bottom >= base + body_h * 0.1 && gy >= base - body_h * 0.6 {
-            it.sub = true;
-        }
-    }
-    // A script hugs the text it marks ("Taha¹", "CO₂", "substrate⁴¹"): a flagged run of three or
-    // more items or over 8 characters is a smaller-type phrase on a mixed line (a byline next
-    // to a drop cap), and a flagged item with no unflagged neighbour within half the body height
-    // is no script either.
-    let mut order: Vec<usize> = (0..line.len()).collect();
-    order.sort_by(|&a, &b| line[a].item.x.total_cmp(&line[b].item.x));
-    let script = |p: &ProjectedTextItem| p.item.sup || p.item.sub;
-    let mut k = 0;
-    while k < order.len() {
-        if !script(&line[order[k]]) {
-            k += 1;
-            continue;
-        }
-        let mut e = k;
-        while e + 1 < order.len() && script(&line[order[e + 1]]) {
-            e += 1;
-        }
-        let chars: usize = order[k..=e]
-            .iter()
-            .map(|&i| {
-                line[i]
-                    .item
-                    .text
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .count()
-            })
-            .sum();
-        let near = |i: Option<&usize>, left: bool| {
-            i.is_some_and(|&i| {
-                let (a, b) = (&line[order[k]].item, &line[order[e]].item);
-                let n = &line[i].item;
-                let gap = if left {
-                    a.x - (n.x + n.width)
-                } else {
-                    n.x - (b.x + b.width)
-                };
-                !script(&line[i]) && gap <= body_h * 0.5
-            })
-        };
-        let hugs = near(k.checked_sub(1).and_then(|j| order.get(j)), true)
-            || near(order.get(e + 1), false);
-        if e - k + 1 >= 3 || chars > 8 || !hugs {
-            for &i in &order[k..=e] {
-                line[i].item.sup = false;
-                line[i].item.sub = false;
-            }
-        }
-        k = e + 1;
-    }
-}
-
-/// Keep every merged character in the pieces Markdown renders. Leading-dot
-/// continuations with the same style stay in one piece, preserving URLs and numbers.
-fn record_style_piece(prev: &mut TextItem, next: &TextItem, sep: &str) {
-    if prev.style_pieces.is_empty() {
-        let first = prev.clone();
-        prev.style_pieces.push(first);
-    }
-    let mut pieces = if next.style_pieces.is_empty() {
-        let piece = next.clone();
-        vec![piece]
-    } else {
-        next.style_pieces.clone()
-    };
-    if let (Some(last), Some(first)) = (prev.style_pieces.last_mut(), pieces.first())
-        && sep.is_empty()
-        && first.text.starts_with('.')
-        && same_emphasis(last, first)
-        && last.link == first.link
-        && !bidi::is_rtl_pieces([last.text.as_str(), first.text.as_str()])
-    {
-        let right = (last.x + last.width).max(first.x + first.width);
-        let bottom = (last.y + last.height).max(first.y + first.height);
-        last.x = last.x.min(first.x);
-        last.y = last.y.min(first.y);
-        last.width = right - last.x;
-        last.height = bottom - last.y;
-        last.text.push_str(&first.text);
-        pieces.remove(0);
-    }
-    prev.style_pieces.extend(pieces);
-}
-
-/// Whether two items render with the same inline emphasis.
-fn same_emphasis(a: &TextItem, b: &TextItem) -> bool {
-    is_bold_item(a) == is_bold_item(b)
-        && is_italic_item(a) == is_italic_item(b)
-        && is_strike_item(a) == is_strike_item(b)
-        && is_mono_item(a) == is_mono_item(b)
-        && a.underline == b.underline
-        && a.sup == b.sup
-        && a.sub == b.sub
-}
-
-/// Bold: for an item merged from differently-styled pieces, only when every piece is (a bold
-/// run-in lead merged with the plain sentence after it is not a bold line).
-pub(crate) fn is_bold_item(item: &TextItem) -> bool {
-    if !item.style_pieces.is_empty() {
-        return item.style_pieces.iter().all(is_bold_item);
-    }
-    font_is_bold(item.font_name.as_deref(), item.font_weight, item.font_flags)
-}
-
-pub(crate) fn is_italic_item(item: &TextItem) -> bool {
-    if !item.style_pieces.is_empty() {
-        return item.style_pieces.iter().all(is_italic_item);
-    }
-    font_is_italic(item.font_name.as_deref(), item.font_flags)
-}
-
-/// Bold from a font's flags (ForceBold), weight (600+) or name.
-pub(crate) fn font_is_bold(name: Option<&str>, weight: Option<i32>, flags: Option<i32>) -> bool {
-    flags.is_some_and(|f| f & PDF_FONT_FLAG_FORCE_BOLD != 0)
-        || weight.is_some_and(|w| w >= 600)
-        || name.is_some_and(|n| name_contains_any(n, BOLD_NAME_HINTS))
-}
-
-/// Italic from a font's flags or name.
-pub(crate) fn font_is_italic(name: Option<&str>, flags: Option<i32>) -> bool {
-    flags.is_some_and(|f| f & PDF_FONT_FLAG_ITALIC != 0)
-        || name.is_some_and(|n| name_contains_any(n, ITALIC_NAME_HINTS))
-}
-
-pub(crate) fn is_strike_item(item: &TextItem) -> bool {
-    item.strike
-}
-
-pub(crate) fn is_mono_item(item: &TextItem) -> bool {
-    if let Some(flags) = item.font_flags
-        && flags & PDF_FONT_FLAG_FIXED_PITCH != 0
-    {
-        return true;
-    }
-    if let Some(n) = &item.font_name
-        && name_contains_any(n, MONO_NAME_HINTS)
-    {
-        return true;
-    }
-    false
+    non_empty_lines >= FLOWING_MIN_LINES
+        && column_gap_lines < 2
+        && (wide_lines as f32 / non_empty_lines as f32) > FLOWING_WIDE_LINE_THRESHOLD
 }
 
 /// A footer is a centered one- to three-digit item below every other text item.
@@ -1820,44 +995,21 @@ mod bidi {
         )
     }
 
-    /// Strong left-to-right character. Deliberately *not* the complement of
-    /// [`is_rtl_char`]: digits, punctuation and whitespace are bidi-neutral and
-    /// must not vote on a line's base direction, or every "12.34 SAR" amount on an
-    /// Arabic invoice would drag its line back to LTR.
-    fn is_strong_ltr_char(c: char) -> bool {
-        c.is_alphabetic() && !is_rtl_char(c)
-    }
-
-    /// Base direction of a run of characters, decided by majority of
-    /// strong-direction characters. Neutral-only text (pure numbers, punctuation)
-    /// is LTR, which keeps every left-to-right document on exactly the path it took
-    /// before.
-    fn is_rtl_chars(chars: impl Iterator<Item = char>) -> bool {
+    /// Vote with strong directional characters only. ASCII runs cannot contain RTL text.
+    pub(super) fn is_rtl_pieces(pieces: [&str; 2]) -> bool {
+        if pieces.iter().all(|p| p.is_ascii()) {
+            return false;
+        }
         let mut rtl = 0usize;
         let mut ltr = 0usize;
-        for c in chars {
+        for c in pieces.into_iter().flat_map(str::chars) {
             if is_rtl_char(c) {
                 rtl += 1;
-            } else if is_strong_ltr_char(c) {
+            } else if c.is_alphabetic() {
                 ltr += 1;
             }
         }
         rtl > ltr
-    }
-
-    /// Base direction of a line still held as separate pieces, without joining
-    /// them first — line assembly needs the direction *before* it picks a join
-    /// order, and the pieces can be numerous.
-    ///
-    /// Every RTL character is non-ASCII, so a line whose pieces are all ASCII has
-    /// an RTL count of zero and cannot be RTL whatever its LTR count. `is_ascii` is
-    /// a byte-wise scan rather than per-`char` classification, which keeps this off
-    /// the hot path for left-to-right documents — the overwhelmingly common case.
-    pub(crate) fn is_rtl_pieces<'a>(pieces: impl IntoIterator<Item = &'a str> + Clone) -> bool {
-        if pieces.clone().into_iter().all(|p| p.is_ascii()) {
-            return false;
-        }
-        is_rtl_chars(pieces.into_iter().flat_map(str::chars))
     }
 }
 
@@ -1872,26 +1024,10 @@ pub(super) fn project_signals(
     }
 
     // Filter out items that are purely dots
-    let mut dot_count = 0usize;
-    projection_boxes.iter().for_each(|item| {
-        if item
-            .item
-            .text
-            .chars()
-            .all(|c| c == '.' || c == '·' || c == '•')
-        {
-            dot_count += 1;
-        }
-    });
-
-    if dot_count > 100 && (dot_count as f64) > (projection_boxes.len() as f64) * 0.05 {
-        projection_boxes.retain(|item| {
-            !item
-                .item
-                .text
-                .chars()
-                .all(|c| c == '.' || c == '·' || c == '•')
-        });
+    let dots = |p: &ProjectedTextItem| p.item.text.chars().all(|c| matches!(c, '.' | '·' | '•'));
+    let count = projection_boxes.iter().filter(|p| dots(p)).count();
+    if count > 100 && count as f64 > projection_boxes.len() as f64 * 0.05 {
+        projection_boxes.retain(|p| !dots(p));
     }
 
     // Round dimensions
@@ -1913,7 +1049,6 @@ pub(super) fn project_signals(
         median_height,
         page_width,
         page_height,
-        false,
     );
     if lines.is_empty() {
         return Vec::new();
@@ -1937,67 +1072,19 @@ pub(super) fn project_signals(
         let (mut anchor_left, mut anchor_right, mut anchor_center) =
             extract_block_anchors(&lines, block);
 
-        merge_nearby_anchor_groups(&mut anchor_left);
-        merge_nearby_anchor_groups(&mut anchor_right);
-        merge_nearby_anchor_groups(&mut anchor_center);
-
-        // Isolation filtering: remove vertically isolated anchor members
-        delta_min_filter(&mut anchor_left, &lines, page_height, 0.25);
-        delta_min_filter(&mut anchor_right, &lines, page_height, 0.17);
-        delta_min_filter(&mut anchor_center, &lines, page_height, 0.05);
-
-        // Intercept filtering: remove anchors crossed by other text
-        intercept_filter(&mut anchor_left, &lines);
-        intercept_filter(&mut anchor_right, &lines);
-        intercept_filter(&mut anchor_center, &lines);
-
-        // Try to align floating bboxes to nearby existing anchors
-        // Align floating items to nearby anchors. Use type-specific skip sets
-        // so items with e.g. only a left anchor can still be aligned to a right anchor.
-        let left_anchored: HashSet<(usize, usize)> = anchor_left
-            .values()
-            .flat_map(|v| v.iter().copied())
-            .collect();
-        try_align_floating(
-            &mut anchor_left,
-            &lines,
-            block,
-            &left_anchored,
-            4.0,
-            |item| item.x,
-            |item| anchor_key(item.x),
-        );
-        let right_anchored: HashSet<(usize, usize)> = anchor_right
-            .values()
-            .flat_map(|v| v.iter().copied())
-            .collect();
-        try_align_floating(
-            &mut anchor_right,
-            &lines,
-            block,
-            &right_anchored,
-            4.0,
-            |item| item.x + item.width,
-            |item| anchor_key(item.x + item.width),
-        );
-        let center_anchored: HashSet<(usize, usize)> = anchor_center
-            .values()
-            .flat_map(|v| v.iter().copied())
-            .collect();
-        try_align_floating(
-            &mut anchor_center,
-            &lines,
-            block,
-            &center_anchored,
-            4.0,
-            |item| item.x + item.width * 0.5,
-            |item| anchor_key(item.x + item.width * 0.5),
-        );
-
-        // Remove singletons
-        anchor_left.retain(|_, v| v.len() >= 2);
-        anchor_right.retain(|_, v| v.len() >= 2);
-        anchor_center.retain(|_, v| v.len() >= 2);
+        let left: fn(&TextItem) -> f32 = |it| it.x;
+        for (anchors, delta, x) in [
+            (&mut anchor_left, 0.25, left),
+            (&mut anchor_right, 0.17, |it| it.x + it.width),
+            (&mut anchor_center, 0.05, |it| it.x + it.width * 0.5),
+        ] {
+            merge_nearby_anchor_groups(anchors);
+            delta_min_filter(anchors, &lines, page_height, delta);
+            intercept_filter(anchors, &lines);
+            let anchored = anchors.values().flatten().copied().collect();
+            try_align_floating(anchors, &lines, block, &anchored, 4., x);
+            anchors.retain(|_, v| v.len() >= 2);
+        }
 
         // --- Flowing block detection ---
         if is_flowing_text_block(
@@ -2017,42 +1104,33 @@ pub(super) fn project_signals(
             continue;
         }
 
-        // --- Assign anchors to items in this block ---
-        for (anchor, members) in &anchor_left {
-            for &(li, bi) in members {
-                meta[li][bi].left_anchor = Some(*anchor);
+        // A box may be aligned at several edges. Keep the member counts used by LayoutNet.
+        for (kind, anchors) in [
+            (SnapKind::Left, &anchor_left),
+            (SnapKind::Right, &anchor_right),
+            (SnapKind::Center, &anchor_center),
+        ] {
+            for (&key, members) in anchors {
+                for &(li, bi) in members {
+                    let m = &mut meta[li][bi];
+                    match kind {
+                        SnapKind::Left => {
+                            m.left_anchor = Some(key);
+                            m.left_count = members.len();
+                        }
+                        SnapKind::Right => {
+                            m.right_anchor = Some(key);
+                            m.right_count = members.len();
+                        }
+                        SnapKind::Center => m.center_count = members.len(),
+                    }
+                }
             }
         }
-        for (anchor, members) in &anchor_right {
-            for &(li, bi) in members {
-                meta[li][bi].right_anchor = Some(*anchor);
-            }
-        }
-        for (anchor, members) in &anchor_center {
-            for &(li, bi) in members {
-                meta[li][bi].center_anchor = Some(*anchor);
-            }
-        }
-
-        // Resolve snap kind (strongest anchor wins; tie-break: left > right > center)
-        for meta_line in meta.iter_mut().take(block.end).skip(block.start) {
+        for meta_line in &mut meta[block.start..block.end] {
             for m in meta_line {
-                let left_count = m
-                    .left_anchor
-                    .and_then(|k| anchor_left.get(&k).map(|v| v.len()))
-                    .unwrap_or(0);
-                let right_count = m
-                    .right_anchor
-                    .and_then(|k| anchor_right.get(&k).map(|v| v.len()))
-                    .unwrap_or(0);
-                let center_count = m
-                    .center_anchor
-                    .and_then(|k| anchor_center.get(&k).map(|v| v.len()))
-                    .unwrap_or(0);
-                m.left_count = left_count;
-                m.right_count = right_count;
-                m.center_count = center_count;
-
+                let (left_count, right_count, center_count) =
+                    (m.left_count, m.right_count, m.center_count);
                 if left_count == 0 && right_count == 0 && center_count == 0 {
                     continue;
                 }
@@ -2078,120 +1156,53 @@ pub(super) fn project_signals(
             }
         }
 
-        // Fixup pass: In justified text columns, most items share both a left
-        // and right anchor. Items that lost their left anchor (e.g., indented
-        // first lines) get right-snapped, but they should render at their
-        // natural position. If a right anchor's members are overwhelmingly
-        // also left-anchored, right-only members are likely justified body text
-        // and should be unsnapped (rendered floating at natural x).
-        //
-        // Additional guard: the item's left x must be near the left x of the
-        // left-anchored members (within half a page width). This prevents
-        // unsnapping items in a different column that happen to share a right margin.
-        {
-            // For each right anchor: (total, has_left, median_left_x of left-anchored members)
-            let mut right_anchor_info: HashMap<i32, (usize, usize, f32)> = HashMap::new();
-            for (anchor_key, members) in &anchor_right {
-                let total = members.len();
-                let mut left_xs: Vec<f32> = Vec::new();
-                let mut has_left = 0usize;
-                for &(li, bi) in members {
-                    if meta[li][bi].left_anchor.is_some() {
-                        has_left += 1;
-                        left_xs.push(lines[li][bi].item.x);
-                    }
-                }
-                left_xs.sort_by(|a, b| a.total_cmp(b));
-                let median_x = if left_xs.is_empty() {
-                    0.0
-                } else {
-                    left_xs[left_xs.len() / 2]
-                };
-                right_anchor_info.insert(*anchor_key, (total, has_left, median_x));
+        // In justified columns a slightly indented line can share only its right edge with its neighbors.
+        for (&key, members) in &anchor_right {
+            if members.len() < 10 {
+                continue;
             }
-
-            for line_idx in block.start..block.end {
-                for (box_idx, m) in meta[line_idx].iter_mut().enumerate() {
-                    if m.snap != Some(SnapKind::Right) {
-                        continue;
-                    }
-                    // Only fix items with no left anchor
-                    if m.left_anchor.is_some() {
-                        continue;
-                    }
-                    let Some(right_key) = m.right_anchor else {
-                        continue;
-                    };
-                    let (total, has_left, median_left_x) = right_anchor_info
-                        .get(&right_key)
-                        .copied()
-                        .unwrap_or((0, 0, 0.0));
-                    // Require overwhelming majority (90%+) of members to have left anchors
-                    if total < 10 || (has_left as f64 / total as f64) < 0.9 {
-                        continue;
-                    }
-                    // Check that the item is near the same column as the left-anchored members
-                    let item_x = lines[line_idx][box_idx].item.x;
-                    let x_distance = (item_x - median_left_x).abs();
-                    if x_distance > page_width * 0.25 {
-                        continue;
-                    }
+            let mut xs: Vec<_> = members
+                .iter()
+                .filter(|&&(li, bi)| meta[li][bi].left_anchor.is_some())
+                .map(|&(li, bi)| lines[li][bi].item.x)
+                .collect();
+            if (xs.len() as f64 / members.len() as f64) < 0.9 {
+                continue;
+            }
+            xs.sort_by(f32::total_cmp);
+            let median_x = xs[xs.len() / 2];
+            for &(li, bi) in members {
+                let m = &mut meta[li][bi];
+                if m.snap == Some(SnapKind::Right)
+                    && m.right_anchor == Some(key)
+                    && m.left_anchor.is_none()
+                    && (lines[li][bi].item.x - median_x).abs() <= page_width * 0.25
+                {
                     m.snap = None;
                     m.right_anchor = None;
                 }
             }
         }
-
-        // Symmetric fixup: In multi-column layouts, short right-column lines
-        // may only have a left anchor (no right anchor) because their right
-        // edge doesn't align with full-width lines. Meanwhile, the full-width
-        // lines in the same left anchor group get right-snapped. The short
-        // lines get left-snapped and placed too far left.
-        //
-        // Detection: if a left anchor has many right-snapped members AND the
-        // anchor position is past the page midpoint (indicating right column),
-        // unsnap the remaining left-only members so they float and inherit
-        // correct positioning from forward anchors.
-        {
-            let page_mid_key = anchor_key(page_width * 0.4);
-
-            let mut left_anchor_info: HashMap<i32, (usize, usize)> = HashMap::new();
-            for (left_ak, members) in &anchor_left {
-                let total = members.len();
-                let mut right_snapped = 0usize;
-                for &(li, bi) in members {
-                    if meta[li][bi].snap == Some(SnapKind::Right) {
-                        right_snapped += 1;
-                    }
-                }
-                left_anchor_info.insert(*left_ak, (total, right_snapped));
+        // Short lines in a right-hand column float when most of their group snaps right.
+        for (&key, members) in &anchor_left {
+            if key < anchor_key(page_width * 0.4) || members.len() < 4 {
+                continue;
             }
-
-            for meta_line in meta.iter_mut().take(block.end).skip(block.start) {
-                for m in meta_line {
-                    if m.snap != Some(SnapKind::Left) {
-                        continue;
-                    }
-                    // Only fix items with no right anchor (short lines)
-                    if m.right_anchor.is_some() {
-                        continue;
-                    }
-                    let Some(left_key) = m.left_anchor else {
-                        continue;
-                    };
-                    // Only apply to items past the page midpoint (right column)
-                    if left_key < page_mid_key {
-                        continue;
-                    }
-                    let (total, right_snapped) =
-                        left_anchor_info.get(&left_key).copied().unwrap_or((0, 0));
-                    // Require a meaningful group where most members are right-snapped
-                    if total < 4 || (right_snapped as f64 / total as f64) < 0.5 {
-                        continue;
-                    }
+            let snapped = members
+                .iter()
+                .filter(|&&(li, bi)| meta[li][bi].snap == Some(SnapKind::Right))
+                .count();
+            if (snapped as f64 / members.len() as f64) < 0.5 {
+                continue;
+            }
+            for &(li, bi) in members {
+                let m = &mut meta[li][bi];
+                if m.snap == Some(SnapKind::Left)
+                    && m.left_anchor == Some(key)
+                    && m.right_anchor.is_none()
+                {
                     m.snap = None;
                     m.left_anchor = None;
-                    m.force_unsnapped = true;
                 }
             }
         }
@@ -2224,37 +1235,27 @@ pub(super) fn project_signals(
     }
 
     // XY-cut leaves of the page: an item's leaf id numbers the leaves in the order items first reach them.
-    clean_projected_items(&mut flattened, page_width, page_height);
-    let region = xy_cut(&flattened, page_width, page_height, &[]);
-    let mut leaves: Vec<(Vec<u16>, Vec<usize>)> = Vec::new();
-    xy_walk_leaves(&region, &mut Vec::new(), &mut leaves);
-    let mut leaf_boxes: Vec<([f32; 2], &Vec<u16>)> = Vec::new();
-    for (path, indices) in &leaves {
-        for &i in indices {
-            if let Some(it) = flattened.get(i) {
-                leaf_boxes.push(([it.orig_x, it.orig_y], path));
-            }
+    clean_projected_items(&mut flattened);
+    let leaves = xy_cut(&flattened, page_width, page_height);
+    let coord = |x: f32, y: f32| ((x * 10.0).round() as i64, (y * 10.0).round() as i64);
+    let mut leaf_at = HashMap::new();
+    for (leaf, indices) in leaves.iter().enumerate() {
+        for &idx in indices {
+            let item = &flattened[idx];
+            leaf_at
+                .entry(coord(item.orig_x, item.orig_y))
+                .or_insert(leaf);
         }
     }
-    let r1 = |v: f32| (v * 10.0).round() as i64;
-    let mut ids: Vec<&Vec<u16>> = Vec::new();
+    let mut ids = HashMap::new();
     for item in &mut out {
         // Items without text or area are not units and take no id.
         if item.text.trim().is_empty() || item.bx[2] <= 0.0 || item.bx[3] <= 0.0 {
             continue;
         }
-        let path = leaf_boxes
-            .iter()
-            .find(|(b, _)| r1(b[0]) == r1(item.bx[0]) && r1(b[1]) == r1(item.bx[1]))
-            .map(|l| l.1);
-        if let Some(path) = path {
-            item.leaf = match ids.iter().position(|q| *q == path) {
-                Some(i) => i as f32,
-                None => {
-                    ids.push(path);
-                    (ids.len() - 1) as f32
-                }
-            };
+        if let Some(&leaf) = leaf_at.get(&coord(item.bx[0], item.bx[1])) {
+            let next = ids.len();
+            item.leaf = *ids.entry(leaf).or_insert(next) as f32;
         }
     }
     out
@@ -2266,34 +1267,6 @@ pub struct Rect {
     pub y: f32,
     pub width: f32,
     pub height: f32,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Region {
-    // The region tree keeps its geometry; only leaf membership is read here.
-    #[allow(dead_code)]
-    pub bbox: Rect,
-    pub kind: RegionKind,
-}
-
-#[derive(Debug, Clone)]
-pub enum RegionKind {
-    Leaf {
-        item_indices: Vec<usize>,
-    },
-    Split {
-        #[allow(dead_code)]
-        axis: CutAxis,
-        children: Vec<Region>,
-    },
-}
-
-impl Default for RegionKind {
-    fn default() -> Self {
-        RegionKind::Leaf {
-            item_indices: Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2409,6 +1382,12 @@ struct CutCandidate {
     score: f32,
 }
 
+impl CutCandidate {
+    fn is_histogram(self) -> bool {
+        self.axis == CutAxis::Vertical && (self.score - 1.0e9).abs() < 1.0
+    }
+}
+
 /// Character-weighted contribution of an item to the projection. Headings get
 /// roughly the same weight as the body text they're competing with, instead of
 /// being amplified by their bbox area.
@@ -2501,21 +1480,12 @@ fn xy_distinct_lines(items: &[ProjectedTextItem], idxs: &[usize], median_h: f32)
 
 /// Find the best valley along `axis` inside `bbox` for the given items. The
 /// returned position is in absolute page coordinates.
-///
-/// `figures` is the set of figure-region rectangles on the page. Any figure
-/// that intersects `bbox` is stamped into the density projection like a giant
-/// opaque text block — its perpendicular extent (clipped to `bbox`) is added
-/// to each bucket it covers along `axis`. This makes the recursion prefer
-/// cuts *around* figures rather than slicing through them (which is the
-/// motivating fix for academic-paper page-1 layouts where a figure straddles
-/// both columns).
 fn xy_find_best_cut(
     items: &[ProjectedTextItem],
     idxs: &[usize],
     bbox: &Rect,
     axis: CutAxis,
     median_h: f32,
-    figures: &[Rect],
 ) -> Option<CutCandidate> {
     let (origin, length) = match axis {
         CutAxis::Horizontal => (bbox.y, bbox.height),
@@ -2540,33 +1510,6 @@ fn xy_find_best_cut(
         let b0 = b0_f.max(0.0) as usize;
         let b1 = (b1_f.max(b0_f + 1.0) as usize).min(n_buckets);
         // An item or figure past the box's far edge starts after the last bucket and adds nothing.
-        for slot in &mut density[b0.min(b1)..b1] {
-            *slot += weight;
-        }
-    }
-
-    // Stamp figures into the projection as opaque obstacles. A figure that
-    // intersects `bbox` adds density to each axis-parallel bucket it spans;
-    // weight = its perpendicular extent (clipped to bbox) so figures behave
-    // like very wide/tall pseudo-items relative to text. The valley search
-    // naturally finds cuts adjacent to figures rather than through them.
-    for fig in figures {
-        let fx0 = fig.x.max(bbox.x);
-        let fy0 = fig.y.max(bbox.y);
-        let fx1 = (fig.x + fig.width).min(bbox.x + bbox.width);
-        let fy1 = (fig.y + fig.height).min(bbox.y + bbox.height);
-        if fx1 <= fx0 || fy1 <= fy0 {
-            continue;
-        }
-        let (c0, c1, perp) = match axis {
-            CutAxis::Horizontal => (fy0, fy1, fx1 - fx0),
-            CutAxis::Vertical => (fx0, fx1, fy1 - fy0),
-        };
-        let weight = perp.max(1.0);
-        let b0_f = ((c0 - origin) / bucket_pt).floor();
-        let b1_f = ((c1 - origin) / bucket_pt).ceil();
-        let b0 = b0_f.max(0.0) as usize;
-        let b1 = (b1_f.max(b0_f + 1.0) as usize).min(n_buckets);
         for slot in &mut density[b0.min(b1)..b1] {
             *slot += weight;
         }
@@ -2613,14 +1556,7 @@ fn xy_find_best_cut(
                 let score = width as f32 * depth;
                 let mid = (s as f32 + e as f32) * 0.5;
                 let position = origin + mid * bucket_pt;
-                // Density-stamping alone isn't always enough to push the
-                // gutter inside a table region below threshold — the
-                // inter-cell gaps win on tables with sparsely-filled cells
-                // (docs 120/180/150). Hard-reject any cut line that passes
-                // strictly through an obstacle rect intersecting `bbox`.
-                if !cut_line_passes_through_obstacle(axis, position, bbox, figures)
-                    && best.as_ref().is_none_or(|b| score > b.score)
-                {
+                if best.as_ref().is_none_or(|b| score > b.score) {
                     best = Some(CutCandidate {
                         axis,
                         position,
@@ -2635,80 +1571,21 @@ fn xy_find_best_cut(
     best
 }
 
-/// Hard-reject companion to the density-stamping in `xy_find_best_cut`.
-/// Density-stamping makes the recursion *prefer* cuts around obstacles, but
-/// sparsely-filled tables (docs 120/180/150) have inter-cell gaps that still
-/// score better than the stamped obstacle band. Returns true iff the cut
-/// line at `position` strictly passes through any obstacle that intersects
-/// `bbox`.
-fn cut_line_passes_through_obstacle(
-    axis: CutAxis,
-    position: f32,
-    bbox: &Rect,
-    obstacles: &[Rect],
-) -> bool {
-    // Tolerance: a cut whose position lands within ~1pt of an obstacle's
-    // edge is allowed (the obstacle's edge is itself a natural cut line).
-    const EDGE_TOLERANCE_PT: f32 = 1.0;
-    for ob in obstacles {
-        // Skip obstacles that don't intersect bbox at all.
-        let ox0 = ob.x.max(bbox.x);
-        let oy0 = ob.y.max(bbox.y);
-        let ox1 = (ob.x + ob.width).min(bbox.x + bbox.width);
-        let oy1 = (ob.y + ob.height).min(bbox.y + bbox.height);
-        if ox1 <= ox0 || oy1 <= oy0 {
-            continue;
-        }
-        let through = match axis {
-            CutAxis::Vertical => {
-                position > ox0 + EDGE_TOLERANCE_PT && position < ox1 - EDGE_TOLERANCE_PT
-            }
-            CutAxis::Horizontal => {
-                position > oy0 + EDGE_TOLERANCE_PT && position < oy1 - EDGE_TOLERANCE_PT
-            }
-        };
-        if through {
-            return true;
-        }
-    }
-    false
-}
-
 fn xy_split_bbox(bbox: &Rect, cut: &CutCandidate) -> (Rect, Rect) {
+    let (mut first, mut second) = (*bbox, *bbox);
     match cut.axis {
         CutAxis::Horizontal => {
-            let top_h = (cut.position - bbox.y).max(0.0);
-            let top = Rect {
-                x: bbox.x,
-                y: bbox.y,
-                width: bbox.width,
-                height: top_h,
-            };
-            let bot = Rect {
-                x: bbox.x,
-                y: cut.position,
-                width: bbox.width,
-                height: (bbox.height - top_h).max(0.0),
-            };
-            (top, bot)
+            first.height = (cut.position - bbox.y).max(0.0);
+            second.y = cut.position;
+            second.height = (bbox.height - first.height).max(0.0);
         }
         CutAxis::Vertical => {
-            let left_w = (cut.position - bbox.x).max(0.0);
-            let left = Rect {
-                x: bbox.x,
-                y: bbox.y,
-                width: left_w,
-                height: bbox.height,
-            };
-            let right = Rect {
-                x: cut.position,
-                y: bbox.y,
-                width: (bbox.width - left_w).max(0.0),
-                height: bbox.height,
-            };
-            (left, right)
+            first.width = (cut.position - bbox.x).max(0.0);
+            second.x = cut.position;
+            second.width = (bbox.width - first.width).max(0.0);
         }
     }
+    (first, second)
 }
 
 /// Minimum fraction of region width a banner band must cover.
@@ -2716,98 +1593,108 @@ const XY_BANNER_WIDTH_FRACTION: f32 = 0.6;
 /// Banner clearance gap above/below in multiples of median line height.
 const XY_BANNER_CLEARANCE_FACTOR: f32 = 1.5;
 
-/// Detect a "banner" y-band — one or more vertically-adjacent wide text bands
-/// (≥ `XY_BANNER_WIDTH_FRACTION` of bbox width) flanked by a clear vertical
-/// gap from the rest of the content. Returns an H-cut that isolates the banner
-/// from neighboring content.
-///
-/// Motivating case: a full-width centered title + authors block above a 2-
-/// column body where a figure straddles both columns. Density-based XY-cut
-/// can't separate them because the figure prevents any clean V-cut and there's
-/// no obvious H-valley between the banner and the body. The banner detector
-/// runs first and force-cuts just below the banner stack, freeing the
-/// recursion to find normal column gutters in the lower region.
-///
-/// Also helps mid-document section headings that span the full content width:
-/// a wide centered "5 Conclusion" line above a 2-column body would otherwise
-/// get pulled into one column.
-/// Fallback column-gutter detector for cases where the density-based V-cut
-/// search finds no valley — typically because a column-spanning element
-/// (wide heading, figure, table) fills the gutter at one y-band and inflates
-/// the projection at the gutter's x. Detects 2+ column structure by clustering
-/// the left edges of "narrow" lines (lines that don't span the full region
-/// width). When two clusters with ≥`XY_COLUMN_MIN_LINES_PER_PEAK` lines each
-/// are separated by ≥`XY_COLUMN_MIN_GAP_FRACTION × bbox.width`, returns a
-/// V-cut at the midpoint between them with a high score so it beats any
-/// density-based cut except banner.
-/// Per-column fill for a candidate peak set: per y-band covered x-span /
-/// slot width, averaged per column. Returns `(min_fill, band-count-weighted
-/// avg_fill)`, the same statistics as `xy_find_column_cut`'s main fill gate.
-/// `sorted` must be y-then-x sorted item indices; `peaks` left→right.
-fn xy_peak_fill_stats(
+// A band is measured from its first baseline, so a sequence of small offsets cannot bridge two rows.
+fn y_bands<'a>(
+    items: &'a [ProjectedTextItem],
+    mut sorted: &'a [usize],
+    tolerance: f32,
+) -> impl Iterator<Item = &'a [usize]> {
+    std::iter::from_fn(move || {
+        let &first = sorted.first()?;
+        let y = items[first].item.y;
+        let n = 1 + sorted[1..]
+            .iter()
+            .take_while(|&&i| (items[i].item.y - y).abs() <= tolerance)
+            .count();
+        let band;
+        (band, sorted) = sorted.split_at(n);
+        Some(band)
+    })
+}
+
+fn sorted_by_baseline(items: &[ProjectedTextItem], indices: &[usize]) -> Vec<usize> {
+    let mut sorted = indices.to_vec();
+    sorted.sort_by(|&a, &b| {
+        let (a, b) = (&items[a].item, &items[b].item);
+        a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x))
+    });
+    sorted
+}
+
+#[derive(Clone, Copy, Default)]
+struct ColumnFill {
+    bands: usize,
+    covered: f32,
+    math: usize,
+    formula: usize,
+}
+
+impl ColumnFill {
+    fn mean(self) -> f32 {
+        self.covered / self.bands.max(1) as f32
+    }
+
+    fn summary(columns: &[Self]) -> (f32, f32) {
+        let mut min = f32::INFINITY;
+        let mut sum = 0.;
+        let mut bands = 0.;
+        for c in columns.iter().filter(|c| c.bands > 0) {
+            min = min.min(c.mean());
+            sum += c.mean() * c.bands as f32;
+            bands += c.bands as f32;
+        }
+        (
+            min,
+            if bands > 0. {
+                sum / bands
+            } else {
+                f32::INFINITY
+            },
+        )
+    }
+}
+
+// Measure how much of each candidate column is occupied on each baseline. Sparse columns
+// can indicate a table, equation numbers, or labels within a figure.
+fn column_fills(
     items: &[ProjectedTextItem],
     sorted: &[usize],
     peaks: &[(f32, usize)],
-    band_tol: f32,
-    bucket_pt: f32,
+    tolerance: f32,
     max_x: f32,
-) -> (f32, f32) {
-    let n = peaks.len();
-    let mut covered_sum = vec![0.0f32; n];
-    let mut band_count = vec![0usize; n];
-    let mut kk = 0;
-    while kk < sorted.len() {
-        let by = items[sorted[kk]].item.y;
-        let mut jj = kk;
-        while jj < sorted.len() && (items[sorted[jj]].item.y - by).abs() <= band_tol {
-            jj += 1;
-        }
-        let mut lo_x = vec![f32::INFINITY; n];
-        let mut hi_x = vec![f32::NEG_INFINITY; n];
-        for &idx in &sorted[kk..jj] {
-            let it = &items[idx].item;
-            if !it.x.is_finite() {
+    classify_math: bool,
+) -> Vec<ColumnFill> {
+    let mut columns = vec![ColumnFill::default(); peaks.len()];
+    let mut spans = Vec::new();
+    for band in y_bands(items, sorted, tolerance) {
+        spans.clear();
+        spans.resize(peaks.len(), (f32::INFINITY, f32::NEG_INFINITY, true, true));
+        for &idx in band {
+            let item = &items[idx].item;
+            if !item.x.is_finite() {
                 continue;
             }
-            let mut c = 0;
-            while c + 1 < n && it.x >= peaks[c + 1].0 - bucket_pt {
-                c += 1;
-            }
-            lo_x[c] = lo_x[c].min(it.x);
-            hi_x[c] = hi_x[c].max(it.x + it.width.max(0.0));
-        }
-        for c in 0..n {
-            if hi_x[c] > lo_x[c] {
-                let col_w = if c + 1 < n {
-                    peaks[c + 1].0 - peaks[c].0
-                } else {
-                    max_x - peaks[c].0
-                };
-                if col_w > 1.0 {
-                    covered_sum[c] += ((hi_x[c] - lo_x[c]) / col_w).min(1.0);
-                    band_count[c] += 1;
-                }
+            let col = peaks[1..].partition_point(|p| item.x >= p.0 - XY_COLUMN_BUCKET_PT);
+            let (left, right, math, formula) = &mut spans[col];
+            *left = left.min(item.x);
+            *right = right.max(item.x + item.width.max(0.));
+            if classify_math {
+                let equation = is_equation_number(&item.text);
+                *math &= equation;
+                *formula &= equation || is_formula_fragment(&item.text);
             }
         }
-        kk = jj;
-    }
-    let mut min_fill = f32::INFINITY;
-    let mut weighted_sum = 0.0f32;
-    let mut weighted_n = 0.0f32;
-    for c in 0..n {
-        if band_count[c] > 0 {
-            let f = covered_sum[c] / band_count[c] as f32;
-            min_fill = min_fill.min(f);
-            weighted_sum += f * band_count[c] as f32;
-            weighted_n += band_count[c] as f32;
+        for (i, &(left, right, math, formula)) in spans.iter().enumerate() {
+            let width = peaks.get(i + 1).map_or(max_x, |p| p.0) - peaks[i].0;
+            if right > left && width > 1. {
+                columns[i].covered += ((right - left) / width).min(1.);
+                columns[i].bands += 1;
+                columns[i].math += usize::from(math);
+                columns[i].formula += usize::from(formula);
+            }
         }
     }
-    let avg_fill = if weighted_n > 0.0 {
-        weighted_sum / weighted_n
-    } else {
-        f32::INFINITY
-    };
-    (min_fill, avg_fill)
+    columns
 }
 
 fn xy_find_column_cut(
@@ -2821,55 +1708,17 @@ fn xy_find_column_cut(
         return None;
     }
 
-    // Identify "line-start" items: within each y-band, the first item of
-    // each horizontal run is a line-start. PDFium routinely emits mid-line
-    // word-cluster fragments as separate items; counting all of them in
-    // the histogram denominator dilutes the column-dominance ratio so the
-    // wide-side probe never trips after a footer-peel H-cut. A 2-column
-    // line at the same baseline contributes TWO line-starts (one per
-    // column) because the inter-column gutter exceeds `gutter_gap`, so we
-    // don't collapse a band to its single leftmost item.
+    // Count each horizontal run once per baseline, including runs on opposite sides of a gutter.
     let band_tol = (median_h * 0.5).max(2.0);
-    // OCR items are whole detected lines, not PDF word fragments: two of them in one band
-    // are split at a column gutter (or a cell boundary, which the fill gate below handles),
-    // never at a word space. Scans' tight gutters (~0.6-0.8 line heights on newspaper pages)
-    // fail the native one-line-height test, and the near-start rescue needs sub-point edge
-    // alignment that OCR boxes don't have, so N-column scans were read row by row.
-    let ocr_items = idxs
-        .iter()
-        .filter(|&&i| items[i].item.confidence.is_some())
-        .count();
-    let gutter_gap = if ocr_items * 2 > idxs.len() {
-        (median_h * 0.5).max(4.0)
-    } else {
-        median_h.max(4.0)
-    };
+    let gutter_gap = (median_h * 0.5).max(4.0);
 
-    let mut sorted: Vec<usize> = idxs.to_vec();
-    sorted.sort_by(|&a, &b| {
-        items[a]
-            .item
-            .y
-            .total_cmp(&items[b].item.y)
-            .then(items[a].item.x.total_cmp(&items[b].item.x))
-    });
-
+    let sorted = sorted_by_baseline(items, idxs);
     let mut line_starts: Vec<f32> = Vec::with_capacity(idxs.len() / 2);
-    // Items whose gap to the previous item falls just under `gutter_gap` but
-    // clearly above word-gap range. A tight column gutter (e.g. ~9pt at
-    // median_h=10) fails the strict test on justified lines whose left column
-    // runs right up to the gutter; these get a second chance below if their x
-    // aligns with a column peak that has strict evidence.
+    // Reconsider tight gaps later if their starts align across multiple baselines.
     let mut near_starts: Vec<f32> = Vec::new();
     let near_gap_floor = gutter_gap * 0.6;
-    let mut k = 0;
-    while k < sorted.len() {
-        let band_y = items[sorted[k]].item.y;
-        let mut j = k;
-        while j < sorted.len() && (items[sorted[j]].item.y - band_y).abs() <= band_tol {
-            j += 1;
-        }
-        let mut band_items: Vec<usize> = sorted[k..j].to_vec();
+    for band in y_bands(items, &sorted, band_tol) {
+        let mut band_items = band.to_vec();
         band_items.sort_by(|&a, &b| items[a].item.x.total_cmp(&items[b].item.x));
         let mut prev_right = f32::NEG_INFINITY;
         for &idx in &band_items {
@@ -2887,7 +1736,6 @@ fn xy_find_column_cut(
                 prev_right = right;
             }
         }
-        k = j;
     }
 
     if line_starts.len() < 8 {
@@ -2921,78 +1769,43 @@ fn xy_find_column_cut(
         }
     }
 
-    // Peak-aligned rescue for tight gutters: a near-gap start only counts
-    // when it lands at (nearly) the same x as existing strict-evidence
-    // starts. A column left edge aligns to sub-point precision across
-    // bands; word-gap "rivers" in justified text jitter by several points —
-    // a looser bucket-width match here let rivers stack onto stray strict
-    // starts and manufacture a fake second column inside narrow justified
-    // prose. Require near-exact agreement with at least 2 strict starts.
-    let mut rescued = 0usize;
-    let mut counted_starts: Vec<f32> = line_starts.clone();
-    if !near_starts.is_empty() {
-        const RESCUE_ALIGN_TOL_PT: f32 = 1.5;
-        for &x in &near_starts {
-            let support = line_starts
-                .iter()
-                .filter(|&&s| (s - x).abs() <= RESCUE_ALIGN_TOL_PT)
-                .count();
-            if support >= 2 {
-                let b = (((x - min_x) / bucket_pt).floor()).max(0.0) as usize;
-                if b < n_buckets {
-                    hist[b] += 1;
-                    rescued += 1;
-                    counted_starts.push(x);
-                }
+    // Require two strict starts within 1.5 points so justified word gaps cannot create a column.
+    let mut counted_starts = line_starts.clone();
+    for x in near_starts {
+        if line_starts
+            .iter()
+            .filter(|&&s| (s - x).abs() <= 1.5)
+            .nth(1)
+            .is_some()
+        {
+            let b = ((x - min_x) / bucket_pt).floor().max(0.0) as usize;
+            if let Some(bucket) = hist.get_mut(b) {
+                *bucket += 1;
+                counted_starts.push(x);
             }
         }
     }
-    let n_starts = line_starts.len() + rescued;
+    let n_starts = counted_starts.len();
 
     // Cluster adjacent occupied buckets into peaks. A peak is a contiguous
     // run of buckets with ≥1 count, merged through gaps of ≤2 zero buckets
     // (~10pt) to absorb slight intra-column drift.
     let mut peaks: Vec<(f32, usize)> = Vec::new(); // (x_center, item_count)
-    let mut i = 0;
-    while i < n_buckets {
-        if hist[i] == 0 {
-            i += 1;
-            continue;
-        }
-        let s = i;
-        let mut total = 0usize;
-        let mut last_nonzero = i;
-        let mut j = i;
-        while j < n_buckets {
-            if hist[j] > 0 {
-                total += hist[j];
-                last_nonzero = j;
-                j += 1;
-            } else if j - last_nonzero <= 2 {
-                j += 1;
-            } else {
-                break;
-            }
-        }
-        let x_center = min_x + bucket_pt * (s as f32 + last_nonzero as f32 + 1.0) * 0.5;
-        peaks.push((x_center, total));
-        i = j;
+    let occupied: Vec<_> = hist
+        .iter()
+        .enumerate()
+        .filter(|(_, count)| **count != 0)
+        .collect();
+    for group in occupied.chunk_by(|a, b| b.0 - a.0 <= 3) {
+        let start = group[0].0 as f32;
+        let end = group[group.len() - 1].0 as f32;
+        let center = min_x + bucket_pt * (start + end + 1.0) * 0.5;
+        peaks.push((center, group.iter().map(|(_, count)| **count).sum()));
     }
 
-    // Keep only "strong" peaks. A real column edge is sat-stacked by many
-    // lines at the same left x; spurious peaks (a stray indented quote, a
-    // numbered marker, etc.) carry only a few lines.
+    // Preserve unfiltered peaks to identify sparse tables.
     let raw_counts: Vec<(f32, usize)> = peaks.clone();
-    // Adaptive minimum: scale with how many line-starts the band actually has.
-    // The static `XY_COLUMN_MIN_LINES_PER_PEAK = 10` floor is meant to drop
-    // indented-paragraph false peaks (a handful of lines) on a large region,
-    // but on smaller regions it can drop legitimate column peaks too. For a
-    // body region with ~36 lines split across 2 columns, each peak only
-    // carries 5–6 line-starts after the histogram spreads them across the
-    // page width — well under 10. Use `max(line_starts / 6, 4)`: still rules
-    // out the tiny indent peaks, but a 2-column region with ~5 lines/peak
-    // qualifies. Capped by `XY_COLUMN_MIN_LINES_PER_PEAK` so large regions
-    // keep the stricter floor.
+    // Small columns have fewer stacked starts. Cap the support threshold on large pages.
     let adaptive_min = (n_starts / 6).clamp(4, XY_COLUMN_MIN_LINES_PER_PEAK);
     peaks.retain(|(_, c)| *c >= adaptive_min);
     if peaks.len() < 2 {
@@ -3014,10 +1827,14 @@ fn xy_find_column_cut(
                 // whose short columns fell under `adaptive_min` (newspaper
                 // pages, multi-column TOCs) matches the peak shape but fills
                 // its slots nearly edge-to-edge.
-                let mut raw_peaks = raw_counts.clone();
-                raw_peaks.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let (min_fill, avg_fill) =
-                    xy_peak_fill_stats(items, &sorted, &raw_peaks, band_tol, bucket_pt, max_x);
+                let (min_fill, avg_fill) = ColumnFill::summary(&column_fills(
+                    items,
+                    &sorted,
+                    &raw_counts,
+                    band_tol,
+                    max_x,
+                    false,
+                ));
                 let sparse = (min_fill.is_finite() && min_fill < 0.38)
                     || (avg_fill.is_finite() && avg_fill < XY_COLUMN_MIN_FILL);
                 if sparse {
@@ -3029,39 +1846,16 @@ fn xy_find_column_cut(
     }
     peaks.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    // Tabular layouts produce 3+ strong peaks (one per cell column). Real
-    // page columns have exactly 2 dominant peaks (left edge of col 1, left
-    // edge of col 2) — even multi-paragraph indents are sub-peaks weak
-    // enough to drop out under the min_per_peak filter. Bail when we see
-    // more than 2 strong peaks so we don't slice tables.
-    // Tabular layouts produce 3+ strong peaks with comparable counts. But a
-    // real 2-column page can also produce 3+ peaks when a centered float
-    // (caption, sub-heading stack, pull-quote) sits between the columns and
-    // contributes line-starts at a mid x. Distinguish: if the top-2 peaks
-    // by count dominate the remainder, keep them and drop the rest;
-    // otherwise (top-3 are comparable → tabular) bail.
+    // Retain balanced columns, or just the two dominant columns when the other peaks look like floats.
     if peaks.len() > 2 {
         let mut by_count = peaks.clone();
         by_count.sort_by_key(|p| std::cmp::Reverse(p.1));
         let third = by_count[2].1 as f32;
         let second = by_count[1].1 as f32;
         let largest = by_count[0].1 as f32;
-        if second <= 0.0 || third / second >= XY_COLUMN_PEAK_BALANCE_RATIO {
-            // 3+ comparable peaks. Two shapes produce this: a genuine
-            // N-column prose layout (newspaper / magazine / multi-col
-            // reference list) or a data table. We can't bail on both —
-            // bailing leaves N-column prose joined line-by-line, which the
-            // borderless table detector then shreds into a fake table.
-            // Keep every peak balanced against the largest and let the
-            // gap logic cut the leftmost gutter; recursion re-runs on each
-            // side and peels the remaining columns one at a time. The
-            // downstream dominance + min-gap guards still reject tables
-            // whose cells don't tightly left-cluster (numeric columns are
-            // typically right-aligned / centered, so they never form
-            // strong left-edge peaks and fail dominance here).
-            peaks.retain(|(_, c)| {
-                largest <= 0.0 || (*c as f32) / largest >= XY_COLUMN_PEAK_BALANCE_RATIO
-            });
+        if third / second >= XY_COLUMN_PEAK_BALANCE_RATIO {
+            // Occupied widths below distinguish multi-column prose from tabular cells.
+            peaks.retain(|(_, c)| (*c as f32) / largest >= XY_COLUMN_PEAK_BALANCE_RATIO);
             if peaks.len() < 2 {
                 return None;
             }
@@ -3073,233 +1867,51 @@ fn xy_find_column_cut(
             peaks = top2;
         }
     }
-    // Fill-density gate: prose columns fill each inter-peak slot nearly
-    // edge-to-edge; table cells leave wide whitespace. Applies to ALL peak
-    // counts including 2 — a 2-col label/value table (description list)
-    // produces the same two left-edge peaks as 2-col prose, and slicing it
-    // strands each half in its own leaf where no table detector can see
-    // the rows whole. Per band, measure each column's covered span / slot
-    // width; if too sparse, treat as a table and bail.
-    {
-        let mut n = peaks.len();
-        let mut covered_sum = vec![0.0f32; n];
-        let mut band_count = vec![0usize; n];
-        // Bands where everything in the column is display math or an
-        // equation number (`math_bands`), or that plus formula fragments the
-        // math pass left as text (`formula_bands`).
-        let mut math_bands = vec![0usize; n];
-        let mut formula_bands = vec![0usize; n];
-        let mut kk = 0;
-        while kk < sorted.len() {
-            let by = items[sorted[kk]].item.y;
-            let mut jj = kk;
-            while jj < sorted.len() && (items[sorted[jj]].item.y - by).abs() <= band_tol {
-                jj += 1;
-            }
-            let mut lo_x = vec![f32::INFINITY; n];
-            let mut hi_x = vec![f32::NEG_INFINITY; n];
-            let mut all_math = vec![true; n];
-            let mut all_formula = vec![true; n];
-            for &idx in &sorted[kk..jj] {
-                let it = &items[idx].item;
-                if !it.x.is_finite() {
-                    continue;
-                }
-                // Peak centers are bucket-quantized, so a column's items can
-                // start up to a bucket left of its peak center; without the
-                // slack they all bin into the previous slot and that column
-                // reads as empty (its sparse cells never get fill-checked).
-                let mut c = 0;
-                while c + 1 < n && it.x >= peaks[c + 1].0 - bucket_pt {
-                    c += 1;
-                }
-                lo_x[c] = lo_x[c].min(it.x);
-                hi_x[c] = hi_x[c].max(it.x + it.width.max(0.0));
-                let math = it.math || is_equation_number(&it.text);
-                all_math[c] &= math;
-                all_formula[c] &= math || is_formula_fragment(&it.text);
-            }
-            for c in 0..n {
-                if hi_x[c] > lo_x[c] {
-                    let col_w = if c + 1 < n {
-                        peaks[c + 1].0 - peaks[c].0
-                    } else {
-                        max_x - peaks[c].0
-                    };
-                    if col_w > 1.0 {
-                        covered_sum[c] += ((hi_x[c] - lo_x[c]) / col_w).min(1.0);
-                        band_count[c] += 1;
-                        if all_math[c] {
-                            math_bands[c] += 1;
-                        }
-                        if all_formula[c] {
-                            formula_bands[c] += 1;
-                        }
-                    }
-                }
-            }
-            kk = jj;
-        }
-        // Two-part gate that distinguishes prose columns from tables:
-        //
-        //   1. min_fill floor (MIN_FILL_HARD_FLOOR = 0.38) — rejects
-        //      pages where any column has narrow text in many bands
-        //      (e.g. table with numeric column). Real tables have
-        //      at least one column with fill ≤ 0.36.
-        //   2. Band-count-weighted avg_fill ≥ XY_COLUMN_MIN_FILL —
-        //      catches table layouts where ALL columns are uniformly
-        //      narrow (no column dominates the weighted average).
-        //
-        // Both must pass. The min-only gate was too brittle: a real
-        // 3-column prose page with one page-bottom column having ~4
-        // bands of short text dragged the min below 0.55 even though
-        // every meaningful column was clearly prose. The avg-only
-        // gate let through tables where the narrow column had enough
-        // bands to be informative but its weight was diluted by
-        // wider neighboring columns.
-        let mut min_fill = f32::INFINITY;
-        let mut weighted_sum = 0.0f32;
-        let mut weighted_n = 0.0f32;
-        let mut per_col_fill: Vec<f32> = Vec::with_capacity(n);
-        for c in 0..n {
-            if band_count[c] > 0 {
-                let f = covered_sum[c] / band_count[c] as f32;
-                per_col_fill.push(f);
-                min_fill = min_fill.min(f);
-                weighted_sum += f * band_count[c] as f32;
-                weighted_n += band_count[c] as f32;
-            }
-        }
-        let mut avg_fill = if weighted_n > 0.0 {
-            weighted_sum / weighted_n
-        } else {
-            f32::INFINITY
-        };
-        const MIN_FILL_HARD_FLOOR: f32 = 0.38;
-        // Figure-scatter phantom column: on a 2-column page with an embedded
-        // plot (scatter cloud, axis tick labels), the plot's x-spread items
-        // form a third peak that is BOTH sparsely-banded (far fewer text rows
-        // than the real columns) and low-fill. Left in, it drags min_fill
-        // under the floor and flips the whole region to `tabular`, suppressing
-        // the genuine column split. A real narrow table column instead has a
-        // band count comparable to its siblings (one cell per row), so the
-        // band-count ratio cleanly separates the two. Drop phantom peaks when
-        // ≥2 well-filled columns survive, then re-run the gate on them.
-        if n > 2 {
-            let max_bands = band_count.iter().copied().max().unwrap_or(0);
-            if max_bands > 0 {
-                let band_floor =
-                    (max_bands as f32 * XY_COLUMN_PHANTOM_BAND_FRACTION).ceil() as usize;
-                let col_fill = |c: usize| -> f32 {
-                    if band_count[c] > 0 {
-                        covered_sum[c] / band_count[c] as f32
-                    } else {
-                        0.0
-                    }
-                };
-                // Note: display equations and their numbers inside a prose
-                // column line up into the same sparse, low-fill peak (a
-                // two-column paper read as a table); a column made mostly
-                // of math bands is a phantom at any band count.
-                // Dropping still needs the surviving columns to read as
-                // prose, so a numeric table column keeps the region tabular.
-                let display_math = |c: usize| {
-                    math_bands[c] * 3 >= band_count[c] && formula_bands[c] * 3 >= band_count[c] * 2
-                };
-                let phantom = |c: usize| {
-                    col_fill(c) < MIN_FILL_HARD_FLOOR
-                        && (band_count[c] < band_floor || display_math(c))
-                };
-                let survivors: Vec<usize> = (0..n).filter(|&c| !phantom(c)).collect();
-                let survivors_filled = survivors
-                    .iter()
-                    .all(|&c| col_fill(c) >= MIN_FILL_HARD_FLOOR);
-                if survivors.len() >= 2 && survivors.len() < n && survivors_filled {
-                    let kept: Vec<(f32, usize)> = survivors.iter().map(|&c| peaks[c]).collect();
-                    let mut new_min = f32::INFINITY;
-                    let mut wsum = 0.0f32;
-                    let mut wn = 0.0f32;
-                    for &c in &survivors {
-                        let f = col_fill(c);
-                        new_min = new_min.min(f);
-                        wsum += f * band_count[c] as f32;
-                        wn += band_count[c] as f32;
-                    }
-                    peaks = kept;
-                    n = peaks.len();
-                    min_fill = new_min;
-                    avg_fill = if wn > 0.0 { wsum / wn } else { f32::INFINITY };
-                }
-            }
-        }
-        // The min-floor catches ≥3-col tables whose narrow numeric column is
-        // diluted out of the weighted average by wide neighbors. With only 2
-        // columns no dilution is possible — a sparse column of two drags the
-        // average itself — and a short second prose column (a page-bottom
-        // column with a few bands) would false-positive here, suppressing a
-        // needed column split AND the density V via the tabular flag.
-        if n > 2 && min_fill.is_finite() && min_fill < MIN_FILL_HARD_FLOOR {
-            *tabular = true;
-            return None;
-        }
-        if avg_fill.is_finite() && avg_fill < XY_COLUMN_MIN_FILL {
-            *tabular = true;
-            return None;
+    const MIN_FILL: f32 = 0.38;
+    let mut columns = column_fills(items, &sorted, &peaks, band_tol, max_x, peaks.len() > 2);
+    if peaks.len() > 2 {
+        // Drop sparsely occupied figure labels or display-math peaks only if at least two well-filled columns remain.
+        let max_bands = columns.iter().map(|c| c.bands).max().unwrap_or(0);
+        let floor = (max_bands as f32 * XY_COLUMN_PHANTOM_BAND_FRACTION).ceil() as usize;
+        let survivors: Vec<_> = columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                let math = c.math * 3 >= c.bands && c.formula * 3 >= c.bands * 2;
+                !(c.mean() < MIN_FILL && (c.bands < floor || math))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if survivors.len() >= 2
+            && survivors.len() < peaks.len()
+            && survivors.iter().all(|&i| columns[i].mean() >= MIN_FILL)
+        {
+            peaks = survivors.iter().map(|&i| peaks[i]).collect();
+            columns = survivors.iter().map(|&i| columns[i]).collect();
         }
     }
-    // Require the two peaks to together dominate the histogram — a real
-    // 2-column layout has the great majority of items starting at one of
-    // the two column-left edges. Tables, lists, and prose with scattered
-    // indents distribute their item-starts across many x's and won't pass.
+    let (min_fill, avg_fill) = ColumnFill::summary(&columns);
+    if (peaks.len() > 2 && min_fill < MIN_FILL) || avg_fill < XY_COLUMN_MIN_FILL {
+        *tabular = true;
+        return None;
+    }
+    // Columns must account for most line starts and have comparable line counts.
     let peak_sum: usize = peaks.iter().map(|(_, c)| *c).sum();
     let dominance = (peak_sum as f32) / (n_starts as f32);
     if dominance < XY_COLUMN_PEAK_DOMINANCE {
         return None;
     }
-    // Require the peaks to be roughly balanced in size. A real multi-column
-    // layout has comparable line counts in each column; a long-single-column
-    // page that happens to have one bullet stack at a different x produces
-    // a tall + tiny peak pair that should not trigger a column split. Check
-    // the global min/max across all kept peaks so an N-column layout with one
-    // short column is also rejected.
+
     let smallest = peaks.iter().map(|(_, c)| *c).min().unwrap() as f32;
     let largest = peaks.iter().map(|(_, c)| *c).max().unwrap() as f32;
-    let balance = if largest > 0.0 {
-        smallest / largest
-    } else {
-        0.0
-    };
-    if balance < XY_COLUMN_PEAK_BALANCE_RATIO {
+    if smallest / largest < XY_COLUMN_PEAK_BALANCE_RATIO {
         return None;
     }
 
-    // Cut at the leftmost gutter that clears `XY_COLUMN_MIN_GAP_FRACTION ×
-    // total_w` (list-item / block-quote indents produce closely spaced peaks;
-    // a real column gutter is much further apart). For a 2-column layout this
-    // is the only gap. For N columns, peeling the leftmost column first and
-    // letting the recursion re-run on the remainder splits the rest one
-    // gutter at a time.
+    // Peel the leftmost sufficiently wide gutter. Recursion handles further columns.
     let min_gap = total_w * XY_COLUMN_MIN_GAP_FRACTION;
-    let mut best: Option<(f32, usize)> = None;
-    for w_idx in 0..peaks.len() - 1 {
-        let gap = peaks[w_idx + 1].0 - peaks[w_idx].0;
-        if gap >= min_gap {
-            best = Some((gap, w_idx));
-            break;
-        }
-    }
-    let li = match best {
-        Some((_, li)) => li,
-        None => return None,
-    };
-    // Place the cut at the actual gutter, not midway between peak centers.
-    // Peaks mark column LEFT edges, so the center midpoint lands inside the
-    // left column's text span and misroutes its mid-line items under
-    // partition_by_item. The gutter spans from the rightmost left-side item
-    // extent to the right column's leftmost counted start — NOT the peak
-    // center: a right-aligned numeric column scatters its starts left of
-    // the bucket-quantized center, and a cut placed at the center would
-    // route those values into the left column.
+    let li = peaks.windows(2).position(|w| w[1].0 - w[0].0 >= min_gap)?;
+    // Peak centers mark left edges. Use the actual occupied extents to place the cut between columns.
     let mid_centers = (peaks[li].0 + peaks[li + 1].0) * 0.5;
     let right_min_start = counted_starts
         .iter()
@@ -3326,9 +1938,7 @@ fn xy_find_column_cut(
     } else {
         mid_centers
     };
-    // Validate cut lands inside the bbox; if bbox-clamping moved the bbox
-    // off the items (some PDFs have content with negative x), fall back to
-    // an item-relative midpoint check.
+    // Reject cuts outside the content span, including pages with negative coordinates.
     if cut_x <= min_x + 1.0 || cut_x >= max_x - 1.0 {
         return None;
     }
@@ -3350,9 +1960,8 @@ fn column_cut_x(
     idxs: &[usize],
     bbox: &Rect,
     median_h: f32,
-    figures: &[Rect],
 ) -> Option<f32> {
-    xy_find_best_cut(items, idxs, bbox, CutAxis::Vertical, median_h, figures)
+    xy_find_best_cut(items, idxs, bbox, CutAxis::Vertical, median_h)
         .or_else(|| {
             let mut tabular = false;
             xy_find_column_cut(items, idxs, bbox, median_h, &mut tabular)
@@ -3448,7 +2057,6 @@ fn xy_find_banner_cut(
         let y1 = it.y + it.height.max(0.0);
         let x0 = it.x;
         let x1 = it.x + it.width.max(0.0);
-        let mut merged = false;
         if let Some(last) = bands.last_mut() {
             let center = (last.0 + last.1) * 0.5;
             if (y0 - center).abs() <= band_tol || y0 <= last.1 + band_tol {
@@ -3456,12 +2064,10 @@ fn xy_find_banner_cut(
                 last.1 = last.1.max(y1);
                 last.2 = last.2.min(x0);
                 last.3 = last.3.max(x1);
-                merged = true;
+                continue;
             }
         }
-        if !merged {
-            bands.push((y0, y1, x0, x1));
-        }
+        bands.push((y0, y1, x0, x1));
     }
     if bands.is_empty() {
         return None;
@@ -3490,16 +2096,8 @@ fn xy_find_banner_cut(
         }
         let banner_top = bands[start].0;
         let banner_bot = bands[end].1;
-        let above_y = if start > 0 {
-            Some(bands[start - 1].1)
-        } else {
-            None
-        };
-        let below_y = if end + 1 < bands.len() {
-            Some(bands[end + 1].0)
-        } else {
-            None
-        };
+        let above_y = start.checked_sub(1).map(|i| bands[i].1);
+        let below_y = bands.get(end + 1).map(|band| band.0);
         let above_clear = above_y.is_none_or(|ay| banner_top - ay >= min_clearance);
         let below_clear = below_y.is_none_or(|by| by - banner_bot >= min_clearance);
 
@@ -3537,339 +2135,135 @@ fn xy_cut_rec(
     depth: u32,
     inherited_tabular: bool,
     median_h: f32,
-    figures: &[Rect],
-) -> Region {
+    leaves: &mut Vec<Vec<usize>>,
+) {
     if idxs.len() <= XY_MIN_ITEMS_TO_CUT || depth >= XY_MAX_DEPTH {
-        return Region {
-            bbox,
-            kind: RegionKind::Leaf { item_indices: idxs },
-        };
+        leaves.push(idxs);
+        return;
     }
     // Banner cut wins over density-based valleys. Score is f32::INFINITY so
     // the existing comparison logic naturally selects it.
     let banner = xy_find_banner_cut(items, &idxs, &bbox, median_h);
-    let h = xy_find_best_cut(items, &idxs, &bbox, CutAxis::Horizontal, median_h, figures);
-    let v = xy_find_best_cut(items, &idxs, &bbox, CutAxis::Vertical, median_h, figures);
+    let h = xy_find_best_cut(items, &idxs, &bbox, CutAxis::Horizontal, median_h);
+    let v = xy_find_best_cut(items, &idxs, &bbox, CutAxis::Vertical, median_h);
 
-    // Fallback column-start histogram. Only consulted when BOTH density
-    // cuts returned None — those are the cases (wide-heading filled gutter,
-    // figure-straddle layouts) where the column structure is real but the
-    // density projection can't see it. If either density cut found a
-    // valley, trust it instead of firing the histogram fallback.
-    // Run the histogram probe unconditionally: besides being a fallback cut
-    // source, its fill gate is the region-level table detector — when it
-    // rejects with "tabular", density V-cuts must not slice the table's
-    // inter-column gutters either (the dominant column-major-table failure).
+    // Probe the histogram even when density cuts exist: its fill gate detects tabular regions.
     let mut region_tabular = false;
-    let column_full = xy_find_column_cut(items, &idxs, &bbox, median_h, &mut region_tabular);
-    let effective_tabular = region_tabular || (inherited_tabular && column_full.is_none());
-    let column = if v.is_none() && h.is_none() {
-        column_full
-    } else {
+    let column = xy_find_column_cut(items, &idxs, &bbox, median_h, &mut region_tabular);
+    let effective_tabular = region_tabular || (inherited_tabular && column.is_none());
+    let crossing = if effective_tabular {
         None
-    };
-    // Build a priority-ordered candidate list.
-    //
-    // **Primary** is the cut chosen by the main resolution order
-    // (banner → column → H/V resolved by score margin). **Fallback** is
-    // the column-histogram probe — but ONLY that, not density V or the
-    // other density axis. The column histogram has strong discriminators
-    // (2 strong dominant balanced peaks); a density V valley that lost to
-    // H by the score margin is often a layout coincidence (mid-line word
-    // clustering) we shouldn't trust as a fallback. Falling through to
-    // the histogram-only fallback — rather than collapsing to a leaf —
-    // is what unblocks 2-column pages whose density H-cut peels a
-    // footer/header but trips the min-lines guard.
-    let (h_score, v_score) = (h.as_ref().map(|c| c.score), v.as_ref().map(|c| c.score));
-    let prefer_h_over_v = match (h_score, v_score) {
-        (Some(hs), Some(vs)) => vs <= hs * XY_V_PREFERENCE_MARGIN,
-        _ => true,
-    };
-    let mut candidates: Vec<CutCandidate> = Vec::new();
-    if let Some(bc) = banner {
-        candidates.push(bc);
-    }
-    // A line that crosses the would-be gutter (a section heading, a spanning float) separates
-    // column runs; the gutter is the density valley's when there is one (nothing crosses it, so
-    // the check stays quiet), else the column histogram's, which crossing lines don't block.
-    // Cut above it before cutting columns, or the columns of every section join into one
-    // page-long column and a heading is sliced in two.
-    if !effective_tabular
-        && let Some(x) = v.as_ref().or(column_full.as_ref()).map(|c| c.position)
-        && let Some(hc) = xy_find_crossing_line_cut(items, &idxs, x, median_h)
-    {
-        candidates.push(hc);
-    }
-    if let Some(cc) = column {
-        candidates.push(cc);
-    }
-    // Primary density cut, then the other axis as fallback. Without the
-    // alternate-axis fallback, a low-impact H-cut that wins by the score
-    // margin (e.g. peeling a 1-line footer) trips the min-lines guard and
-    // collapses the whole region to a single leaf — masking the real
-    // column structure the V-cut would have revealed.
-    // When the histogram fill gate classified this region as tabular, a
-    // density V valley here is a table gutter, not a column boundary —
-    // suppress it so the table reaches the table detectors row-major.
-    let v = if effective_tabular { None } else { v };
-    if prefer_h_over_v {
-        if let Some(hc) = h {
-            candidates.push(hc);
-        }
-        if let Some(vc) = v {
-            candidates.push(vc);
-        }
     } else {
-        if let Some(vc) = v {
-            candidates.push(vc);
-        }
-        if let Some(hc) = h {
-            candidates.push(hc);
-        }
-    }
-    // Final fallback: re-use the unconditional column-histogram probe.
-    // Skipped when an existing candidate is already a histogram-derived
-    // column cut (score = 1.0e9 from `xy_find_column_cut`).
-    if !candidates
-        .iter()
-        .any(|c| c.axis == CutAxis::Vertical && (c.score - 1.0e9).abs() < 1.0)
-        && let Some(cc) = column_full
+        v.or(column)
+            .and_then(|c| xy_find_crossing_line_cut(items, &idxs, c.position, median_h))
+    };
+    let v = v.filter(|_| !effective_tabular);
+    let (first, second) = match (h, v) {
+        (Some(h), Some(v)) if v.score > h.score * XY_V_PREFERENCE_MARGIN => (Some(v), Some(h)),
+        _ => (h, v),
+    };
+    // Prefer a spanning banner or heading, then a density valley, then the column histogram.
+    // Avoid re-testing a histogram cut already represented by a density candidate.
+    let fallback = column.filter(|_| {
+        ![banner, crossing, first, second]
+            .into_iter()
+            .flatten()
+            .any(|c| c.is_histogram())
+    });
+    for cut in [banner, crossing, first, second, fallback]
+        .into_iter()
+        .flatten()
     {
-        candidates.push(cc);
-    }
-
-    for cut in candidates {
-        let mut left: Vec<usize> = Vec::new();
-        let mut right: Vec<usize> = Vec::new();
-        // Column-histogram V-cuts (score = 1.0e9) split between two column
-        // left-edge clusters. The cut sits at the midpoint between the two
-        // peak x's, which is typically far inside the left column. PDFium
-        // routinely emits a single visual line as multiple items (line-start
-        // + mid-line emphasis fragments + late-line clusters); each item has
-        // its own x, so an item-by-item partition by `it.x` will split one
-        // logical line across both sides whenever a continuation fragment
-        // starts past `cut.position`. Verified on `031a888e…page_1` where
-        // a histogram V-cut at x=360.8 inside column 2 routed the body-start
-        // fragments at x=312 LEFT but their same-baseline continuation
-        // "In Section 2 the" at x=474 RIGHT, orphaning the snippet from its
-        // paragraph and producing a stranded block downstream.
-        //
-        // Fix: for histogram V-cuts, first measure how many y-bands have items
-        // on *both* sides of the cut ("straddling rows"). A real column
-        // boundary has every body row straddling (text in left + right column
-        // on the same baseline) — partition by `it.x` so each column gets its
-        // items. An intra-column histogram split (031a888e case: a single line
-        // wrapped into multiple items at different x's) has almost no
-        // straddling rows — partition by row leftmost-x so a wrapped line
-        // stays whole. The threshold (>~25% of rows straddle) cleanly
-        // separates: 0145bc47 (every body row straddles, ~100%) gets per-item
-        // partition; 031a888e (1 of ~45 rows straddles, ~2%) gets per-row.
-        //
-        // Density V-cuts (white-space valleys) still use centroid: they only
-        // fire where a real text-free vertical band exists, so an item that
-        // crosses a density cut is genuinely wider than the column.
-        let is_histogram_v_cut = cut.axis == CutAxis::Vertical && (cut.score - 1.0e9).abs() < 1.0;
-        if is_histogram_v_cut {
-            // Sort by y then x so items on one baseline cluster together.
-            let mut sorted_idxs: Vec<usize> = idxs.clone();
-            sorted_idxs.sort_by(|&a, &b| {
-                items[a]
-                    .item
-                    .y
-                    .total_cmp(&items[b].item.y)
-                    .then(items[a].item.x.total_cmp(&items[b].item.x))
-            });
-            let band_tol = (median_h * 0.5).max(2.0);
-
-            // First pass: count rows with items entirely-left, entirely-right,
-            // or straddling the cut. Decides the partition strategy.
-            let (mut rows_total, mut rows_straddle) = (0usize, 0usize);
-            let mut k = 0;
-            while k < sorted_idxs.len() {
-                let band_y = items[sorted_idxs[k]].item.y;
-                let mut j = k;
-                let mut has_left = false;
-                let mut has_right = false;
-                while j < sorted_idxs.len()
-                    && (items[sorted_idxs[j]].item.y - band_y).abs() <= band_tol
-                {
-                    let ix = items[sorted_idxs[j]].item.x;
-                    if ix.is_finite() {
-                        if ix < cut.position {
-                            has_left = true;
-                        } else {
-                            has_right = true;
-                        }
-                    }
-                    j += 1;
-                }
-                if has_left || has_right {
-                    rows_total += 1;
-                    if has_left && has_right {
-                        rows_straddle += 1;
-                    }
-                }
-                k = j;
+        let (left, right): (Vec<_>, Vec<_>) = if cut.is_histogram() {
+            let sorted = sorted_by_baseline(items, &idxs);
+            let tolerance = (median_h * 0.5).max(2.);
+            let mut rows = 0;
+            let mut straddling = 0;
+            for band in y_bands(items, &sorted, tolerance) {
+                let xs = band
+                    .iter()
+                    .map(|&i| items[i].item.x)
+                    .filter(|x| x.is_finite());
+                let left = xs.clone().any(|x| x < cut.position);
+                let right = xs.into_iter().any(|x| x >= cut.position);
+                rows += usize::from(left || right);
+                straddling += usize::from(left && right);
             }
-            // 25% threshold: when a quarter or more of rows have content on
-            // both sides of the cut, it's a real column boundary (every body
-            // row has text in both columns). Below that, the cut sits inside
-            // a single column and the rare straddler is an intra-column
-            // wrapped line that must not be torn apart.
-            const STRADDLE_PARTITION_FRACTION: f32 = 0.25;
-            let partition_by_item = rows_total > 0
-                && (rows_straddle as f32) / (rows_total as f32) >= STRADDLE_PARTITION_FRACTION;
-
-            if partition_by_item {
-                for &i in &idxs {
-                    if items[i].item.x < cut.position {
-                        left.push(i);
-                    } else {
-                        right.push(i);
-                    }
-                }
+            if rows > 0 && straddling as f32 / rows as f32 >= 0.25 {
+                idxs.iter()
+                    .copied()
+                    .partition(|&i| items[i].item.x < cut.position)
             } else {
-                let mut k = 0;
-                while k < sorted_idxs.len() {
-                    let band_y = items[sorted_idxs[k]].item.y;
-                    let mut j = k;
-                    let mut min_x = f32::INFINITY;
-                    while j < sorted_idxs.len()
-                        && (items[sorted_idxs[j]].item.y - band_y).abs() <= band_tol
-                    {
-                        let ix = items[sorted_idxs[j]].item.x;
-                        if ix.is_finite() && ix < min_x {
-                            min_x = ix;
-                        }
-                        j += 1;
+                // Wrapped lines stay together when few baselines cross the apparent gutter.
+                let (mut left, mut right) = (Vec::new(), Vec::new());
+                for band in y_bands(items, &sorted, tolerance) {
+                    let goes_left = band.iter().any(|&i| {
+                        let x = items[i].item.x;
+                        x.is_finite() && x < cut.position
+                    });
+                    if goes_left {
+                        left.extend_from_slice(band);
+                    } else {
+                        right.extend_from_slice(band);
                     }
-                    let side_left = min_x < cut.position;
-                    for &i in &sorted_idxs[k..j] {
-                        if side_left {
-                            left.push(i);
-                        } else {
-                            right.push(i);
-                        }
-                    }
-                    k = j;
                 }
+                (left, right)
             }
         } else {
-            for &i in &idxs {
+            idxs.iter().copied().partition(|&i| {
                 let it = &items[i].item;
-                let split_at = match cut.axis {
-                    CutAxis::Horizontal => it.y + it.height.max(0.0) * 0.5,
-                    CutAxis::Vertical => it.x + it.width.max(0.0) * 0.5,
+                let center = match cut.axis {
+                    CutAxis::Horizontal => it.y + it.height.max(0.) * 0.5,
+                    CutAxis::Vertical => it.x + it.width.max(0.) * 0.5,
                 };
-                if split_at < cut.position {
-                    left.push(i);
-                } else {
-                    right.push(i);
-                }
-            }
-        }
+                center < cut.position
+            })
+        };
         if left.is_empty() || right.is_empty() {
             continue;
         }
         let (left_bbox, right_bbox) = xy_split_bbox(&bbox, &cut);
 
-        // Banner cuts (score = ∞) at the page root are explicitly meant to
-        // isolate single-line wide headers like titles, so skip the
-        // min-lines guard for them. At deeper recursion levels we keep the
-        // guard — an aggressive single-line banner cut mid-recursion
-        // fragments paragraphs around emphasized lines (e.g. a centered
-        // "Figure N caption" sandwiched between body paragraphs would
-        // otherwise carve out its own sliver region and break paragraph
-        // continuation).
-        let allow_single_line =
-            cut.axis == CutAxis::Horizontal && cut.score.is_infinite() && depth == 0;
-        if cut.axis == CutAxis::Horizontal && !allow_single_line {
+        // A root banner may isolate a one-line heading. Deeper cuts must preserve paragraph continuity.
+        let root_banner = cut.axis == CutAxis::Horizontal && cut.score.is_infinite() && depth == 0;
+        if !root_banner {
             let lc = xy_distinct_lines(items, &left, median_h);
             let rc = xy_distinct_lines(items, &right, median_h);
-            // Rescue: a single wide spanning line (e.g. a centered
-            // authors / affiliation line above a two-column body) is
-            // worth isolating even mid-recursion when peeling it reveals
-            // the column gutter underneath. Otherwise the spanning line
-            // straddles the gutter, the V-cut can never fire, and the
-            // whole body interleaves column-by-column. The density H-cut
-            // that peels it has a finite score (the line is often just
-            // under the banner width threshold), so this is NOT gated on
-            // a banner cut. Discriminator vs. carving a single-column
-            // caption out of running prose: the thin side must be one
-            // line whose x-extent crosses the gutter revealed on the
-            // other (multi-line) side.
-            let spanning_rescue = {
-                let thin_wide = if lc < XY_MIN_LINES_PER_H_SIDE && rc >= XY_MIN_LINES_PER_H_SIDE {
-                    Some(((&left, lc), (&right, &right_bbox)))
-                } else if rc < XY_MIN_LINES_PER_H_SIDE && lc >= XY_MIN_LINES_PER_H_SIDE {
-                    Some(((&right, rc), (&left, &left_bbox)))
+            if lc.min(rc) < XY_MIN_LINES_PER_H_SIDE {
+                if cut.axis == CutAxis::Vertical || lc.max(rc) < XY_MIN_LINES_PER_H_SIDE {
+                    continue;
+                }
+                // Allow a single heading if it spans the wider side's column gutter.
+                let (thin, wide, bounds) = if lc < rc {
+                    (&left, &right, &right_bbox)
                 } else {
-                    None
+                    (&right, &left, &left_bbox)
                 };
-                thin_wide.is_some_and(|((thin, thin_lines), (wide, wide_bbox))| {
-                    thin_lines <= 1
-                        && column_cut_x(items, wide, wide_bbox, median_h, figures).is_some_and(
-                            |gx| {
-                                let (tx0, tx1) = x_extent(items, thin);
-                                tx0 < gx - 1.0 && tx1 > gx + 1.0
-                            },
-                        )
-                })
-            };
-            if (lc < XY_MIN_LINES_PER_H_SIDE || rc < XY_MIN_LINES_PER_H_SIDE) && !spanning_rescue {
-                continue;
-            }
-        }
-        // Vertical (column) min-lines guard. A real column gutter is sustained
-        // across multiple stacked lines on both sides. A vertical cut that
-        // isolates a single-line "column" is a false gutter: in single-column
-        // justified prose, a short final line plus a wide inter-word gap in the
-        // full-width line above it align an empty vertical band that is not a
-        // column boundary. Without this, that band splits the physical line
-        // into two sibling regions and the markdown emitter renders them out of
-        // order (e.g. "…and its share repurchases are 100%" → the tail is
-        // sliced off into its own region). The initial true 2-column split has
-        // many lines per side, so this never blocks real columns.
-        if cut.axis == CutAxis::Vertical {
-            let lc = xy_distinct_lines(items, &left, median_h);
-            let rc = xy_distinct_lines(items, &right, median_h);
-            if lc < XY_MIN_LINES_PER_H_SIDE || rc < XY_MIN_LINES_PER_H_SIDE {
-                continue;
+                let Some(gutter) = column_cut_x(items, wide, bounds, median_h) else {
+                    continue;
+                };
+                let (x1, x2) = x_extent(items, thin);
+                if !(x1 < gutter - 1. && x2 > gutter + 1.) {
+                    continue;
+                }
             }
         }
 
         let child_inherited_tabular = effective_tabular && cut.axis == CutAxis::Horizontal;
-        let left_region = xy_cut_rec(
-            items,
-            left,
-            left_bbox,
-            depth + 1,
-            child_inherited_tabular,
-            median_h,
-            figures,
-        );
-        let right_region = xy_cut_rec(
-            items,
-            right,
-            right_bbox,
-            depth + 1,
-            child_inherited_tabular,
-            median_h,
-            figures,
-        );
-        return Region {
-            bbox,
-            kind: RegionKind::Split {
-                axis: cut.axis,
-                children: vec![left_region, right_region],
-            },
-        };
+        for (indices, bounds) in [(left, left_bbox), (right, right_bbox)] {
+            xy_cut_rec(
+                items,
+                indices,
+                bounds,
+                depth + 1,
+                child_inherited_tabular,
+                median_h,
+                leaves,
+            );
+        }
+        return;
     }
-
-    Region {
-        bbox,
-        kind: RegionKind::Leaf { item_indices: idxs },
-    }
+    leaves.push(idxs);
 }
 
 /// Build the page's XY-cut body region tree.
@@ -3877,16 +2271,7 @@ fn xy_cut_rec(
 /// Exclude isolated footer numbers from both density/banner cuts and the root
 /// bounds. One extra bottom line can change which column split is accepted and
 /// alter reading order. Retain the original items for a detached footer line.
-///
-/// `figures` is an optional set of figure-region bounding rectangles (from
-/// `figure_cluster::detect_figure_rects`); pass `&[]` to disable obstacle
-/// seeding. Figures cause the recursion to favor cuts around them.
-pub(crate) fn xy_cut(
-    items: &[ProjectedTextItem],
-    page_width: f32,
-    page_height: f32,
-    figures: &[Rect],
-) -> Region {
+fn xy_cut(items: &[ProjectedTextItem], page_width: f32, page_height: f32) -> Vec<Vec<usize>> {
     let all: Vec<usize> = items
         .iter()
         .enumerate()
@@ -3896,38 +2281,13 @@ pub(crate) fn xy_cut(
         .map(|(i, _)| i)
         .collect();
     if all.is_empty() {
-        return Region {
-            bbox: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: page_width.max(1.0),
-                height: page_height.max(1.0),
-            },
-            kind: RegionKind::Leaf {
-                item_indices: Vec::new(),
-            },
-        };
+        return Vec::new();
     }
     let bbox = xy_root_bbox(items, &all, page_width, page_height);
     let median_h = xy_median_line_height(items, &all);
-    xy_cut_rec(items, all, bbox, 0, false, median_h, figures)
-}
-
-fn xy_walk_leaves(region: &Region, path: &mut Vec<u16>, out: &mut Vec<(Vec<u16>, Vec<usize>)>) {
-    match &region.kind {
-        RegionKind::Leaf { item_indices } => {
-            if !item_indices.is_empty() {
-                out.push((path.clone(), item_indices.clone()));
-            }
-        }
-        RegionKind::Split { children, .. } => {
-            for (i, child) in children.iter().enumerate() {
-                path.push(i as u16);
-                xy_walk_leaves(child, path, out);
-                path.pop();
-            }
-        }
-    }
+    let mut leaves = Vec::new();
+    xy_cut_rec(items, all, bbox, 0, false, median_h, &mut leaves);
+    leaves
 }
 
 /// One recognized line in page points: left, top, width and height.
@@ -4023,11 +2383,8 @@ pub(super) fn project_ocr_page(
                 width: line.bx[2],
                 height: line.bx[3],
                 rotation: line.rotation,
-                font_name: Some("OCR".to_string()),
-                font_size: Some(line.font_size),
-                confidence: Some((line.confidence * 1000.0).round() / 1000.0),
+                font_size: line.font_size,
                 ocr_faint: line.faint,
-                ..Default::default()
             })
         })
         .collect();
@@ -4182,7 +2539,7 @@ mod tests {
             width: 100.0,
             height: 100.0,
         };
-        let cut = xy_find_best_cut(&items, &[0, 1], &bbox, CutAxis::Horizontal, 10.0, &[]);
+        let cut = xy_find_best_cut(&items, &[0, 1], &bbox, CutAxis::Horizontal, 10.0);
         assert!(cut.is_none());
     }
 }

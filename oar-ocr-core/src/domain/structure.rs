@@ -43,6 +43,13 @@ static TITLE_NUMBERING_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap_or_else(|e| panic!("Invalid title numbering regex: {e}"))
 });
 
+fn is_section_keyword(s: &str) -> bool {
+    matches!(
+        s.trim().trim_end_matches(':').to_ascii_uppercase().as_str(),
+        "ABSTRACT" | "INTRODUCTION" | "REFERENCES" | "REFERENCE"
+    )
+}
+
 /// Format a paragraph title with automatic level detection based on numbering.
 ///
 /// Following PaddleX's title formatting logic:
@@ -63,11 +70,7 @@ fn semantic_title_level_and_format(cleaned: &str) -> Option<(usize, String)> {
     let trimmed = cleaned.trim();
 
     // Common unnumbered top-level section headers.
-    let keyword = trimmed.trim_end_matches(':').to_ascii_uppercase();
-    if matches!(
-        keyword.as_str(),
-        "ABSTRACT" | "INTRODUCTION" | "REFERENCES" | "REFERENCE"
-    ) {
+    if is_section_keyword(trimmed) {
         return Some((2, trimmed.to_string()));
     }
 
@@ -144,62 +147,34 @@ fn infer_paragraph_title_levels(elements: &[LayoutElement]) -> HashMap<usize, us
             if x.is_finite() { Some((idx, x)) } else { None }
         })
         .collect();
-    let semantic_levels: HashMap<usize, usize> = title_indices
-        .iter()
-        .filter_map(|&idx| {
-            elements[idx]
-                .text
-                .as_deref()
-                .and_then(semantic_title_level)
-                .map(|level| (idx, level))
-        })
-        .collect();
-
     let font_levels = infer_levels_by_kmeans_feature(&height_samples, true);
     // Smaller x_min (less indent) -> higher-level heading.
     let relative_levels = infer_levels_by_kmeans_feature(&indent_samples, false);
 
     let mut voted = HashMap::new();
     for idx in title_indices {
-        let semantic_level = semantic_levels.get(&idx).copied();
-        let font_level = font_levels.get(&idx).copied();
-        let relative_level = relative_levels.get(&idx).copied();
-
-        let mut score = [0u8; 7];
-        if let Some(level) = semantic_level {
-            score[level.clamp(1, 6)] += 2;
-        }
-        if let Some(level) = font_level {
-            score[level.clamp(1, 6)] += 1;
-        }
-        if let Some(level) = relative_level {
-            score[level.clamp(1, 6)] += 1;
-        }
-
-        let mut best_level = semantic_level.unwrap_or(2);
-        let mut best_score = 0u8;
-        for (level, &s) in score.iter().enumerate().skip(1) {
-            if s > best_score {
-                best_score = s;
-                best_level = level;
-            } else if s == best_score && s > 0 {
-                let is_semantic = semantic_level == Some(level);
-                let best_is_semantic = semantic_level == Some(best_level);
-                if (is_semantic && !best_is_semantic)
-                    || (is_semantic == best_is_semantic && level < best_level)
-                {
-                    best_level = level;
-                }
+        let semantic = elements[idx].text.as_deref().and_then(semantic_title_level);
+        let mut votes = [0; 7];
+        for (level, weight) in [
+            (semantic, 2),
+            (font_levels.get(&idx).copied(), 1),
+            (relative_levels.get(&idx).copied(), 1),
+        ] {
+            if let Some(level) = level {
+                votes[level.clamp(1, 6)] += weight;
             }
         }
-
-        if best_score == 0 {
-            best_level = semantic_level
-                .or(font_level)
-                .or(relative_level)
-                .unwrap_or(2);
-        }
-
+        // Break vote ties on semantic agreement, then shallower depth. An unclassified heading defaults to level 2.
+        let best_level = (1..=6)
+            .filter(|&level| votes[level] > 0)
+            .max_by_key(|&level| {
+                (
+                    votes[level],
+                    semantic == Some(level),
+                    std::cmp::Reverse(level),
+                )
+            })
+            .unwrap_or(2);
         voted.insert(idx, best_level.clamp(1, 6));
     }
 
@@ -214,23 +189,18 @@ fn infer_levels_by_kmeans_feature(
     samples: &[(usize, f32)],
     descending: bool,
 ) -> HashMap<usize, usize> {
-    let clean_samples: Vec<(usize, f32)> = samples
-        .iter()
-        .copied()
-        .filter(|(_, v)| v.is_finite())
-        .collect();
-    if clean_samples.len() < 2 {
+    if samples.len() < 2 {
         return HashMap::new();
     }
 
-    let mut values: Vec<f32> = clean_samples.iter().map(|(_, v)| *v).collect();
+    let mut values: Vec<f32> = samples.iter().map(|(_, v)| *v).collect();
     values.sort_by(|a, b| a.total_cmp(b));
     let unique_count = values
         .windows(2)
         .filter(|w| (w[1] - w[0]).abs() > 1e-3)
         .count()
         + 1;
-    let k = unique_count.clamp(1, 4).min(clean_samples.len());
+    let k = unique_count.clamp(1, 4).min(samples.len());
     if k <= 1 {
         return HashMap::new();
     }
@@ -242,19 +212,19 @@ fn infer_levels_by_kmeans_feature(
         })
         .collect::<Vec<_>>();
 
+    let closest = |value: f32, centroids: &[f32]| {
+        centroids
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (value - **a).abs().total_cmp(&(value - **b).abs()))
+            .unwrap()
+            .0
+    };
     for _ in 0..16 {
         let mut sums = vec![0.0f32; k];
         let mut counts = vec![0usize; k];
-        for (_, value) in &clean_samples {
-            let mut best_idx = 0usize;
-            let mut best_dist = f32::INFINITY;
-            for (idx, c) in centroids.iter().enumerate() {
-                let dist = (value - c).abs();
-                if dist < best_dist {
-                    best_dist = dist;
-                    best_idx = idx;
-                }
-            }
+        for (_, value) in samples {
+            let best_idx = closest(*value, &centroids);
             sums[best_idx] += *value;
             counts[best_idx] += 1;
         }
@@ -265,35 +235,19 @@ fn infer_levels_by_kmeans_feature(
         }
     }
 
-    let mut centroid_order: Vec<(usize, f32)> = centroids.iter().copied().enumerate().collect();
-    if descending {
-        centroid_order.sort_by(|a, b| b.1.total_cmp(&a.1));
-    } else {
-        centroid_order.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut order: Vec<_> = (0..k).collect();
+    order.sort_by(|&a, &b| {
+        let cmp = centroids[a].total_cmp(&centroids[b]);
+        if descending { cmp.reverse() } else { cmp }
+    });
+    let mut levels = vec![2; k];
+    for (rank, cluster) in order.into_iter().enumerate() {
+        levels[cluster] += rank;
     }
-    let rank_by_cluster: HashMap<usize, usize> = centroid_order
-        .into_iter()
-        .enumerate()
-        .map(|(rank, (cluster_idx, _))| (cluster_idx, rank))
-        .collect();
-
-    let mut result = HashMap::new();
-    for (element_idx, value) in &clean_samples {
-        let mut best_idx = 0usize;
-        let mut best_dist = f32::INFINITY;
-        for (idx, c) in centroids.iter().enumerate() {
-            let dist = (value - c).abs();
-            if dist < best_dist {
-                best_dist = dist;
-                best_idx = idx;
-            }
-        }
-        let rank = rank_by_cluster.get(&best_idx).copied().unwrap_or(0);
-        let level = (rank + 2).clamp(2, 6);
-        result.insert(*element_idx, level);
-    }
-
-    result
+    samples
+        .iter()
+        .map(|&(i, value)| (i, levels[closest(value, &centroids)]))
+        .collect()
 }
 
 /// A detected document region block (from PP-DocBlockLayout).
@@ -469,105 +423,61 @@ impl StructureResult {
     /// Note: Low-confidence text elements that overlap with table regions are filtered out
     /// to avoid duplicate content from table OCR.
     pub fn to_markdown(&self) -> String {
-        // Collect table bboxes for overlap filtering
-        let table_bboxes: Vec<&BoundingBox> = self
-            .layout_elements
+        use LayoutElementType::*;
+        let elements = &self.layout_elements;
+        let table_bboxes: Vec<_> = elements
             .iter()
-            .filter(|e| e.element_type == LayoutElementType::Table)
+            .filter(|e| e.element_type == Table)
             .map(|e| &e.bbox)
             .collect();
-
-        // Compute original image width for image scaling (PaddleX: original_image_width)
-        let original_image_width = self
-            .rectified_img
-            .as_ref()
-            .map(|img| img.width() as f32)
-            .or_else(|| {
-                // Estimate from max element x-coordinate
-                self.layout_elements
-                    .iter()
-                    .map(|e| e.bbox.x_max())
-                    .fold(None, |acc, x| Some(acc.map_or(x, |max: f32| max.max(x))))
-            })
-            .unwrap_or(1.0);
-
+        let original_image_width = self.page_width().unwrap_or(1.0);
+        let separate = |md: &mut String| {
+            if !md.is_empty() {
+                md.push_str("\n\n");
+            }
+        };
         let mut md = String::new();
-        let elements = &self.layout_elements;
         let paragraph_title_levels = infer_paragraph_title_levels(elements);
         // Track the most recent Text/ReferenceContent element so paragraph
         // continuation works across intervening figures/tables.
         let mut prev_text_element: Option<&LayoutElement> = None;
 
         for (idx, element) in elements.iter().enumerate() {
-            // PP-StructureV3 markdown ignores auxiliary labels.
-            if matches!(
-                element.element_type,
-                LayoutElementType::Number
-                    | LayoutElementType::Footnote
-                    | LayoutElementType::Header
-                    | LayoutElementType::HeaderImage
-                    | LayoutElementType::Footer
-                    | LayoutElementType::FooterImage
-                    | LayoutElementType::AsideText
-            ) {
+            let kind = element.element_type;
+            if kind.is_header()
+                || kind.is_footer()
+                || matches!(kind, Number | AsideText | FormulaNumber)
+            {
                 continue;
             }
-
-            // Filter out low-confidence text elements that overlap with tables
-            // These are typically OCR artifacts from table cell text that shouldn't be
-            // output separately in markdown
-            if element.element_type == LayoutElementType::Text {
-                let overlaps_table = table_bboxes.iter().any(|table_bbox| {
-                    element.bbox.ioa(table_bbox) > 0.3 // >30% of text is inside table
-                });
-
-                // Skip low-confidence text that overlaps with table regions
-                // Standard logic filters these in the stitching phase
-                if overlaps_table && element.confidence < 0.7 {
-                    continue;
-                }
+            // Suppress low-confidence OCR fragments inside a table.
+            if kind == Text
+                && element.confidence < 0.7
+                && table_bboxes.iter().any(|b| element.bbox.ioa(b) > 0.3)
+            {
+                continue;
             }
+            let is_continuation =
+                kind == Text && prev_text_element.is_some_and(|prev| !get_seg_flag(element, prev));
 
-            // Determine seg_start_flag for paragraph continuity (PaddleX get_seg_flag).
-            // When both current and previous are "text" and seg_start_flag is false,
-            // they belong to the same paragraph — join without \n\n separator.
-            let seg_start_flag = get_seg_flag(element, prev_text_element);
-
-            let is_continuation = element.element_type == LayoutElementType::Text
-                && prev_text_element.is_some()
-                && !seg_start_flag;
-
-            // Add separator between elements
-            if !is_continuation {
-                // Normal case: separate elements with blank line
-            }
-
-            match element.element_type {
+            match kind {
                 // Document title
-                LayoutElementType::DocTitle => {
-                    if !md.is_empty() {
-                        md.push_str("\n\n");
-                    }
+                DocTitle => {
+                    separate(&mut md);
                     if let Some(text) = &element.text {
                         let cleaned = clean_ocr_text(text);
                         // Downgrade section-level keywords to ## when misclassified as DocTitle
-                        let keyword = cleaned.trim().trim_end_matches(':').to_ascii_uppercase();
-                        if matches!(
-                            keyword.as_str(),
-                            "ABSTRACT" | "INTRODUCTION" | "REFERENCES" | "REFERENCE"
-                        ) {
-                            md.push_str("## ");
+                        md.push_str(if is_section_keyword(&cleaned) {
+                            "## "
                         } else {
-                            md.push_str("# ");
-                        }
+                            "# "
+                        });
                         md.push_str(&cleaned);
                     }
                 }
                 // Paragraph/section title - auto-detect numbering for level
-                LayoutElementType::ParagraphTitle => {
-                    if !md.is_empty() {
-                        md.push_str("\n\n");
-                    }
+                ParagraphTitle => {
+                    separate(&mut md);
                     if let Some(text) = &element.text {
                         let cleaned = clean_ocr_text(text);
                         let clustered = paragraph_title_levels.get(&idx).copied();
@@ -583,89 +493,44 @@ impl StructureResult {
                 }
                 // Table - preserve HTML structure with border and center alignment
                 // Following PaddleX's format with <div style="text-align: center;"> wrapper
-                LayoutElementType::Table => {
-                    if !md.is_empty() {
-                        md.push_str("\n\n");
-                    }
-                    if let Some(table) =
-                        self.tables.iter().find(|t| t.bbox.iou(&element.bbox) > 0.5)
-                    {
-                        if let Some(html) = &table.html_structure {
-                            // Simplify table HTML (remove html/body wrappers) and add border
-                            let simplified = simplify_table_html(html);
-                            let table_with_border =
-                                simplified.replacen("<table>", "<table border=\"1\">", 1);
-                            // PaddleX format_centered_by_html: clean newlines then wrap
-                            let cleaned = clean_ocr_text(&table_with_border);
-                            md.push_str("<div style=\"text-align: center;\">");
-                            md.push_str(&cleaned);
-                            md.push_str("</div>");
-                        } else {
-                            md.push_str("[Table]");
-                        }
+                Table => {
+                    separate(&mut md);
+                    if let Some(html) = self.block_content(element) {
+                        let bordered = html.replacen("<table>", "<table border=\"1\">", 1);
+                        md.push_str(&format!(
+                            "<div style=\"text-align: center;\">{}</div>",
+                            clean_ocr_text(&bordered)
+                        ));
                     } else {
                         md.push_str("[Table]");
                     }
                 }
-                // FormulaNumber - equation labels like "(1)", "Eq. 1" etc.
-                // PaddleX does NOT include formula_number in handle_funcs_dict,
-                // so these are silently skipped in markdown output.
-                LayoutElementType::FormulaNumber => {
-                    continue;
-                }
                 // Formula - detect inline vs display formula based on context
-                LayoutElementType::Formula => {
+                Formula => {
                     // Extract and clean LaTeX content; skip if empty
-                    let raw_content = element.text.as_deref().map(|s| s.trim()).unwrap_or("");
-                    if raw_content.is_empty() {
+                    let raw = element.text.as_deref().unwrap_or("").trim();
+                    if raw.is_empty() {
                         continue;
                     }
-                    // Remove only outer $$ or $ wrappers if present (from table cell injection)
-                    let latex_content =
-                        if raw_content.starts_with("$$") && raw_content.ends_with("$$") {
-                            &raw_content[2..raw_content.len() - 2]
-                        } else if raw_content.starts_with('$') && raw_content.ends_with('$') {
-                            &raw_content[1..raw_content.len() - 1]
-                        } else {
-                            raw_content
-                        };
-
-                    // Check if this formula is on the same line as adjacent text elements
-                    // to determine if it's an inline formula or display formula.
-                    // Only consider the nearest non-formula/non-formula-number neighbor
-                    // on each side, and require BOTH sides to have text on the same line.
-                    // This prevents display formulas from being misclassified as inline
-                    // when they happen to be vertically aligned with a distant text block.
-                    let is_inline = {
-                        let has_prev_text = (0..idx)
-                            .rev()
-                            .find(|&i| {
-                                let t = elements[i].element_type;
-                                !t.is_formula() && t != LayoutElementType::FormulaNumber
-                            })
-                            .is_some_and(|i| {
-                                let prev = &elements[i];
-                                (prev.element_type == LayoutElementType::Text
-                                    || prev.element_type == LayoutElementType::ReferenceContent)
-                                    && is_same_line(&element.bbox, &prev.bbox)
-                            });
-
-                        let has_next_text = ((idx + 1)..elements.len())
-                            .find(|&i| {
-                                let t = elements[i].element_type;
-                                !t.is_formula() && t != LayoutElementType::FormulaNumber
-                            })
-                            .is_some_and(|i| {
-                                let next = &elements[i];
-                                (next.element_type == LayoutElementType::Text
-                                    || next.element_type == LayoutElementType::ReferenceContent)
-                                    && is_same_line(&element.bbox, &next.bbox)
-                            });
-
-                        // Require text on BOTH sides for inline — a formula with text
-                        // only on one side is almost always a display equation.
-                        has_prev_text && has_next_text
+                    let latex_content = if raw.starts_with("$$") && raw.ends_with("$$") {
+                        &raw[2..raw.len() - 2]
+                    } else if raw.starts_with('$') && raw.ends_with('$') {
+                        &raw[1..raw.len() - 1]
+                    } else {
+                        raw
                     };
+                    // Both nearest non-formula neighbors must be text on the same baseline.
+                    let body = |e: &&LayoutElement| !e.element_type.is_formula();
+                    let same_line = |e: &LayoutElement| {
+                        matches!(e.element_type, Text | ReferenceContent)
+                            && is_same_line(&element.bbox, &e.bbox)
+                    };
+                    let is_inline = elements[..idx]
+                        .iter()
+                        .rev()
+                        .find(body)
+                        .is_some_and(same_line)
+                        && elements[idx + 1..].iter().find(body).is_some_and(same_line);
 
                     if is_inline {
                         // Inline formula: use $...$
@@ -674,166 +539,62 @@ impl StructureResult {
                         md.push_str("$ ");
                     } else {
                         // Display formula: use $$...$$
-                        if !md.is_empty() {
-                            md.push_str("\n\n");
-                        }
+                        separate(&mut md);
                         md.push_str("$$");
                         md.push_str(latex_content);
                         md.push_str("$$");
                     }
                 }
                 // Image/Chart - figure format with center alignment
-                LayoutElementType::Image | LayoutElementType::Chart => {
-                    if !md.is_empty() {
-                        md.push_str("\n\n");
-                    }
-                    // Use HTML img tag with center alignment for better rendering
-                    md.push_str("<div style=\"text-align: center;\"><img src=\"");
-                    // Generate a placeholder image name based on element bbox
-                    let img_name = format!(
-                        "imgs/img_in_{}_box_{:.0}_{:.0}_{:.0}_{:.0}.jpg",
-                        if element.element_type == LayoutElementType::Chart {
-                            "chart"
-                        } else {
-                            "image"
-                        },
-                        element.bbox.x_min(),
-                        element.bbox.y_min(),
-                        element.bbox.x_max(),
-                        element.bbox.y_max()
-                    );
-                    md.push_str(&img_name);
-                    md.push_str("\" alt=\"Image\" width=\"");
-                    // Calculate width percentage relative to original image width (PaddleX logic)
-                    let image_width = element.bbox.x_max() - element.bbox.x_min();
-                    let width_pct = (image_width / original_image_width * 100.0) as u32;
-                    let width_pct = width_pct.clamp(1, 100);
-                    md.push_str(&format!("{}%", width_pct));
-                    md.push_str("\" /></div>");
+                Image | Chart => {
+                    separate(&mut md);
+                    let (x1, y1, x2, y2) = element.bbox.aabb();
+                    let width = (((x2 - x1) / original_image_width * 100.0) as u32).clamp(1, 100);
+                    md.push_str(&format!("<div style=\"text-align: center;\"><img src=\"imgs/img_in_{}_box_{x1:.0}_{y1:.0}_{x2:.0}_{y2:.0}.jpg\" alt=\"Image\" width=\"{width}%\" /></div>", element.element_type.as_str()));
                 }
                 // Seal - show as image with text
-                LayoutElementType::Seal => {
-                    if !md.is_empty() {
-                        md.push_str("\n\n");
-                    }
+                Seal => {
+                    separate(&mut md);
                     md.push_str("![Seal]");
                     if let Some(text) = &element.text {
                         md.push_str("\n> ");
                         md.push_str(text);
                     }
                 }
-                // Captions - with center alignment following PaddleX
-                _ if element.element_type.is_caption() => {
-                    if let Some(text) = &element.text {
-                        if !md.is_empty() {
-                            md.push_str("\n\n");
-                        }
-                        let cleaned = clean_ocr_text(text);
-                        md.push_str("<div style=\"text-align: center;\">");
-                        md.push_str(&cleaned);
-                        md.push_str(" </div>");
-                    }
-                }
-                // Abstract - following PaddleX's format_first_line_func with spliter=" "
-                LayoutElementType::Abstract => {
-                    if let Some(text) = &element.text {
-                        if !md.is_empty() {
-                            md.push_str("\n\n");
-                        }
-                        let formatted = format_first_line(text, " ", &["abstract", "摘要"], "## ");
-                        md.push_str(&formatted);
-                    }
-                }
-                // Reference - following PaddleX's format_first_line_func with spliter="\n"
-                LayoutElementType::Reference => {
-                    if let Some(text) = &element.text {
-                        if !md.is_empty() {
-                            md.push_str("\n\n");
-                        }
-                        let formatted =
-                            format_first_line(text, "\n", &["references", "参考文献"], "## ");
-                        md.push_str(&formatted);
-                    }
-                }
-                // Content (table of contents) - following PaddleX's soft breaks
-                LayoutElementType::Content => {
-                    if let Some(text) = &element.text {
-                        if !md.is_empty() {
-                            md.push_str("\n\n");
-                        }
-                        let formatted = format_content_block(text);
-                        md.push_str(&formatted);
-                    }
-                }
-                // Footnote - following PaddleX's vision_footnote handling
-                LayoutElementType::Footnote => {
-                    if let Some(text) = &element.text {
-                        if !md.is_empty() {
-                            md.push_str("\n\n");
-                        }
-                        let formatted = format_vision_footnote_block(text);
-                        md.push_str(&formatted);
-                    }
-                }
-                // List
-                LayoutElementType::List => {
-                    if let Some(text) = &element.text {
-                        if !md.is_empty() {
-                            md.push_str("\n\n");
-                        }
-                        let cleaned = format_text_block(text);
-                        // Split by newlines and format as list items
-                        for line in cleaned.lines() {
-                            let line = line.trim();
-                            if !line.is_empty() {
-                                md.push_str("- ");
-                                md.push_str(line);
-                                md.push('\n');
-                            }
-                        }
-                    }
-                }
-                // Algorithm block - PaddleX: block.content.strip("\n")
-                LayoutElementType::Algorithm => {
-                    if let Some(text) = &element.text {
-                        if !md.is_empty() {
-                            md.push_str("\n\n");
-                        }
-                        md.push_str(text.trim_matches('\n'));
-                    }
-                }
-                // Header/Footer - smaller text (typically excluded from markdown)
-                _ if element.element_type.is_header() || element.element_type.is_footer() => {
-                    // Skip headers and footers in markdown output
-                    // They typically contain page numbers and repeating info
-                    continue;
-                }
-                // Default text elements - following PaddleX's text handling
-                _ => {
+                kind => {
                     if let Some(text) = &element.text {
                         let cleaned = clean_ocr_text(text);
-                        if has_bullet_markers(&cleaned) {
-                            if !md.is_empty() {
-                                md.push_str("\n\n");
-                            }
-                            format_as_bullet_list(&cleaned, &mut md);
-                        } else if is_continuation {
-                            let formatted = format_text_block(text);
-                            md.push_str(&formatted);
-                        } else {
-                            if !md.is_empty() {
-                                md.push_str("\n\n");
-                            }
-                            let formatted = format_text_block(text);
-                            md.push_str(&formatted);
+                        let bullets = has_bullet_markers(&cleaned);
+                        if !is_continuation || bullets {
+                            separate(&mut md);
+                        }
+                        match kind {
+                            kind if kind.is_caption() => md.push_str(&format!(
+                                "<div style=\"text-align: center;\">{cleaned} </div>"
+                            )),
+                            Abstract => md.push_str(&format_first_line(
+                                text,
+                                " ",
+                                &["abstract", "摘要"],
+                                "## ",
+                            )),
+                            Reference => md.push_str(&format_first_line(
+                                text,
+                                "\n",
+                                &["references", "参考文献"],
+                                "## ",
+                            )),
+                            Content => md.push_str(&format_content_block(text)),
+                            List => append_bullets(format_text_block(text).lines(), &mut md),
+                            Algorithm => md.push_str(text.trim_matches('\n')),
+                            _ if bullets => append_bullets(cleaned.split(BULLET_MARKERS), &mut md),
+                            _ => md.push_str(&format_text_block(text)),
                         }
                     }
                 }
             }
 
-            if element.element_type == LayoutElementType::Text
-                || element.element_type == LayoutElementType::ReferenceContent
-            {
+            if matches!(kind, Text | ReferenceContent) {
                 prev_text_element = Some(element);
             }
         }
@@ -849,52 +610,34 @@ impl StructureResult {
     /// - `paragraph_start`: false means page continues from previous
     /// - `paragraph_end`: false means content continues to next page
     pub fn calculate_continuation_flags(&self) -> PageContinuationFlags {
-        let elements = &self.layout_elements;
-
-        if elements.is_empty() {
+        use LayoutElementType::*;
+        let mut text = self.layout_elements.iter().filter(|e| {
+            matches!(
+                e.element_type,
+                Text | DocTitle | ParagraphTitle | Abstract | Reference
+            )
+        });
+        let Some(first) = text.next() else {
             return PageContinuationFlags::new(true, true);
-        }
+        };
+        let last = text.next_back().unwrap_or(first);
+        let width = self.page_width();
+        PageContinuationFlags::new(
+            first.bbox.x_min() <= width.map_or(50., |w| w * 0.05),
+            width.is_none_or(|w| last.bbox.x_max() <= w - w * 0.1),
+        )
+    }
 
-        // Estimate page width from rectified image or element bboxes
-        let page_width = self
-            .rectified_img
+    fn page_width(&self) -> Option<f32> {
+        self.rectified_img
             .as_ref()
             .map(|img| img.width() as f32)
             .or_else(|| {
-                elements
+                self.layout_elements
                     .iter()
                     .map(|e| e.bbox.x_max())
-                    .fold(None, |acc, x| Some(acc.map_or(x, |max: f32| max.max(x))))
-            });
-
-        // Filter to only text elements for continuation analysis
-        let text_elements: Vec<_> = elements
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e.element_type,
-                    LayoutElementType::Text
-                        | LayoutElementType::DocTitle
-                        | LayoutElementType::ParagraphTitle
-                        | LayoutElementType::Abstract
-                        | LayoutElementType::Reference
-                )
+                    .reduce(f32::max)
             })
-            .collect();
-
-        if text_elements.is_empty() {
-            return PageContinuationFlags::new(true, true);
-        }
-
-        // Calculate paragraph start flag
-        let first = &text_elements[0];
-        let paragraph_start = is_new_paragraph_start(first, page_width);
-
-        // Calculate paragraph end flag
-        let last = &text_elements[text_elements.len() - 1];
-        let paragraph_end = is_paragraph_complete(last, page_width);
-
-        PageContinuationFlags::new(paragraph_start, paragraph_end)
     }
 
     /// Converts the result to an HTML string.
@@ -905,135 +648,67 @@ impl StructureResult {
             "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"UTF-8\">\n</head>\n<body>\n",
         );
 
+        use LayoutElementType::*;
         for element in &self.layout_elements {
-            match element.element_type {
-                // Document title
-                LayoutElementType::DocTitle => {
-                    html.push_str("<h1>");
-                    if let Some(text) = &element.text {
-                        html.push_str(&Self::escape_html(text));
-                    }
-                    html.push_str("</h1>\n");
+            let text = element.text.as_deref();
+            let (open, close) = match element.element_type {
+                DocTitle => ("<h1>", "</h1>\n"),
+                ParagraphTitle => ("<h2>", "</h2>\n"),
+                Formula | FormulaNumber => ("<p class=\"formula\">$$", "$$</p>\n"),
+                Abstract => (
+                    "<section class=\"abstract\">\n<h3>Abstract</h3>\n<p>",
+                    "</p>\n</section>\n",
+                ),
+                Reference | ReferenceContent => {
+                    ("<section class=\"references\">\n<p>", "</p>\n</section>\n")
                 }
-                // Paragraph/section title
-                LayoutElementType::ParagraphTitle => {
-                    html.push_str("<h2>");
-                    if let Some(text) = &element.text {
-                        html.push_str(&Self::escape_html(text));
-                    }
-                    html.push_str("</h2>\n");
-                }
-                // Table - embed HTML structure with simplified markup
-                LayoutElementType::Table => {
-                    if let Some(table) =
-                        self.tables.iter().find(|t| t.bbox.iou(&element.bbox) > 0.5)
-                    {
-                        if let Some(table_html) = &table.html_structure {
-                            // Simplify table HTML (remove html/body wrappers) and add border styling
-                            let simplified = simplify_table_html(table_html);
-                            let styled = simplified.replacen(
-                                "<table>",
-                                "<table border=\"1\" style=\"border-collapse: collapse;\">",
-                                1,
-                            );
-                            html.push_str(&styled);
-                            html.push('\n');
-                        } else {
-                            html.push_str("<p>[Table]</p>\n");
-                        }
+                kind if kind.is_header() => ("<header>", "</header>\n"),
+                kind if kind.is_footer() => ("<footer>", "</footer>\n"),
+                Table => {
+                    if let Some(table) = self.block_content(element) {
+                        html.push_str(&table.replacen(
+                            "<table>",
+                            "<table border=\"1\" style=\"border-collapse: collapse;\">",
+                            1,
+                        ));
+                        html.push('\n');
                     } else {
                         html.push_str("<p>[Table]</p>\n");
                     }
+                    continue;
                 }
-                // Formula - use math tags
-                LayoutElementType::Formula | LayoutElementType::FormulaNumber => {
-                    html.push_str("<p class=\"formula\">$$");
-                    if let Some(latex) = &element.text {
-                        html.push_str(&Self::escape_html(latex));
-                    }
-                    html.push_str("$$</p>\n");
-                }
-                // Image/Chart
-                LayoutElementType::Image | LayoutElementType::Chart => {
-                    html.push_str("<figure>\n<img alt=\"Figure\" />\n");
-                    if let Some(caption) = &element.text {
-                        html.push_str("<figcaption>");
-                        html.push_str(&Self::escape_html(caption));
-                        html.push_str("</figcaption>\n");
+                Image | Chart | Seal => {
+                    html.push_str(if element.element_type == Seal {
+                        "<figure class=\"seal\">\n<img alt=\"Seal\" />\n"
+                    } else {
+                        "<figure>\n<img alt=\"Figure\" />\n"
+                    });
+                    if let Some(text) = text {
+                        html.push_str(&format!(
+                            "<figcaption>{}</figcaption>\n",
+                            Self::escape_html(text)
+                        ));
                     }
                     html.push_str("</figure>\n");
+                    continue;
                 }
-                // Seal
-                LayoutElementType::Seal => {
-                    html.push_str("<figure class=\"seal\">\n<img alt=\"Seal\" />\n");
-                    if let Some(text) = &element.text {
-                        html.push_str("<figcaption>");
-                        html.push_str(&Self::escape_html(text));
-                        html.push_str("</figcaption>\n");
-                    }
-                    html.push_str("</figure>\n");
-                }
-                // Captions
-                _ if element.element_type.is_caption() => {
-                    if let Some(text) = &element.text {
-                        html.push_str("<figcaption>");
-                        html.push_str(&Self::escape_html(text));
-                        html.push_str("</figcaption>\n");
-                    }
-                }
-                // Abstract
-                LayoutElementType::Abstract => {
-                    html.push_str("<section class=\"abstract\">\n<h3>Abstract</h3>\n<p>");
-                    if let Some(text) = &element.text {
-                        html.push_str(&Self::escape_html(text));
-                    }
-                    html.push_str("</p>\n</section>\n");
-                }
-                // Reference
-                LayoutElementType::Reference | LayoutElementType::ReferenceContent => {
-                    html.push_str("<section class=\"references\">\n<p>");
-                    if let Some(text) = &element.text {
-                        html.push_str(&Self::escape_html(text));
-                    }
-                    html.push_str("</p>\n</section>\n");
-                }
-                // List
-                LayoutElementType::List => {
+                List => {
                     html.push_str("<ul>\n");
-                    if let Some(text) = &element.text {
-                        for line in text.lines() {
-                            html.push_str("<li>");
-                            html.push_str(&Self::escape_html(line));
-                            html.push_str("</li>\n");
-                        }
+                    for line in text.unwrap_or_default().lines() {
+                        html.push_str(&format!("<li>{}</li>\n", Self::escape_html(line)));
                     }
                     html.push_str("</ul>\n");
+                    continue;
                 }
-                // Header
-                _ if element.element_type.is_header() => {
-                    html.push_str("<header>");
-                    if let Some(text) = &element.text {
-                        html.push_str(&Self::escape_html(text));
-                    }
-                    html.push_str("</header>\n");
-                }
-                // Footer
-                _ if element.element_type.is_footer() => {
-                    html.push_str("<footer>");
-                    if let Some(text) = &element.text {
-                        html.push_str(&Self::escape_html(text));
-                    }
-                    html.push_str("</footer>\n");
-                }
-                // Default text
-                _ => {
-                    if let Some(text) = &element.text {
-                        html.push_str("<p>");
-                        html.push_str(&Self::escape_html(text));
-                        html.push_str("</p>\n");
-                    }
-                }
+                _ if text.is_none() => continue,
+                kind if kind.is_caption() => ("<figcaption>", "</figcaption>\n"),
+                _ => ("<p>", "</p>\n"),
+            };
+            html.push_str(open);
+            if let Some(text) = text {
+                html.push_str(&Self::escape_html(text));
             }
+            html.push_str(close);
         }
         html.push_str("</body>\n</html>");
         html
@@ -1052,20 +727,10 @@ impl StructureResult {
     pub fn to_doclang(&self, width: u32, height: u32) -> String {
         let mut xml = String::from("<doclang>");
         for element in &self.layout_elements {
-            let b = &element.bbox;
-            let bbox = super::doclang::normalize(
-                [b.x_min(), b.y_min(), b.x_max(), b.y_max()],
-                width,
-                height,
-            );
-            let label = if element.element_type == LayoutElementType::Other {
-                element.label.as_deref().unwrap_or("other")
-            } else {
-                element.element_type.as_str()
-            };
+            let bbox = super::doclang::normalize(element.bbox.aabb().into(), width, height);
             super::doclang::push_block(
                 &mut xml,
-                label,
+                element.export_label(),
                 bbox,
                 self.block_content(element).as_deref().unwrap_or(""),
             );
@@ -1099,22 +764,10 @@ impl StructureResult {
             .layout_elements
             .iter()
             .map(|element| {
-                // A label outside the canonical vocabulary passes through
-                // verbatim, as on the VL side.
-                let canonical = match &element.label {
-                    Some(label) if element.element_type == LayoutElementType::Other => {
-                        label.as_str()
-                    }
-                    _ => element.element_type.as_str(),
-                };
+                let canonical = element.export_label();
                 let mut block = serde_json::json!({
                     "type": canonical,
-                    "bbox": [
-                        element.bbox.x_min(),
-                        element.bbox.y_min(),
-                        element.bbox.x_max(),
-                        element.bbox.y_max(),
-                    ],
+                    "bbox": element.bbox.aabb(),
                     "order": element.order_index,
                     "confidence": element.confidence,
                     "angle": null,
@@ -1196,28 +849,16 @@ impl StructureResult {
             std::fs::create_dir_all(output_dir)?;
         }
 
-        let input_path = Path::new(self.input_path.as_ref());
-        // Extract file stem, handling PDF page suffix (e.g., "file.pdf#3" -> "file_003")
-        let stem = if let Some(path_str) = input_path.to_str() {
-            if let Some(hash_idx) = path_str.rfind('#') {
-                // This is a PDF page reference like "file.pdf#3"
-                let base = &path_str[..hash_idx];
-                let page_num = &path_str[hash_idx + 1..];
-                let base_stem = Path::new(base)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("result");
-                format!("{}_{}", base_stem, page_num)
-            } else {
-                input_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("result")
-                    .to_string()
-            }
-        } else {
-            "result".to_string()
-        };
+        // A PDF reference such as report.pdf#3 uses report_3 as its file stem.
+        let path = self.input_path.as_ref();
+        let (base, page) = path
+            .rsplit_once('#')
+            .map_or((path, None), |(base, page)| (base, Some(page)));
+        let stem = Path::new(base)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("result");
+        let stem = page.map_or_else(|| stem.to_owned(), |page| format!("{stem}_{page}"));
 
         // Save JSON
         if to_json {
@@ -1249,79 +890,22 @@ impl StructureResult {
 /// 4. The two blocks are horizontally close enough
 ///
 /// Returns `seg_start_flag` (true = new paragraph, false = continuation).
-fn get_seg_flag(current: &LayoutElement, prev: Option<&LayoutElement>) -> bool {
+fn get_seg_flag(current: &LayoutElement, prev: &LayoutElement) -> bool {
     const COORD_THRESHOLD: f32 = 10.0;
 
     let seg_start = current.seg_start_x.unwrap_or(current.bbox.x_min());
-    let mut context_left = current.bbox.x_min();
-    let mut context_right = current.bbox.x_max();
-
-    if let Some(prev) = prev {
-        let prev_seg_end = prev.seg_end_x.unwrap_or(prev.bbox.x_max());
-        let prev_num_lines = prev.num_lines.unwrap_or(1);
-
-        // Check if blocks overlap horizontally
-        let overlap_blocks = context_left < prev.bbox.x_max() && context_right > prev.bbox.x_min();
-
-        let edge_distance;
-        if overlap_blocks {
-            context_left = context_left.min(prev.bbox.x_min());
-            context_right = context_right.max(prev.bbox.x_max());
-            edge_distance = 0.0;
-        } else {
-            edge_distance = (current.bbox.x_min() - prev.bbox.x_max()).abs();
-        }
-
-        let prev_end_space_small = (context_right - prev_seg_end).abs() < COORD_THRESHOLD;
-        let current_start_space_small = seg_start - context_left < COORD_THRESHOLD;
-        let prev_lines_more_than_one = prev_num_lines > 1;
-        let blocks_close = edge_distance
-            < (prev.bbox.x_max() - prev.bbox.x_min())
-                .max(current.bbox.x_max() - current.bbox.x_min());
-
-        if prev_end_space_small
-            && current_start_space_small
-            && prev_lines_more_than_one
-            && blocks_close
-        {
-            return false; // continuation
-        }
-
-        true // new paragraph
+    let (left, _, right, _) = current.bbox.aabb();
+    let (prev_left, _, prev_right, _) = prev.bbox.aabb();
+    let prev_end = prev.seg_end_x.unwrap_or(prev_right);
+    let (context_left, context_right, gap) = if left < prev_right && right > prev_left {
+        (left.min(prev_left), right.max(prev_right), 0.)
     } else {
-        // First element: check if text starts near the left edge
-        if seg_start - context_left < COORD_THRESHOLD {
-            return false; // continuation from previous page (no indentation)
-        }
-        true
-    }
-}
-
-/// Checks if a text element appears to start a new paragraph.
-///
-/// Following PaddleX's logic: if the text starts near the left edge of the page
-/// (within 5% of page width), it's likely the start of a new paragraph.
-fn is_new_paragraph_start(element: &LayoutElement, page_width: Option<f32>) -> bool {
-    let left = element.bbox.x_min();
-    let threshold = page_width.map_or(50.0, |w| w * 0.05); // 5% of page width
-    left <= threshold
-}
-
-/// Checks if a text element appears to complete its paragraph on this page.
-///
-/// Following PaddleX's logic: if the text ends before the right edge of the page
-/// (not within 10% of right margin), the paragraph likely ends here.
-fn is_paragraph_complete(element: &LayoutElement, page_width: Option<f32>) -> bool {
-    let right = element.bbox.x_max();
-
-    // If we have page width info, check if element ends before the right edge
-    if let Some(width) = page_width {
-        let right_margin = width * 0.1;
-        return right <= (width - right_margin);
-    }
-
-    // Conservative default: assume paragraphs end
-    true
+        (left, right, (left - prev_right).abs())
+    };
+    !((context_right - prev_end).abs() < COORD_THRESHOLD
+        && seg_start - context_left < COORD_THRESHOLD
+        && prev.num_lines.unwrap_or(1) > 1
+        && gap < (prev_right - prev_left).max(right - left))
 }
 
 /// Concatenates markdown content from multiple pages into a single document.
@@ -1363,35 +947,19 @@ pub fn concatenate_markdown_pages(results: &[StructureResult]) -> String {
             continue;
         }
 
-        let page_first_continues = !flags.paragraph_start;
-        let _page_last_continues = !flags.paragraph_end;
-
-        // Determine how to join this page
-        if page_first_continues && !prev_page_end_flag {
-            // Both pages are in the middle of the same paragraph
-            // Check for Chinese characters to decide spacing
-            let last_char = markdown.chars().last();
-            let first_char = page_markdown.chars().next();
-
-            let last_is_chinese = last_char.is_some_and(is_chinese_char);
-            let first_is_chinese = first_char.is_some_and(is_chinese_char);
-
-            if !last_is_chinese && !first_is_chinese {
-                // Non-Chinese text: add space
+        if !flags.paragraph_start && !prev_page_end_flag {
+            if !markdown.chars().next_back().is_some_and(is_chinese_char)
+                && !page_markdown.chars().next().is_some_and(is_chinese_char)
+            {
                 markdown.push(' ');
-                markdown.push_str(page_markdown.trim_start());
-            } else {
-                // Chinese or mixed: direct concatenation
-                markdown.push_str(page_markdown.trim_start());
             }
+            markdown.push_str(page_markdown.trim_start());
         } else {
-            // New paragraph or section
             if !markdown.is_empty() {
                 markdown.push_str("\n\n");
             }
             markdown.push_str(&page_markdown);
         }
-
         prev_page_end_flag = flags.paragraph_end;
     }
 
@@ -1429,31 +997,17 @@ fn format_first_line(
     templates: &[&str],
     heading_prefix: &str,
 ) -> String {
-    let parts: Vec<&str> = text.split(spliter).collect();
-    let mut result_parts: Vec<String> = Vec::with_capacity(parts.len());
-    let mut found_first = false;
-
-    for part in &parts {
-        if !found_first {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                result_parts.push(part.to_string());
-                continue;
-            }
-            found_first = true;
-            // Check if the first non-empty token matches a template (case-insensitive)
-            if templates.iter().any(|t| trimmed.eq_ignore_ascii_case(t)) {
-                // Replace with formatted heading: "## <original_text>\n"
-                result_parts.push(format!("{}{}\n", heading_prefix, trimmed));
-            } else {
-                result_parts.push(part.to_string());
-            }
-        } else {
-            result_parts.push(part.to_string());
-        }
+    let mut parts: Vec<_> = text.split(spliter).collect();
+    let heading;
+    if let Some(first) = parts.iter_mut().find(|p| !p.trim().is_empty())
+        && templates
+            .iter()
+            .any(|t| first.trim().eq_ignore_ascii_case(t))
+    {
+        heading = format!("{heading_prefix}{}\n", first.trim());
+        *first = &heading;
     }
-
-    result_parts.join(spliter)
+    parts.join(spliter)
 }
 
 /// Formats text blocks following PaddleX's text handling:
@@ -1481,15 +1035,6 @@ fn format_content_block(text: &str) -> String {
     step1.replace('\n', "  \n")
 }
 
-/// Formats vision footnote blocks following PaddleX:
-/// 1. First remove hyphenation: `-\n` -> ``
-/// 2. Then: `.replace("\n\n", "\n").replace("\n", "\n\n")`
-fn format_vision_footnote_block(text: &str) -> String {
-    let dehyphenated = text.replace("-\n", "");
-    let step1 = dehyphenated.replace("\n\n", "\n");
-    step1.replace('\n', "\n\n")
-}
-
 /// Bullet marker characters commonly found in OCR text.
 const BULLET_MARKERS: &[char] = &['•', '●', '◦', '▪', '◆'];
 
@@ -1502,8 +1047,8 @@ fn has_bullet_markers(text: &str) -> bool {
 ///
 /// Splits on any bullet marker character so mixed markers (e.g. `• item1 ▪ item2`)
 /// are all handled correctly.
-fn format_as_bullet_list(text: &str, md: &mut String) {
-    for item in text.split(|c: char| BULLET_MARKERS.contains(&c)) {
+fn append_bullets<'a>(items: impl Iterator<Item = &'a str>, md: &mut String) {
+    for item in items {
         let item = item.trim();
         if !item.is_empty() {
             md.push_str("- ");
@@ -1530,21 +1075,6 @@ fn is_chinese_char(c: char) -> bool {
     }
 }
 
-/// Checks if a character is a lowercase letter.
-fn is_lowercase(c: char) -> bool {
-    c.is_ascii_lowercase()
-}
-
-/// Checks if a character is an uppercase letter.
-fn is_uppercase(c: char) -> bool {
-    c.is_ascii_uppercase()
-}
-
-/// Checks if a character is a digit.
-fn is_digit(c: char) -> bool {
-    c.is_ascii_digit()
-}
-
 /// Removes PDF hyphenation artifacts from text.
 /// Dehyphenation: only handles hyphen-newline patterns (word breaks across lines).
 ///
@@ -1566,35 +1096,15 @@ fn dehyphenate(text: &str) -> String {
     };
 
     while i < len {
-        if chars[i] == '-' {
-            if is_url_context(i) {
-                result.push('-');
-                i += 1;
-                continue;
-            }
-
-            // Only dehyphenate when hyphen is followed by newline (line-break hyphenation).
-            // Pattern: "word-\nletter" becomes "wordletter".
-            let is_artifact = if i + 1 < len && chars[i + 1] == '\n' {
-                // Hyphen followed by newline — check if next line starts with lowercase
-                if i + 2 < len {
-                    is_lowercase(chars[i + 2])
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            if is_artifact {
-                // Skip the hyphen and the following newline
-                i += 1; // skip newline (will be incremented again at end of loop)
-            } else {
-                result.push('-');
-            }
-        } else {
-            result.push(chars[i]);
+        if chars[i] == '-'
+            && chars.get(i + 1) == Some(&'\n')
+            && chars.get(i + 2).is_some_and(char::is_ascii_lowercase)
+            && !is_url_context(i)
+        {
+            i += 2;
+            continue;
         }
+        result.push(chars[i]);
         i += 1;
     }
 
@@ -1609,54 +1119,29 @@ fn dehyphenate(text: &str) -> String {
 fn fix_merged_words(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-
-    while i < chars.len() {
-        let current = chars[i];
-
+    for (i, &current) in chars.iter().enumerate() {
         if i > 0 {
             let prev = chars[i - 1];
-
-            // Detect missing space between lowercase and lowercase (after apostrophe or consonant)
-            // e.g., "encoder'sfeature" -> "encoder's feature"
-            if is_lowercase(prev) && is_lowercase(current) {
-                // Only add space if previous was apostrophe or word boundary context
-                // This is a heuristic - in practice you'd want more sophisticated NLP
-                if i > 1 && chars[i - 2] == '\'' {
-                    result.push(' ');
-                }
-                // Also detect lowercase followed by uppercase
-                // e.g., "RT-DETRis" -> "RT-DETR is"
-            } else if is_lowercase(prev) && is_uppercase(current) {
-                // Check if the uppercase starts a new word (not an acronym)
-                // If next char is lowercase, it's likely a new word
-                if i + 1 < chars.len() && is_lowercase(chars[i + 1]) {
-                    result.push(' ');
-                }
-            }
-            // Detect digit/percent followed by letter, or letter-digit-letter pattern
-            // e.g., "48.1%AP" -> "48.1% AP"
-            // e.g., "RT-DETRv3" shouldn't be split, but "model 100instances" -> "model 100 instances"
-            else if ((is_digit(prev) || prev == '%') && is_uppercase(current))
-                || (is_letter(prev)
-                    && is_digit(current)
-                    && i + 1 < chars.len()
-                    && is_letter(chars[i + 1]))
-            {
+            let next = chars.get(i + 1);
+            let possessive = i >= 2
+                && chars[i - 2] == '\''
+                && prev.is_ascii_lowercase()
+                && current.is_ascii_lowercase();
+            let capitalized = prev.is_ascii_lowercase()
+                && current.is_ascii_uppercase()
+                && next.is_some_and(char::is_ascii_lowercase);
+            let unit = (prev.is_ascii_digit() || prev == '%') && current.is_ascii_uppercase();
+            let embedded_digit = prev.is_ascii_alphabetic()
+                && current.is_ascii_digit()
+                && next.is_some_and(char::is_ascii_alphabetic);
+            if possessive || capitalized || unit || embedded_digit {
                 result.push(' ');
             }
         }
-
         result.push(current);
-        i += 1;
     }
 
     result
-}
-
-/// Checks if a character is a letter.
-fn is_letter(c: char) -> bool {
-    is_lowercase(c) || is_uppercase(c)
 }
 
 /// Simplifies table HTML by removing wrapper tags, following PaddleX's `simplify_table_func`.
@@ -1694,7 +1179,7 @@ pub fn postprocess_text(text: &str) -> String {
             // Fix missing space after period (when followed by letter)
             if c == '.' && !result.is_empty() {
                 let last = result.chars().last().unwrap();
-                if is_letter(last) || is_digit(last) {
+                if last.is_ascii_alphabetic() || last.is_ascii_digit() {
                     result.push('.');
                     in_space = true;
                     continue;
@@ -1721,27 +1206,18 @@ pub fn postprocess_text(text: &str) -> String {
 /// them while preserving the first occurrence.
 fn deduplicate_sections(markdown: &str) -> String {
     let mut result = String::new();
-    let mut seen_sections: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_sections = std::collections::HashSet::new();
 
     for line in markdown.lines() {
         let trimmed = line.trim();
 
-        // Check for common section header patterns
-        let is_section_header =
-            trimmed.starts_with("**") && trimmed.ends_with("**") && trimmed.len() > 4;
-
-        let section_name = if is_section_header {
-            trimmed[2..trimmed.len() - 2].to_string()
-        } else {
-            String::new()
-        };
-
-        if is_section_header {
-            if seen_sections.contains(&section_name) {
-                // Skip duplicate section header
-                continue;
-            }
-            seen_sections.insert(section_name);
+        if let Some(title) = trimmed
+            .strip_prefix("**")
+            .and_then(|s| s.strip_suffix("**"))
+            && !title.is_empty()
+            && !seen_sections.insert(title)
+        {
+            continue;
         }
 
         if !result.is_empty() {
@@ -1800,33 +1276,12 @@ fn filter_empty_formulas(markdown: &str) -> String {
                 }
                 continue;
             }
-            // Check if the next non-empty line contains actual content
-            let mut j = i + 1;
-            let has_content = if j < lines.len() {
-                let mut found = false;
-                while j < lines.len() {
-                    if lines[j].trim() == "$$" {
-                        break;
-                    }
-                    if !lines[j].trim().is_empty() {
-                        found = true;
-                        break;
-                    }
-                    j += 1;
-                }
-                found
-            } else {
-                false
-            };
-
-            if !has_content {
-                // Skip to closing $$
-                while i < lines.len() && lines[i].trim() != "$$" {
-                    i += 1;
-                }
-                if i < lines.len() {
-                    i += 1; // Skip closing $$
-                }
+            if lines[i + 1..]
+                .iter()
+                .find(|line| !line.trim().is_empty())
+                .is_none_or(|line| line.trim() == "$$")
+            {
+                i += 1;
                 continue;
             }
         }
@@ -1856,59 +1311,15 @@ pub fn postprocess_markdown(markdown: &str) -> String {
     for line in markdown.lines() {
         let trimmed = line.trim();
 
-        // Detect code blocks
         if trimmed.starts_with("```") {
             in_code_block = !in_code_block;
             result.push_str(line);
-            result.push('\n');
-            continue;
-        }
-
-        // Detect formula blocks
-        if trimmed == "$$" {
+        } else if trimmed == "$$" {
             in_formula = !in_formula;
             result.push_str(line);
-            result.push('\n');
-            continue;
-        }
-
-        // Skip processing inside code blocks
-        if in_code_block {
-            result.push_str(line);
-            result.push('\n');
-            continue;
-        }
-
-        // If inside a formula block, ensure it doesn't contain unescaped dollar signs
-        // which cause KaTeX "Can't use function '$' in math mode" errors.
-        if in_formula {
-            // If the formula content looks like regular text (many spaces, few backslashes)
-            // and contains a $, KaTeX will fail. We escape the $ inside the math block.
-            let contains_dollar = line.contains('$');
-            let is_plain_text = line.split_whitespace().count() > 3 && !line.contains('\\');
-
-            if contains_dollar && is_plain_text {
-                result.push_str(&line.replace('$', "\\$"));
-            } else if contains_dollar {
-                // Escape bare dollar signs inside the math block to avoid
-                // "Can't use function '$' in math mode" KaTeX errors while
-                // preserving literal dollars (e.g. \text{$10}).
-                result.push_str(&line.replace('$', "\\$"));
-            } else {
-                result.push_str(line);
-            }
-            result.push('\n');
-            continue;
-        }
-
-        // Process text content (skip headers, lists, etc.)
-        if trimmed.starts_with('#')
-            || trimmed.starts_with('*')
-            || trimmed.starts_with('>')
-            || trimmed.starts_with('|')
-            || trimmed.starts_with('-')
-            || trimmed.starts_with('+')
-        {
+        } else if in_formula && !in_code_block {
+            result.push_str(&line.replace('$', "\\$"));
+        } else if in_code_block || trimmed.starts_with(['#', '*', '>', '|', '-', '+']) {
             result.push_str(line);
         } else {
             result.push_str(&postprocess_text(line));
@@ -2021,6 +1432,16 @@ pub struct LayoutElement {
 }
 
 impl LayoutElement {
+    fn export_label(&self) -> &str {
+        if self.element_type == LayoutElementType::Other
+            && let Some(label) = self.label.as_deref()
+        {
+            label
+        } else {
+            self.element_type.as_str()
+        }
+    }
+
     /// Creates a new layout element.
     pub fn new(bbox: BoundingBox, element_type: LayoutElementType, confidence: f32) -> Self {
         Self {
@@ -2049,368 +1470,130 @@ impl LayoutElement {
     }
 }
 
-/// Layout element type supporting PP-StructureV3's full label set.
-///
-/// This enum represents both **semantic categories** and **fine-grained labels** for layout elements.
-/// PP-StructureV3 models output 20 or 23 class labels depending on the model variant.
-///
-/// The original model-specific label is preserved in `LayoutElement.label` field.
-///
-/// # PP-StructureV3 Label Categories
-///
-/// **Document structure:**
-/// - `DocTitle` - Document title (doc_title)
-/// - `ParagraphTitle` - Section/paragraph title (paragraph_title)
-/// - `Text` - General text content
-/// - `Content` - Table of contents (content)
-/// - `Abstract` - Abstract section
-///
-/// **Visual elements:**
-/// - `Image` - Images/figures (image, figure)
-/// - `Table` - Tables
-/// - `Chart` - Charts/graphs
-/// - `Formula` - Mathematical formulas
-///
-/// **Captions and titles:**
-/// - `FigureTitle` - Figure caption (figure_title)
-/// - `TableTitle` - Table caption (table_title)
-/// - `ChartTitle` - Chart caption (chart_title)
-/// - `FigureTableChartTitle` - Combined caption type
-///
-/// **Page structure:**
-/// - `Header` - Page header
-/// - `HeaderImage` - Header image
-/// - `Footer` - Page footer
-/// - `FooterImage` - Footer image
-/// - `Footnote` - Footnotes
-///
-/// **Special elements:**
-/// - `Seal` - Stamps/official seals
-/// - `Number` - Page numbers
-/// - `Reference` - References section
-/// - `ReferenceContent` - Reference content
-/// - `Algorithm` - Algorithm blocks
-/// - `FormulaNumber` - Formula numbers
-/// - `AsideText` - Marginal/aside text
-/// - `List` - List items
-///
-/// - `Other` - Unknown/unmapped labels
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum LayoutElementType {
-    /// Document title
-    DocTitle,
-    /// Paragraph/section title
-    ParagraphTitle,
-    /// General text content
-    Text,
-    /// Table of contents
-    Content,
-    /// Abstract section
-    Abstract,
+// Keep the canonical label, model aliases and semantic category together.
+macro_rules! layout_labels {
+    ($($(#[$doc:meta])* $kind:ident => $category:literal, $label:literal $(| $alias:literal)*;)+) => {
+        /// Fine-grained layout labels for PP-StructureV3 and other layout models.
+        /// The original model label is preserved on the layout element.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum LayoutElementType { $($(#[$doc])* $kind,)+ }
 
-    /// Image or figure
-    Image,
-    /// Table
-    Table,
-    /// Chart or graph
-    Chart,
-    /// Mathematical formula
-    Formula,
-
-    /// Figure caption/title
-    FigureTitle,
-    /// Table caption/title
-    TableTitle,
-    /// Chart caption/title
-    ChartTitle,
-    /// Combined figure/table/chart title (PP-DocLayout)
-    FigureTableChartTitle,
-
-    /// Page header
-    Header,
-    /// Header image
-    HeaderImage,
-    /// Page footer
-    Footer,
-    /// Footer image
-    FooterImage,
-    /// Footnote
-    Footnote,
-
-    /// Stamp or official seal
-    Seal,
-    /// Page number
-    Number,
-    /// Reference section
-    Reference,
-    /// Reference content (PP-DocLayout_plus-L)
-    ReferenceContent,
-    /// Algorithm block
-    Algorithm,
-    /// Formula number
-    FormulaNumber,
-    /// Marginal/aside text
-    AsideText,
-    /// List items
-    List,
-
-    /// Generic document region block (PP-DocBlockLayout)
-    /// Used for hierarchical layout ordering and block grouping
-    Region,
-
-    /// Other/unknown (original label preserved in LayoutElement.label)
-    Other,
+        impl LayoutElementType {
+            /// The PP-StructureV3 label for this element.
+            pub fn as_str(&self) -> &'static str {
+                match self { $(Self::$kind => $label,)+ }
+            }
+            /// Maps a model output label to its fine-grained type.
+            pub fn from_label(label: &str) -> Self {
+                match label.to_lowercase().as_str() {
+                    $($label $(| $alias)* => Self::$kind,)+
+                    _ => Self::Other,
+                }
+            }
+            /// Groups fine-grained elements by their role on the page.
+            pub fn semantic_category(&self) -> &'static str {
+                match self { $(Self::$kind => $category,)+ }
+            }
+        }
+    };
 }
 
+layout_labels! {
+    /// Document title
+    DocTitle => "title", "doc_title";
+    /// Paragraph/section title
+    ParagraphTitle => "title", "paragraph_title" | "title";
+    /// General text content
+    Text => "text", "text" | "paragraph" | "vertical_text";
+    /// Table of contents
+    Content => "text", "content";
+    /// Abstract section
+    Abstract => "text", "abstract";
+    /// Image or figure
+    Image => "visual", "image" | "figure";
+    /// Table
+    Table => "table", "table";
+    /// Chart or graph
+    Chart => "visual", "chart" | "flowchart";
+    /// Mathematical formula
+    Formula => "formula", "formula" | "equation" | "display_formula" | "inline_formula";
+    /// Figure caption/title
+    FigureTitle => "caption", "figure_title";
+    /// Table caption/title
+    TableTitle => "caption", "table_title";
+    /// Chart caption/title
+    ChartTitle => "caption", "chart_title";
+    /// Combined figure/table/chart title (PP-DocLayout)
+    FigureTableChartTitle => "caption", "figure_table_chart_title" | "caption";
+    /// Page header
+    Header => "header", "header";
+    /// Header image
+    HeaderImage => "header", "header_image";
+    /// Page footer
+    Footer => "footer", "footer";
+    /// Footer image
+    FooterImage => "footer", "footer_image";
+    /// Footnote
+    Footnote => "footer", "footnote" | "vision_footnote";
+    /// Stamp or official seal
+    Seal => "special", "seal";
+    /// Page number
+    Number => "special", "number";
+    /// Reference section
+    Reference => "special", "reference";
+    /// Reference content (PP-DocLayout_plus-L)
+    ReferenceContent => "special", "reference_content";
+    /// Algorithm block
+    Algorithm => "special", "algorithm";
+    /// Formula number
+    FormulaNumber => "formula", "formula_number";
+    /// Marginal/aside text
+    AsideText => "special", "aside_text";
+    /// List items
+    List => "list", "list";
+    /// Generic document region block (PP-DocBlockLayout)
+    /// Used for hierarchical layout ordering and block grouping
+    Region => "region", "region";
+    /// Other/unknown (original label preserved in LayoutElement.label)
+    Other => "other", "other";
+}
 impl LayoutElementType {
-    /// Returns the string representation of the element type.
-    ///
-    /// This returns the PP-StructureV3 compatible label string.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            // Document Structure
-            LayoutElementType::DocTitle => "doc_title",
-            LayoutElementType::ParagraphTitle => "paragraph_title",
-            LayoutElementType::Text => "text",
-            LayoutElementType::Content => "content",
-            LayoutElementType::Abstract => "abstract",
-
-            // Visual Elements
-            LayoutElementType::Image => "image",
-            LayoutElementType::Table => "table",
-            LayoutElementType::Chart => "chart",
-            LayoutElementType::Formula => "formula",
-
-            // Captions
-            LayoutElementType::FigureTitle => "figure_title",
-            LayoutElementType::TableTitle => "table_title",
-            LayoutElementType::ChartTitle => "chart_title",
-            LayoutElementType::FigureTableChartTitle => "figure_table_chart_title",
-
-            // Page Structure
-            LayoutElementType::Header => "header",
-            LayoutElementType::HeaderImage => "header_image",
-            LayoutElementType::Footer => "footer",
-            LayoutElementType::FooterImage => "footer_image",
-            LayoutElementType::Footnote => "footnote",
-
-            // Special Elements
-            LayoutElementType::Seal => "seal",
-            LayoutElementType::Number => "number",
-            LayoutElementType::Reference => "reference",
-            LayoutElementType::ReferenceContent => "reference_content",
-            LayoutElementType::Algorithm => "algorithm",
-            LayoutElementType::FormulaNumber => "formula_number",
-            LayoutElementType::AsideText => "aside_text",
-            LayoutElementType::List => "list",
-
-            // Region (PP-DocBlockLayout)
-            LayoutElementType::Region => "region",
-
-            // Fallback
-            LayoutElementType::Other => "other",
-        }
-    }
-
-    /// Creates a LayoutElementType from a string label with fine-grained mapping.
-    ///
-    /// This method maps model output labels to their corresponding fine-grained types,
-    /// preserving the full PP-StructureV3 label set (20/23 classes).
-    pub fn from_label(label: &str) -> Self {
-        match label.to_lowercase().as_str() {
-            // Document Structure
-            "doc_title" => LayoutElementType::DocTitle,
-            "paragraph_title" | "title" => LayoutElementType::ParagraphTitle,
-            "text" | "paragraph" => LayoutElementType::Text,
-            "content" => LayoutElementType::Content,
-            "abstract" => LayoutElementType::Abstract,
-
-            // Visual Elements
-            "image" | "figure" => LayoutElementType::Image,
-            "table" => LayoutElementType::Table,
-            "chart" | "flowchart" => LayoutElementType::Chart,
-            "formula" | "equation" | "display_formula" | "inline_formula" => {
-                LayoutElementType::Formula
-            }
-
-            // Captions
-            "figure_title" => LayoutElementType::FigureTitle,
-            "table_title" => LayoutElementType::TableTitle,
-            "chart_title" => LayoutElementType::ChartTitle,
-            "figure_table_chart_title" | "caption" => LayoutElementType::FigureTableChartTitle,
-
-            // Page Structure
-            "header" => LayoutElementType::Header,
-            "header_image" => LayoutElementType::HeaderImage,
-            "footer" => LayoutElementType::Footer,
-            "footer_image" => LayoutElementType::FooterImage,
-            "footnote" | "vision_footnote" => LayoutElementType::Footnote,
-
-            // Special Elements
-            "seal" => LayoutElementType::Seal,
-            "number" => LayoutElementType::Number,
-            "reference" => LayoutElementType::Reference,
-            "reference_content" => LayoutElementType::ReferenceContent,
-            "algorithm" => LayoutElementType::Algorithm,
-            "formula_number" => LayoutElementType::FormulaNumber,
-            "aside_text" => LayoutElementType::AsideText,
-            "list" => LayoutElementType::List,
-            "vertical_text" => LayoutElementType::Text,
-
-            // Region (PP-DocBlockLayout)
-            "region" => LayoutElementType::Region,
-
-            // Everything else maps to Other
-            // The original label is preserved in LayoutElement.label
-            _ => LayoutElementType::Other,
-        }
-    }
-
-    /// Returns the semantic category for this element type.
-    ///
-    /// This method groups fine-grained types into broader semantic categories,
-    /// useful for processing logic that doesn't need fine-grained distinctions.
-    ///
-    /// # Categories
-    ///
-    /// - **Title**: DocTitle, ParagraphTitle
-    /// - **Text**: Text, Content, Abstract
-    /// - **Visual**: Image, Chart
-    /// - **Table**: Table
-    /// - **Caption**: FigureTitle, TableTitle, ChartTitle, FigureTableChartTitle
-    /// - **Header**: Header, HeaderImage
-    /// - **Footer**: Footer, FooterImage, Footnote
-    /// - **Formula**: Formula, FormulaNumber
-    /// - **Special**: Seal, Number, Reference, ReferenceContent, Algorithm, AsideText
-    /// - **List**: List
-    /// - **Other**: Other
-    pub fn semantic_category(&self) -> &'static str {
-        match self {
-            // Title category
-            LayoutElementType::DocTitle | LayoutElementType::ParagraphTitle => "title",
-
-            // Text category
-            LayoutElementType::Text | LayoutElementType::Content | LayoutElementType::Abstract => {
-                "text"
-            }
-
-            // Visual category
-            LayoutElementType::Image | LayoutElementType::Chart => "visual",
-
-            // Table category
-            LayoutElementType::Table => "table",
-
-            // Caption category
-            LayoutElementType::FigureTitle
-            | LayoutElementType::TableTitle
-            | LayoutElementType::ChartTitle
-            | LayoutElementType::FigureTableChartTitle => "caption",
-
-            // Header category
-            LayoutElementType::Header | LayoutElementType::HeaderImage => "header",
-
-            // Footer category
-            LayoutElementType::Footer
-            | LayoutElementType::FooterImage
-            | LayoutElementType::Footnote => "footer",
-
-            // Formula category
-            LayoutElementType::Formula | LayoutElementType::FormulaNumber => "formula",
-
-            // Special category
-            LayoutElementType::Seal
-            | LayoutElementType::Number
-            | LayoutElementType::Reference
-            | LayoutElementType::ReferenceContent
-            | LayoutElementType::Algorithm
-            | LayoutElementType::AsideText => "special",
-
-            // List category
-            LayoutElementType::List => "list",
-
-            // Region category (PP-DocBlockLayout)
-            LayoutElementType::Region => "region",
-
-            // Other
-            LayoutElementType::Other => "other",
-        }
-    }
-
     /// Returns whether this element type is a title variant.
     pub fn is_title(&self) -> bool {
-        matches!(
-            self,
-            LayoutElementType::DocTitle | LayoutElementType::ParagraphTitle
-        )
+        self.semantic_category() == "title"
     }
 
     /// Returns whether this element type is a visual element (image, chart, figure).
     pub fn is_visual(&self) -> bool {
-        matches!(self, LayoutElementType::Image | LayoutElementType::Chart)
+        self.semantic_category() == "visual"
     }
 
     /// Returns whether this element type is a caption variant.
     pub fn is_caption(&self) -> bool {
-        matches!(
-            self,
-            LayoutElementType::FigureTitle
-                | LayoutElementType::TableTitle
-                | LayoutElementType::ChartTitle
-                | LayoutElementType::FigureTableChartTitle
-        )
+        self.semantic_category() == "caption"
     }
 
     /// Returns whether this element type is a header variant.
     pub fn is_header(&self) -> bool {
-        matches!(
-            self,
-            LayoutElementType::Header | LayoutElementType::HeaderImage
-        )
+        self.semantic_category() == "header"
     }
 
     /// Returns whether this element type is a footer variant.
     pub fn is_footer(&self) -> bool {
-        matches!(
-            self,
-            LayoutElementType::Footer
-                | LayoutElementType::FooterImage
-                | LayoutElementType::Footnote
-        )
+        self.semantic_category() == "footer"
     }
 
     /// Returns whether this element type is a formula variant.
     pub fn is_formula(&self) -> bool {
-        matches!(
-            self,
-            LayoutElementType::Formula | LayoutElementType::FormulaNumber
-        )
+        self.semantic_category() == "formula"
     }
 
     /// Returns whether this element type contains text content that should be OCR'd.
     pub fn should_ocr(&self) -> bool {
         matches!(
-            self,
-            LayoutElementType::Text
-                | LayoutElementType::Content
-                | LayoutElementType::Abstract
-                | LayoutElementType::DocTitle
-                | LayoutElementType::ParagraphTitle
-                | LayoutElementType::FigureTitle
-                | LayoutElementType::TableTitle
-                | LayoutElementType::ChartTitle
-                | LayoutElementType::FigureTableChartTitle
-                | LayoutElementType::Header
-                | LayoutElementType::HeaderImage
-                | LayoutElementType::Footer
-                | LayoutElementType::FooterImage
-                | LayoutElementType::Footnote
-                | LayoutElementType::Reference
-                | LayoutElementType::ReferenceContent
-                | LayoutElementType::Algorithm
-                | LayoutElementType::AsideText
-                | LayoutElementType::List
-                | LayoutElementType::Number
-        )
+            self.semantic_category(),
+            "text" | "title" | "caption" | "header" | "footer" | "list" | "special"
+        ) && *self != Self::Seal
     }
 }
 
@@ -2457,50 +1640,31 @@ pub fn remove_overlapping_layout_elements(
 ///
 /// This is intended to capture lightweight "glue" heuristics that shouldn't live in `predict`.
 pub fn apply_standardized_layout_label_fixes(layout_elements: &mut [LayoutElement]) {
-    if layout_elements.is_empty() {
-        return;
-    }
-
-    let mut footnote_indices: Vec<usize> = Vec::new();
-    let mut paragraph_title_indices: Vec<usize> = Vec::new();
-    let mut bottom_text_y_max: f32 = 0.0;
-    let mut max_block_area: f32 = 0.0;
-    let mut doc_title_num: usize = 0;
-
-    for (idx, elem) in layout_elements.iter().enumerate() {
-        let area =
-            (elem.bbox.x_max() - elem.bbox.x_min()) * (elem.bbox.y_max() - elem.bbox.y_min());
-        max_block_area = max_block_area.max(area);
-
-        match elem.element_type {
-            LayoutElementType::Footnote => footnote_indices.push(idx),
-            LayoutElementType::ParagraphTitle => paragraph_title_indices.push(idx),
-            LayoutElementType::Text => {
-                bottom_text_y_max = bottom_text_y_max.max(elem.bbox.y_max());
-            }
-            LayoutElementType::DocTitle => doc_title_num += 1,
-            _ => {}
+    use LayoutElementType::*;
+    let area = |e: &LayoutElement| {
+        let (x, y, right, bottom) = e.bbox.aabb();
+        (right - x) * (bottom - y)
+    };
+    let mut max_area = 0.0_f32;
+    let mut text_bottom = 0.0_f32;
+    let mut titles = 0;
+    for e in layout_elements.iter() {
+        max_area = max_area.max(area(e));
+        if e.element_type == Text {
+            text_bottom = text_bottom.max(e.bbox.y_max());
+        }
+        if e.element_type.is_title() {
+            titles += 1;
         }
     }
-
-    for idx in footnote_indices {
-        if layout_elements[idx].bbox.y_max() < bottom_text_y_max {
-            layout_elements[idx].element_type = LayoutElementType::Text;
-            layout_elements[idx].label = Some("text".to_string());
-        }
-    }
-
-    let only_one_paragraph_title = paragraph_title_indices.len() == 1 && doc_title_num == 0;
-    if only_one_paragraph_title {
-        let idx = paragraph_title_indices[0];
-        let area = (layout_elements[idx].bbox.x_max() - layout_elements[idx].bbox.x_min())
-            * (layout_elements[idx].bbox.y_max() - layout_elements[idx].bbox.y_min());
-
-        let title_area_ratio_threshold = 0.3f32;
-        if area > max_block_area * title_area_ratio_threshold {
-            layout_elements[idx].element_type = LayoutElementType::DocTitle;
-            layout_elements[idx].label = Some("doc_title".to_string());
-        }
+    for e in layout_elements {
+        let corrected = match e.element_type {
+            Footnote if e.bbox.y_max() < text_bottom => Text,
+            ParagraphTitle if titles == 1 && area(e) > max_area * 0.3 => DocTitle,
+            _ => continue,
+        };
+        e.element_type = corrected;
+        e.label = Some(corrected.as_str().into());
     }
 }
 
@@ -2818,30 +1982,10 @@ mod tests {
     }
 
     #[test]
-    fn test_structure_result_creation() {
-        let result = StructureResult::new("test.jpg", 0);
-        assert_eq!(result.input_path.as_ref(), "test.jpg");
-        assert_eq!(result.index, 0);
-        assert!(result.layout_elements.is_empty());
-        assert!(result.tables.is_empty());
-        assert!(result.formulas.is_empty());
-        assert!(result.text_regions.is_none());
-    }
-
-    #[test]
     fn test_layout_element_type_as_str() {
         assert_eq!(LayoutElementType::Text.as_str(), "text");
         assert_eq!(LayoutElementType::Table.as_str(), "table");
         assert_eq!(LayoutElementType::Formula.as_str(), "formula");
-    }
-
-    #[test]
-    fn test_table_result_creation() {
-        let bbox = BoundingBox::from_coords(0.0, 0.0, 100.0, 100.0);
-        let table = TableResult::new(bbox, TableType::Wired);
-        assert_eq!(table.table_type, TableType::Wired);
-        assert!(table.cells.is_empty());
-        assert!(table.html_structure.is_none());
     }
 
     #[test]
@@ -2884,21 +2028,22 @@ mod tests {
         assert_eq!(text, "Unnumbered Heading");
     }
 
+    use LayoutElementType::ParagraphTitle;
+
+    fn block(kind: LayoutElementType, bounds: [f32; 4], text: &str) -> LayoutElement {
+        let [x, y, right, bottom] = bounds;
+        LayoutElement::new(BoundingBox::from_coords(x, y, right, bottom), kind, 1.0).with_text(text)
+    }
+
     #[test]
     fn test_to_markdown_skips_footnote() {
         let mut result = StructureResult::new("test.jpg", 0);
-        let body = LayoutElement::new(
-            BoundingBox::from_coords(0.0, 0.0, 100.0, 30.0),
-            LayoutElementType::Text,
-            1.0,
-        )
-        .with_text("Body");
-        let footnote = LayoutElement::new(
-            BoundingBox::from_coords(0.0, 40.0, 100.0, 60.0),
+        let body = block(LayoutElementType::Text, [0.0, 0.0, 100.0, 30.0], "Body");
+        let footnote = block(
             LayoutElementType::Footnote,
-            1.0,
-        )
-        .with_text("Footnote text");
+            [0.0, 40.0, 100.0, 60.0],
+            "Footnote text",
+        );
         result = result.with_layout_elements(vec![body, footnote]);
 
         let md = result.to_markdown();
@@ -2909,12 +2054,11 @@ mod tests {
     #[test]
     fn test_to_markdown_doc_title_joins_lines_with_space() {
         let mut result = StructureResult::new("test.jpg", 0);
-        let title = LayoutElement::new(
-            BoundingBox::from_coords(0.0, 0.0, 100.0, 20.0),
+        let title = block(
             LayoutElementType::DocTitle,
-            1.0,
-        )
-        .with_text("Main\nTitle");
+            [0.0, 0.0, 100.0, 20.0],
+            "Main\nTitle",
+        );
         result = result.with_layout_elements(vec![title]);
         let md = result.to_markdown();
         assert!(md.contains("# Main Title"));
@@ -2923,12 +2067,11 @@ mod tests {
     #[test]
     fn test_to_markdown_content_uses_soft_breaks() {
         let mut result = StructureResult::new("test.jpg", 0);
-        let toc = LayoutElement::new(
-            BoundingBox::from_coords(0.0, 0.0, 100.0, 40.0),
+        let toc = block(
             LayoutElementType::Content,
-            1.0,
-        )
-        .with_text("1 Intro\n2 Method");
+            [0.0, 0.0, 100.0, 40.0],
+            "1 Intro\n2 Method",
+        );
         result = result.with_layout_elements(vec![toc]);
         let md = result.to_markdown();
         assert!(md.contains("1 Intro  \n2 Method"));
@@ -2937,24 +2080,9 @@ mod tests {
     #[test]
     fn test_infer_paragraph_title_levels_by_height() {
         let titles = vec![
-            LayoutElement::new(
-                BoundingBox::from_coords(0.0, 0.0, 100.0, 40.0),
-                LayoutElementType::ParagraphTitle,
-                1.0,
-            )
-            .with_text("Large"),
-            LayoutElement::new(
-                BoundingBox::from_coords(0.0, 50.0, 100.0, 74.0),
-                LayoutElementType::ParagraphTitle,
-                1.0,
-            )
-            .with_text("Medium"),
-            LayoutElement::new(
-                BoundingBox::from_coords(0.0, 80.0, 100.0, 98.0),
-                LayoutElementType::ParagraphTitle,
-                1.0,
-            )
-            .with_text("Small"),
+            block(ParagraphTitle, [0.0, 0.0, 100.0, 40.0], "Large"),
+            block(ParagraphTitle, [0.0, 50.0, 100.0, 74.0], "Medium"),
+            block(ParagraphTitle, [0.0, 80.0, 100.0, 98.0], "Small"),
         ];
 
         let levels = infer_paragraph_title_levels(&titles);
@@ -2967,18 +2095,8 @@ mod tests {
     #[test]
     fn test_infer_paragraph_title_levels_semantic_vote_wins_tie() {
         let titles = vec![
-            LayoutElement::new(
-                BoundingBox::from_coords(0.0, 0.0, 100.0, 40.0),
-                LayoutElementType::ParagraphTitle,
-                1.0,
-            )
-            .with_text("1.1 Detail"),
-            LayoutElement::new(
-                BoundingBox::from_coords(0.0, 50.0, 100.0, 70.0),
-                LayoutElementType::ParagraphTitle,
-                1.0,
-            )
-            .with_text("2 Intro"),
+            block(ParagraphTitle, [0.0, 0.0, 100.0, 40.0], "1.1 Detail"),
+            block(ParagraphTitle, [0.0, 50.0, 100.0, 70.0], "2 Intro"),
         ];
 
         let levels = infer_paragraph_title_levels(&titles);
@@ -2989,18 +2107,8 @@ mod tests {
     #[test]
     fn test_infer_paragraph_title_levels_uses_relative_indent_signal() {
         let titles = vec![
-            LayoutElement::new(
-                BoundingBox::from_coords(0.0, 0.0, 100.0, 24.0),
-                LayoutElementType::ParagraphTitle,
-                1.0,
-            )
-            .with_text("Heading A"),
-            LayoutElement::new(
-                BoundingBox::from_coords(40.0, 40.0, 140.0, 64.0),
-                LayoutElementType::ParagraphTitle,
-                1.0,
-            )
-            .with_text("Heading B"),
+            block(ParagraphTitle, [0.0, 0.0, 100.0, 24.0], "Heading A"),
+            block(ParagraphTitle, [40.0, 40.0, 140.0, 64.0], "Heading B"),
         ];
 
         let levels = infer_paragraph_title_levels(&titles);

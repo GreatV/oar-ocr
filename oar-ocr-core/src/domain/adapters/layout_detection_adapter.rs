@@ -18,27 +18,29 @@ use crate::models::detection::scale_aware_detector::{
     PP_DOCLAYOUT_V4_ROW_LEN, PpDocLayoutV4Outputs,
 };
 use crate::models::detection::{
-    PPDocLayoutModel, PPDocLayoutModelBuilder, PPDocLayoutPostprocessConfig, PicoDetModel,
-    PicoDetModelBuilder, PicoDetPostprocessConfig, RTDetrModel, RTDetrModelBuilder,
-    RTDetrPostprocessConfig,
+    PPDocLayoutModel, PPDocLayoutModelBuilder, PicoDetModel, PicoDetModelBuilder,
+    PicoDetPostprocessConfig, RTDetrModel, RTDetrModelBuilder, RTDetrPostprocessConfig,
 };
-use crate::processors::{ImageScaleInfo, LayoutPostProcess, apply_nms_with_merge, unclip_boxes};
+use crate::processors::{BoundingBox, ImageScaleInfo, LayoutPostProcess, apply_nms_with_merge};
 use ndarray::Axis;
 use std::collections::HashMap;
 
-/// Result data for layout detection box filtering and merging operations.
-///
-/// This struct holds the filtered/merged bounding boxes along with their
-/// associated metadata (class IDs, confidence scores, and reading order pairs).
-struct LayoutBoxData {
-    /// Filtered bounding boxes
-    boxes: Vec<crate::processors::BoundingBox>,
-    /// Class IDs corresponding to each box
-    classes: Vec<usize>,
-    /// Confidence scores for each detection
-    scores: Vec<f32>,
-    /// Reading order pairs (column, row) for PP-DocLayout models
-    order_pairs: Vec<(f32, f32)>,
+#[derive(Clone)]
+struct LayoutBox {
+    bbox: BoundingBox,
+    class: usize,
+    score: f32,
+    order: (f32, f32),
+}
+
+fn unclip(bbox: BoundingBox, class: usize, config: &LayoutDetectionConfig) -> BoundingBox {
+    let (w, h) = match &config.layout_unclip_ratio {
+        None => return bbox,
+        Some(UnclipRatio::Uniform(r)) => (*r, *r),
+        Some(UnclipRatio::Separate(w, h)) => (*w, *h),
+        Some(UnclipRatio::PerClass(ratios)) => ratios.get(&class).copied().unwrap_or((1., 1.)),
+    };
+    crate::processors::layout_postprocess::unclip_box(bbox, w, h)
 }
 
 /// Configuration for layout detection models.
@@ -56,408 +58,163 @@ pub struct LayoutModelConfig {
     pub input_size: Option<(u32, u32)>,
 }
 
+const PICODET_3_LABELS: &[&str] = &["image", "table", "seal"];
+const DOCLAYOUT_23_LABELS: &[&str] = &[
+    "paragraph_title",
+    "image",
+    "text",
+    "number",
+    "abstract",
+    "content",
+    "figure_title",
+    "formula",
+    "table",
+    "table_title",
+    "reference",
+    "doc_title",
+    "footnote",
+    "header",
+    "algorithm",
+    "footer",
+    "seal",
+    "chart_title",
+    "chart",
+    "formula_number",
+    "header_image",
+    "footer_image",
+    "aside_text",
+];
+const DOCLAYOUT_PLUS_LABELS: &[&str] = &[
+    "paragraph_title",
+    "image",
+    "text",
+    "number",
+    "abstract",
+    "content",
+    "figure_title",
+    "formula",
+    "table",
+    "reference",
+    "doc_title",
+    "footnote",
+    "header",
+    "algorithm",
+    "footer",
+    "seal",
+    "chart",
+    "formula_number",
+    "aside_text",
+    "reference_content",
+];
+const DOCLAYOUT_V2_LABELS: &[&str] = &[
+    "abstract",
+    "algorithm",
+    "aside_text",
+    "chart",
+    "content",
+    "display_formula",
+    "doc_title",
+    "figure_title",
+    "footer",
+    "footer_image",
+    "footnote",
+    "formula_number",
+    "header",
+    "header_image",
+    "image",
+    "inline_formula",
+    "number",
+    "paragraph_title",
+    "reference",
+    "reference_content",
+    "seal",
+    "table",
+    "text",
+    "vertical_text",
+    "vision_footnote",
+];
+
+macro_rules! layout_presets {
+    ($( $(#[$doc:meta])* $preset:ident => ($name:literal, $kind:literal, $size:expr, $labels:expr); )*) => {
+        $(
+            $(#[$doc])*
+            pub fn $preset() -> Self {
+                Self::from_labels($name, $kind, $size, $labels)
+            }
+        )*
+    };
+}
+
 impl LayoutModelConfig {
-    /// Create configuration for PicoDet layout 1x model (5 classes).
-    pub fn picodet_layout_1x() -> Self {
-        let mut class_labels = HashMap::new();
-        class_labels.insert(0, "text".to_string());
-        class_labels.insert(1, "title".to_string());
-        class_labels.insert(2, "list".to_string());
-        class_labels.insert(3, "table".to_string());
-        class_labels.insert(4, "figure".to_string());
+    fn class_id(&self, name: &str) -> Option<usize> {
+        self.class_labels
+            .iter()
+            .find_map(|(&i, label)| (label == name).then_some(i))
+    }
 
+    fn label(&self, class: usize) -> String {
+        self.class_labels
+            .get(&class)
+            .cloned()
+            .unwrap_or_else(|| "unknown".into())
+    }
+
+    fn by_class<T: Copy>(&self, values: Option<&HashMap<String, T>>) -> Option<HashMap<usize, T>> {
+        let values = values?;
+        Some(
+            self.class_labels
+                .iter()
+                .filter_map(|(&i, label)| Some((i, *values.get(label)?)))
+                .collect(),
+        )
+    }
+
+    fn from_labels(name: &str, model_type: &str, input_size: (u32, u32), labels: &[&str]) -> Self {
         Self {
-            model_name: "picodet_layout_1x".to_string(),
-            num_classes: 5,
-            class_labels,
-            model_type: "picodet".to_string(),
-            input_size: Some((800, 608)),
+            model_name: name.into(),
+            model_type: model_type.into(),
+            num_classes: labels.len(),
+            input_size: Some(input_size),
+            class_labels: labels
+                .iter()
+                .enumerate()
+                .map(|(i, &label)| (i, label.into()))
+                .collect(),
         }
     }
 
-    /// Create configuration for PicoDet layout 1x table-only model.
-    pub fn picodet_layout_1x_table() -> Self {
-        let mut class_labels = HashMap::new();
-        class_labels.insert(0, "table".to_string());
-
-        Self {
-            model_name: "picodet_layout_1x_table".to_string(),
-            num_classes: 1,
-            class_labels,
-            model_type: "picodet".to_string(),
-            input_size: Some((800, 608)),
-        }
-    }
-
-    /// Create configuration for PicoDet-S layout 3 class model.
-    pub fn picodet_s_layout_3cls() -> Self {
-        let mut class_labels = HashMap::new();
-        class_labels.insert(0, "image".to_string());
-        class_labels.insert(1, "table".to_string());
-        class_labels.insert(2, "seal".to_string()); // seal treated as separate class
-
-        Self {
-            model_name: "picodet-s_layout_3cls".to_string(),
-            num_classes: 3,
-            class_labels,
-            model_type: "picodet".to_string(),
-            input_size: Some((480, 480)),
-        }
-    }
-
-    /// Create configuration for PicoDet-L layout 3 class model.
-    pub fn picodet_l_layout_3cls() -> Self {
-        let mut class_labels = HashMap::new();
-        class_labels.insert(0, "image".to_string());
-        class_labels.insert(1, "table".to_string());
-        class_labels.insert(2, "seal".to_string());
-
-        Self {
-            model_name: "picodet-l_layout_3cls".to_string(),
-            num_classes: 3,
-            class_labels,
-            model_type: "picodet".to_string(),
-            input_size: Some((640, 640)),
-        }
-    }
-
-    /// Create configuration for PicoDet-S layout 17 class model.
-    pub fn picodet_s_layout_17cls() -> Self {
-        let mut class_labels = HashMap::new();
-        class_labels.insert(0, "paragraph_title".to_string());
-        class_labels.insert(1, "image".to_string());
-        class_labels.insert(2, "text".to_string());
-        class_labels.insert(3, "number".to_string());
-        class_labels.insert(4, "abstract".to_string());
-        class_labels.insert(5, "content".to_string());
-        class_labels.insert(6, "figure_title".to_string());
-        class_labels.insert(7, "formula".to_string());
-        class_labels.insert(8, "table".to_string());
-        class_labels.insert(9, "table_title".to_string());
-        class_labels.insert(10, "reference".to_string());
-        class_labels.insert(11, "doc_title".to_string());
-        class_labels.insert(12, "footnote".to_string());
-        class_labels.insert(13, "header".to_string());
-        class_labels.insert(14, "algorithm".to_string());
-        class_labels.insert(15, "footer".to_string());
-        class_labels.insert(16, "seal".to_string());
-
-        Self {
-            model_name: "picodet-s_layout_17cls".to_string(),
-            num_classes: 17,
-            class_labels,
-            model_type: "picodet".to_string(),
-            input_size: Some((480, 480)),
-        }
-    }
-
-    /// Create configuration for PicoDet-L layout 17 class model.
-    pub fn picodet_l_layout_17cls() -> Self {
-        let mut class_labels = HashMap::new();
-        class_labels.insert(0, "paragraph_title".to_string());
-        class_labels.insert(1, "image".to_string());
-        class_labels.insert(2, "text".to_string());
-        class_labels.insert(3, "number".to_string());
-        class_labels.insert(4, "abstract".to_string());
-        class_labels.insert(5, "content".to_string());
-        class_labels.insert(6, "figure_title".to_string());
-        class_labels.insert(7, "formula".to_string());
-        class_labels.insert(8, "table".to_string());
-        class_labels.insert(9, "table_title".to_string());
-        class_labels.insert(10, "reference".to_string());
-        class_labels.insert(11, "doc_title".to_string());
-        class_labels.insert(12, "footnote".to_string());
-        class_labels.insert(13, "header".to_string());
-        class_labels.insert(14, "algorithm".to_string());
-        class_labels.insert(15, "footer".to_string());
-        class_labels.insert(16, "seal".to_string());
-
-        Self {
-            model_name: "picodet-l_layout_17cls".to_string(),
-            num_classes: 17,
-            class_labels,
-            model_type: "picodet".to_string(),
-            input_size: Some((640, 640)),
-        }
-    }
-
-    /// Create configuration for RT-DETR-H layout 3 class model.
-    pub fn rtdetr_h_layout_3cls() -> Self {
-        let mut class_labels = HashMap::new();
-        class_labels.insert(0, "figure".to_string()); // image
-        class_labels.insert(1, "table".to_string());
-        class_labels.insert(2, "seal".to_string()); // seal
-
-        Self {
-            model_name: "rt-detr-h_layout_3cls".to_string(),
-            num_classes: 3,
-            class_labels,
-            model_type: "rtdetr".to_string(),
-            input_size: Some((640, 640)),
-        }
-    }
-
-    /// Create configuration for RT-DETR-H layout 17 class model.
-    pub fn rtdetr_h_layout_17cls() -> Self {
-        let mut class_labels = HashMap::new();
-        class_labels.insert(0, "paragraph_title".to_string());
-        class_labels.insert(1, "image".to_string());
-        class_labels.insert(2, "text".to_string());
-        class_labels.insert(3, "number".to_string());
-        class_labels.insert(4, "abstract".to_string());
-        class_labels.insert(5, "content".to_string());
-        class_labels.insert(6, "figure_title".to_string());
-        class_labels.insert(7, "formula".to_string());
-        class_labels.insert(8, "table".to_string());
-        class_labels.insert(9, "table_title".to_string());
-        class_labels.insert(10, "reference".to_string());
-        class_labels.insert(11, "doc_title".to_string());
-        class_labels.insert(12, "footnote".to_string());
-        class_labels.insert(13, "header".to_string());
-        class_labels.insert(14, "algorithm".to_string());
-        class_labels.insert(15, "footer".to_string());
-        class_labels.insert(16, "seal".to_string());
-
-        Self {
-            model_name: "rt-detr-h_layout_17cls".to_string(),
-            num_classes: 17,
-            class_labels,
-            model_type: "rtdetr".to_string(),
-            input_size: Some((640, 640)),
-        }
-    }
-
-    /// Create configuration for PP-DocBlockLayout model (1 class: Region).
-    /// This model uses 640x640 input size and only detects generic regions.
-    pub fn pp_docblocklayout() -> Self {
-        let mut class_labels = HashMap::new();
-        // PP-DocBlockLayout has only 1 class: Region (generic layout block)
-        class_labels.insert(0, "region".to_string());
-
-        Self {
-            model_name: "pp-docblocklayout".to_string(),
-            num_classes: 1,
-            class_labels,
-            model_type: "pp-doclayout".to_string(),
-            input_size: Some((640, 640)),
-        }
-    }
-
-    /// Create configuration for PP-DocLayout-S model (23 classes).
-    pub fn pp_doclayout_s() -> Self {
-        let mut class_labels = HashMap::new();
-        class_labels.insert(0, "paragraph_title".to_string());
-        class_labels.insert(1, "image".to_string());
-        class_labels.insert(2, "text".to_string());
-        class_labels.insert(3, "number".to_string());
-        class_labels.insert(4, "abstract".to_string());
-        class_labels.insert(5, "content".to_string());
-        class_labels.insert(6, "figure_title".to_string());
-        class_labels.insert(7, "formula".to_string());
-        class_labels.insert(8, "table".to_string());
-        class_labels.insert(9, "table_title".to_string());
-        class_labels.insert(10, "reference".to_string());
-        class_labels.insert(11, "doc_title".to_string());
-        class_labels.insert(12, "footnote".to_string());
-        class_labels.insert(13, "header".to_string());
-        class_labels.insert(14, "algorithm".to_string());
-        class_labels.insert(15, "footer".to_string());
-        class_labels.insert(16, "seal".to_string());
-        class_labels.insert(17, "chart_title".to_string());
-        class_labels.insert(18, "chart".to_string());
-        class_labels.insert(19, "formula_number".to_string());
-        class_labels.insert(20, "header_image".to_string());
-        class_labels.insert(21, "footer_image".to_string());
-        class_labels.insert(22, "aside_text".to_string());
-
-        Self {
-            model_name: "pp-doclayout-s".to_string(),
-            num_classes: 23,
-            class_labels,
-            model_type: "pp-doclayout".to_string(),
-            input_size: Some((480, 480)),
-        }
-    }
-
-    /// Create configuration for PP-DocLayout-M model (23 classes).
-    pub fn pp_doclayout_m() -> Self {
-        let mut class_labels = HashMap::new();
-        class_labels.insert(0, "paragraph_title".to_string());
-        class_labels.insert(1, "image".to_string());
-        class_labels.insert(2, "text".to_string());
-        class_labels.insert(3, "number".to_string());
-        class_labels.insert(4, "abstract".to_string());
-        class_labels.insert(5, "content".to_string());
-        class_labels.insert(6, "figure_title".to_string());
-        class_labels.insert(7, "formula".to_string());
-        class_labels.insert(8, "table".to_string());
-        class_labels.insert(9, "table_title".to_string());
-        class_labels.insert(10, "reference".to_string());
-        class_labels.insert(11, "doc_title".to_string());
-        class_labels.insert(12, "footnote".to_string());
-        class_labels.insert(13, "header".to_string());
-        class_labels.insert(14, "algorithm".to_string());
-        class_labels.insert(15, "footer".to_string());
-        class_labels.insert(16, "seal".to_string());
-        class_labels.insert(17, "chart_title".to_string());
-        class_labels.insert(18, "chart".to_string());
-        class_labels.insert(19, "formula_number".to_string());
-        class_labels.insert(20, "header_image".to_string());
-        class_labels.insert(21, "footer_image".to_string());
-        class_labels.insert(22, "aside_text".to_string());
-
-        Self {
-            model_name: "pp-doclayout-m".to_string(),
-            num_classes: 23,
-            class_labels,
-            model_type: "pp-doclayout".to_string(),
-            input_size: Some((640, 640)),
-        }
-    }
-
-    /// Create configuration for PP-DocLayout-L model (23 classes).
-    pub fn pp_doclayout_l() -> Self {
-        let mut class_labels = HashMap::new();
-        class_labels.insert(0, "paragraph_title".to_string());
-        class_labels.insert(1, "image".to_string());
-        class_labels.insert(2, "text".to_string());
-        class_labels.insert(3, "number".to_string());
-        class_labels.insert(4, "abstract".to_string());
-        class_labels.insert(5, "content".to_string());
-        class_labels.insert(6, "figure_title".to_string());
-        class_labels.insert(7, "formula".to_string());
-        class_labels.insert(8, "table".to_string());
-        class_labels.insert(9, "table_title".to_string());
-        class_labels.insert(10, "reference".to_string());
-        class_labels.insert(11, "doc_title".to_string());
-        class_labels.insert(12, "footnote".to_string());
-        class_labels.insert(13, "header".to_string());
-        class_labels.insert(14, "algorithm".to_string());
-        class_labels.insert(15, "footer".to_string());
-        class_labels.insert(16, "seal".to_string());
-        class_labels.insert(17, "chart_title".to_string());
-        class_labels.insert(18, "chart".to_string());
-        class_labels.insert(19, "formula_number".to_string());
-        class_labels.insert(20, "header_image".to_string());
-        class_labels.insert(21, "footer_image".to_string());
-        class_labels.insert(22, "aside_text".to_string());
-
-        Self {
-            model_name: "pp-doclayout-l".to_string(),
-            num_classes: 23,
-            class_labels,
-            model_type: "pp-doclayout".to_string(),
-            input_size: Some((640, 640)),
-        }
-    }
-
-    /// Create configuration for PP-DocLayout-plus-L model (20 classes).
-    pub fn pp_doclayout_plus_l() -> Self {
-        let mut class_labels = HashMap::new();
-        class_labels.insert(0, "paragraph_title".to_string());
-        class_labels.insert(1, "image".to_string());
-        class_labels.insert(2, "text".to_string());
-        class_labels.insert(3, "number".to_string());
-        class_labels.insert(4, "abstract".to_string());
-        class_labels.insert(5, "content".to_string());
-        class_labels.insert(6, "figure_title".to_string());
-        class_labels.insert(7, "formula".to_string());
-        class_labels.insert(8, "table".to_string());
-        class_labels.insert(9, "reference".to_string());
-        class_labels.insert(10, "doc_title".to_string());
-        class_labels.insert(11, "footnote".to_string());
-        class_labels.insert(12, "header".to_string());
-        class_labels.insert(13, "algorithm".to_string());
-        class_labels.insert(14, "footer".to_string());
-        class_labels.insert(15, "seal".to_string());
-        class_labels.insert(16, "chart".to_string());
-        class_labels.insert(17, "formula_number".to_string());
-        class_labels.insert(18, "aside_text".to_string());
-        class_labels.insert(19, "reference_content".to_string());
-
-        Self {
-            model_name: "pp-doclayout_plus-l".to_string(),
-            num_classes: 20,
-            class_labels,
-            model_type: "pp-doclayout".to_string(),
-            input_size: Some((800, 800)),
-        }
-    }
-
-    /// Create configuration for PP-DocLayoutV2 model (25 classes).
-    pub fn pp_doclayoutv2() -> Self {
-        let mut class_labels = HashMap::new();
-        class_labels.insert(0, "abstract".to_string());
-        class_labels.insert(1, "algorithm".to_string());
-        class_labels.insert(2, "aside_text".to_string());
-        class_labels.insert(3, "chart".to_string());
-        class_labels.insert(4, "content".to_string());
-        class_labels.insert(5, "display_formula".to_string());
-        class_labels.insert(6, "doc_title".to_string());
-        class_labels.insert(7, "figure_title".to_string());
-        class_labels.insert(8, "footer".to_string());
-        class_labels.insert(9, "footer_image".to_string());
-        class_labels.insert(10, "footnote".to_string());
-        class_labels.insert(11, "formula_number".to_string());
-        class_labels.insert(12, "header".to_string());
-        class_labels.insert(13, "header_image".to_string());
-        class_labels.insert(14, "image".to_string());
-        class_labels.insert(15, "inline_formula".to_string());
-        class_labels.insert(16, "number".to_string());
-        class_labels.insert(17, "paragraph_title".to_string());
-        class_labels.insert(18, "reference".to_string());
-        class_labels.insert(19, "reference_content".to_string());
-        class_labels.insert(20, "seal".to_string());
-        class_labels.insert(21, "table".to_string());
-        class_labels.insert(22, "text".to_string());
-        class_labels.insert(23, "vertical_text".to_string());
-        class_labels.insert(24, "vision_footnote".to_string());
-
-        Self {
-            model_name: "pp-doclayoutv2".to_string(),
-            num_classes: 25,
-            class_labels,
-            model_type: "pp-doclayout".to_string(),
-            input_size: Some((800, 800)),
-        }
-    }
-
-    /// Create configuration for PP-DocLayoutV3 model (25 classes).
-    pub fn pp_doclayoutv3() -> Self {
-        let mut class_labels = HashMap::new();
-        class_labels.insert(0, "abstract".to_string());
-        class_labels.insert(1, "algorithm".to_string());
-        class_labels.insert(2, "aside_text".to_string());
-        class_labels.insert(3, "chart".to_string());
-        class_labels.insert(4, "content".to_string());
-        class_labels.insert(5, "display_formula".to_string());
-        class_labels.insert(6, "doc_title".to_string());
-        class_labels.insert(7, "figure_title".to_string());
-        class_labels.insert(8, "footer".to_string());
-        class_labels.insert(9, "footer_image".to_string());
-        class_labels.insert(10, "footnote".to_string());
-        class_labels.insert(11, "formula_number".to_string());
-        class_labels.insert(12, "header".to_string());
-        class_labels.insert(13, "header_image".to_string());
-        class_labels.insert(14, "image".to_string());
-        class_labels.insert(15, "inline_formula".to_string());
-        class_labels.insert(16, "number".to_string());
-        class_labels.insert(17, "paragraph_title".to_string());
-        class_labels.insert(18, "reference".to_string());
-        class_labels.insert(19, "reference_content".to_string());
-        class_labels.insert(20, "seal".to_string());
-        class_labels.insert(21, "table".to_string());
-        class_labels.insert(22, "text".to_string());
-        class_labels.insert(23, "vertical_text".to_string());
-        class_labels.insert(24, "vision_footnote".to_string());
-
-        Self {
-            model_name: "pp-doclayoutv3".to_string(),
-            num_classes: 25,
-            class_labels,
-            model_type: "pp-doclayout".to_string(),
-            input_size: Some((800, 800)),
-        }
+    layout_presets! {
+        /// Create configuration for PicoDet layout 1x model (5 classes).
+        picodet_layout_1x => ("picodet_layout_1x", "picodet", (800, 608), &["text", "title", "list", "table", "figure"]);
+        /// Create configuration for PicoDet layout 1x table-only model.
+        picodet_layout_1x_table => ("picodet_layout_1x_table", "picodet", (800, 608), &["table"]);
+        /// Create configuration for PicoDet-S layout 3 class model.
+        picodet_s_layout_3cls => ("picodet-s_layout_3cls", "picodet", (480, 480), PICODET_3_LABELS);
+        /// Create configuration for PicoDet-L layout 3 class model.
+        picodet_l_layout_3cls => ("picodet-l_layout_3cls", "picodet", (640, 640), PICODET_3_LABELS);
+        /// Create configuration for PicoDet-S layout 17 class model.
+        picodet_s_layout_17cls => ("picodet-s_layout_17cls", "picodet", (480, 480), &DOCLAYOUT_23_LABELS[..17]);
+        /// Create configuration for PicoDet-L layout 17 class model.
+        picodet_l_layout_17cls => ("picodet-l_layout_17cls", "picodet", (640, 640), &DOCLAYOUT_23_LABELS[..17]);
+        /// Create configuration for RT-DETR-H layout 3 class model.
+        rtdetr_h_layout_3cls => ("rt-detr-h_layout_3cls", "rtdetr", (640, 640), &["figure", "table", "seal"]);
+        /// Create configuration for RT-DETR-H layout 17 class model.
+        rtdetr_h_layout_17cls => ("rt-detr-h_layout_17cls", "rtdetr", (640, 640), &DOCLAYOUT_23_LABELS[..17]);
+        /// Create configuration for PP-DocBlockLayout model (1 class: Region).
+        /// This model uses 640x640 input size and only detects generic regions.
+        pp_docblocklayout => ("pp-docblocklayout", "pp-doclayout", (640, 640), &["region"]);
+        /// Create configuration for PP-DocLayout-S model (23 classes).
+        pp_doclayout_s => ("pp-doclayout-s", "pp-doclayout", (480, 480), DOCLAYOUT_23_LABELS);
+        /// Create configuration for PP-DocLayout-M model (23 classes).
+        pp_doclayout_m => ("pp-doclayout-m", "pp-doclayout", (640, 640), DOCLAYOUT_23_LABELS);
+        /// Create configuration for PP-DocLayout-L model (23 classes).
+        pp_doclayout_l => ("pp-doclayout-l", "pp-doclayout", (640, 640), DOCLAYOUT_23_LABELS);
+        /// Create configuration for PP-DocLayout-plus-L model (20 classes).
+        pp_doclayout_plus_l => ("pp-doclayout_plus-l", "pp-doclayout", (800, 800), DOCLAYOUT_PLUS_LABELS);
+        /// Create configuration for PP-DocLayoutV2 model (25 classes).
+        pp_doclayoutv2 => ("pp-doclayoutv2", "pp-doclayout", (800, 800), DOCLAYOUT_V2_LABELS);
+        /// Create configuration for PP-DocLayoutV3 model (25 classes).
+        pp_doclayoutv3 => ("pp-doclayoutv3", "pp-doclayout", (800, 800), DOCLAYOUT_V2_LABELS);
     }
 
     /// Create configuration for PP-DocLayoutV4 model (25 classes).
@@ -592,25 +349,15 @@ impl LayoutDetectionAdapter {
         let mut elements = Vec::with_capacity(boxes.len());
 
         // Convert to layout elements
-        for img_idx in 0..boxes.len() {
-            let mut img_boxes = boxes[img_idx].clone();
-            let mut img_classes = class_ids[img_idx].clone();
-            let mut img_scores = scores[img_idx].clone();
-
-            // Apply unclip ratio if configured (PP-StructureV3 layout_unclip_ratio)
-            if let Some(ref unclip_ratio) = config.layout_unclip_ratio {
-                let (width_ratio, height_ratio, per_class_ratios) = match unclip_ratio {
-                    UnclipRatio::Uniform(r) => (*r, *r, None),
-                    UnclipRatio::Separate(w, h) => (*w, *h, None),
-                    UnclipRatio::PerClass(ratios) => (1.0, 1.0, Some(ratios)),
-                };
-                img_boxes = unclip_boxes(
-                    &img_boxes,
-                    &img_classes,
-                    width_ratio,
-                    height_ratio,
-                    per_class_ratios,
-                );
+        for ((mut img_boxes, mut img_classes), mut img_scores) in
+            boxes.into_iter().zip(class_ids).zip(scores)
+        {
+            if config.layout_unclip_ratio.is_some() {
+                img_boxes = img_boxes
+                    .into_iter()
+                    .zip(&img_classes)
+                    .map(|(bbox, &class)| unclip(bbox, class, config))
+                    .collect();
             }
 
             // Apply NMS with merge modes if configured (PP-StructureV3 merge_bboxes_mode)
@@ -626,40 +373,24 @@ impl LayoutDetectionAdapter {
                 );
             }
 
-            let mut img_elements = Vec::new();
-
-            for ((bbox, &class_id), &score) in img_boxes
-                .iter()
-                .zip(img_classes.iter())
-                .zip(img_scores.iter())
-            {
-                // Map class ID to element type
-                let element_type = self
-                    .model_config
-                    .class_labels
-                    .get(&class_id)
-                    .cloned()
-                    .unwrap_or_else(|| "unknown".to_string());
-
-                // Use per-class threshold if configured, otherwise fall back to default
-                let threshold = config.get_class_threshold(&element_type);
-
-                if score >= threshold {
-                    let element = LayoutDetectionElement {
-                        bbox: bbox.clone(),
-                        element_type,
-                        score,
-                    };
-
-                    img_elements.push(element);
-
-                    if img_elements.len() >= config.max_elements {
-                        break;
-                    }
-                }
-            }
-
-            elements.push(img_elements);
+            elements.push(
+                img_boxes
+                    .into_iter()
+                    .zip(img_classes)
+                    .zip(img_scores)
+                    .filter_map(|((bbox, class), score)| {
+                        let element_type = self.model_config.label(class);
+                        (score >= config.get_class_threshold(&element_type)).then_some(
+                            LayoutDetectionElement {
+                                bbox,
+                                element_type,
+                                score,
+                            },
+                        )
+                    })
+                    .take(config.max_elements.max(1))
+                    .collect(),
+            );
         }
 
         LayoutDetectionOutput {
@@ -681,36 +412,12 @@ impl LayoutDetectionAdapter {
             _ => PpDocLayoutOrderMode::None,
         };
 
-        let class_thresholds = config.class_thresholds.as_ref().map(|thresholds| {
-            let mut by_class = HashMap::new();
-            for (class_id, label) in &self.model_config.class_labels {
-                if let Some(threshold) = thresholds.get(label) {
-                    by_class.insert(*class_id, *threshold);
-                }
-            }
-            by_class
-        });
-
-        let class_merge_modes = config.class_merge_modes.as_ref().map(|merge_modes| {
-            let mut by_class = HashMap::new();
-            for (class_id, label) in &self.model_config.class_labels {
-                if let Some(mode) = merge_modes.get(label) {
-                    by_class.insert(*class_id, *mode);
-                }
-            }
-            by_class
-        });
-
-        let image_class_id = self
+        let class_thresholds = self.model_config.by_class(config.class_thresholds.as_ref());
+        let class_merge_modes = self
             .model_config
-            .class_labels
-            .iter()
-            .find_map(|(id, label)| (label == "image").then_some(*id));
-        let formula_class_id = self
-            .model_config
-            .class_labels
-            .iter()
-            .find_map(|(id, label)| (label == "formula").then_some(*id));
+            .by_class(config.class_merge_modes.as_ref());
+        let image_class_id = self.model_config.class_id("image");
+        let formula_class_id = self.model_config.class_id("formula");
 
         let mut elements = Vec::with_capacity(predictions.shape()[0]);
 
@@ -722,10 +429,6 @@ impl LayoutDetectionAdapter {
             let orig_height = img_shape.src_h;
 
             let mut boxes = Vec::new();
-            let mut classes = Vec::new();
-            let mut scores = Vec::new();
-            let mut order_pairs: Vec<(f32, f32)> = Vec::new();
-
             for box_idx in 0..num_boxes {
                 let class_id = pred[[box_idx, 0, 0]] as i32;
                 let score = pred[[box_idx, 0, 1]];
@@ -749,134 +452,72 @@ impl LayoutDetectionAdapter {
                 let y2 = pred[[box_idx, 0, 5]];
 
                 let (sx1, sy1, sx2, sy2) =
-                    Self::convert_bbox_coords(x1, y1, x2, y2, orig_width, orig_height);
+                    LayoutPostProcess::convert_bbox_coords(x1, y1, x2, y2, orig_width, orig_height);
 
-                if !Self::is_valid_box(sx1, sy1, sx2, sy2) {
+                if !LayoutPostProcess::is_valid_box(sx1, sy1, sx2, sy2) {
                     continue;
                 }
 
                 let bbox = crate::processors::BoundingBox::from_coords(sx1, sy1, sx2, sy2);
-                boxes.push(bbox);
-                classes.push(class_id as usize);
-                scores.push(score);
-
                 let order_pair = match order_mode {
                     PpDocLayoutOrderMode::V2 => (pred[[box_idx, 0, 6]], pred[[box_idx, 0, 7]]),
                     PpDocLayoutOrderMode::V3 => (pred[[box_idx, 0, 6]], 0.0),
                     PpDocLayoutOrderMode::None => (0.0, 0.0),
                 };
-                order_pairs.push(order_pair);
+                boxes.push(LayoutBox {
+                    bbox,
+                    class: class_id as usize,
+                    score,
+                    order: order_pair,
+                });
             }
 
             // Keep floating-point coords here to match PaddleX: crops are truncated later.
             // Rounding at this stage introduces ~1px shifts that can destabilize table structure.
-            if config.layout_nms && !boxes.is_empty() {
-                let keep = Self::paddlex_layout_nms(&boxes, &classes, &scores);
-                boxes = Self::select_by_indices(&boxes, &keep);
-                classes = Self::select_by_indices(&classes, &keep);
-                scores = Self::select_by_indices(&scores, &keep);
-                order_pairs = Self::select_by_indices(&order_pairs, &keep);
+            if config.layout_nms {
+                boxes = Self::paddlex_layout_nms(&boxes)
+                    .into_iter()
+                    .map(|i| boxes[i].clone())
+                    .collect();
             }
-
-            if let Some(image_id) = image_class_id
-                && boxes.len() > 1
-            {
-                let filtered = Self::filter_large_image_boxes(
-                    &boxes,
-                    &classes,
-                    &scores,
-                    &order_pairs,
-                    orig_width,
-                    orig_height,
-                    image_id,
-                );
-                if let Some(filtered) = filtered {
-                    boxes = filtered.boxes;
-                    classes = filtered.classes;
-                    scores = filtered.scores;
-                    order_pairs = filtered.order_pairs;
-                }
-            }
-
-            if let Some(ref merge_modes) = class_merge_modes
-                && !merge_modes.is_empty()
-                && !boxes.is_empty()
-            {
-                let merged = Self::apply_paddlex_merge_modes(
-                    &boxes,
-                    &classes,
-                    &scores,
-                    &order_pairs,
-                    merge_modes,
-                    formula_class_id,
-                );
-                boxes = merged.boxes;
-                classes = merged.classes;
-                scores = merged.scores;
-                order_pairs = merged.order_pairs;
-            }
-
-            if order_mode != PpDocLayoutOrderMode::None && !boxes.is_empty() {
-                let mut indices: Vec<usize> = (0..boxes.len()).collect();
-                match order_mode {
-                    PpDocLayoutOrderMode::V2 => {
-                        // Sort by column ascending, then row ascending (top to bottom)
-                        indices.sort_by(|&i, &j| {
-                            let (col_i, row_i) = order_pairs[i];
-                            let (col_j, row_j) = order_pairs[j];
-                            col_i
-                                .total_cmp(&col_j)
-                                .then_with(|| row_i.total_cmp(&row_j))
-                        });
-                    }
-                    PpDocLayoutOrderMode::V3 => {
-                        indices.sort_by(|&i, &j| order_pairs[i].0.total_cmp(&order_pairs[j].0));
-                    }
-                    PpDocLayoutOrderMode::None => {}
-                }
-
-                boxes = Self::select_by_indices(&boxes, &indices);
-                classes = Self::select_by_indices(&classes, &indices);
-                scores = Self::select_by_indices(&scores, &indices);
-                order_pairs = Self::select_by_indices(&order_pairs, &indices);
-            }
-
-            if let Some(ref unclip_ratio) = config.layout_unclip_ratio {
-                let (width_ratio, height_ratio, per_class_ratios) = match unclip_ratio {
-                    UnclipRatio::Uniform(r) => (*r, *r, None),
-                    UnclipRatio::Separate(w, h) => (*w, *h, None),
-                    UnclipRatio::PerClass(ratios) => (1.0, 1.0, Some(ratios)),
+            if let Some(image_id) = image_class_id {
+                let max_area = (if orig_width > orig_height { 0.82 } else { 0.93 })
+                    * (orig_width * orig_height);
+                let keep = |b: &LayoutBox| {
+                    let (x1, y1, x2, y2) = b.bbox.aabb();
+                    b.class != image_id
+                        || (x2.min(orig_width) - x1.max(0.)) * (y2.min(orig_height) - y1.max(0.))
+                            <= max_area
                 };
-                boxes = unclip_boxes(
-                    &boxes,
-                    &classes,
-                    width_ratio,
-                    height_ratio,
-                    per_class_ratios,
-                );
-            }
-
-            let mut img_elements = Vec::new();
-            for ((bbox, &class_id), &score) in boxes.iter().zip(classes.iter()).zip(scores.iter()) {
-                let element_type = self
-                    .model_config
-                    .class_labels
-                    .get(&class_id)
-                    .cloned()
-                    .unwrap_or_else(|| "unknown".to_string());
-
-                img_elements.push(LayoutDetectionElement {
-                    bbox: bbox.clone(),
-                    element_type,
-                    score,
-                });
-
-                if img_elements.len() >= config.max_elements {
-                    break;
+                if boxes.len() > 1 && boxes.iter().any(keep) {
+                    boxes.retain(keep);
                 }
             }
-
-            elements.push(img_elements);
+            if let Some(modes) = &class_merge_modes
+                && !modes.is_empty()
+            {
+                Self::apply_paddlex_merge_modes(&mut boxes, modes, formula_class_id);
+            }
+            // V2 sorts by column then row. V3 has a single order key and a constant second component.
+            if order_mode != PpDocLayoutOrderMode::None {
+                boxes.sort_by(|a, b| {
+                    a.order
+                        .0
+                        .total_cmp(&b.order.0)
+                        .then_with(|| a.order.1.total_cmp(&b.order.1))
+                });
+            }
+            elements.push(
+                boxes
+                    .into_iter()
+                    .take(config.max_elements.max(1))
+                    .map(|b| LayoutDetectionElement {
+                        bbox: unclip(b.bbox, b.class, config),
+                        element_type: self.model_config.label(b.class),
+                        score: b.score,
+                    })
+                    .collect(),
+            );
         }
 
         LayoutDetectionOutput {
@@ -897,35 +538,15 @@ impl LayoutDetectionAdapter {
     ) -> LayoutDetectionDetailedOutput {
         // Task configs key thresholds and merge modes by label; the
         // detector works with class IDs.
-        let class_thresholds: Option<HashMap<usize, f32>> =
-            config.class_thresholds.as_ref().map(|thresholds| {
-                model_config
-                    .class_labels
-                    .iter()
-                    .filter_map(|(id, label)| thresholds.get(label).map(|&t| (*id, t)))
-                    .collect()
-            });
-        let merge_modes: Option<HashMap<usize, MergeBboxMode>> =
-            config.class_merge_modes.as_ref().map(|modes| {
-                model_config
-                    .class_labels
-                    .iter()
-                    .filter_map(|(id, label)| modes.get(label).map(|&m| (*id, m)))
-                    .collect()
-            });
-        let class_of = |name: &str| {
-            model_config
-                .class_labels
-                .iter()
-                .find_map(|(id, label)| (label == name).then_some(*id))
-        };
+        let class_thresholds = model_config.by_class(config.class_thresholds.as_ref());
+        let merge_modes = model_config.by_class(config.class_merge_modes.as_ref());
         let params = V4Params {
             score_threshold: config.score_threshold.max(0.0),
             class_thresholds: class_thresholds.as_ref(),
             num_classes: model_config.num_classes,
             layout_nms: config.layout_nms,
-            image_class_id: class_of("image"),
-            formula_class_id: class_of("formula"),
+            image_class_id: model_config.class_id("image"),
+            formula_class_id: model_config.class_id("formula"),
             merge_modes: merge_modes.as_ref().filter(|m| !m.is_empty()),
         };
 
@@ -956,48 +577,27 @@ impl LayoutDetectionAdapter {
                 &params,
             );
 
-            let classes: Vec<usize> = detections.iter().map(|d| d.class_id).collect();
-            let mut boxes: Vec<_> = detections
+            let mut img_elements: Vec<_> = detections
                 .iter()
-                .map(|d| {
-                    crate::processors::BoundingBox::from_coords(
-                        d.aabb[0], d.aabb[1], d.aabb[2], d.aabb[3],
-                    )
-                })
-                .collect();
-            if let Some(ref unclip_ratio) = config.layout_unclip_ratio {
-                let (width_ratio, height_ratio, per_class_ratios) = match unclip_ratio {
-                    UnclipRatio::Uniform(r) => (*r, *r, None),
-                    UnclipRatio::Separate(w, h) => (*w, *h, None),
-                    UnclipRatio::PerClass(ratios) => (1.0, 1.0, Some(ratios)),
-                };
-                boxes = unclip_boxes(
-                    &boxes,
-                    &classes,
-                    width_ratio,
-                    height_ratio,
-                    per_class_ratios,
-                );
-            }
-
-            let mut img_elements: Vec<LayoutDetectionElement> = boxes
-                .iter()
-                .zip(&detections)
-                .filter_map(|(bbox, detection)| {
+                .filter_map(|detection| {
+                    let [x1, y1, x2, y2] = detection.aabb;
+                    let bbox = unclip(
+                        BoundingBox::from_coords(x1, y1, x2, y2),
+                        detection.class_id,
+                        config,
+                    );
                     // PaddleX `restructured_boxes`: clip to the page, then
                     // truncate to integer pixels.
                     let x1 = bbox.x_min().max(0.0).trunc();
                     let y1 = bbox.y_min().max(0.0).trunc();
                     let x2 = bbox.x_max().min(width).trunc();
                     let y2 = bbox.y_max().min(height).trunc();
-                    Self::is_valid_box(x1, y1, x2, y2).then(|| LayoutDetectionElement {
-                        bbox: crate::processors::BoundingBox::from_coords(x1, y1, x2, y2),
-                        element_type: model_config
-                            .class_labels
-                            .get(&detection.class_id)
-                            .cloned()
-                            .unwrap_or_else(|| "unknown".to_string()),
-                        score: detection.score,
+                    LayoutPostProcess::is_valid_box(x1, y1, x2, y2).then(|| {
+                        LayoutDetectionElement {
+                            bbox: crate::processors::BoundingBox::from_coords(x1, y1, x2, y2),
+                            element_type: model_config.label(detection.class_id),
+                            score: detection.score,
+                        }
                     })
                 })
                 .collect();
@@ -1054,56 +654,35 @@ impl LayoutDetectionAdapter {
                 });
         }
 
-        // Run model-specific forward pass
-        let (predictions, img_shapes) =
-            match &self.model {
-                LayoutModel::PicoDet(model) => {
-                    let postprocess_config = PicoDetPostprocessConfig {
-                        num_classes: self.model_config.num_classes,
-                    };
-                    let (output, img_shapes) = model
-                        .forward_rgb(images, &postprocess_config)
-                        .map_err(|e| {
-                            OCRError::adapter_execution_error(
-                                "LayoutDetectionAdapter",
-                                format!("PicoDet forward (batch_size={})", batch_len),
-                                e,
-                            )
-                        })?;
-                    (output.predictions, img_shapes)
-                }
-                LayoutModel::RTDetr(model) => {
-                    let postprocess_config = RTDetrPostprocessConfig {
-                        num_classes: self.model_config.num_classes,
-                    };
-                    let (output, img_shapes) = model
-                        .forward_rgb(images, &postprocess_config)
-                        .map_err(|e| {
-                            OCRError::adapter_execution_error(
-                                "LayoutDetectionAdapter",
-                                format!("RTDetr forward (batch_size={})", batch_len),
-                                e,
-                            )
-                        })?;
-                    (output.predictions, img_shapes)
-                }
-                LayoutModel::PPDocLayout(model) => {
-                    let postprocess_config = PPDocLayoutPostprocessConfig {
-                        num_classes: self.model_config.num_classes,
-                    };
-                    let (output, img_shapes) = model
-                        .forward_rgb(images, &postprocess_config)
-                        .map_err(|e| {
+        let num_classes = self.model_config.num_classes;
+        let error = |name, e| {
+            OCRError::adapter_execution_error(
+                "LayoutDetectionAdapter",
+                format!("{name} forward (batch_size={batch_len})"),
+                e,
+            )
+        };
+        let (predictions, img_shapes) = match &self.model {
+            LayoutModel::PicoDet(model) | LayoutModel::PPDocLayout(model) => {
+                let (output, shapes) = model
+                    .forward_rgb(images, &PicoDetPostprocessConfig { num_classes })
+                    .map_err(|e| {
+                        if matches!(self.model, LayoutModel::PPDocLayout(_)) {
                             tracing::error!("PPDocLayout forward error: {:?}", e);
-                            OCRError::adapter_execution_error(
-                                "LayoutDetectionAdapter",
-                                format!("PPDocLayout forward (batch_size={})", batch_len),
-                                e,
-                            )
-                        })?;
-                    (output.predictions, img_shapes)
-                }
-            };
+                            error("PPDocLayout", e)
+                        } else {
+                            error("PicoDet", e)
+                        }
+                    })?;
+                (output.predictions, shapes)
+            }
+            LayoutModel::RTDetr(model) => {
+                let (output, shapes) = model
+                    .forward_rgb(images, &RTDetrPostprocessConfig { num_classes })
+                    .map_err(|e| error("RTDetr", e))?;
+                (output.predictions, shapes)
+            }
+        };
 
         // Check if predictions include reading order info
         // Shape is [batch, num_boxes, 1, N] where:
@@ -1119,51 +698,12 @@ impl LayoutDetectionAdapter {
         Ok(LayoutDetectionDetailedOutput::from_output(output))
     }
 
-    fn convert_bbox_coords(
-        x1: f32,
-        y1: f32,
-        x2: f32,
-        y2: f32,
-        orig_width: f32,
-        orig_height: f32,
-    ) -> (f32, f32, f32, f32) {
-        let normalized = x2 <= 1.05
-            && y2 <= 1.05
-            && x1 >= -0.05
-            && y1 >= -0.05
-            && orig_width > 0.0
-            && orig_height > 0.0;
-
-        if normalized {
-            (
-                x1.clamp(0.0, 1.0) * orig_width,
-                y1.clamp(0.0, 1.0) * orig_height,
-                x2.clamp(0.0, 1.0) * orig_width,
-                y2.clamp(0.0, 1.0) * orig_height,
-            )
-        } else {
-            (
-                x1.clamp(0.0, orig_width),
-                y1.clamp(0.0, orig_height),
-                x2.clamp(0.0, orig_width),
-                y2.clamp(0.0, orig_height),
-            )
-        }
-    }
-
-    fn is_valid_box(x1: f32, y1: f32, x2: f32, y2: f32) -> bool {
-        x2 > x1 && y2 > y1 && x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite()
-    }
-
-    fn paddlex_layout_nms(
-        boxes: &[crate::processors::BoundingBox],
-        classes: &[usize],
-        scores: &[f32],
-    ) -> Vec<usize> {
+    fn paddlex_layout_nms(boxes: &[LayoutBox]) -> Vec<usize> {
         let mut indices: Vec<usize> = (0..boxes.len()).collect();
         indices.sort_by(|&a, &b| {
-            scores[b]
-                .partial_cmp(&scores[a])
+            boxes[b]
+                .score
+                .partial_cmp(&boxes[a].score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
@@ -1180,8 +720,8 @@ impl LayoutDetectionAdapter {
             }
 
             let current = indices[pos];
-            let current_class = classes[current];
-            let current_box = &boxes[current];
+            let current_class = boxes[current].class;
+            let current_box = &boxes[current].bbox;
             selected.push(current);
 
             for next_pos in (pos + 1)..indices.len() {
@@ -1189,12 +729,12 @@ impl LayoutDetectionAdapter {
                     continue;
                 }
                 let idx = indices[next_pos];
-                let threshold = if classes[idx] == current_class {
+                let threshold = if boxes[idx].class == current_class {
                     0.6
                 } else {
                     0.98
                 };
-                let iou = Self::paddlex_iou(current_box, &boxes[idx]);
+                let iou = Self::paddlex_iou(current_box, &boxes[idx].bbox);
                 // Match the previous `iou < threshold` filter exactly: invalid
                 // (NaN) IoUs are discarded instead of leaking into later NMS
                 // iterations.
@@ -1224,171 +764,44 @@ impl LayoutDetectionAdapter {
         if union > 0.0 { inter_area / union } else { 0.0 }
     }
 
-    fn filter_large_image_boxes(
-        boxes: &[crate::processors::BoundingBox],
-        classes: &[usize],
-        scores: &[f32],
-        order_pairs: &[(f32, f32)],
-        orig_width: f32,
-        orig_height: f32,
-        image_class_id: usize,
-    ) -> Option<LayoutBoxData> {
-        let area_thres = if orig_width > orig_height { 0.82 } else { 0.93 };
-        let img_area = orig_width * orig_height;
-
-        let mut keep_indices = Vec::new();
-        for (idx, bbox) in boxes.iter().enumerate() {
-            if classes[idx] != image_class_id {
-                keep_indices.push(idx);
-                continue;
-            }
-
-            let xmin = bbox.x_min().max(0.0);
-            let ymin = bbox.y_min().max(0.0);
-            let xmax = bbox.x_max().min(orig_width);
-            let ymax = bbox.y_max().min(orig_height);
-            let area = (xmax - xmin) * (ymax - ymin);
-            if area <= area_thres * img_area {
-                keep_indices.push(idx);
-            }
-        }
-
-        if keep_indices.is_empty() {
-            return None;
-        }
-
-        Some(LayoutBoxData {
-            boxes: Self::select_by_indices(boxes, &keep_indices),
-            classes: Self::select_by_indices(classes, &keep_indices),
-            scores: Self::select_by_indices(scores, &keep_indices),
-            order_pairs: Self::select_by_indices(order_pairs, &keep_indices),
-        })
-    }
-
     fn apply_paddlex_merge_modes(
-        boxes: &[crate::processors::BoundingBox],
-        classes: &[usize],
-        scores: &[f32],
-        order_pairs: &[(f32, f32)],
-        merge_modes: &HashMap<usize, MergeBboxMode>,
-        formula_class_id: Option<usize>,
-    ) -> LayoutBoxData {
-        let mut keep_mask = vec![true; boxes.len()];
-
-        for (class_id, mode) in merge_modes {
-            if matches!(mode, MergeBboxMode::Union) {
+        boxes: &mut Vec<LayoutBox>,
+        modes: &HashMap<usize, MergeBboxMode>,
+        formula: Option<usize>,
+    ) {
+        let mut keep = vec![true; boxes.len()];
+        for (&class, &mode) in modes {
+            if mode == MergeBboxMode::Union {
                 continue;
             }
-
-            let (contains_other, contained_by_other) =
-                Self::check_containment(boxes, classes, formula_class_id, *class_id, *mode);
-
-            match mode {
-                MergeBboxMode::Large => {
-                    for (idx, flag) in contained_by_other.iter().enumerate() {
-                        if *flag == 1 {
-                            keep_mask[idx] = false;
-                        }
+            let mut inside = vec![false; boxes.len()];
+            let mut contains = vec![false; boxes.len()];
+            for (i, inner) in boxes.iter().enumerate() {
+                for (j, outer) in boxes.iter().enumerate() {
+                    if i == j || Some(inner.class) == formula && Some(outer.class) != formula {
+                        continue;
                     }
-                }
-                MergeBboxMode::Small => {
-                    for idx in 0..keep_mask.len() {
-                        if !(contains_other[idx] == 0 || contained_by_other[idx] == 1) {
-                            keep_mask[idx] = false;
-                        }
+                    let target = if mode == MergeBboxMode::Large {
+                        outer.class
+                    } else {
+                        inner.class
+                    };
+                    if target == class && inner.bbox.ioa(&outer.bbox) >= 0.9 {
+                        inside[i] = true;
+                        contains[j] = true;
                     }
-                }
-                MergeBboxMode::Union => {}
-            }
-        }
-
-        LayoutBoxData {
-            boxes: Self::select_by_mask(boxes, &keep_mask),
-            classes: Self::select_by_mask(classes, &keep_mask),
-            scores: Self::select_by_mask(scores, &keep_mask),
-            order_pairs: Self::select_by_mask(order_pairs, &keep_mask),
-        }
-    }
-
-    fn check_containment(
-        boxes: &[crate::processors::BoundingBox],
-        classes: &[usize],
-        formula_class_id: Option<usize>,
-        target_class_id: usize,
-        mode: MergeBboxMode,
-    ) -> (Vec<i32>, Vec<i32>) {
-        let n = boxes.len();
-        let mut contains_other = vec![0; n];
-        let mut contained_by_other = vec![0; n];
-
-        for i in 0..n {
-            for j in 0..n {
-                if i == j {
-                    continue;
-                }
-                if let Some(formula_id) = formula_class_id
-                    && classes[i] == formula_id
-                    && classes[j] != formula_id
-                {
-                    continue;
-                }
-
-                match mode {
-                    MergeBboxMode::Large
-                        if classes[j] == target_class_id
-                            && Self::is_contained(&boxes[i], &boxes[j]) =>
-                    {
-                        contained_by_other[i] = 1;
-                        contains_other[j] = 1;
-                    }
-                    MergeBboxMode::Small
-                        if classes[i] == target_class_id
-                            && Self::is_contained(&boxes[i], &boxes[j]) =>
-                    {
-                        contained_by_other[i] = 1;
-                        contains_other[j] = 1;
-                    }
-                    _ => {}
                 }
             }
+            for (i, keep) in keep.iter_mut().enumerate() {
+                *keep &= if mode == MergeBboxMode::Large {
+                    !inside[i]
+                } else {
+                    !contains[i] || inside[i]
+                };
+            }
         }
-
-        (contains_other, contained_by_other)
-    }
-
-    fn is_contained(
-        inner: &crate::processors::BoundingBox,
-        outer: &crate::processors::BoundingBox,
-    ) -> bool {
-        let (x1, y1, x2, y2) = (inner.x_min(), inner.y_min(), inner.x_max(), inner.y_max());
-        let (x1p, y1p, x2p, y2p) = (outer.x_min(), outer.y_min(), outer.x_max(), outer.y_max());
-
-        let box_area = (x2 - x1) * (y2 - y1);
-        if box_area <= 0.0 {
-            return false;
-        }
-
-        let xi1 = x1.max(x1p);
-        let yi1 = y1.max(y1p);
-        let xi2 = x2.min(x2p);
-        let yi2 = y2.min(y2p);
-        let inter_w = (xi2 - xi1).max(0.0);
-        let inter_h = (yi2 - yi1).max(0.0);
-        let inter_area = inter_w * inter_h;
-        let iou = inter_area / box_area;
-        iou >= 0.9
-    }
-
-    fn select_by_indices<T: Clone>(items: &[T], indices: &[usize]) -> Vec<T> {
-        indices.iter().map(|&idx| items[idx].clone()).collect()
-    }
-
-    fn select_by_mask<T: Clone>(items: &[T], mask: &[bool]) -> Vec<T> {
-        items
-            .iter()
-            .zip(mask.iter())
-            .filter_map(|(item, keep)| keep.then_some(item.clone()))
-            .collect()
+        let mut mask = keep.into_iter();
+        boxes.retain(|_| mask.next().unwrap());
     }
 }
 
@@ -1467,29 +880,15 @@ impl LayoutDetectionAdapterBuilder {
                     message: err.to_string(),
                 })?;
 
-        // Create ONNX inference engine with proper input name based on model type
-        let inference = if ort_config.is_some() {
-            use crate::core::config::ModelInferenceConfig;
-            let input_name = match model_config.model_type.as_str() {
-                "pp-doclayout" => Some("image"),
-                _ => None,
-            };
-            let common_config = ModelInferenceConfig {
-                ort_session: ort_config.map(super::prefer_heuristic_cudnn_search),
+        let input_name = (model_config.model_type == "pp-doclayout").then_some("image");
+        let inference = if let Some(ort) = ort_config {
+            let config = crate::core::config::ModelInferenceConfig {
+                ort_session: Some(super::prefer_heuristic_cudnn_search(ort)),
                 ..Default::default()
             };
-            OrtInfer::from_config(&common_config, model_source, input_name)?
+            OrtInfer::from_config(&config, model_source, input_name)?
         } else {
-            match model_config.model_type.as_str() {
-                "pp-doclayout" => {
-                    // PP-DocLayout models use "image" as the input name
-                    OrtInfer::new(model_source, Some("image"))?
-                }
-                _ => {
-                    // Other models use default or auto-detect
-                    OrtInfer::new(model_source, None)?
-                }
-            }
+            OrtInfer::new(model_source, input_name)?
         };
 
         // Create postprocessor
@@ -1511,46 +910,21 @@ impl LayoutDetectionAdapterBuilder {
             ),
         );
 
-        // Build model based on model type
-        let adapter = match model_config.model_type.as_str() {
+        let model = match model_config.model_type.as_str() {
             "picodet" => {
                 let mut builder = PicoDetModelBuilder::new();
                 if let Some((height, width)) = model_config.input_size {
                     builder = builder.image_shape(height, width);
                 }
-                let model = builder.build(inference)?;
-                LayoutDetectionAdapter::new_picodet(
-                    model,
-                    postprocessor,
-                    model_config,
-                    info,
-                    task_config,
-                )
+                LayoutModel::PicoDet(builder.build(inference)?)
             }
-            "rtdetr" => {
-                let model = RTDetrModelBuilder::new().build(inference)?;
-                LayoutDetectionAdapter::new_rtdetr(
-                    model,
-                    postprocessor,
-                    model_config,
-                    info,
-                    task_config,
-                )
-            }
+            "rtdetr" => LayoutModel::RTDetr(RTDetrModelBuilder::new().build(inference)?),
             "pp-doclayout" => {
-                let model = match model_config.input_size {
-                    Some((height, width)) => PPDocLayoutModelBuilder::new()
-                        .image_shape(height, width)
-                        .build(inference)?,
-                    None => PPDocLayoutModelBuilder::new().build(inference)?,
-                };
-                LayoutDetectionAdapter::new_pp_doclayout(
-                    model,
-                    postprocessor,
-                    model_config,
-                    info,
-                    task_config,
-                )
+                let mut builder = PPDocLayoutModelBuilder::new();
+                if let Some((height, width)) = model_config.input_size {
+                    builder = builder.image_shape(height, width);
+                }
+                LayoutModel::PPDocLayout(builder.build(inference)?)
             }
             _ => {
                 return Err(OCRError::InvalidInput {
@@ -1562,7 +936,13 @@ impl LayoutDetectionAdapterBuilder {
             }
         };
 
-        Ok(adapter)
+        Ok(LayoutDetectionAdapter {
+            model,
+            postprocessor,
+            model_config,
+            info,
+            config: task_config,
+        })
     }
 }
 
@@ -1603,22 +983,76 @@ impl crate::core::traits::OrtConfigurable for LayoutDetectionAdapterBuilder {
 
 // Type aliases and builders for specific models
 
+macro_rules! layout_builder_impl {
+    ($builder:ident, $kind:literal, $default:ident) => {
+        #[doc = concat!("Builder for the ", $kind, " detection adapter.")]
+        pub struct $builder {
+            inner: LayoutDetectionAdapterBuilder,
+        }
+
+        impl Default for $builder {
+            fn default() -> Self {
+                Self::from_model_config(LayoutModelConfig::$default())
+            }
+        }
+        impl $builder {
+            fn from_model_config(config: LayoutModelConfig) -> Self {
+                Self {
+                    inner: LayoutDetectionAdapterBuilder::new().model_config(config),
+                }
+            }
+
+            /// Sets the task configuration.
+            pub fn task_config(mut self, config: LayoutDetectionConfig) -> Self {
+                self.inner = self.inner.task_config(config);
+                self
+            }
+
+            /// Sets the score threshold.
+            pub fn score_threshold(mut self, threshold: f32) -> Self {
+                self.inner = self.inner.score_threshold(threshold);
+                self
+            }
+
+            /// Sets the maximum number of elements.
+            pub fn max_elements(mut self, max: usize) -> Self {
+                self.inner = self.inner.max_elements(max);
+                self
+            }
+        }
+
+        impl crate::core::traits::OrtConfigurable for $builder {
+            fn with_ort_config(mut self, config: crate::core::config::OrtSessionConfig) -> Self {
+                self.inner = self.inner.with_ort_config(config);
+                self
+            }
+        }
+
+        impl AdapterBuilder for $builder {
+            type Config = LayoutDetectionConfig;
+            type Adapter = LayoutDetectionAdapter;
+
+            fn build(
+                self,
+                model_source: impl Into<crate::core::ModelSource>,
+            ) -> Result<Self::Adapter, OCRError> {
+                self.inner.build(model_source)
+            }
+
+            fn with_config(mut self, config: Self::Config) -> Self {
+                self.inner = self.inner.with_config(config);
+                self
+            }
+
+            fn adapter_type(&self) -> &str {
+                $kind
+            }
+        }
+    };
+}
+
 /// PicoDet layout detection adapter.
 pub type PicoDetLayoutAdapter = LayoutDetectionAdapter;
-
-/// Builder for PicoDet layout detection adapter.
-pub struct PicoDetLayoutAdapterBuilder {
-    inner: LayoutDetectionAdapterBuilder,
-}
-
-impl Default for PicoDetLayoutAdapterBuilder {
-    fn default() -> Self {
-        Self {
-            inner: LayoutDetectionAdapterBuilder::new()
-                .model_config(LayoutModelConfig::picodet_layout_1x()),
-        }
-    }
-}
 
 impl PicoDetLayoutAdapterBuilder {
     /// Creates a new builder with default PicoDet layout 1x configuration.
@@ -1628,75 +1062,18 @@ impl PicoDetLayoutAdapterBuilder {
 
     /// Creates a new builder with PicoDet-S layout 3 class configuration.
     pub fn new_3cls() -> Self {
-        Self {
-            inner: LayoutDetectionAdapterBuilder::new()
-                .model_config(LayoutModelConfig::picodet_s_layout_3cls()),
-        }
-    }
-
-    /// Sets the task configuration.
-    pub fn task_config(mut self, config: LayoutDetectionConfig) -> Self {
-        self.inner = self.inner.task_config(config);
-        self
-    }
-
-    /// Sets the score threshold.
-    pub fn score_threshold(mut self, threshold: f32) -> Self {
-        self.inner = self.inner.score_threshold(threshold);
-        self
-    }
-
-    /// Sets the maximum number of elements.
-    pub fn max_elements(mut self, max: usize) -> Self {
-        self.inner = self.inner.max_elements(max);
-        self
+        Self::from_model_config(LayoutModelConfig::picodet_s_layout_3cls())
     }
 }
 
-impl crate::core::traits::OrtConfigurable for PicoDetLayoutAdapterBuilder {
-    fn with_ort_config(mut self, config: crate::core::config::OrtSessionConfig) -> Self {
-        self.inner = self.inner.with_ort_config(config);
-        self
-    }
-}
-
-impl AdapterBuilder for PicoDetLayoutAdapterBuilder {
-    type Config = LayoutDetectionConfig;
-    type Adapter = PicoDetLayoutAdapter;
-
-    fn build(
-        self,
-        model_source: impl Into<crate::core::ModelSource>,
-    ) -> Result<Self::Adapter, OCRError> {
-        self.inner.build(model_source)
-    }
-
-    fn with_config(mut self, config: Self::Config) -> Self {
-        self.inner = self.inner.with_config(config);
-        self
-    }
-
-    fn adapter_type(&self) -> &str {
-        "PicoDetLayout"
-    }
-}
+layout_builder_impl!(
+    PicoDetLayoutAdapterBuilder,
+    "PicoDetLayout",
+    picodet_layout_1x
+);
 
 /// RT-DETR layout detection adapter.
 pub type RTDetrLayoutAdapter = LayoutDetectionAdapter;
-
-/// Builder for RT-DETR layout detection adapter.
-pub struct RTDetrLayoutAdapterBuilder {
-    inner: LayoutDetectionAdapterBuilder,
-}
-
-impl Default for RTDetrLayoutAdapterBuilder {
-    fn default() -> Self {
-        Self {
-            inner: LayoutDetectionAdapterBuilder::new()
-                .model_config(LayoutModelConfig::rtdetr_h_layout_3cls()),
-        }
-    }
-}
 
 impl RTDetrLayoutAdapterBuilder {
     /// Creates a new builder with default RT-DETR-H layout 3 class configuration.
@@ -1706,75 +1083,18 @@ impl RTDetrLayoutAdapterBuilder {
 
     /// Creates a new builder with RT-DETR-H layout 17 class configuration.
     pub fn new_17cls() -> Self {
-        Self {
-            inner: LayoutDetectionAdapterBuilder::new()
-                .model_config(LayoutModelConfig::rtdetr_h_layout_17cls()),
-        }
-    }
-
-    /// Sets the task configuration.
-    pub fn task_config(mut self, config: LayoutDetectionConfig) -> Self {
-        self.inner = self.inner.task_config(config);
-        self
-    }
-
-    /// Sets the score threshold.
-    pub fn score_threshold(mut self, threshold: f32) -> Self {
-        self.inner = self.inner.score_threshold(threshold);
-        self
-    }
-
-    /// Sets the maximum number of elements.
-    pub fn max_elements(mut self, max: usize) -> Self {
-        self.inner = self.inner.max_elements(max);
-        self
+        Self::from_model_config(LayoutModelConfig::rtdetr_h_layout_17cls())
     }
 }
 
-impl crate::core::traits::OrtConfigurable for RTDetrLayoutAdapterBuilder {
-    fn with_ort_config(mut self, config: crate::core::config::OrtSessionConfig) -> Self {
-        self.inner = self.inner.with_ort_config(config);
-        self
-    }
-}
-
-impl AdapterBuilder for RTDetrLayoutAdapterBuilder {
-    type Config = LayoutDetectionConfig;
-    type Adapter = RTDetrLayoutAdapter;
-
-    fn build(
-        self,
-        model_source: impl Into<crate::core::ModelSource>,
-    ) -> Result<Self::Adapter, OCRError> {
-        self.inner.build(model_source)
-    }
-
-    fn with_config(mut self, config: Self::Config) -> Self {
-        self.inner = self.inner.with_config(config);
-        self
-    }
-
-    fn adapter_type(&self) -> &str {
-        "RTDetrLayout"
-    }
-}
+layout_builder_impl!(
+    RTDetrLayoutAdapterBuilder,
+    "RTDetrLayout",
+    rtdetr_h_layout_3cls
+);
 
 /// PP-DocLayout detection adapter.
 pub type PPDocLayoutAdapter = LayoutDetectionAdapter;
-
-/// Builder for PP-DocLayout detection adapter.
-pub struct PPDocLayoutAdapterBuilder {
-    inner: LayoutDetectionAdapterBuilder,
-}
-
-impl Default for PPDocLayoutAdapterBuilder {
-    fn default() -> Self {
-        Self {
-            inner: LayoutDetectionAdapterBuilder::new()
-                .model_config(LayoutModelConfig::pp_doclayout_l()),
-        }
-    }
-}
 
 impl PPDocLayoutAdapterBuilder {
     /// Creates a new builder with the specified PP-DocLayout model variant.
@@ -1822,57 +1142,11 @@ impl PPDocLayoutAdapterBuilder {
             }
         };
 
-        Self {
-            inner: LayoutDetectionAdapterBuilder::new().model_config(config),
-        }
-    }
-
-    /// Sets the task configuration.
-    pub fn task_config(mut self, config: LayoutDetectionConfig) -> Self {
-        self.inner = self.inner.task_config(config);
-        self
-    }
-
-    /// Sets the score threshold.
-    pub fn score_threshold(mut self, threshold: f32) -> Self {
-        self.inner = self.inner.score_threshold(threshold);
-        self
-    }
-
-    /// Sets the maximum number of elements.
-    pub fn max_elements(mut self, max: usize) -> Self {
-        self.inner = self.inner.max_elements(max);
-        self
+        Self::from_model_config(config)
     }
 }
 
-impl crate::core::traits::OrtConfigurable for PPDocLayoutAdapterBuilder {
-    fn with_ort_config(mut self, config: crate::core::config::OrtSessionConfig) -> Self {
-        self.inner = self.inner.with_ort_config(config);
-        self
-    }
-}
-
-impl AdapterBuilder for PPDocLayoutAdapterBuilder {
-    type Config = LayoutDetectionConfig;
-    type Adapter = PPDocLayoutAdapter;
-
-    fn build(
-        self,
-        model_source: impl Into<crate::core::ModelSource>,
-    ) -> Result<Self::Adapter, OCRError> {
-        self.inner.build(model_source)
-    }
-
-    fn with_config(mut self, config: Self::Config) -> Self {
-        self.inner = self.inner.with_config(config);
-        self
-    }
-
-    fn adapter_type(&self) -> &str {
-        "PPDocLayout"
-    }
-}
+layout_builder_impl!(PPDocLayoutAdapterBuilder, "PPDocLayout", pp_doclayout_l);
 
 #[cfg(test)]
 mod tests {
@@ -2021,7 +1295,18 @@ mod tests {
             .collect();
 
         let expected = compacting_nms_reference(&boxes, &classes, &scores);
-        let actual = LayoutDetectionAdapter::paddlex_layout_nms(&boxes, &classes, &scores);
+        let candidates: Vec<_> = boxes
+            .into_iter()
+            .zip(classes)
+            .zip(scores)
+            .map(|((bbox, class), score)| LayoutBox {
+                bbox,
+                class,
+                score,
+                order: (0., 0.),
+            })
+            .collect();
+        let actual = LayoutDetectionAdapter::paddlex_layout_nms(&candidates);
 
         assert_eq!(actual, expected);
     }
