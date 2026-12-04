@@ -8,7 +8,8 @@ mod config;
 mod model;
 mod parser;
 pub mod processing;
-pub(crate) mod vision;
+#[cfg(test)]
+mod vision;
 
 pub use config::{
     OVIS_OCR2_MAX_PIXELS, OVIS_OCR2_MIN_PIXELS, OvisOcr2Config, OvisOcr2ImageProcessorConfig,

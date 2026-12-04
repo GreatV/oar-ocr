@@ -5,7 +5,7 @@
 //! false`, so the learnable-affine path is intentionally absent here.
 
 use super::dw_conv2d::FastConv2d;
-use super::err::{MODEL_NAME, infer_err};
+use super::err::{InferenceResult, MODEL_NAME};
 use super::layers::load_folded_conv;
 use crate::error::Error;
 use candle_core::{D, Tensor};
@@ -64,12 +64,9 @@ impl ConvLayer {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
-        let x = self
-            .conv
-            .forward(x)
-            .map_err(|e| infer_err("backbone convolution", e))?;
+        let x = self.conv.forward(x).infer("backbone convolution")?;
         if self.activation {
-            x.relu().map_err(|e| infer_err("backbone relu", e))
+            x.relu().infer("backbone relu")
         } else {
             Ok(x)
         }
@@ -224,13 +221,12 @@ impl BasicLayer {
             hidden = layer.forward(&hidden)?;
             outputs.push(hidden.clone());
         }
-        let mut hidden =
-            Tensor::cat(&outputs, 1).map_err(|e| infer_err("backbone block concat", e))?;
+        let mut hidden = Tensor::cat(&outputs, 1).infer("backbone block concat")?;
         for conv in &self.aggregation {
             hidden = conv.forward(&hidden)?;
         }
         if self.residual {
-            hidden = (hidden + x).map_err(|e| infer_err("backbone block residual", e))?;
+            hidden = (hidden + x).infer("backbone block residual")?;
         }
         Ok(hidden)
     }
@@ -374,9 +370,8 @@ impl Embeddings {
         let branch = self.stem2b.forward(&pad_right_bottom(&branch)?)?;
         let pooled = padded
             .max_pool2d_with_stride(2, 1)
-            .map_err(|e| infer_err("backbone stem pooling", e))?;
-        let embedding = Tensor::cat(&[&pooled, &branch], 1)
-            .map_err(|e| infer_err("backbone stem concat", e))?;
+            .infer("backbone stem pooling")?;
+        let embedding = Tensor::cat(&[&pooled, &branch], 1).infer("backbone stem concat")?;
         let embedding = self.stem3.forward(&embedding)?;
         self.stem4.forward(&embedding)
     }
@@ -387,9 +382,9 @@ impl Embeddings {
 fn pad_right_bottom(x: &Tensor) -> Result<Tensor, Error> {
     let x = x
         .pad_with_zeros(D::Minus1, 0, 1)
-        .map_err(|e| infer_err("backbone stem pad width", e))?;
+        .infer("backbone stem pad width")?;
     x.pad_with_zeros(D::Minus2, 0, 1)
-        .map_err(|e| infer_err("backbone stem pad height", e))
+        .infer("backbone stem pad height")
 }
 
 /// HGNetV2-L backbone returning the requested stage feature maps.

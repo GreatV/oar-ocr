@@ -4,7 +4,7 @@
 //! `transformers/models/pp_doclayout_v3/image_processing_pp_doclayout_v3.py`,
 //! which both PP-DocLayout versions share.
 
-use super::err::infer_err;
+use super::err::InferenceResult;
 use crate::error::Error;
 use candle_core::Tensor;
 
@@ -12,9 +12,7 @@ use candle_core::Tensor;
 /// document, returning `rank[query]` for a single-image `(1, n, n)` logit
 /// tensor.
 pub(super) fn order_sequence(order_logits: &Tensor) -> Result<Vec<usize>, Error> {
-    let (batch, rows, cols) = order_logits
-        .dims3()
-        .map_err(|e| infer_err("order logits shape", e))?;
+    let (batch, rows, cols) = order_logits.dims3().infer("order logits shape")?;
     if batch != 1 || rows != cols {
         return Err(Error::Config {
             message: format!(
@@ -25,7 +23,7 @@ pub(super) fn order_sequence(order_logits: &Tensor) -> Result<Vec<usize>, Error>
     let scores = order_logits
         .flatten_all()
         .and_then(|t| t.to_vec1::<f32>())
-        .map_err(|e| infer_err("order logits to host", e))?;
+        .infer("order logits to host")?;
 
     let mut votes = vec![0f64; rows];
     for (j, vote) in votes.iter_mut().enumerate() {

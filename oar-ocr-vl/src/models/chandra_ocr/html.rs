@@ -3,7 +3,9 @@
 //! nests tags exactly as written (no implied end tags or table fix-ups), and BeautifulSoup's
 //! default ("minimal") serializer.
 
-use std::collections::HashMap;
+use regex::Regex;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::LazyLock;
 
 pub(super) type NodeId = usize;
 
@@ -35,28 +37,12 @@ const LEGACY_ENTITIES: [&str; 106] = [
     "yacute", "yen", "yuml",
 ];
 
-/// An attribute value; the multi-valued attributes (`class`, ...) hold their words.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) enum Attr {
-    Str(String),
-    List(Vec<String>),
-}
-
-impl Attr {
-    fn text(&self) -> String {
-        match self {
-            Self::Str(value) => value.clone(),
-            Self::List(words) => words.join(" "),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(super) enum Kind {
     Document,
     Element {
         name: String,
-        attrs: Vec<(String, Attr)>,
+        attrs: BTreeMap<String, String>,
     },
     Text(String),
     /// Comments, doctypes, CDATA sections, declarations and processing instructions, serialized as
@@ -113,28 +99,22 @@ impl Dom {
     }
 
     /// An attribute value, multi-valued attributes joined by spaces.
-    pub(super) fn attr(&self, id: NodeId, key: &str) -> Option<String> {
+    pub(super) fn attr(&self, id: NodeId, key: &str) -> Option<&str> {
         match &self.nodes[id].kind {
-            Kind::Element { attrs, .. } => attrs
-                .iter()
-                .find(|(name, _)| name == key)
-                .map(|(_, value)| value.text()),
+            Kind::Element { attrs, .. } => attrs.get(key).map(String::as_str),
             _ => None,
         }
     }
 
     pub(super) fn set_attr(&mut self, id: NodeId, key: &str, value: &str) {
         if let Kind::Element { attrs, .. } = &mut self.nodes[id].kind {
-            match attrs.iter_mut().find(|(name, _)| name == key) {
-                Some((_, slot)) => *slot = Attr::Str(value.to_string()),
-                None => attrs.push((key.to_string(), Attr::Str(value.to_string()))),
-            }
+            attrs.insert(key.to_owned(), value.to_owned());
         }
     }
 
     pub(super) fn remove_attr(&mut self, id: NodeId, key: &str) {
         if let Kind::Element { attrs, .. } = &mut self.nodes[id].kind {
-            attrs.retain(|(name, _)| name != key);
+            attrs.remove(key);
         }
     }
 
@@ -165,51 +145,32 @@ impl Dom {
             .filter(|&sibling| matches!(self.kind(sibling), Kind::Element { .. }))
     }
 
-    /// Whether an ancestor element has one of `names` (`find_parent`).
-    pub(super) fn has_ancestor(&self, id: NodeId, names: &[&str]) -> bool {
-        let mut node = self.parent(id);
-        while let Some(current) = node {
-            if matches!(&self.nodes[current].kind, Kind::Element { name, .. } if names.contains(&name.as_str()))
-            {
-                return true;
-            }
-            node = self.parent(current);
-        }
-        false
+    /// Descendants in document order. Callers that mutate the tree first collect the IDs.
+    fn descendants(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let mut stack: Vec<_> = self.children(id).iter().rev().copied().collect();
+        std::iter::from_fn(move || {
+            let node = stack.pop()?;
+            stack.extend(self.children(node).iter().rev());
+            Some(node)
+        })
     }
 
-    /// Descendant elements with one of `names`, in document order (`find_all`).
     pub(super) fn find_all(&self, id: NodeId, names: &[&str]) -> Vec<NodeId> {
-        let mut found = Vec::new();
-        let mut stack: Vec<NodeId> = self.children(id).iter().rev().copied().collect();
-        while let Some(node) = stack.pop() {
-            if matches!(&self.nodes[node].kind, Kind::Element { name, .. } if names.contains(&name.as_str()))
-            {
-                found.push(node);
-            }
-            stack.extend(self.children(node).iter().rev());
-        }
-        found
+        self.descendants(id)
+            .filter(|&node| self.name(node).is_some_and(|name| names.contains(&name)))
+            .collect()
     }
 
-    /// Every descendant element, in document order.
     pub(super) fn elements(&self, id: NodeId) -> Vec<NodeId> {
-        let mut found = Vec::new();
-        let mut stack: Vec<NodeId> = self.children(id).iter().rev().copied().collect();
-        while let Some(node) = stack.pop() {
-            if matches!(self.nodes[node].kind, Kind::Element { .. }) {
-                found.push(node);
-            }
-            stack.extend(self.children(node).iter().rev());
-        }
-        found
+        self.descendants(id)
+            .filter(|&node| matches!(self.kind(node), Kind::Element { .. }))
+            .collect()
     }
 
-    /// The attribute names of an element.
-    pub(super) fn attr_names(&self, id: NodeId) -> Vec<String> {
-        match &self.nodes[id].kind {
-            Kind::Element { attrs, .. } => attrs.iter().map(|(name, _)| name.clone()).collect(),
-            _ => Vec::new(),
+    pub(super) fn attrs_mut(&mut self, id: NodeId) -> Option<&mut BTreeMap<String, String>> {
+        match &mut self.nodes[id].kind {
+            Kind::Element { attrs, .. } => Some(attrs),
+            _ => None,
         }
     }
 
@@ -230,15 +191,9 @@ impl Dom {
 
     /// Every descendant comment, doctype, CDATA section, declaration and processing instruction.
     pub(super) fn specials(&self, id: NodeId) -> Vec<NodeId> {
-        let mut found = Vec::new();
-        let mut stack: Vec<NodeId> = self.children(id).iter().rev().copied().collect();
-        while let Some(node) = stack.pop() {
-            if matches!(self.nodes[node].kind, Kind::Special { .. }) {
-                found.push(node);
-            }
-            stack.extend(self.children(node).iter().rev());
-        }
-        found
+        self.descendants(id)
+            .filter(|&node| matches!(self.kind(node), Kind::Special { .. }))
+            .collect()
     }
 
     /// Detach a node from the tree (`decompose`).
@@ -304,7 +259,7 @@ impl Dom {
                     self.write(child, out);
                 }
             }
-            Kind::Text(text) => out.push_str(&escape(text)),
+            Kind::Text(text) => out.push_str(&html_escape::encode_text(text)),
             Kind::Special {
                 text,
                 prefix,
@@ -318,13 +273,11 @@ impl Dom {
             Kind::Element { name, attrs } => {
                 out.push('<');
                 out.push_str(name);
-                let mut sorted: Vec<_> = attrs.iter().collect();
-                sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                for (key, value) in sorted {
+                for (key, value) in attrs {
                     out.push(' ');
                     out.push_str(key);
                     out.push('=');
-                    out.push_str(&quote_attribute(&escape(&value.text())));
+                    out.push_str(&quote_attribute(&html_escape::encode_text(value)));
                 }
                 let children = self.children(id);
                 if children.is_empty() && VOID.contains(&name.as_str()) {
@@ -341,20 +294,6 @@ impl Dom {
             }
         }
     }
-}
-
-/// The "minimal" formatter: escape `&`, `<` and `>`.
-fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 /// Double quotes, single quotes when the value holds `"` but no `'`, else `&quot;` escapes.
@@ -498,25 +437,24 @@ impl Builder {
     }
 
     fn start_tag(&mut self, name: &str, attrs: Vec<(String, String)>, close_void: bool) {
-        let mut merged: Vec<(String, Attr)> = Vec::new();
-        for (key, value) in attrs {
-            let value = if multi_valued(name, &key) {
-                Attr::List(value.split_whitespace().map(str::to_string).collect())
-            } else {
-                Attr::Str(value)
-            };
-            match merged.iter_mut().find(|(existing, _)| *existing == key) {
-                Some((_, slot)) => *slot = value,
-                None => merged.push((key, value)),
-            }
-        }
+        let attrs = attrs
+            .into_iter()
+            .map(|(key, value)| {
+                let value = if multi_valued(name, &key) {
+                    value.split_whitespace().collect::<Vec<_>>().join(" ")
+                } else {
+                    value
+                };
+                (key, value)
+            })
+            .collect();
         self.end_data(DataKind::Text);
         let parent = self.current();
         let id = self.dom.push(
             parent,
             Kind::Element {
                 name: name.to_string(),
-                attrs: merged,
+                attrs,
             },
         );
         self.stack.push(id);
@@ -603,98 +541,51 @@ pub(super) fn unescape(text: &str) -> String {
     if !text.contains('&') {
         return text.to_string();
     }
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] != '&' {
-            out.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        match unescape_ref(&chars[i + 1..]) {
-            Some((replacement, consumed)) => {
-                out.push_str(&replacement);
-                i += 1 + consumed;
-            }
-            None => {
-                out.push('&');
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
-/// One `&...` reference of `html.unescape`: the replacement and the characters it consumed after
-/// the `&`, or `None` when the pattern does not match there.
-fn unescape_ref(rest: &[char]) -> Option<(String, usize)> {
-    if rest.first() == Some(&'#') {
-        let hex = matches!(rest.get(1), Some('x' | 'X'));
-        let start = if hex { 2 } else { 1 };
-        let digits = rest[start..]
-            .iter()
-            .take_while(|ch| {
-                if hex {
-                    ch.is_ascii_hexdigit()
-                } else {
-                    ch.is_ascii_digit()
+    // The attribute grammar accepts an optional semicolon. Text nodes use HTMLParser's
+    // different terminator rules in Tokenizer::charref and Tokenizer::entityref.
+    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"&(?:#([0-9]+);?|#[xX]([0-9a-fA-F]+);?|([^\t\n\x0c <&#;]{1,32});?)").unwrap()
+    });
+    REFERENCE
+        .replace_all(text, |caps: &regex::Captures<'_>| {
+            if let Some(name) = caps.get(3) {
+                let raw = &caps[0][1..];
+                if raw.ends_with(';')
+                    && let Some(value) = named_entity(name.as_str())
+                {
+                    return value.to_owned();
                 }
-            })
-            .count();
-        if digits == 0 {
-            // `&#` alone does not match the numeric forms, and `#` cannot start a name.
-            return None;
-        }
-        let end = start + digits;
-        let consumed = end + usize::from(rest.get(end) == Some(&';'));
-        let digits: String = rest[start..end].iter().collect();
-        let number = u32::from_str_radix(&digits, if hex { 16 } else { 10 }).unwrap_or(u32::MAX);
-        let replacement = match number {
-            0 => "\u{FFFD}".to_string(),
-            13 => "\r".to_string(),
-            0x80..=0x9F => windows_1252(number as u8)
-                .map_or_else(|| char::from(number as u8).to_string(), String::from),
-            0xD800..=0xDFFF | 0x110000.. => "\u{FFFD}".to_string(),
-            number if invalid_codepoint(number) => String::new(),
-            number => char::from_u32(number).map(String::from).unwrap_or_default(),
-        };
-        return Some((replacement, consumed));
-    }
-    // `[^\t\n\f <&#;]{1,32};?`
-    let len = rest
-        .iter()
-        .take(32)
-        .take_while(|ch| !matches!(ch, '\t' | '\n' | '\x0c' | ' ' | '<' | '&' | '#' | ';'))
-        .count();
-    if len == 0 {
-        return None;
-    }
-    let name: String = rest[..len].iter().collect();
-    let semicolon = rest.get(len) == Some(&';');
-    let consumed = len + usize::from(semicolon);
-    if semicolon && let Some(text) = named_entity(&name) {
-        return Some((text.to_string(), consumed));
-    }
-    if !semicolon && LEGACY_ENTITIES.contains(&name.as_str()) {
-        return Some((
-            named_entity(&name).unwrap_or_default().to_string(),
-            consumed,
-        ));
-    }
-    // The longest legacy entity the name starts with; the rest stays as written.
-    let whole: String = rest[..consumed].iter().collect();
-    for prefix_len in (2..consumed).rev() {
-        let prefix: String = whole.chars().take(prefix_len).collect();
-        if LEGACY_ENTITIES.contains(&prefix.as_str()) {
-            let tail: String = whole.chars().skip(prefix_len).collect();
-            return Some((
-                format!("{}{tail}", named_entity(&prefix).unwrap_or_default()),
-                consumed,
-            ));
-        }
-    }
-    Some((format!("&{whole}"), consumed))
+                // Only legacy names can match a prefix without their semicolon.
+                if let Some(prefix) = LEGACY_ENTITIES
+                    .iter()
+                    .copied()
+                    .filter(|prefix| raw.starts_with(prefix))
+                    .max_by_key(|prefix| prefix.len())
+                {
+                    return format!(
+                        "{}{}",
+                        named_entity(prefix).unwrap_or_default(),
+                        &raw[prefix.len()..]
+                    );
+                }
+                return caps[0].to_owned();
+            }
+            let number = match caps.get(1) {
+                Some(decimal) => decimal.as_str().parse::<u32>(),
+                None => u32::from_str_radix(&caps[2], 16),
+            }
+            .unwrap_or(u32::MAX);
+            match number {
+                0 | 0xD800..=0xDFFF | 0x110000.. => "\u{FFFD}".into(),
+                13 => "\r".into(),
+                0x80..=0x9F => windows_1252(number as u8)
+                    .unwrap_or(char::from(number as u8))
+                    .into(),
+                n if invalid_codepoint(n) => String::new(),
+                n => char::from_u32(n).map(String::from).unwrap_or_default(),
+            }
+        })
+        .into_owned()
 }
 
 fn invalid_codepoint(number: u32) -> bool {
@@ -804,8 +695,7 @@ impl Tokenizer {
                     Some(k) => k,
                     None if !end => break,
                     None => {
-                        if self.letter_at(i + 1) {
-                        } else if self.starts(i, "</") {
+                        if self.starts(i, "</") {
                             if i + 2 == n {
                                 b.data("</");
                             } else if !self.letter_at(i + 2) {
@@ -933,9 +823,8 @@ impl Tokenizer {
         }
     }
 
-    /// Where a tag that starts at `from` (its name) would end, as `locatetagend` matches.
-    fn locate_tag_end(&self, from: usize) -> usize {
-        let mut pos = from + 1;
+    fn tag_name_end(&self, start: usize) -> usize {
+        let mut pos = start + 1;
         while self
             .raw
             .get(pos)
@@ -943,6 +832,12 @@ impl Tokenizer {
         {
             pos += 1;
         }
+        pos
+    }
+
+    /// End of the tag including its attributes, as `locatetagend` matches.
+    fn locate_tag_end(&self, name_end: usize) -> usize {
+        let mut pos = name_end;
         loop {
             while self.raw.get(pos).is_some_and(|&ch| is_ws(ch) || ch == '/') {
                 pos += 1;
@@ -1016,21 +911,14 @@ impl Tokenizer {
     }
 
     fn parse_starttag(&mut self, i: usize, b: &mut Builder) -> Option<usize> {
-        let endpos = self.locate_tag_end(i + 1);
+        let name_end = self.tag_name_end(i + 1);
+        let endpos = self.locate_tag_end(name_end);
         if self.raw.get(endpos - 1) != Some(&'>') {
             return None;
         }
         // `tagfind_tolerant`: the name, then whitespace and `/` not followed by `>`.
-        let mut k = i + 2;
-        while self
-            .raw
-            .get(k)
-            .is_some_and(|&ch| !is_ws(ch) && ch != '/' && ch != '>')
-        {
-            k += 1;
-        }
-        let tag = self.text(i + 1, k).to_lowercase();
-        k = self.skip_attribute_space(k);
+        let tag = self.text(i + 1, name_end).to_lowercase();
+        let mut k = self.skip_attribute_space(name_end);
         let mut attrs = Vec::new();
         while k < endpos {
             let Some((name, value, end)) = self.attribute(k) else {
@@ -1092,17 +980,10 @@ impl Tokenizer {
             }
             return self.parse_bogus_comment(i, b);
         }
-        let j = self.locate_tag_end(i + 2);
+        let name_end = self.tag_name_end(i + 2);
+        let j = self.locate_tag_end(name_end);
         if self.raw.get(j - 1) != Some(&'>') {
             return None;
-        }
-        let mut name_end = i + 3;
-        while self
-            .raw
-            .get(name_end)
-            .is_some_and(|&ch| !is_ws(ch) && ch != '/' && ch != '>')
-        {
-            name_end += 1;
         }
         let tag = self.text(i + 2, name_end).to_lowercase();
         b.end_tag(&tag, true);

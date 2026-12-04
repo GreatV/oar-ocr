@@ -3,6 +3,7 @@
 //! kept as HTML, `<math>` as `$...$` or `$$...$$`, and Chandra's own text handling.
 
 use super::html::{Dom, Kind, NodeId, ROOT};
+use crate::render::text::backtick_delimiter;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -30,24 +31,27 @@ const BLOCK: [&str; 17] = [
 /// `MarkdownConverter.convert(html)` with Chandra's options, before the final `strip()`.
 pub(super) fn convert(html: &str) -> String {
     let dom = Dom::parse(html);
-    Converter { dom: &dom }.process_tag(ROOT, &Context::default())
+    Converter { dom: &dom }.process_tag(ROOT, Context::default())
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Copy, Default)]
 struct Context {
-    /// Names of the ancestor tags, plus the `_inline` and `_noformat` pseudo-tags.
-    tags: Vec<String>,
+    inline: bool,
+    literal: bool,
+    pre: bool,
+    math: bool,
+    list_item: bool,
 }
 
 impl Context {
-    fn has(&self, tag: &str) -> bool {
-        self.tags.iter().any(|name| name == tag)
-    }
-
-    fn with(&self, tag: &str) -> Self {
-        let mut tags = self.tags.clone();
-        tags.push(tag.to_string());
-        Self { tags }
+    fn inside(self, name: &str) -> Self {
+        Self {
+            inline: self.inline || is_heading(name).is_some() || matches!(name, "td" | "th"),
+            literal: self.literal || matches!(name, "code" | "kbd" | "samp" | "pre"),
+            pre: self.pre || name == "pre",
+            math: self.math || name == "math",
+            list_item: self.list_item || name == "li",
+        }
     }
 }
 
@@ -80,22 +84,9 @@ fn chomp(text: &str) -> (&'static str, &'static str, &str) {
     (prefix, suffix, text.trim())
 }
 
-/// Python's `str.strip()` with no arguments (Unicode whitespace).
-fn strip(text: &str) -> &str {
-    text.trim()
-}
-
-fn strip_chars<'t>(text: &'t str, chars: &[char]) -> &'t str {
-    text.trim_matches(|ch| chars.contains(&ch))
-}
-
 const SPACE_CHARS: [char; 4] = [' ', '\t', '\r', '\n'];
 
 impl Converter<'_> {
-    fn name(&self, id: NodeId) -> Option<&str> {
-        self.dom.name(id)
-    }
-
     fn is_text(&self, id: NodeId) -> bool {
         matches!(
             self.dom.kind(id),
@@ -115,7 +106,7 @@ impl Converter<'_> {
         match self.dom.kind(id) {
             Kind::Element { .. } => true,
             Kind::Special { skipped: true, .. } => false,
-            _ => !strip(self.string(id)).is_empty(),
+            _ => !self.string(id).trim().is_empty(),
         }
     }
 
@@ -130,21 +121,21 @@ impl Converter<'_> {
         None
     }
 
-    fn process_tag(&self, node: NodeId, context: &Context) -> String {
-        let name = self.name(node).unwrap_or_default().to_string();
-        let remove_inside_here = remove_inside(Some(&name));
+    fn process_tag(&self, node: NodeId, context: Context) -> String {
+        let name = self.dom.name(node).unwrap_or_default();
+        let remove_inside_here = remove_inside(Some(name));
         let can_ignore = |child: NodeId| match self.dom.kind(child) {
             Kind::Element { .. } => false,
             Kind::Special { skipped: true, .. } => true,
             _ => {
-                if !strip(self.string(child)).is_empty() {
+                if !self.string(child).trim().is_empty() {
                     return false;
                 }
                 let previous = self.dom.previous_sibling(child);
                 let next = self.dom.next_sibling(child);
                 (remove_inside_here && (previous.is_none() || next.is_none()))
-                    || remove_outside(previous.and_then(|id| self.name(id)))
-                    || remove_outside(next.and_then(|id| self.name(id)))
+                    || remove_outside(previous.and_then(|id| self.dom.name(id)))
+                    || remove_outside(next.and_then(|id| self.dom.name(id)))
             }
         };
 
@@ -162,112 +153,77 @@ impl Converter<'_> {
             return format!("\n\n{}\n\n", BLANK_LINES.replace_all(&html, "\n"));
         }
 
-        let mut child_context = context.with(&name);
-        if is_heading(&name).is_some() || name == "td" || name == "th" {
-            child_context = child_context.with("_inline");
-        }
-        if matches!(name.as_str(), "pre" | "code" | "kbd" | "samp") {
-            child_context = child_context.with("_noformat");
-        }
-
-        let child_strings: Vec<String> = self
-            .dom
-            .children(node)
-            .iter()
-            .copied()
-            .filter(|&child| !can_ignore(child))
-            .map(|child| {
-                if self.is_text(child) {
-                    self.process_text(child)
-                } else {
-                    self.process_tag(child, &child_context)
-                }
-            })
-            .filter(|text| !text.is_empty())
-            .collect();
-
-        let text = if name == "pre" || self.dom.has_ancestor(node, &["pre"]) {
-            child_strings.concat()
-        } else {
-            // Collapse newlines at child boundaries to at most two.
-            let mut parts: Vec<String> = vec![String::new()];
-            for child in child_strings {
-                let leading = child.len() - child.trim_start_matches('\n').len();
-                let trailing = if leading == child.len() {
-                    0
-                } else {
-                    child.len() - child.trim_end_matches('\n').len()
-                };
-                let content = child[leading..child.len() - trailing].to_string();
-                let mut leading_nl = "\n".repeat(leading);
-                if !parts.last().is_some_and(String::is_empty) && leading > 0 {
-                    let previous = parts.pop().unwrap_or_default();
-                    leading_nl = "\n".repeat(previous.len().max(leading).min(2));
-                }
-                // Keep adjacent backtick runs apart so consecutive code spans cannot merge their
-                // delimiters into a longer run and break out of the span.
-                if leading_nl.is_empty()
-                    && content.starts_with('`')
-                    && parts
-                        .iter()
-                        .rev()
-                        .find(|part| !part.is_empty())
-                        .is_some_and(|previous| previous.ends_with('`'))
-                {
-                    parts.push(" ".to_string());
-                }
-                parts.push(leading_nl);
-                parts.push(content);
-                parts.push("\n".repeat(trailing));
+        let child_context = context.inside(name);
+        let mut text = String::new();
+        let mut previous_trailing = 0;
+        for &child in self.dom.children(node) {
+            if can_ignore(child) {
+                continue;
             }
-            parts.concat()
-        };
-
-        self.convert(node, &name, text, context)
+            let child = if self.is_text(child) {
+                self.process_text(child, child_context)
+            } else {
+                self.process_tag(child, child_context)
+            };
+            if child.is_empty() || child_context.pre {
+                text.push_str(&child);
+                continue;
+            }
+            // Collapse overlapping newlines at child boundaries to at most two.
+            let body = child.trim_start_matches('\n');
+            let leading = child.len() - body.len();
+            if leading > 0 && previous_trailing > 0 {
+                text.truncate(text.len() - previous_trailing);
+                text.extend(std::iter::repeat_n(
+                    '\n',
+                    leading.max(previous_trailing).min(2),
+                ));
+                text.push_str(body);
+            } else {
+                // Adjacent code spans need a space to keep their delimiters separate.
+                if text.ends_with('`') && child.starts_with('`') {
+                    text.push(' ');
+                }
+                text.push_str(&child);
+            }
+            previous_trailing = body.len() - body.trim_end_matches('\n').len();
+        }
+        self.convert(node, name, text, context)
     }
 
     /// Chandra's `process_text`: collapse spaces and tabs, escape outside code and math, and trim
     /// the end of the last text in a list item; angle brackets are also escaped inside math.
-    fn process_text(&self, id: NodeId) -> String {
+    fn process_text(&self, id: NodeId, context: Context) -> String {
         static WHITESPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\t ]+").unwrap());
         let mut text = self.string(id).to_string();
-        if !self.dom.has_ancestor(id, &["pre"]) {
+        if !context.pre {
             text = WHITESPACE.replace_all(&text, " ").into_owned();
         }
-        if !self
-            .dom
-            .has_ancestor(id, &["pre", "code", "kbd", "samp", "math"])
-        {
+        if !context.literal && !context.math {
             // Hardening over `markdownify`: backslashes, then backticks and brackets, so text
             // cannot form a Markdown link (`[x](javascript:...)`, `[x][y]`, `[x]: url`) or pair
             // with the backticks of a generated code span.
-            text = escape(
-                &text
-                    .replace('\\', r"\\")
-                    .replace('`', r"\`")
-                    .replace('[', r"\[")
-                    .replace(']', r"\]"),
-            );
+            text = escape(&escape_link_delimiters(&text));
         }
-        if !self.dom.has_ancestor(id, &["pre", "code", "kbd", "samp"]) {
+        if !context.literal {
             text = escape_html_delimiters(&text);
         }
         let parent_is_li = self
             .dom
             .parent(id)
-            .is_some_and(|parent| self.name(parent) == Some("li"));
+            .is_some_and(|parent| self.dom.name(parent) == Some("li"));
         if parent_is_li {
             let next = self.dom.next_sibling(id);
-            if next.is_none() || matches!(next.and_then(|n| self.name(n)), Some("ul" | "ol")) {
+            if next.is_none() || matches!(next.and_then(|n| self.dom.name(n)), Some("ul" | "ol")) {
                 text = text.trim_end().to_string();
             }
         }
         text
     }
 
-    fn convert(&self, node: NodeId, name: &str, text: String, context: &Context) -> String {
-        let inline = context.has("_inline");
-        let noformat = context.has("_noformat");
+    fn convert(&self, node: NodeId, name: &str, text: String, context: Context) -> String {
+        let inline = context.inline;
+        let noformat = context.literal;
         match name {
             "[document]" => text.trim_matches('\n').to_string(),
             "a" => self.convert_a(node, &text, noformat),
@@ -277,7 +233,7 @@ impl Converter<'_> {
             "sub" => inline_markup("<sub>", &text, noformat),
             "sup" => inline_markup("<sup>", &text, noformat),
             "blockquote" => {
-                let text = strip_chars(&text, &SPACE_CHARS);
+                let text = text.trim_matches(SPACE_CHARS);
                 if inline {
                     return format!(" {text} ");
                 }
@@ -298,11 +254,7 @@ impl Converter<'_> {
             }
             "br" => {
                 if inline {
-                    if text.is_empty() {
-                        " ".to_string()
-                    } else {
-                        format!("{text} ")
-                    }
+                    format!("{text} ")
                 } else {
                     format!("  \n{text}")
                 }
@@ -317,9 +269,8 @@ impl Converter<'_> {
                 if text.is_empty() {
                     return String::new();
                 }
-                let longest = text.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
-                let delimiter = "`".repeat(longest + 1);
-                let text = if longest > 0 {
+                let delimiter = backtick_delimiter(text, 1);
+                let text = if delimiter.len() > 1 {
                     format!(" {text} ")
                 } else {
                     text.to_string()
@@ -327,27 +278,22 @@ impl Converter<'_> {
                 format!("{prefix}{delimiter}{text}{delimiter}{suffix}")
             }
             // Chandra's override; `article`, `section` and `dl` keep markdownify's.
-            "div" => {
-                let text = strip(&text);
-                if text.is_empty() {
-                    String::new()
+            "div" | "article" | "section" | "dl" | "p" => {
+                let text = if name == "p" {
+                    text.trim_matches(SPACE_CHARS)
                 } else {
-                    format!("\n\n{text}\n\n")
-                }
-            }
-            "article" | "section" | "dl" => {
-                if inline {
-                    return format!(" {} ", strip(&text));
-                }
-                let text = strip(&text);
-                if text.is_empty() {
+                    text.trim()
+                };
+                if inline && name != "div" {
+                    format!(" {text} ")
+                } else if text.is_empty() {
                     String::new()
                 } else {
                     format!("\n\n{text}\n\n")
                 }
             }
             "dd" => {
-                let text = strip(&text);
+                let text = text.trim();
                 if inline {
                     return format!(" {text} ");
                 }
@@ -370,7 +316,7 @@ impl Converter<'_> {
             "dt" => {
                 static ALL_WHITESPACE: LazyLock<Regex> =
                     LazyLock::new(|| Regex::new(r"[\t \r\n]+").unwrap());
-                let text = ALL_WHITESPACE.replace_all(strip(&text), " ").into_owned();
+                let text = ALL_WHITESPACE.replace_all(text.trim(), " ").into_owned();
                 if inline {
                     return format!(" {text} ");
                 }
@@ -381,12 +327,10 @@ impl Converter<'_> {
             }
             "hr" => "\n\n---\n\n".to_string(),
             "img" => {
-                let alt = escape_html_delimiters(&self.dom.attr(node, "alt").unwrap_or_default())
-                    .replace('\\', r"\\")
-                    .replace('`', r"\`")
-                    .replace('[', r"\[")
-                    .replace(']', r"\]");
-                let src = escape_link_destination(&self.dom.attr(node, "src").unwrap_or_default());
+                let alt = escape_link_delimiters(&escape_html_delimiters(
+                    self.dom.attr(node, "alt").unwrap_or_default(),
+                ));
+                let src = escape_link_destination(self.dom.attr(node, "src").unwrap_or_default());
                 let title = self.dom.attr(node, "title").unwrap_or_default();
                 if inline {
                     return alt;
@@ -394,31 +338,20 @@ impl Converter<'_> {
                 let title_part = if title.is_empty() {
                     String::new()
                 } else {
-                    format!(" \"{}\"", escape_link_title(&title))
+                    format!(" \"{}\"", escape_link_title(title))
                 };
                 format!("![{alt}]({src}{title_part})")
             }
             "ul" | "ol" => {
                 let before_paragraph = self
                     .next_block_content_sibling(node)
-                    .is_some_and(|next| !matches!(self.name(next), Some("ul" | "ol")));
-                if context.has("li") {
+                    .is_some_and(|next| !matches!(self.dom.name(next), Some("ul" | "ol")));
+                if context.list_item {
                     return format!("\n{}", text.trim_end());
                 }
                 format!("\n\n{text}{}", if before_paragraph { "\n" } else { "" })
             }
             "li" => self.convert_li(node, &text),
-            "p" => {
-                if inline {
-                    return format!(" {} ", strip_chars(&text, &SPACE_CHARS));
-                }
-                let text = strip_chars(&text, &SPACE_CHARS);
-                if text.is_empty() {
-                    String::new()
-                } else {
-                    format!("\n\n{text}\n\n")
-                }
-            }
             "pre" => {
                 if text.is_empty() {
                     return String::new();
@@ -428,26 +361,25 @@ impl Converter<'_> {
                 let text = LEADING.replace(&text, "");
                 let text = text.trim_end_matches([' ', '\n']);
                 // A fence longer than any backtick run inside, so the block cannot be closed early.
-                let longest = text.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
-                let fence = "`".repeat(longest.max(2) + 1);
+                let fence = backtick_delimiter(text, 3);
                 format!("\n\n{fence}\n{text}\n{fence}\n\n")
             }
             "q" => format!("\"{text}\""),
             "script" | "style" => String::new(),
-            "caption" => format!("{}\n\n", strip(&text)),
-            "figcaption" => format!("\n\n{}\n\n", strip(&text)),
+            "caption" => format!("{}\n\n", text.trim()),
+            "figcaption" => format!("\n\n{}\n\n", text.trim()),
             "td" | "th" => {
                 let colspan = self.colspan(node);
                 format!(
                     " {}{}",
-                    strip(&text).replace('\n', " "),
+                    text.trim().replace('\n', " "),
                     " |".repeat(colspan)
                 )
             }
             "tr" => self.convert_tr(node, &text),
             "math" => {
-                let block = self.dom.attr(node, "display").as_deref() == Some("block");
-                let text = neutralize_math_markdown_links(strip(&text));
+                let block = self.dom.attr(node, "display") == Some("block");
+                let text = neutralize_math_markdown_links(text.trim());
                 if block {
                     format!("\n$${text}$$\n")
                 } else {
@@ -462,7 +394,7 @@ impl Converter<'_> {
                     static ALL_WHITESPACE: LazyLock<Regex> =
                         LazyLock::new(|| Regex::new(r"[\t \r\n]+").unwrap());
                     let level = level.clamp(1, 6);
-                    let text = ALL_WHITESPACE.replace_all(strip(&text), " ").into_owned();
+                    let text = ALL_WHITESPACE.replace_all(text.trim(), " ").into_owned();
                     format!("\n\n{} {text}\n\n", "#".repeat(level))
                 }
                 None => text,
@@ -489,19 +421,19 @@ impl Converter<'_> {
             .attr(node, "title")
             .filter(|title| !title.is_empty());
         // An autolink decodes no entities, so it is used only for URLs that need no escaping.
-        if let Some(href) = &href
-            && text.replace(r"\_", "_") == *href
+        if let Some(href) = href
+            && text.replace(r"\_", "_") == href
             && title.is_none()
-            && escape_link_destination(href) == *href
+            && escape_link_destination(href) == href
         {
             return format!("<{href}>");
         }
         match href.filter(|href| !href.is_empty()) {
             Some(href) => {
                 let title_part = title
-                    .map(|title| format!(" \"{}\"", escape_link_title(&title)))
+                    .map(|title| format!(" \"{}\"", escape_link_title(title)))
                     .unwrap_or_default();
-                let href = escape_link_destination(&href);
+                let href = escape_link_destination(href);
                 format!("{prefix}[{text}]({href}{title_part}){suffix}")
             }
             None => text.to_string(),
@@ -512,13 +444,13 @@ impl Converter<'_> {
         static LEADING_NUMBER: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"^\s*\d+[\.\)]\s+").unwrap());
         let parent = self.dom.parent(node);
-        let in_ol = parent.is_some_and(|parent| self.name(parent) == Some("ol"));
+        let in_ol = parent.is_some_and(|parent| self.dom.name(parent) == Some("ol"));
         let text = if in_ol && !text.is_empty() {
             LEADING_NUMBER.replace(text, "").into_owned()
         } else {
             text.to_string()
         };
-        let text = strip(&text);
+        let text = text.trim();
         if text.is_empty() {
             return "\n".to_string();
         }
@@ -535,7 +467,7 @@ impl Converter<'_> {
                 let previous = self
                     .dom
                     .previous_elements(node)
-                    .filter(|&sibling| self.name(sibling) == Some("li"))
+                    .filter(|&sibling| self.dom.name(sibling) == Some("li"))
                     .count();
                 format!("{}.", start + previous)
             }
@@ -569,9 +501,9 @@ impl Converter<'_> {
     fn convert_tr(&self, node: NodeId, text: &str) -> String {
         let cells = self.dom.find_all(node, &["td", "th"]);
         let parent = self.dom.parent(node);
-        let parent_name = parent.and_then(|parent| self.name(parent));
+        let parent_name = parent.and_then(|parent| self.dom.name(parent));
         let is_first_row = self.dom.previous_elements(node).next().is_none();
-        let is_headrow = cells.iter().all(|&cell| self.name(cell) == Some("th"))
+        let is_headrow = cells.iter().all(|&cell| self.dom.name(cell) == Some("th"))
             || (parent_name == Some("thead")
                 && parent.is_some_and(|parent| self.dom.find_all(parent, &["tr"]).len() == 1));
         let is_head_row_missing = (is_first_row && parent_name != Some("tbody"))
@@ -626,6 +558,13 @@ fn inline_markup(markup: &str, text: &str, noformat: bool) -> String {
 /// Markdown that may hold `<sub>` and `<sup>`.
 fn escape_html_delimiters(text: &str) -> String {
     text.replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn escape_link_delimiters(text: &str) -> String {
+    text.replace('\\', r"\\")
+        .replace('`', r"\`")
+        .replace('[', r"\[")
+        .replace(']', r"\]")
 }
 
 /// Percent-encode what could end a Markdown link destination, open HTML or pair with a code span:
@@ -695,7 +634,7 @@ mod tests {
 
     #[test]
     fn link_destinations_titles_alt_text_and_fences_cannot_open_html() {
-        let markdown = |html: &str| strip(&convert(html)).to_string();
+        let markdown = |html: &str| convert(html).trim().to_string();
         let url = "https://x.test/&lt;img src=x onerror=alert(1)&gt;";
         let encoded = "https://x.test/%3Cimg%20src=x%20onerror=alert%281%29%3E";
         assert_eq!(
@@ -737,7 +676,7 @@ mod tests {
 
     #[test]
     fn text_cannot_pair_with_generated_code_span_backticks() {
-        let markdown = |html: &str| strip(&convert(html)).to_string();
+        let markdown = |html: &str| convert(html).trim().to_string();
         let tag = "&lt;img src=x onerror=alert(1)&gt;";
         assert_eq!(
             markdown(&format!("<div><p>` <code>{tag}</code> `</p></div>")),
@@ -785,7 +724,7 @@ mod tests {
 
     #[test]
     fn text_cannot_form_markdown_links() {
-        let markdown = |html: &str| strip(&convert(html)).to_string();
+        let markdown = |html: &str| convert(html).trim().to_string();
         assert_eq!(
             markdown("<div><p>[open](javascript:alert(1))</p></div>"),
             r"\[open\](javascript:alert(1))"
@@ -833,7 +772,7 @@ mod tests {
 
     #[test]
     fn decoded_angle_brackets_stay_text() {
-        let markdown = |html: &str| strip(&convert(html)).to_string();
+        let markdown = |html: &str| convert(html).trim().to_string();
         let tag = "&lt;img src=x onerror=alert(1)&gt;";
         assert_eq!(markdown(&format!("<div><p>{tag}</p></div>")), tag);
         assert_eq!(markdown(&format!("<div>{tag}</div>")), tag);
@@ -869,7 +808,7 @@ mod tests {
             "<div><p><a href=\"https://x.org/a_b\">https://x.org/a_b</a> <math display=\"block\">E=mc^2</math></p></div>",
         );
         assert_eq!(
-            strip(&convert(html)),
+            convert(html).trim(),
             "## Results and\\_notes\n\nPrice: \\$5 \\* 2  $x_1^2$  and  **bold**   \nnext<sup>2</sup>\n\n1. first\n2. second\n   - nested\n\n<table><tr><td colspan=\"2\">a &amp; b</td></tr></table>\n\n[https://x.org/a\\\\_b](https://x.org/a_b) \n$$E=mc^2$$"
         );
     }

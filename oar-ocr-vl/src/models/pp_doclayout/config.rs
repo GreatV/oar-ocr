@@ -57,132 +57,57 @@ fn default_return_idx() -> Vec<usize> {
 
 /// Reading-order pointer network configuration (PP-DocLayoutV2 only).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct ReadingOrderConfig {
-    #[serde(default = "default_ro_hidden_size")]
     pub hidden_size: usize,
-    #[serde(default = "default_ro_heads")]
     pub num_attention_heads: usize,
-    #[serde(default = "default_ro_layers")]
     pub num_hidden_layers: usize,
-    #[serde(default = "default_ro_intermediate")]
     pub intermediate_size: usize,
-    #[serde(default = "default_layer_norm_eps")]
     pub layer_norm_eps: f64,
-    #[serde(default = "default_ro_max_positions")]
     pub max_position_embeddings: usize,
-    #[serde(default = "default_ro_max_2d_positions")]
     pub max_2d_position_embeddings: usize,
-    #[serde(default = "default_ro_type_vocab")]
     pub type_vocab_size: usize,
-    #[serde(default = "default_ro_vocab")]
     pub vocab_size: usize,
-    #[serde(default)]
     pub start_token_id: u32,
-    #[serde(default = "default_ro_pad_token")]
     pub pad_token_id: u32,
-    #[serde(default = "default_ro_end_token")]
     pub end_token_id: u32,
-    #[serde(default = "default_ro_pred_token")]
     pub pred_token_id: u32,
-    #[serde(default = "default_ro_coordinate_size")]
     pub coordinate_size: usize,
-    #[serde(default = "default_ro_shape_size")]
     pub shape_size: usize,
-    #[serde(default = "default_ro_num_classes")]
     pub num_classes: usize,
-    #[serde(default = "default_ro_bias_embed_dim")]
     pub relation_bias_embed_dim: usize,
-    #[serde(default = "default_ro_bias_theta")]
     pub relation_bias_theta: f64,
-    #[serde(default = "default_ro_bias_scale")]
     pub relation_bias_scale: f64,
-    #[serde(default = "default_global_pointer_head_size")]
     pub global_pointer_head_size: usize,
-    #[serde(default = "crate::utils::default_true")]
     pub tril_mask: bool,
 }
 
 impl Default for ReadingOrderConfig {
     fn default() -> Self {
         Self {
-            hidden_size: default_ro_hidden_size(),
-            num_attention_heads: default_ro_heads(),
-            num_hidden_layers: default_ro_layers(),
-            intermediate_size: default_ro_intermediate(),
+            hidden_size: 512,
+            num_attention_heads: 8,
+            num_hidden_layers: 6,
+            intermediate_size: 2048,
             layer_norm_eps: default_layer_norm_eps(),
-            max_position_embeddings: default_ro_max_positions(),
-            max_2d_position_embeddings: default_ro_max_2d_positions(),
-            type_vocab_size: default_ro_type_vocab(),
-            vocab_size: default_ro_vocab(),
+            max_position_embeddings: 514,
+            max_2d_position_embeddings: 1024,
+            type_vocab_size: 1,
+            vocab_size: 4,
             start_token_id: 0,
-            pad_token_id: default_ro_pad_token(),
-            end_token_id: default_ro_end_token(),
-            pred_token_id: default_ro_pred_token(),
-            coordinate_size: default_ro_coordinate_size(),
-            shape_size: default_ro_shape_size(),
-            num_classes: default_ro_num_classes(),
-            relation_bias_embed_dim: default_ro_bias_embed_dim(),
-            relation_bias_theta: default_ro_bias_theta(),
-            relation_bias_scale: default_ro_bias_scale(),
-            global_pointer_head_size: default_global_pointer_head_size(),
+            pad_token_id: 1,
+            end_token_id: 2,
+            pred_token_id: 3,
+            coordinate_size: 171,
+            shape_size: 170,
+            num_classes: 20,
+            relation_bias_embed_dim: 16,
+            relation_bias_theta: 10000.0,
+            relation_bias_scale: 100.0,
+            global_pointer_head_size: 64,
             tril_mask: true,
         }
     }
-}
-
-fn default_ro_hidden_size() -> usize {
-    512
-}
-fn default_ro_heads() -> usize {
-    8
-}
-fn default_ro_layers() -> usize {
-    6
-}
-fn default_ro_intermediate() -> usize {
-    2048
-}
-fn default_ro_max_positions() -> usize {
-    514
-}
-fn default_ro_max_2d_positions() -> usize {
-    1024
-}
-fn default_ro_type_vocab() -> usize {
-    1
-}
-fn default_ro_vocab() -> usize {
-    4
-}
-fn default_ro_pad_token() -> u32 {
-    1
-}
-fn default_ro_end_token() -> u32 {
-    2
-}
-fn default_ro_pred_token() -> u32 {
-    3
-}
-fn default_ro_coordinate_size() -> usize {
-    171
-}
-fn default_ro_shape_size() -> usize {
-    170
-}
-fn default_ro_num_classes() -> usize {
-    20
-}
-fn default_ro_bias_embed_dim() -> usize {
-    16
-}
-fn default_ro_bias_theta() -> f64 {
-    10000.0
-}
-fn default_ro_bias_scale() -> f64 {
-    100.0
-}
-fn default_global_pointer_head_size() -> usize {
-    64
 }
 
 /// Top-level PP-DocLayout configuration.
@@ -192,20 +117,20 @@ pub struct PpDocLayoutConfig {
     #[serde(default)]
     pub backbone_config: Option<BackboneConfig>,
 
-    #[serde(default = "default_d_model")]
+    #[serde(default = "size::<256>")]
     pub d_model: usize,
-    #[serde(default = "default_encoder_hidden_dim")]
+    #[serde(default = "size::<256>")]
     pub encoder_hidden_dim: usize,
     #[serde(default = "default_encoder_in_channels")]
     pub encoder_in_channels: Vec<usize>,
     /// V2 spells this `feat_strides`, V3 `feature_strides`.
     #[serde(default, alias = "feature_strides")]
     pub feat_strides: Option<Vec<usize>>,
-    #[serde(default = "default_encoder_layers")]
+    #[serde(default = "size::<1>")]
     pub encoder_layers: usize,
-    #[serde(default = "default_ffn_dim")]
+    #[serde(default = "size::<1024>")]
     pub encoder_ffn_dim: usize,
-    #[serde(default = "default_attention_heads")]
+    #[serde(default = "size::<8>")]
     pub encoder_attention_heads: usize,
     #[serde(default = "default_encode_proj_layers")]
     pub encode_proj_layers: Vec<usize>,
@@ -223,19 +148,19 @@ pub struct PpDocLayoutConfig {
     #[serde(default = "default_hidden_expansion")]
     pub hidden_expansion: f64,
 
-    #[serde(default = "default_num_queries")]
+    #[serde(default = "size::<300>")]
     pub num_queries: usize,
     #[serde(default = "default_decoder_in_channels")]
     pub decoder_in_channels: Vec<usize>,
-    #[serde(default = "default_ffn_dim")]
+    #[serde(default = "size::<1024>")]
     pub decoder_ffn_dim: usize,
-    #[serde(default = "default_num_feature_levels")]
+    #[serde(default = "size::<3>")]
     pub num_feature_levels: usize,
-    #[serde(default = "default_decoder_n_points")]
+    #[serde(default = "size::<4>")]
     pub decoder_n_points: usize,
-    #[serde(default = "default_decoder_layers")]
+    #[serde(default = "size::<6>")]
     pub decoder_layers: usize,
-    #[serde(default = "default_attention_heads")]
+    #[serde(default = "size::<8>")]
     pub decoder_attention_heads: usize,
     #[serde(default = "default_decoder_activation")]
     pub decoder_activation_function: String,
@@ -259,16 +184,16 @@ pub struct PpDocLayoutConfig {
     pub reading_order_config: Option<ReadingOrderConfig>,
 
     /// Global pointer head size for the V3 order head.
-    #[serde(default = "default_global_pointer_head_size")]
+    #[serde(default = "size::<64>")]
     pub global_pointer_head_size: usize,
     /// Channel widths of the V3 mask feature head.
     #[serde(default = "default_mask_feature_channels")]
     pub mask_feature_channels: Vec<usize>,
     /// Channel width of the V3 stage1 (stride 4) feature map.
-    #[serde(default = "default_x4_feat_dim")]
+    #[serde(default = "size::<128>")]
     pub x4_feat_dim: usize,
     /// Number of V3 mask prototypes.
-    #[serde(default = "default_num_prototypes")]
+    #[serde(default = "size::<32>")]
     pub num_prototypes: usize,
     /// Whether V3 derives the decoder's initial boxes from the predicted
     /// masks. Upstream defaults to `true`.
@@ -276,23 +201,12 @@ pub struct PpDocLayoutConfig {
     pub mask_enhanced: bool,
 }
 
-fn default_d_model() -> usize {
-    256
+fn size<const N: usize>() -> usize {
+    N
 }
-fn default_encoder_hidden_dim() -> usize {
-    256
-}
+
 fn default_encoder_in_channels() -> Vec<usize> {
     vec![512, 1024, 2048]
-}
-fn default_encoder_layers() -> usize {
-    1
-}
-fn default_ffn_dim() -> usize {
-    1024
-}
-fn default_attention_heads() -> usize {
-    8
 }
 fn default_encode_proj_layers() -> Vec<usize> {
     vec![2]
@@ -309,20 +223,8 @@ fn default_activation() -> String {
 fn default_hidden_expansion() -> f64 {
     1.0
 }
-fn default_num_queries() -> usize {
-    300
-}
 fn default_decoder_in_channels() -> Vec<usize> {
     vec![256, 256, 256]
-}
-fn default_num_feature_levels() -> usize {
-    3
-}
-fn default_decoder_n_points() -> usize {
-    4
-}
-fn default_decoder_layers() -> usize {
-    6
 }
 fn default_decoder_activation() -> String {
     "relu".to_string()
@@ -335,12 +237,6 @@ fn default_batch_norm_eps() -> f64 {
 }
 fn default_mask_feature_channels() -> Vec<usize> {
     vec![64, 64]
-}
-fn default_x4_feat_dim() -> usize {
-    128
-}
-fn default_num_prototypes() -> usize {
-    32
 }
 
 impl PpDocLayoutConfig {
@@ -474,10 +370,10 @@ pub struct PpDocLayoutV4Config {
     #[serde(default)]
     pub backbone_config: Option<BackboneConfig>,
     /// Decoder width; upstream also reads it as `d_model`.
-    #[serde(default = "default_d_model", alias = "d_model")]
+    #[serde(default = "size::<256>", alias = "d_model")]
     pub hidden_size: usize,
     /// Hybrid encoder width.
-    #[serde(default = "default_encoder_hidden_dim")]
+    #[serde(default = "size::<256>")]
     pub encoder_hidden_dim: usize,
     /// Backbone channels feeding the encoder, fine to coarse.
     #[serde(default = "default_encoder_in_channels")]
@@ -486,13 +382,13 @@ pub struct PpDocLayoutV4Config {
     #[serde(default = "default_strides", alias = "feature_strides")]
     pub feat_strides: Vec<usize>,
     /// AIFI layers per projected level.
-    #[serde(default = "default_encoder_layers")]
+    #[serde(default = "size::<1>")]
     pub encoder_layers: usize,
     /// AIFI feed-forward width.
-    #[serde(default = "default_ffn_dim")]
+    #[serde(default = "size::<1024>")]
     pub encoder_ffn_dim: usize,
     /// AIFI attention heads.
-    #[serde(default = "default_attention_heads")]
+    #[serde(default = "size::<8>")]
     pub encoder_attention_heads: usize,
     /// Levels the AIFI layers run on.
     #[serde(default = "default_encode_proj_layers")]
@@ -513,25 +409,25 @@ pub struct PpDocLayoutV4Config {
     #[serde(default = "default_hidden_expansion")]
     pub hidden_expansion: f64,
     /// Decoder queries.
-    #[serde(default = "default_num_queries")]
+    #[serde(default = "size::<300>")]
     pub num_queries: usize,
     /// Channels of each decoder input level.
     #[serde(default = "default_decoder_in_channels")]
     pub decoder_in_channels: Vec<usize>,
     /// Decoder feed-forward width.
-    #[serde(default = "default_ffn_dim")]
+    #[serde(default = "size::<1024>")]
     pub decoder_ffn_dim: usize,
     /// Decoder feature levels.
-    #[serde(default = "default_num_feature_levels")]
+    #[serde(default = "size::<3>")]
     pub num_feature_levels: usize,
     /// Deformable sampling points per level and head.
-    #[serde(default = "default_decoder_n_points")]
+    #[serde(default = "size::<4>")]
     pub decoder_n_points: usize,
     /// Decoder layers.
-    #[serde(default = "default_decoder_layers")]
+    #[serde(default = "size::<6>")]
     pub decoder_layers: usize,
     /// Decoder attention heads.
-    #[serde(default = "default_attention_heads")]
+    #[serde(default = "size::<8>")]
     pub decoder_attention_heads: usize,
     /// Decoder feed-forward activation.
     #[serde(default = "default_decoder_activation")]
@@ -546,10 +442,10 @@ pub struct PpDocLayoutV4Config {
     #[serde(default = "default_v4_labels")]
     pub id2label: HashMap<String, String>,
     /// Width of the reading-order global pointers.
-    #[serde(default = "default_global_pointer_head_size")]
+    #[serde(default = "size::<64>")]
     pub global_pointer_head_size: usize,
     /// Box parameterization size; only the 10-value quad is supported.
-    #[serde(default = "default_num_coords")]
+    #[serde(default = "size::<10>")]
     pub num_coords: usize,
     /// Whether the checkpoint has a page-deformation head.
     #[serde(default)]
@@ -558,13 +454,13 @@ pub struct PpDocLayoutV4Config {
     #[serde(default = "crate::utils::default_true")]
     pub deform_out: bool,
     /// Encoder level read by the deformation head.
-    #[serde(default = "default_deform_level")]
+    #[serde(default = "size::<1>")]
     pub deform_level: usize,
     /// Channels of the deformation head's dilated convolutions.
-    #[serde(default = "default_deform_conv_width")]
+    #[serde(default = "size::<128>")]
     pub deform_conv_width: usize,
     /// Bins of each perspective distribution.
-    #[serde(default = "default_deform_kbins")]
+    #[serde(default = "size::<41>")]
     pub deform_kbins: usize,
     /// Symmetric range of the perspective bin centres.
     #[serde(default = "default_deform_krange")]
@@ -573,7 +469,7 @@ pub struct PpDocLayoutV4Config {
     #[serde(default = "crate::utils::default_true")]
     pub use_s2r: bool,
     /// Propagation steps of the soft transitive closure.
-    #[serde(default = "default_s2r_steps")]
+    #[serde(default = "size::<3>")]
     pub s2r_steps: usize,
     /// Damping of each additional closure step.
     #[serde(default = "default_s2r_damping")]
@@ -592,23 +488,8 @@ pub struct PpDocLayoutV4Config {
 fn default_strides() -> Vec<usize> {
     vec![8, 16, 32]
 }
-fn default_num_coords() -> usize {
-    10
-}
-fn default_deform_level() -> usize {
-    1
-}
-fn default_deform_conv_width() -> usize {
-    128
-}
-fn default_deform_kbins() -> usize {
-    41
-}
 fn default_deform_krange() -> f64 {
     1.5
-}
-fn default_s2r_steps() -> usize {
-    3
 }
 fn default_s2r_damping() -> f64 {
     0.5
@@ -793,8 +674,8 @@ impl PpDocLayoutV4Config {
             reading_order_config: None,
             global_pointer_head_size: self.global_pointer_head_size,
             mask_feature_channels: default_mask_feature_channels(),
-            x4_feat_dim: default_x4_feat_dim(),
-            num_prototypes: default_num_prototypes(),
+            x4_feat_dim: 128,
+            num_prototypes: 32,
             mask_enhanced: false,
         }
     }

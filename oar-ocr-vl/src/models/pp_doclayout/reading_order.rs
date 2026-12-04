@@ -9,7 +9,7 @@
 //! matrix that [`super::order`] turns into a reading sequence.
 
 use super::config::ReadingOrderConfig;
-use super::err::infer_err;
+use super::err::InferenceResult;
 use crate::error::Error;
 use candle_core::{D, DType, Device, Tensor};
 use candle_nn::{
@@ -20,16 +20,11 @@ use candle_nn::{
 /// Softmax variant from the CogView paper, used verbatim by LayoutLMv3.
 fn cogview_softmax(scores: &Tensor) -> Result<Tensor, Error> {
     const ALPHA: f64 = 32.0;
-    let scaled = (scores / ALPHA).map_err(|e| infer_err("cogview scale", e))?;
-    let max = scaled
-        .max_keepdim(D::Minus1)
-        .map_err(|e| infer_err("cogview max", e))?;
-    let shifted = (scaled
-        .broadcast_sub(&max)
-        .map_err(|e| infer_err("cogview shift", e))?
-        * ALPHA)
-        .map_err(|e| infer_err("cogview rescale", e))?;
-    candle_nn::ops::softmax_last_dim(&shifted).map_err(|e| infer_err("cogview softmax", e))
+    let scaled = (scores / ALPHA).infer("cogview scale")?;
+    let max = scaled.max_keepdim(D::Minus1).infer("cogview max")?;
+    let shifted =
+        (scaled.broadcast_sub(&max).infer("cogview shift")? * ALPHA).infer("cogview rescale")?;
+    candle_nn::ops::softmax_last_dim(&shifted).infer("cogview softmax")
 }
 
 /// LayoutLM-style token, position and spatial embeddings.
@@ -52,49 +47,20 @@ impl TextEmbeddings {
     fn load(cfg: &ReadingOrderConfig, vb: VarBuilder) -> Result<Self, Error> {
         let hidden = cfg.hidden_size;
         let spatial_dim = 4 * cfg.coordinate_size + 2 * cfg.shape_size;
+        let table = |name, count, dim| embedding(count, dim, vb.pp(name)).infer(name);
+        let spatial = |name, dim| table(name, cfg.max_2d_position_embeddings, dim);
         Ok(Self {
-            word_embeddings: embedding(cfg.vocab_size, hidden, vb.pp("word_embeddings"))
-                .map_err(|e| infer_err("load reading-order word embeddings", e))?,
-            token_type_embeddings: embedding(
-                cfg.type_vocab_size,
-                hidden,
-                vb.pp("token_type_embeddings"),
-            )
-            .map_err(|e| infer_err("load reading-order token type embeddings", e))?,
-            position_embeddings: embedding(
-                cfg.max_position_embeddings,
-                hidden,
-                vb.pp("position_embeddings"),
-            )
-            .map_err(|e| infer_err("load reading-order position embeddings", e))?,
-            x_position_embeddings: embedding(
-                cfg.max_2d_position_embeddings,
-                cfg.coordinate_size,
-                vb.pp("x_position_embeddings"),
-            )
-            .map_err(|e| infer_err("load reading-order x embeddings", e))?,
-            y_position_embeddings: embedding(
-                cfg.max_2d_position_embeddings,
-                cfg.coordinate_size,
-                vb.pp("y_position_embeddings"),
-            )
-            .map_err(|e| infer_err("load reading-order y embeddings", e))?,
-            h_position_embeddings: embedding(
-                cfg.max_2d_position_embeddings,
-                cfg.shape_size,
-                vb.pp("h_position_embeddings"),
-            )
-            .map_err(|e| infer_err("load reading-order h embeddings", e))?,
-            w_position_embeddings: embedding(
-                cfg.max_2d_position_embeddings,
-                cfg.shape_size,
-                vb.pp("w_position_embeddings"),
-            )
-            .map_err(|e| infer_err("load reading-order w embeddings", e))?,
+            word_embeddings: table("word_embeddings", cfg.vocab_size, hidden)?,
+            token_type_embeddings: table("token_type_embeddings", cfg.type_vocab_size, hidden)?,
+            position_embeddings: table("position_embeddings", cfg.max_position_embeddings, hidden)?,
+            x_position_embeddings: spatial("x_position_embeddings", cfg.coordinate_size)?,
+            y_position_embeddings: spatial("y_position_embeddings", cfg.coordinate_size)?,
+            h_position_embeddings: spatial("h_position_embeddings", cfg.shape_size)?,
+            w_position_embeddings: spatial("w_position_embeddings", cfg.shape_size)?,
             spatial_proj: linear(spatial_dim, hidden, vb.pp("spatial_proj"))
-                .map_err(|e| infer_err("load reading-order spatial projection", e))?,
+                .infer("load reading-order spatial projection")?,
             norm: layer_norm(hidden, cfg.layer_norm_eps, vb.pp("norm"))
-                .map_err(|e| infer_err("load reading-order embedding norm", e))?,
+                .infer("load reading-order embedding norm")?,
             padding_idx: cfg.pad_token_id,
             max_2d_position: cfg.max_2d_position_embeddings,
         })
@@ -112,12 +78,12 @@ impl TextEmbeddings {
         let seq = input_ids[0].len();
 
         let flat_ids: Vec<u32> = input_ids.iter().flatten().copied().collect();
-        let ids = Tensor::from_vec(flat_ids, (batch, seq), device)
-            .map_err(|e| infer_err("reading-order input ids", e))?;
+        let ids =
+            Tensor::from_vec(flat_ids, (batch, seq), device).infer("reading-order input ids")?;
         let words = self
             .word_embeddings
             .forward(&ids)
-            .map_err(|e| infer_err("reading-order word lookup", e))?;
+            .infer("reading-order word lookup")?;
 
         let position_ids: Vec<u32> = input_ids
             .iter()
@@ -136,29 +102,29 @@ impl TextEmbeddings {
             })
             .collect();
         let positions = Tensor::from_vec(position_ids, (batch, seq), device)
-            .map_err(|e| infer_err("reading-order position ids", e))?;
+            .infer("reading-order position ids")?;
         let position_embeddings = self
             .position_embeddings
             .forward(&positions)
-            .map_err(|e| infer_err("reading-order position lookup", e))?;
+            .infer("reading-order position lookup")?;
 
-        let token_types = Tensor::zeros((batch, seq), DType::U32, device)
-            .map_err(|e| infer_err("reading-order token types", e))?;
+        let token_types =
+            Tensor::zeros((batch, seq), DType::U32, device).infer("reading-order token types")?;
         let token_type_embeddings = self
             .token_type_embeddings
             .forward(&token_types)
-            .map_err(|e| infer_err("reading-order token type lookup", e))?;
+            .infer("reading-order token type lookup")?;
 
         let spatial = self.spatial_embeddings(boxes, batch, seq, device)?;
         let spatial = self
             .spatial_proj
             .forward(&spatial)
-            .map_err(|e| infer_err("reading-order spatial projection", e))?;
+            .infer("reading-order spatial projection")?;
 
         let embeddings = (words + token_type_embeddings)
             .and_then(|t| t + position_embeddings)
             .and_then(|t| t + spatial)
-            .map_err(|e| infer_err("reading-order embedding sum", e))?;
+            .infer("reading-order embedding sum")?;
         Ok(embeddings)
     }
 
@@ -170,69 +136,31 @@ impl TextEmbeddings {
         device: &Device,
     ) -> Result<Tensor, Error> {
         let limit = (self.max_2d_position - 1) as u32;
-        let mut left = Vec::with_capacity(batch * seq);
-        let mut upper = Vec::with_capacity(batch * seq);
-        let mut right = Vec::with_capacity(batch * seq);
-        let mut lower = Vec::with_capacity(batch * seq);
-        let mut heights = Vec::with_capacity(batch * seq);
-        let mut widths = Vec::with_capacity(batch * seq);
-        for row in boxes {
-            for b in row {
-                let (x0, y0, x1, y1) = (
-                    b[0].min(limit),
-                    b[1].min(limit),
-                    b[2].min(limit),
-                    b[3].min(limit),
-                );
-                left.push(x0);
-                upper.push(y0);
-                right.push(x1);
-                lower.push(y1);
-                heights.push(y1.saturating_sub(y0).min(1023));
-                widths.push(x1.saturating_sub(x0).min(1023));
+        let mut coords: [Vec<u32>; 6] = std::array::from_fn(|_| Vec::with_capacity(batch * seq));
+        for bbox in boxes.iter().flatten() {
+            let [x0, y0, x1, y1] = bbox.map(|v| v.min(limit));
+            let height = y1.saturating_sub(y0).min(1023);
+            let width = x1.saturating_sub(x0).min(1023);
+            for (axis, value) in coords.iter_mut().zip([x0, y0, x1, y1, height, width]) {
+                axis.push(value);
             }
         }
 
-        let lookup =
-            |values: Vec<u32>, table: &Embedding, what: &'static str| -> Result<Tensor, Error> {
-                let ids = Tensor::from_vec(values, (batch, seq), device)
-                    .map_err(|e| infer_err(what, e))?;
-                table.forward(&ids).map_err(|e| infer_err(what, e))
-            };
-
-        let parts = vec![
-            lookup(
-                left,
-                &self.x_position_embeddings,
-                "reading-order left embedding",
-            )?,
-            lookup(
-                upper,
-                &self.y_position_embeddings,
-                "reading-order upper embedding",
-            )?,
-            lookup(
-                right,
-                &self.x_position_embeddings,
-                "reading-order right embedding",
-            )?,
-            lookup(
-                lower,
-                &self.y_position_embeddings,
-                "reading-order lower embedding",
-            )?,
-            lookup(
-                heights,
-                &self.h_position_embeddings,
-                "reading-order height embedding",
-            )?,
-            lookup(
-                widths,
-                &self.w_position_embeddings,
-                "reading-order width embedding",
-            )?,
+        let tables = [
+            &self.x_position_embeddings,
+            &self.y_position_embeddings,
+            &self.x_position_embeddings,
+            &self.y_position_embeddings,
+            &self.h_position_embeddings,
+            &self.w_position_embeddings,
         ];
-        Tensor::cat(&parts, D::Minus1).map_err(|e| infer_err("reading-order spatial concat", e))
+        let parts = coords
+            .into_iter()
+            .zip(tables)
+            .map(|(values, table)| table.forward(&Tensor::from_vec(values, (batch, seq), device)?))
+            .collect::<candle_core::Result<Vec<_>>>()
+            .infer("reading-order spatial embedding")?;
+        Tensor::cat(&parts, D::Minus1).infer("reading-order spatial concat")
     }
 }
 
@@ -261,7 +189,7 @@ impl PositionRelationEmbedding {
                 Conv2dConfig::default(),
                 vb.pp("pos_proj"),
             )
-            .map_err(|e| infer_err("load reading-order relation projection", e))?,
+            .infer("load reading-order relation projection")?,
             inv_freq,
             scale: cfg.relation_bias_scale,
         })
@@ -304,10 +232,10 @@ impl PositionRelationEmbedding {
         }
 
         let embedding = Tensor::from_vec(data, (batch, channels, seq, seq), device)
-            .map_err(|e| infer_err("reading-order relation embedding", e))?;
+            .infer("reading-order relation embedding")?;
         self.pos_proj
             .forward(&embedding)
-            .map_err(|e| infer_err("reading-order relation projection", e))
+            .infer("reading-order relation projection")
     }
 }
 
@@ -334,26 +262,23 @@ impl EncoderLayer {
         let self_vb = attention_vb.pp("self");
         let output_vb = attention_vb.pp("output");
         Ok(Self {
-            query: linear(hidden, hidden, self_vb.pp("query"))
-                .map_err(|e| infer_err("load reading-order query", e))?,
-            key: linear(hidden, hidden, self_vb.pp("key"))
-                .map_err(|e| infer_err("load reading-order key", e))?,
-            value: linear(hidden, hidden, self_vb.pp("value"))
-                .map_err(|e| infer_err("load reading-order value", e))?,
+            query: linear(hidden, hidden, self_vb.pp("query")).infer("load reading-order query")?,
+            key: linear(hidden, hidden, self_vb.pp("key")).infer("load reading-order key")?,
+            value: linear(hidden, hidden, self_vb.pp("value")).infer("load reading-order value")?,
             attention_output: linear(hidden, hidden, output_vb.pp("dense"))
-                .map_err(|e| infer_err("load reading-order attention output", e))?,
+                .infer("load reading-order attention output")?,
             attention_norm: layer_norm(hidden, cfg.layer_norm_eps, output_vb.pp("norm"))
-                .map_err(|e| infer_err("load reading-order attention norm", e))?,
+                .infer("load reading-order attention norm")?,
             intermediate: linear(
                 hidden,
                 cfg.intermediate_size,
                 vb.pp("intermediate").pp("dense"),
             )
-            .map_err(|e| infer_err("load reading-order intermediate", e))?,
+            .infer("load reading-order intermediate")?,
             output: linear(cfg.intermediate_size, hidden, vb.pp("output").pp("dense"))
-                .map_err(|e| infer_err("load reading-order output", e))?,
+                .infer("load reading-order output")?,
             output_norm: layer_norm(hidden, cfg.layer_norm_eps, vb.pp("output").pp("norm"))
-                .map_err(|e| infer_err("load reading-order output norm", e))?,
+                .infer("load reading-order output norm")?,
             num_heads: cfg.num_attention_heads,
             head_dim: hidden / cfg.num_attention_heads,
         })
@@ -365,97 +290,90 @@ impl EncoderLayer {
         attention_mask: &Tensor,
         relation_bias: &Tensor,
     ) -> Result<Tensor, Error> {
-        let (batch, seq, _) = hidden
-            .dims3()
-            .map_err(|e| infer_err("reading-order layer shape", e))?;
+        let (batch, seq, _) = hidden.dims3().infer("reading-order layer shape")?;
         let split = |t: Tensor| -> Result<Tensor, Error> {
             t.reshape((batch, seq, self.num_heads, self.head_dim))
                 .and_then(|t| t.transpose(1, 2))
                 .and_then(|t| t.contiguous())
-                .map_err(|e| infer_err("reading-order head split", e))
+                .infer("reading-order head split")
         };
 
         let query = split(
             self.query
                 .forward(hidden)
-                .map_err(|e| infer_err("reading-order query projection", e))?,
+                .infer("reading-order query projection")?,
         )?;
         let key = split(
             self.key
                 .forward(hidden)
-                .map_err(|e| infer_err("reading-order key projection", e))?,
+                .infer("reading-order key projection")?,
         )?;
         let value = split(
             self.value
                 .forward(hidden)
-                .map_err(|e| infer_err("reading-order value projection", e))?,
+                .infer("reading-order value projection")?,
         )?;
 
         // Upstream scales the query rather than the scores to avoid overflow.
-        let scaled_query = (query / (self.head_dim as f64).sqrt())
-            .map_err(|e| infer_err("reading-order query scale", e))?;
+        let scaled_query =
+            (query / (self.head_dim as f64).sqrt()).infer("reading-order query scale")?;
         let scores = scaled_query
             .matmul(
                 &key.transpose(2, 3)
                     .and_then(|t| t.contiguous())
-                    .map_err(|e| infer_err("reading-order key transpose", e))?,
+                    .infer("reading-order key transpose")?,
             )
-            .map_err(|e| infer_err("reading-order scores", e))?;
+            .infer("reading-order scores")?;
         // The relation bias is added unscaled, unlike LayoutLMv3.
         let scores = (scores + relation_bias)
-            .map_err(|e| infer_err("reading-order relation bias", e))?
+            .infer("reading-order relation bias")?
             .broadcast_add(attention_mask)
-            .map_err(|e| infer_err("reading-order attention mask", e))?;
+            .infer("reading-order attention mask")?;
 
         let probs = cogview_softmax(&scores)?;
         let context = probs
             .matmul(&value)
-            .map_err(|e| infer_err("reading-order context", e))?
+            .infer("reading-order context")?
             .transpose(1, 2)
-            .map_err(|e| infer_err("reading-order context transpose", e))?
+            .infer("reading-order context transpose")?
             .reshape((batch, seq, self.num_heads * self.head_dim))
-            .map_err(|e| infer_err("reading-order context reshape", e))?;
+            .infer("reading-order context reshape")?;
 
         let attention = self
             .attention_output
             .forward(&context)
-            .map_err(|e| infer_err("reading-order attention output", e))?;
+            .infer("reading-order attention output")?;
         let hidden = self
             .attention_norm
-            .forward(
-                &(attention + hidden)
-                    .map_err(|e| infer_err("reading-order attention residual", e))?,
-            )
-            .map_err(|e| infer_err("reading-order attention norm", e))?;
+            .forward(&(attention + hidden).infer("reading-order attention residual")?)
+            .infer("reading-order attention norm")?;
 
         let intermediate = self
             .intermediate
             .forward(&hidden)
             .and_then(|t| t.gelu_erf())
-            .map_err(|e| infer_err("reading-order intermediate", e))?;
+            .infer("reading-order intermediate")?;
         let output = self
             .output
             .forward(&intermediate)
-            .map_err(|e| infer_err("reading-order output", e))?;
+            .infer("reading-order output")?;
         self.output_norm
-            .forward(
-                &(output + &hidden).map_err(|e| infer_err("reading-order output residual", e))?,
-            )
-            .map_err(|e| infer_err("reading-order output norm", e))
+            .forward(&(output + &hidden).infer("reading-order output residual")?)
+            .infer("reading-order output norm")
     }
 }
 
 /// Global pointer head: projects to query/key halves and scores every ordered
 /// pair, keeping only the strictly upper triangle.
 #[derive(Debug)]
-struct GlobalPointer {
+pub(super) struct GlobalPointer {
     dense: Linear,
     head_size: usize,
     tril_mask: bool,
 }
 
 impl GlobalPointer {
-    fn load(
+    pub(super) fn load(
         hidden_size: usize,
         head_size: usize,
         tril_mask: bool,
@@ -463,42 +381,39 @@ impl GlobalPointer {
     ) -> Result<Self, Error> {
         Ok(Self {
             dense: linear(hidden_size, head_size * 2, vb.pp("dense"))
-                .map_err(|e| infer_err("load global pointer", e))?,
+                .infer("load global pointer")?,
             head_size,
             tril_mask,
         })
     }
 
-    fn forward(&self, inputs: &Tensor) -> Result<Tensor, Error> {
-        let (batch, seq, _) = inputs
-            .dims3()
-            .map_err(|e| infer_err("global pointer shape", e))?;
+    pub(super) fn forward(&self, inputs: &Tensor) -> Result<Tensor, Error> {
+        let (batch, seq, _) = inputs.dims3().infer("global pointer shape")?;
         let projected = self
             .dense
             .forward(inputs)
             .and_then(|t| t.reshape((batch, seq, 2, self.head_size)))
-            .map_err(|e| infer_err("global pointer projection", e))?;
+            .infer("global pointer projection")?;
         let queries = projected
             .narrow(2, 0, 1)
             .and_then(|t| t.squeeze(2))
             .and_then(|t| t.contiguous())
-            .map_err(|e| infer_err("global pointer queries", e))?;
+            .infer("global pointer queries")?;
         let keys = projected
             .narrow(2, 1, 1)
             .and_then(|t| t.squeeze(2))
             .and_then(|t| t.contiguous())
-            .map_err(|e| infer_err("global pointer keys", e))?;
+            .infer("global pointer keys")?;
 
         let logits = queries
             .matmul(
                 &keys
                     .transpose(1, 2)
                     .and_then(|t| t.contiguous())
-                    .map_err(|e| infer_err("global pointer key transpose", e))?,
+                    .infer("global pointer key transpose")?,
             )
-            .map_err(|e| infer_err("global pointer logits", e))?;
-        let logits = (logits / (self.head_size as f64).sqrt())
-            .map_err(|e| infer_err("global pointer scale", e))?;
+            .infer("global pointer logits")?;
+        let logits = (logits / (self.head_size as f64).sqrt()).infer("global pointer scale")?;
 
         if !self.tril_mask {
             return Ok(logits);
@@ -509,12 +424,12 @@ impl GlobalPointer {
         let keep = Tensor::from_vec(keep, (1, seq, seq), logits.device())
             .and_then(|t| t.broadcast_as(logits.shape()))
             .and_then(|t| t.contiguous())
-            .map_err(|e| infer_err("global pointer mask", e))?;
+            .infer("global pointer mask")?;
         let masked = Tensor::full(-1e4f32, logits.shape(), logits.device())
             .and_then(|t| t.to_dtype(logits.dtype()))
-            .map_err(|e| infer_err("global pointer fill", e))?;
+            .infer("global pointer fill")?;
         keep.where_cond(&logits, &masked)
-            .map_err(|e| infer_err("global pointer masking", e))
+            .infer("global pointer masking")
     }
 }
 
@@ -545,13 +460,13 @@ impl ReadingOrder {
                 cfg.hidden_size,
                 vb.pp("label_embeddings"),
             )
-            .map_err(|e| infer_err("load reading-order label embeddings", e))?,
+            .infer("load reading-order label embeddings")?,
             label_features_projection: linear(
                 cfg.hidden_size,
                 cfg.hidden_size,
                 vb.pp("label_features_projection"),
             )
-            .map_err(|e| infer_err("load reading-order label projection", e))?,
+            .infer("load reading-order label projection")?,
             layers,
             relation_bias: PositionRelationEmbedding::load(cfg, encoder_vb.pp("rel_bias_module"))?,
             relative_head: GlobalPointer::load(
@@ -602,34 +517,33 @@ impl ReadingOrder {
             .forward(&[input_ids], &[integer_boxes], device)?;
 
         let label_ids = Tensor::from_vec(labels.to_vec(), (1, seq_len), device)
-            .map_err(|e| infer_err("reading-order labels", e))?;
+            .infer("reading-order labels")?;
         let label_projection = self
             .label_embeddings
             .forward(&label_ids)
             .and_then(|t| self.label_features_projection.forward(&t))
-            .map_err(|e| infer_err("reading-order label projection", e))?;
+            .infer("reading-order label projection")?;
         let pad = Tensor::zeros(
             (1, 1, self.config.hidden_size),
             label_projection.dtype(),
             device,
         )
-        .map_err(|e| infer_err("reading-order label padding", e))?;
-        let label_projection = Tensor::cat(&[&pad, &label_projection, &pad], 1)
-            .map_err(|e| infer_err("reading-order label concat", e))?;
+        .infer("reading-order label padding")?;
+        let label_projection =
+            Tensor::cat(&[&pad, &label_projection, &pad], 1).infer("reading-order label concat")?;
 
-        let hidden = (embeddings + label_projection)
-            .map_err(|e| infer_err("reading-order embedding merge", e))?;
+        let hidden = (embeddings + label_projection).infer("reading-order embedding merge")?;
         let mut hidden = self
             .embeddings
             .norm
             .forward(&hidden)
-            .map_err(|e| infer_err("reading-order embedding norm", e))?;
+            .infer("reading-order embedding norm")?;
 
         let mask_row: Vec<f32> = (0..padded_len)
             .map(|i| if i < num_valid + 2 { 0.0 } else { f32::MIN })
             .collect();
         let attention_mask = Tensor::from_vec(mask_row, (1, 1, 1, padded_len), device)
-            .map_err(|e| infer_err("reading-order attention mask", e))?;
+            .infer("reading-order attention mask")?;
 
         let relation_boxes: Vec<[f32; 4]> = padded_boxes
             .iter()
@@ -651,7 +565,7 @@ impl ReadingOrder {
         let tokens = hidden
             .narrow(1, 1, seq_len)
             .and_then(|t| t.contiguous())
-            .map_err(|e| infer_err("reading-order token slice", e))?;
+            .infer("reading-order token slice")?;
         self.relative_head.forward(&tokens)
     }
 }

@@ -21,24 +21,19 @@ use std::sync::LazyLock;
 /// `include_images` is off, math becomes `$...$` or `$$...$$`, and tables stay HTML. The raw answer
 /// is not kept in `raw_output`.
 pub fn parse_output(raw: &str, options: &ChandraOcr2ParseOptions) -> PageDocument {
-    let mut page = PageDocument {
-        markdown: Some(parse_markdown(
-            raw,
-            options.include_headers_footers,
-            options.include_images,
-        )),
-        ..PageDocument::default()
-    };
-    let (dom, _, _) = parse_sanitized(raw);
-    for div in top_level_divs(&dom) {
+    let stripped = strip_dangerous_markup(raw);
+    let mut dom = Dom::parse(&stripped);
+    let changed = sanitize_dom(&mut dom);
+    let divs = top_level_divs(&dom);
+    let mut page = PageDocument::default();
+    for &div in &divs {
         let label = dom.attr(div, "data-label");
-        if label.as_deref() == Some("Blank-Page") {
+        if label == Some("Blank-Page") {
             continue;
         }
         let index = page.blocks.len();
         let coords = dom
             .attr(div, "data-bbox")
-            .as_deref()
             .and_then(parse_bbox)
             .unwrap_or_else(|| {
                 diagnose(
@@ -69,35 +64,37 @@ pub fn parse_output(raw: &str, options: &ChandraOcr2ParseOptions) -> PageDocumen
         page.blocks.push(DocumentBlock {
             block_type: label
                 .filter(|label| !label.is_empty())
-                .unwrap_or_else(|| "block".to_string()),
+                .unwrap_or("block")
+                .to_owned(),
             bbox,
             angle: None,
             content: (!content.is_empty()).then_some(content),
         });
     }
-    page
-}
-
-/// `parse_markdown`: the cleaned blocks converted to Markdown.
-fn parse_markdown(raw: &str, include_headers_footers: bool, include_images: bool) -> String {
-    let html = parse_html(raw, include_headers_footers, include_images);
-    markdown::convert(&html).trim().to_string()
-}
-
-/// `parse_html`: one `<div>` per kept block, image blocks pointing at their crops.
-fn parse_html(raw: &str, include_headers_footers: bool, include_images: bool) -> String {
-    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<.+>").unwrap());
-    let (mut dom, stripped, changed) = parse_sanitized(raw);
-    let divs = top_level_divs(&dom);
-    if divs.is_empty() {
-        return if raw.trim().is_empty() {
+    let html = if divs.is_empty() {
+        if raw.trim().is_empty() {
             String::new()
         } else if changed {
             dom.serialize(ROOT)
         } else {
             stripped
-        };
-    }
+        }
+    } else {
+        blocks_html(&mut dom, divs, raw, options)
+    };
+    page.markdown = Some(markdown::convert(&html).trim().to_owned());
+    page
+}
+
+/// Render the selected blocks after their original contents have been recorded.
+fn blocks_html(
+    dom: &mut Dom,
+    divs: Vec<NodeId>,
+    raw: &str,
+    options: &ChandraOcr2ParseOptions,
+) -> String {
+    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<.+>").unwrap());
+    let image_hash = std::cell::OnceCell::new();
     let mut blocks = String::new();
     for (index, div) in divs.into_iter().enumerate() {
         let label = dom
@@ -106,13 +103,18 @@ fn parse_html(raw: &str, include_headers_footers: bool, include_images: bool) ->
             .to_lowercase();
         let image = matches!(label.as_str(), "image" | "figure");
         if label == "blank-page"
-            || (!include_headers_footers && matches!(label.as_str(), "page-header" | "page-footer"))
-            || (!include_images && image)
+            || (!options.include_headers_footers
+                && matches!(label.as_str(), "page-header" | "page-footer"))
+            || (!options.include_images && image)
         {
             continue;
         }
         if image {
-            let name = format!("{}_{}_img.webp", md5_hex(raw.as_bytes()), index + 1);
+            let name = format!(
+                "{}_{}_img.webp",
+                image_hash.get_or_init(|| md5_hex(raw.as_bytes())),
+                index + 1
+            );
             match dom.find_all(div, &["img"]).first() {
                 Some(&img) => dom.set_attr(img, "src", &name),
                 None => dom.append_children(div, &Dom::parse(&format!("<img src='{name}'/>"))),
@@ -158,16 +160,6 @@ fn parse_bbox(raw: &str) -> Option<[f64; 4]> {
     numbers.try_into().ok()
 }
 
-/// Sanitize an answer and parse it: the package's `sanitize_html` removals of script-like elements
-/// and tags on the text, then the attribute checks on the parsed tree (see [`sanitize_dom`]).
-/// Returns the tree, the text after the removals, and whether the tree pass changed anything.
-fn parse_sanitized(raw: &str) -> (Dom, String, bool) {
-    let stripped = strip_dangerous_markup(raw);
-    let mut dom = Dom::parse(&stripped);
-    let changed = sanitize_dom(&mut dom);
-    (dom, stripped, changed)
-}
-
 /// Hardening over the package, whose `sanitize_html` also matches event handlers and script URLs
 /// with regexes on the raw text: there an entity-encoded scheme (`java&#115;cript:`) slips through
 /// and `on...=` in ordinary text is cut out. Here they are checked on the parsed tree: `on...`
@@ -184,10 +176,10 @@ fn sanitize_dom(dom: &mut Dom) -> bool {
         dom.detach(id);
     }
     for id in dom.elements(ROOT) {
-        let Some(name) = dom.name(id).map(str::to_string) else {
+        let Some(name) = dom.name(id) else {
             continue;
         };
-        match name.as_str() {
+        match name {
             // Script-like and foreign containers; none is among the tags the model is asked for,
             // and SVG would carry `xlink:href`, `<use>` and animation into raw HTML tables.
             "script" | "style" | "iframe" | "object" | "embed" | "applet" | "svg" | "template"
@@ -204,8 +196,10 @@ fn sanitize_dom(dom: &mut Dom) -> bool {
             }
             _ => {}
         }
-        for key in dom.attr_names(id) {
-            let value = dom.attr(id, &key).unwrap_or_default();
+        let Some(attrs) = dom.attrs_mut(id) else {
+            continue;
+        };
+        attrs.retain(|key, value| {
             let event = key.len() > 2
                 && key.as_bytes()[..2].eq_ignore_ascii_case(b"on")
                 && key[2..].chars().all(|ch| ch.is_ascii_alphabetic());
@@ -227,15 +221,14 @@ fn sanitize_dom(dom: &mut Dom) -> bool {
                     && value
                         .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
                         .any(is_script_url))
-                || (key == "style" && is_script_style(&value));
-            if remove {
-                dom.remove_attr(id, &key);
-                changed = true;
-            } else if url && is_script_url(&value) {
-                dom.set_attr(id, &key, "#");
+                || (key == "style" && is_script_style(value));
+            if !remove && url && is_script_url(value) {
+                *value = "#".into();
                 changed = true;
             }
-        }
+            changed |= remove;
+            !remove
+        });
     }
     changed
 }

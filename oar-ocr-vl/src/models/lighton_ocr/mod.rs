@@ -28,15 +28,6 @@ const MODEL_NAME: &str = "LightOnOCR-3";
 /// Default generation budget per page, the `max_tokens` of the model card's vLLM example.
 pub const DEFAULT_MAX_NEW_TOKENS: usize = 4_096;
 
-/// The files of a Qwen3.5-based checkpoint (0.8B, 4B) that inference reads.
-#[cfg(feature = "auto-download")]
-pub(crate) const QWEN3_5_INFERENCE_FILES: &[&str] = &[
-    "config.json",
-    "processor_config.json",
-    "tokenizer.json",
-    "model.safetensors",
-];
-
 /// The files of the 1B checkpoint that inference reads.
 #[cfg(feature = "auto-download")]
 pub(crate) const PIXTRAL_INFERENCE_FILES: &[&str] = &[

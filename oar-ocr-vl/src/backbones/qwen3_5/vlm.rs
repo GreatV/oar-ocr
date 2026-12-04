@@ -5,12 +5,13 @@
 //! [`Qwen35TextModel`] and the Qwen3-VL vision tower. Model modules own their prompts, page sizes and
 //! post-processing.
 
-use super::text::Qwen35TextModel;
+use super::text::{Qwen35TextConfig, Qwen35TextModel};
 use super::vlm_config::{Qwen35VlConfig, Qwen35VlProcessorConfig};
 use super::vlm_processing::{
-    Qwen35VlImageInputs, Qwen35VlPipeline, Qwen35VlResize, preprocess_image,
+    Qwen35VlImageInputs, Qwen35VlPipeline, Qwen35VlResize, preprocess_validated,
 };
 use crate::backbones::qwen3_vl::Qwen3VlVisionModel;
+use crate::backbones::qwen3_vl::vision::Qwen3VlVisionConfig;
 use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32};
@@ -23,12 +24,44 @@ use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
+/// The fields needed by the generator after checkpoint-specific validation.
+pub(crate) trait CheckpointConfig {
+    fn text(&self) -> &Qwen35TextConfig;
+    fn vision(&self) -> Qwen3VlVisionConfig;
+    fn vision_token_ids(&self) -> [u32; 3];
+    fn instruction(text: &str) -> &str {
+        text
+    }
+    fn eos(&self) -> Option<u32> {
+        None
+    }
+}
+
+impl CheckpointConfig for Qwen35VlConfig {
+    fn text(&self) -> &Qwen35TextConfig {
+        &self.text_config
+    }
+    fn vision(&self) -> Qwen3VlVisionConfig {
+        self.vision_config.to_qwen3_vl()
+    }
+    fn vision_token_ids(&self) -> [u32; 3] {
+        [
+            self.image_token_id,
+            self.vision_start_token_id,
+            self.vision_end_token_id,
+        ]
+    }
+    fn eos(&self) -> Option<u32> {
+        self.eos_token_id
+    }
+}
+
 /// A loaded `Qwen3_5ForConditionalGeneration` checkpoint.
-pub(crate) struct Qwen35Vlm {
+pub(crate) struct Qwen35Vlm<C = Qwen35VlConfig> {
     model_name: &'static str,
     device: Device,
     dtype: DType,
-    cfg: Qwen35VlConfig,
+    cfg: C,
     processor_cfg: Qwen35VlProcessorConfig,
     resize: Qwen35VlResize,
     tokenizer: Tokenizer,
@@ -54,11 +87,6 @@ impl Drop for TextCacheGuard<'_> {
 }
 
 impl Qwen35Vlm {
-    /// Set whether to use CUDA graphs for decoding. Enabled by default.
-    pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
-        self.text.set_cuda_graphs(enabled);
-    }
-
     /// Load a Hugging Face model directory: `config.json`, `processor_config.json`, `tokenizer.json`
     /// and the safetensors weights. `pipeline` selects the Transformers image pipeline to reproduce.
     pub(crate) fn load(
@@ -67,7 +95,6 @@ impl Qwen35Vlm {
         model_name: &'static str,
         pipeline: Qwen35VlPipeline,
     ) -> Result<Self, Error> {
-        let (device, dtype) = runtime.resolve();
         let model_dir = model_dir.as_ref();
         let cfg = Qwen35VlConfig::load(model_dir.join("config.json"), model_name)?;
         let processor_path = model_dir.join("processor_config.json");
@@ -84,14 +111,33 @@ impl Qwen35Vlm {
                 Qwen35VlResize::Prescaled { mean, std }
             }
         };
+        Self::from_config(model_dir, runtime, model_name, cfg, processor_cfg, resize)
+    }
+}
+
+impl<C: CheckpointConfig> Qwen35Vlm<C> {
+    pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
+        self.text.set_cuda_graphs(enabled);
+    }
+
+    pub(crate) fn from_config(
+        model_dir: &Path,
+        runtime: crate::RuntimeConfig,
+        model_name: &'static str,
+        cfg: C,
+        processor_cfg: Qwen35VlProcessorConfig,
+        resize: Qwen35VlResize,
+    ) -> Result<Self, Error> {
+        let (device, dtype) = runtime.resolve();
+        let [image_token_id, vision_start, vision_end] = cfg.vision_token_ids();
         let tokenizer =
             Tokenizer::from_file(model_dir.join("tokenizer.json")).map_err(|e| Error::Config {
                 message: format!("failed to load {model_name} tokenizer.json: {e}"),
             })?;
         let token = |token, expected| require_token_id(&tokenizer, token, expected, model_name);
-        token("<|image_pad|>", Some(cfg.image_token_id))?;
-        token("<|vision_start|>", Some(cfg.vision_start_token_id))?;
-        token("<|vision_end|>", Some(cfg.vision_end_token_id))?;
+        token("<|image_pad|>", Some(image_token_id))?;
+        token("<|vision_start|>", Some(vision_start))?;
+        token("<|vision_end|>", Some(vision_end))?;
         token("<|im_start|>", None)?;
         let tokenizer_eos = token("<|im_end|>", None)?;
 
@@ -101,15 +147,9 @@ impl Qwen35Vlm {
             VarBuilder::from_mmaped_safetensors(&weight_files, dtype, &device)
                 .map_err(|e| candle_to_ocr_inference(model_name, "load safetensors", e))?
         };
-        let text = Qwen35TextModel::load(
-            &cfg.text_config,
-            model_name,
-            vb.pp("model").pp("language_model"),
-        )?;
-        let vision = Qwen3VlVisionModel::load(
-            &cfg.vision_config.to_qwen3_vl(),
-            vb.pp("model").pp("visual"),
-        )?;
+        let text =
+            Qwen35TextModel::load(cfg.text(), model_name, vb.pp("model").pp("language_model"))?;
+        let vision = Qwen3VlVisionModel::load(&cfg.vision(), vb.pp("model").pp("visual"))?;
         // The checkpoints tie the language-model output projection to token
         // embeddings (some additionally carry unused MTP weights that this
         // inference path never reads).
@@ -117,12 +157,8 @@ impl Qwen35Vlm {
 
         // Stop on both the text tower's EOS (`<|endoftext|>`), the top-level
         // model-config EOS (`<|im_end|>`), and the tokenizer's EOS token.
-        let stop_token_ids = build_stop_token_ids(
-            cfg.text_config.eos_token_id,
-            cfg.eos_token_id,
-            tokenizer_eos,
-        );
-        let image_token_id = cfg.image_token_id;
+        let stop_token_ids =
+            build_stop_token_ids(cfg.text().eos_token_id, cfg.eos(), tokenizer_eos);
         #[cfg(feature = "cuda")]
         let drain_guard = crate::runtime::decoder_graph::CudaGraphDrainGuard::new(&device);
         Ok(Self {
@@ -152,31 +188,62 @@ impl Qwen35Vlm {
         system: Option<&str>,
         instruction: &str,
         max_new_tokens: usize,
+        step_top: Option<&mut Vec<[(u32, f32); 3]>>,
+    ) -> Result<Vec<u32>, Error> {
+        self.generate_images(
+            std::slice::from_ref(image),
+            system,
+            instruction,
+            max_new_tokens,
+            step_top,
+        )
+    }
+
+    pub(crate) fn generate_images(
+        &self,
+        images: &[RgbImage],
+        system: Option<&str>,
+        instruction: &str,
+        max_new_tokens: usize,
         mut step_top: Option<&mut Vec<[(u32, f32); 3]>>,
     ) -> Result<Vec<u32>, Error> {
+        if images.is_empty() {
+            return Err(Error::invalid_input(
+                "OvisOCR needs at least one image per request",
+            ));
+        }
         self.text.clear_cache();
         let _cache_guard = TextCacheGuard(&self.text);
         if max_new_tokens == 0 {
             return Ok(Vec::new());
         }
-        if max_new_tokens > self.cfg.text_config.max_position_embeddings {
+        if max_new_tokens > self.cfg.text().max_position_embeddings {
             return Err(Error::InvalidInput {
                 message: format!(
                     "{} max_new_tokens {max_new_tokens} exceeds context limit {}",
-                    self.model_name, self.cfg.text_config.max_position_embeddings
+                    self.model_name,
+                    self.cfg.text().max_position_embeddings
                 ),
             });
         }
-        let image_inputs = preprocess_image(
-            image,
-            &self.processor_cfg,
-            &self.cfg.vision_config,
-            self.resize,
-            self.model_name,
-            &self.device,
-            self.dtype,
-        )?;
-        let prompt = build_prompt(system, instruction, image_inputs.num_image_tokens);
+        let image_inputs = images
+            .iter()
+            .map(|image| {
+                preprocess_validated(
+                    image,
+                    &self.processor_cfg,
+                    self.resize,
+                    self.model_name,
+                    &self.device,
+                    self.dtype,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let prompt = build_prompt::<C>(
+            system,
+            instruction,
+            image_inputs.iter().map(|input| input.num_image_tokens),
+        );
         let encoding = self
             .tokenizer
             .encode(prompt, false)
@@ -195,15 +262,18 @@ impl Qwen35Vlm {
         validate_generation_length(
             input_ids.len(),
             max_new_tokens,
-            self.cfg.text_config.max_position_embeddings,
+            self.cfg.text().max_position_embeddings,
             self.model_name,
         )?;
 
         let inputs_embeds = self.prepare_inputs(&input_ids, &image_inputs)?;
         let (position_ids, rope_delta) = build_position_ids(
             &input_ids,
-            image_inputs.grid_thw,
-            self.cfg.vision_config.spatial_merge_size,
+            &image_inputs
+                .iter()
+                .map(|image| image.grid_thw)
+                .collect::<Vec<_>>(),
+            self.processor_cfg.image_processor.merge_size,
             self.image_token_id,
             self.model_name,
             &self.device,
@@ -276,70 +346,56 @@ impl Qwen35Vlm {
     fn prepare_inputs(
         &self,
         input_ids: &[u32],
-        image_inputs: &Qwen35VlImageInputs,
+        images: &[Qwen35VlImageInputs],
     ) -> Result<Tensor, Error> {
-        let seq_len = input_ids.len();
-        let token_ids = Tensor::from_vec(input_ids.to_vec(), (1, seq_len), &self.device)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "create prompt token ids", e))?;
+        let spans = image_spans(input_ids, self.image_token_id);
+        if spans.len() != images.len() {
+            return Err(Error::invalid_input(
+                "prompt image groups do not match supplied images",
+            ));
+        }
+        let token_ids = Tensor::from_vec(input_ids.to_vec(), (1, input_ids.len()), &self.device)
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "prompt ids", e))?;
         let embeds = self.text.embed(&token_ids)?;
-        let image_embeds = self
-            .vision
-            .forward(&image_inputs.pixel_values, &[image_inputs.grid_thw])?
-            .0
-            .to_dtype(self.dtype)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "cast image embeddings", e))?;
-
-        let image_positions: Vec<usize> = input_ids
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &token)| (token == self.image_token_id).then_some(index))
-            .collect();
-        let image_len = image_embeds
-            .dim(0)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "image embedding length", e))?;
-        if image_positions.len() != image_len || image_positions.is_empty() {
-            return Err(Error::InvalidInput {
-                message: format!(
-                    "{}: image placeholder count ({}) != image embedding count ({image_len})",
-                    self.model_name,
-                    image_positions.len()
-                ),
-            });
+        let mut parts = Vec::new();
+        let mut cursor = 0;
+        for ((start, len), image) in spans.into_iter().zip(images) {
+            validate_patch_count(self.model_name, &image.pixel_values, image.grid_thw)?;
+            let visual = self
+                .vision
+                .forward(&image.pixel_values, &[image.grid_thw])?
+                .0
+                .to_dtype(self.dtype)
+                .and_then(|t| t.unsqueeze(0))
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "image embeddings", e))?;
+            if visual
+                .dim(1)
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "image token count", e))?
+                != len
+            {
+                return Err(Error::invalid_input(
+                    "visual token count does not match prompt",
+                ));
+            }
+            if start > cursor {
+                parts.push(
+                    embeds
+                        .narrow(1, cursor, start - cursor)
+                        .map_err(|e| candle_to_ocr_inference(self.model_name, "prompt text", e))?,
+                );
+            }
+            parts.push(visual);
+            cursor = start + len;
         }
-        let start = image_positions[0];
-        if image_positions
-            .iter()
-            .enumerate()
-            .any(|(offset, &position)| position != start + offset)
-        {
-            return Err(Error::InvalidInput {
-                message: format!(
-                    "{}: image placeholder tokens must be contiguous",
-                    self.model_name
-                ),
-            });
+        if cursor < input_ids.len() {
+            parts.push(
+                embeds
+                    .narrow(1, cursor, input_ids.len() - cursor)
+                    .map_err(|e| candle_to_ocr_inference(self.model_name, "prompt suffix", e))?,
+            );
         }
-        let end = start + image_positions.len();
-        let hidden_size = embeds
-            .dim(2)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "embedding hidden size", e))?;
-        let prefix = if start == 0 {
-            Tensor::zeros((1, 0, hidden_size), embeds.dtype(), embeds.device())
-        } else {
-            embeds.narrow(1, 0, start)
-        }
-        .map_err(|e| candle_to_ocr_inference(self.model_name, "embedding prefix", e))?;
-        let suffix = if end == seq_len {
-            Tensor::zeros((1, 0, hidden_size), embeds.dtype(), embeds.device())
-        } else {
-            embeds.narrow(1, end, seq_len - end)
-        }
-        .map_err(|e| candle_to_ocr_inference(self.model_name, "embedding suffix", e))?;
-        let image_embeds = image_embeds
-            .unsqueeze(0)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "image embedding batch", e))?;
-        Tensor::cat(&[&prefix, &image_embeds, &suffix], 1)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "merge multimodal embeddings", e))
+        Tensor::cat(&parts, 1)
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "multimodal embeddings", e))
     }
 
     fn logits_from_hidden(&self, hidden: &Tensor) -> Result<Tensor, Error> {
@@ -367,7 +423,7 @@ impl Qwen35Vlm {
         &self.tokenizer
     }
 
-    pub(crate) fn config(&self) -> &Qwen35VlConfig {
+    pub(crate) fn config(&self) -> &C {
         &self.cfg
     }
 
@@ -397,7 +453,7 @@ fn require_token_id(
     Ok(token_id)
 }
 
-fn build_stop_token_ids(
+pub(crate) fn build_stop_token_ids(
     text_config_eos: u32,
     top_level_eos: Option<u32>,
     tokenizer_eos: u32,
@@ -411,7 +467,7 @@ fn build_stop_token_ids(
     token_ids
 }
 
-fn validate_generation_length(
+pub(crate) fn validate_generation_length(
     prompt_len: usize,
     max_new_tokens: usize,
     context_limit: usize,
@@ -433,119 +489,138 @@ fn validate_generation_length(
 }
 
 /// Frame a request the way the official chat template does with thinking
-/// off: the system message when there is one, one image span, the instruction
-/// text, and the empty think block before the assistant turn. The template
-/// trims the content of every message.
-fn build_prompt(system: Option<&str>, instruction: &str, num_image_tokens: usize) -> String {
-    let system = system.map(str::trim);
-    let mut prompt = String::with_capacity(
-        system.map_or(0, str::len) + instruction.len() + num_image_tokens * 13 + 160,
-    );
+/// off: the system message when there is one, an image span per page, the instruction
+/// text, and the empty think block before the assistant turn.
+pub(crate) fn build_prompt<C: CheckpointConfig>(
+    system: Option<&str>,
+    instruction: &str,
+    image_counts: impl IntoIterator<Item = usize>,
+) -> String {
+    let mut prompt = String::new();
     if let Some(system) = system {
         prompt.push_str("<|im_start|>system\n");
-        prompt.push_str(system);
+        prompt.push_str(system.trim());
         prompt.push_str("<|im_end|>\n");
     }
-    prompt.push_str("<|im_start|>user\n<|vision_start|>");
-    for _ in 0..num_image_tokens {
-        prompt.push_str("<|image_pad|>");
+    prompt.push_str("<|im_start|>user\n");
+    for count in image_counts {
+        prompt.push_str("<|vision_start|>");
+        for _ in 0..count {
+            prompt.push_str("<|image_pad|>");
+        }
+        prompt.push_str("<|vision_end|>");
     }
-    prompt.push_str("<|vision_end|>");
-    prompt.push_str(instruction);
+    prompt.push_str(C::instruction(instruction));
     prompt.push_str("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
     prompt
 }
 
-fn build_position_ids(
-    input_ids: &[u32],
+pub(crate) fn validate_patch_count(
+    model: &str,
+    pixel_values: &Tensor,
     grid_thw: (usize, usize, usize),
-    spatial_merge_size: usize,
+) -> Result<(), Error> {
+    let (grid_t, grid_h, grid_w) = grid_thw;
+    let num_patches = grid_t
+        .checked_mul(grid_h)
+        .and_then(|value| value.checked_mul(grid_w))
+        .ok_or_else(|| Error::InvalidInput {
+            message: format!("{model} vision patch count overflow"),
+        })?;
+    if pixel_values
+        .dim(0)
+        .map_err(|e| candle_to_ocr_inference(model, "read vision pixel_values length", e))?
+        != num_patches
+    {
+        return Err(Error::InvalidInput {
+            message: format!(
+                "{model} pixel_values patch count ({}) does not match grid {grid_thw:?} ({num_patches})",
+                pixel_values.dims().first().copied().unwrap_or(0)
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn image_spans(ids: &[u32], image_token_id: u32) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut cursor = 0;
+    while cursor < ids.len() {
+        if ids[cursor] != image_token_id {
+            cursor += 1;
+            continue;
+        }
+        let start = cursor;
+        while cursor < ids.len() && ids[cursor] == image_token_id {
+            cursor += 1;
+        }
+        spans.push((start, cursor - start));
+    }
+    spans
+}
+
+pub(crate) fn build_position_ids(
+    input_ids: &[u32],
+    grids: &[(usize, usize, usize)],
+    merge: usize,
     image_token_id: u32,
     model: &str,
     device: &Device,
 ) -> Result<(Tensor, i64), Error> {
-    let image_start = input_ids
-        .iter()
-        .position(|&token| token == image_token_id)
-        .ok_or_else(|| Error::InvalidInput {
-            message: format!("{model}: image token missing from prompt"),
-        })?;
-    let image_len = input_ids
-        .iter()
-        .skip(image_start)
-        .take_while(|&&token| token == image_token_id)
-        .count();
-    if input_ids[image_start + image_len..].contains(&image_token_id) {
-        return Err(Error::InvalidInput {
-            message: format!("{model}: non-contiguous image token span"),
-        });
+    let spans = image_spans(input_ids, image_token_id);
+    if merge == 0 || spans.len() != grids.len() || spans.is_empty() {
+        return Err(Error::invalid_input(
+            "image grids do not match prompt groups",
+        ));
     }
-    let (grid_t, grid_h, grid_w) = grid_thw;
-    if spatial_merge_size == 0
-        || !grid_h.is_multiple_of(spatial_merge_size)
-        || !grid_w.is_multiple_of(spatial_merge_size)
-    {
-        return Err(Error::Config {
-            message: format!(
-                "{model}: invalid image grid {grid_thw:?} for merge size {spatial_merge_size}"
-            ),
-        });
+    let mut axes: [Vec<i64>; 3] = std::array::from_fn(|_| Vec::with_capacity(input_ids.len()));
+    let mut cursor = 0;
+    let mut position = 0i64;
+    for ((start, len), &(t, h, w)) in spans.into_iter().zip(grids) {
+        if !h.is_multiple_of(merge)
+            || !w.is_multiple_of(merge)
+            || t == 0
+            || h == 0
+            || w == 0
+            || len != t * (h / merge) * (w / merge)
+        {
+            return Err(Error::invalid_input(
+                "prompt image tokens do not match merged grid",
+            ));
+        }
+        for _ in cursor..start {
+            for axis in &mut axes {
+                axis.push(position);
+            }
+            position += 1;
+        }
+        let (h, w) = (h / merge, w / merge);
+        for temporal in 0..t {
+            for row in 0..h {
+                for col in 0..w {
+                    axes[0].push(position + temporal as i64);
+                    axes[1].push(position + row as i64);
+                    axes[2].push(position + col as i64);
+                }
+            }
+        }
+        position += t.max(h).max(w) as i64;
+        cursor = start + len;
     }
-    let llm_h = grid_h / spatial_merge_size;
-    let llm_w = grid_w / spatial_merge_size;
-    if image_len != grid_t * llm_h * llm_w {
-        return Err(Error::InvalidInput {
-            message: format!(
-                "{model}: image token count {image_len} != merged grid token count {}",
-                grid_t * llm_h * llm_w
-            ),
-        });
-    }
-
-    let seq_len = input_ids.len();
-    let mut axes = [
-        Vec::with_capacity(seq_len),
-        Vec::with_capacity(seq_len),
-        Vec::with_capacity(seq_len),
-    ];
-    for position in 0..image_start as i64 {
+    for _ in cursor..input_ids.len() {
         for axis in &mut axes {
             axis.push(position);
         }
+        position += 1;
     }
-    let vision_start = image_start as i64;
-    for temporal in 0..grid_t {
-        for row in 0..llm_h {
-            for col in 0..llm_w {
-                axes[0].push(vision_start + temporal as i64);
-                axes[1].push(vision_start + row as i64);
-                axes[2].push(vision_start + col as i64);
-            }
-        }
-    }
-    let text_start = vision_start + llm_h.max(llm_w) as i64;
-    for (offset, _) in (image_start + image_len..seq_len).enumerate() {
-        let current = text_start + offset as i64;
-        for axis in &mut axes {
-            axis.push(current);
-        }
-    }
-    let max_position = axes
-        .iter()
-        .flat_map(|axis| axis.iter())
-        .copied()
-        .max()
-        .unwrap_or(0);
-    let rope_delta = max_position + 1 - seq_len as i64;
-    let data: Vec<i64> = axes.into_iter().flatten().collect();
-    let tensor = Tensor::from_vec(data, (3, 1, seq_len), device).map_err(|e| {
-        candle_to_ocr_processing(
-            crate::error::ProcessingStage::TensorOperation,
-            format!("{model}: create multimodal position ids"),
-            e,
-        )
-    })?;
-    Ok((tensor, rope_delta))
+    let delta = position - input_ids.len() as i64;
+    let tensor = Tensor::from_vec(
+        axes.into_iter().flatten().collect::<Vec<_>>(),
+        (3, 1, input_ids.len()),
+        device,
+    )
+    .map_err(|e| candle_to_ocr_inference(model, "multimodal positions", e))?;
+    Ok((tensor, delta))
 }
 
 fn text_position_ids(position: i64, model: &str, device: &Device) -> Result<Tensor, Error> {
@@ -560,7 +635,7 @@ fn text_position_ids(position: i64, model: &str, device: &Device) -> Result<Tens
         })
 }
 
-fn select_greedy_token(logits: &Tensor, model: &str) -> Result<u32, Error> {
+pub(crate) fn select_greedy_token(logits: &Tensor, model: &str) -> Result<u32, Error> {
     #[cfg(feature = "cuda")]
     if logits.device().is_cuda() && matches!(logits.dtype(), DType::BF16 | DType::F32) {
         let vocab_size = logits.elem_count();
@@ -642,14 +717,14 @@ mod tests {
 
     #[test]
     fn requests_follow_the_no_thinking_chat_template() {
-        let prompt = build_prompt(None, "grounding", 2);
+        let prompt = build_prompt::<Qwen35VlConfig>(None, "grounding", [2]);
         assert_eq!(
             prompt,
             "<|im_start|>user\n<|vision_start|><|image_pad|><|image_pad|><|vision_end|>grounding<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         );
         // A system message comes first, trimmed, and the user turn may hold the image alone.
         assert_eq!(
-            build_prompt(Some("  Transcribe the page.\n"), "", 1),
+            build_prompt::<Qwen35VlConfig>(Some("  Transcribe the page.\n"), "", [1]),
             "<|im_start|>system\nTranscribe the page.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         );
     }
@@ -659,7 +734,7 @@ mod tests {
         let mut ids = vec![1u32; 775];
         ids[4..652].fill(248_056);
         let (positions, delta) =
-            build_position_ids(&ids, (1, 54, 48), 2, 248_056, "test", &Device::Cpu).unwrap();
+            build_position_ids(&ids, &[(1, 54, 48)], 2, 248_056, "test", &Device::Cpu).unwrap();
         assert_eq!(delta, -621);
         let positions = positions.to_vec3::<i64>().unwrap();
         assert_eq!(positions[0][0][4], 4);

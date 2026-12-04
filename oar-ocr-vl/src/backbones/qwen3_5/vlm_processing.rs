@@ -12,7 +12,9 @@
 //! Transformers processor, or the fast processor's normalization alone on a page the caller already
 //! resized; see [`Qwen35VlResize`].
 
-use super::vlm_config::{Qwen35VlProcessorConfig, Qwen35VlVisionConfig};
+use super::vlm_config::Qwen35VlProcessorConfig;
+#[cfg(test)]
+use super::vlm_config::Qwen35VlVisionConfig;
 use crate::error::Error;
 use crate::runtime::errors::candle_to_ocr_processing;
 use crate::runtime::image::{
@@ -48,25 +50,20 @@ pub(crate) enum Qwen35VlPipeline {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Qwen35VlImageInputs {
-    pub(crate) pixel_values: Tensor,
-    pub(crate) grid_thw: (usize, usize, usize),
-    pub(crate) num_image_tokens: usize,
+pub struct Qwen35VlImageInputs {
+    pub pixel_values: Tensor,
+    pub grid_thw: (usize, usize, usize),
+    pub num_image_tokens: usize,
 }
 
-pub(crate) fn preprocess_image(
+pub(crate) fn preprocess_validated(
     image: &RgbImage,
     processor_cfg: &Qwen35VlProcessorConfig,
-    vision_cfg: &Qwen35VlVisionConfig,
     resize: Qwen35VlResize,
     model: &str,
     device: &Device,
     dtype: DType,
 ) -> Result<Qwen35VlImageInputs, Error> {
-    processor_cfg.validate()?;
-    vision_cfg.validate_for(model)?;
-    processor_cfg.validate_vision_compatibility_for(vision_cfg, model)?;
-
     let image_processor = &processor_cfg.image_processor;
     let factor = image_processor
         .patch_size
@@ -178,7 +175,7 @@ pub(crate) fn preprocess_image(
         image_processor.merge_size,
         image_processor.temporal_patch_size,
     );
-    let patch_dim = vision_cfg.in_channels
+    let patch_dim = 3
         * image_processor.temporal_patch_size
         * image_processor.patch_size
         * image_processor.patch_size;
@@ -197,7 +194,7 @@ pub(crate) fn preprocess_image(
         .map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "{model}: create pixel_values",
+                format!("{model}: create pixel_values"),
                 e,
             )
         })?
@@ -205,7 +202,7 @@ pub(crate) fn preprocess_image(
         .map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "{model}: cast pixel_values",
+                format!("{model}: cast pixel_values"),
                 e,
             )
         })?;
@@ -268,10 +265,9 @@ mod tests {
     fn small_crops_upscale_to_the_advertised_minimum_area() -> Result<(), Box<dyn std::error::Error>>
     {
         let image = RgbImage::from_pixel(32, 32, Rgb([255, 255, 255]));
-        let inputs = preprocess_image(
+        let inputs = preprocess_validated(
             &image,
             &processor_config(),
-            &vision_config(),
             Qwen35VlResize::Pillow,
             "test",
             &Device::Cpu,
@@ -294,29 +290,20 @@ mod tests {
     }
 
     #[test]
-    fn preprocess_rejects_processor_vision_mismatch() {
-        let image = RgbImage::new(448, 448);
+    fn processor_rejects_incompatible_vision_config() {
         let mut vision = vision_config();
         vision.patch_size = 14;
-        let error = preprocess_image(
-            &image,
-            &processor_config(),
-            &vision,
-            Qwen35VlResize::Pillow,
-            "test",
-            &Device::Cpu,
-            DType::F32,
-        )
-        .unwrap_err();
+        let error = processor_config()
+            .validate_vision_compatibility_for(&vision, "test")
+            .unwrap_err();
         assert!(error.to_string().contains("patch_size mismatch"));
     }
 
     #[test]
     fn preprocess_rejects_empty_image() {
-        let error = preprocess_image(
+        let error = preprocess_validated(
             &RgbImage::new(0, 0),
             &processor_config(),
-            &vision_config(),
             Qwen35VlResize::Pillow,
             "test",
             &Device::Cpu,

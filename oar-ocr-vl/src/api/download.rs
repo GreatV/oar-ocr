@@ -29,27 +29,11 @@ pub const DEFAULT_LAYOUT_REPO: &str = DEFAULT_LAYOUT_V4_REPO;
 /// PP-DocLayoutV4 checkpoint repository.
 pub const DEFAULT_LAYOUT_V4_REPO: &str = "PaddlePaddle/PP-DocLayoutV4_safetensors";
 
-/// Checkpoints ModelScope publishes under a different organization than
-/// Hugging Face. The mirrors were verified to carry the same files, with
-/// matching safetensors hashes.
-const MODELSCOPE_ALIASES: &[(&str, &str)] = &[
-    ("baidu/Unlimited-OCR-2", "PaddlePaddle/Unlimited-OCR-2"),
-    ("zai-org/GLM-OCR", "ZhipuAI/GLM-OCR"),
-    (
-        "tencent/Youtu-Parsing-Omni",
-        "tencent-community/Youtu-Parsing-Omni",
-    ),
-];
-
-/// Checkpoints ModelScope does not carry at all; selecting ModelScope
-/// downloads these from Hugging Face instead. (`Tencent-Hunyuan/HunyuanOCR`
-/// exists on ModelScope but is a different, 1.0-style repo layout rather than
-/// a mirror of the Hugging Face one, so it is deliberately not aliased.)
-const HF_FALLBACK_REPOS: &[&str] = &[
-    "SoMarkAI/OXR-1.0",
-    "tencent/HunyuanOCR",
-    "tencent/WeVisDoc-2B",
-    "tencent/WeVisDoc-4B",
+pub(super) const QWEN35_FILES: &[&str] = &[
+    "config.json",
+    "processor_config.json",
+    "tokenizer.json",
+    "model.safetensors",
 ];
 
 /// Where checkpoints are downloaded from.
@@ -442,12 +426,15 @@ fn resolve_remote(source: DownloadSource, repo: &str) -> (DownloadSource, String
     if source == DownloadSource::HuggingFace {
         return (source, repo.to_string());
     }
-    if let Some((_, alias)) = MODELSCOPE_ALIASES.iter().find(|(id, _)| *id == repo) {
-        return (source, alias.to_string());
-    }
-    if HF_FALLBACK_REPOS.contains(&repo) {
-        tracing::info!("{repo} is not published on ModelScope; downloading from Hugging Face");
-        return (DownloadSource::HuggingFace, repo.to_string());
+    // Arbitrary snapshot IDs are accepted; mirror rules apply to exact canonical IDs.
+    if let Some(model) = super::any_page_parser::model_for_repo(repo) {
+        if let Some(alias) = model.mirror() {
+            return (source, alias.to_owned());
+        }
+        if model.huggingface_only() {
+            tracing::info!("{repo} is not published on ModelScope; downloading from Hugging Face");
+            return (DownloadSource::HuggingFace, repo.to_owned());
+        }
     }
     (source, repo.to_string())
 }

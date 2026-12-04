@@ -1,10 +1,10 @@
 //! Small building blocks shared by the PP-DocLayout encoder and decoder.
 
 use super::dw_conv2d::FastConv2d;
-use super::err::infer_err;
+use super::err::{InferenceResult, infer_err};
 use crate::error::Error;
 use candle_core::{DType, Device, Tensor};
-use candle_nn::{Conv2d, Conv2dConfig, Module, VarBuilder};
+use candle_nn::{Conv2d, Conv2dConfig, LayerNorm, Linear, Module, VarBuilder, layer_norm, linear};
 
 /// The activations these checkpoints use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,9 +32,9 @@ impl Activation {
     pub(super) fn apply(&self, x: &Tensor) -> Result<Tensor, Error> {
         match self {
             Self::Identity => Ok(x.clone()),
-            Self::Relu => x.relu().map_err(|e| infer_err("relu", e)),
-            Self::Silu => x.silu().map_err(|e| infer_err("silu", e)),
-            Self::Gelu => x.gelu_erf().map_err(|e| infer_err("gelu", e)),
+            Self::Relu => x.relu().infer("relu"),
+            Self::Silu => x.silu().infer("silu"),
+            Self::Gelu => x.gelu_erf().infer("gelu"),
         }
     }
 }
@@ -72,7 +72,8 @@ pub(super) fn load_folded_conv(
         &norm("running_mean")?,
         &norm("running_var")?,
         batch_norm_eps,
-    )?;
+    )
+    .infer("fold batch norm")?;
     let (device, dtype) = (conv_vb.device(), conv_vb.dtype());
     let place = |t: Tensor| {
         t.to_dtype(dtype)
@@ -91,23 +92,12 @@ fn fold_batch_norm(
     mean: &Tensor,
     var: &Tensor,
     eps: f64,
-) -> Result<(Tensor, Tensor), Error> {
-    let err = |e| infer_err("fold batch norm", e);
-    let host = |t: &Tensor| {
-        t.to_device(&Device::Cpu)
-            .and_then(|t| t.to_dtype(DType::F64))
-    };
-    let scale = (host(gamma).map_err(err)?
-        / (host(var).map_err(err)? + eps)
-            .and_then(|t| t.sqrt())
-            .map_err(err)?)
-    .map_err(err)?;
-    let channels = scale.dim(0).map_err(err)?;
-    let folded = host(weight)
-        .and_then(|w| w.broadcast_mul(&scale.reshape((channels, 1, 1, 1))?))
-        .map_err(err)?;
-    let bias = (host(beta).map_err(err)? - (host(mean).map_err(err)? * &scale).map_err(err)?)
-        .map_err(err)?;
+) -> candle_core::Result<(Tensor, Tensor)> {
+    let host = |t: &Tensor| t.to_device(&Device::Cpu)?.to_dtype(DType::F64);
+    let scale = (host(gamma)? / (host(var)? + eps)?.sqrt()?)?;
+    let channels = scale.dim(0)?;
+    let folded = host(weight)?.broadcast_mul(&scale.reshape((channels, 1, 1, 1))?)?;
+    let bias = (host(beta)? - (host(mean)? * &scale)?)?;
     Ok((folded, bias))
 }
 
@@ -159,104 +149,60 @@ impl ConvNormLayer {
     }
 
     pub(super) fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
-        let x = self
-            .conv
-            .forward(x)
-            .map_err(|e| infer_err("conv-norm convolution", e))?;
+        let x = self.conv.forward(x).infer("conv-norm convolution")?;
         self.activation.apply(&x)
     }
-}
 
-/// `nn.Sequential(Conv2d(bias=False), BatchNorm2d)`, stored with numeric child
-/// names in the checkpoints, with the batch norm folded into the convolution.
-#[derive(Debug)]
-pub(super) struct SequentialConvNorm {
-    conv: FastConv2d,
-}
-
-impl SequentialConvNorm {
-    pub(super) fn load(
-        in_channels: usize,
-        out_channels: usize,
-        kernel_size: usize,
-        stride: usize,
-        batch_norm_eps: f64,
+    /// V3 mask convolutions are stored under the ResNet-style parameter names.
+    pub(super) fn mask(
+        input: usize,
+        output: usize,
+        eps: f64,
         vb: VarBuilder,
     ) -> Result<Self, Error> {
         let cfg = Conv2dConfig {
-            padding: kernel_size.saturating_sub(1) / 2,
-            stride,
-            dilation: 1,
-            groups: 1,
+            padding: 1,
             ..Default::default()
         };
         Ok(Self {
             conv: load_folded_conv(
-                in_channels,
-                out_channels,
-                kernel_size,
+                input,
+                output,
+                3,
                 cfg,
-                batch_norm_eps,
-                vb.pp(0),
-                vb.pp(1),
-            )?,
-        })
-    }
-
-    pub(super) fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
-        self.conv
-            .forward(x)
-            .map_err(|e| infer_err("input projection convolution", e))
-    }
-}
-
-/// Convolution, batch norm and activation stored under the `convolution` /
-/// `normalization` names (`ResNetConvLayer` upstream), with the batch norm
-/// folded into the convolution.
-#[derive(Debug)]
-pub(super) struct NamedConvNormLayer {
-    conv: FastConv2d,
-    activation: Activation,
-}
-
-impl NamedConvNormLayer {
-    pub(super) fn load(
-        in_channels: usize,
-        out_channels: usize,
-        kernel_size: usize,
-        stride: usize,
-        activation: Activation,
-        batch_norm_eps: f64,
-        vb: VarBuilder,
-    ) -> Result<Self, Error> {
-        let cfg = Conv2dConfig {
-            padding: kernel_size.saturating_sub(1) / 2,
-            stride,
-            dilation: 1,
-            groups: 1,
-            ..Default::default()
-        };
-        Ok(Self {
-            conv: load_folded_conv(
-                in_channels,
-                out_channels,
-                kernel_size,
-                cfg,
-                batch_norm_eps,
+                eps,
                 vb.pp("convolution"),
                 vb.pp("normalization"),
             )?,
-            activation,
+            activation: Activation::Silu,
         })
     }
+}
 
-    pub(super) fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
-        let x = self
-            .conv
-            .forward(x)
-            .map_err(|e| infer_err("mask convolution", e))?;
-        self.activation.apply(&x)
-    }
+/// Encoder and decoder input projections are unactivated 1x1 convolutions
+/// followed by batch normalization, stored as numeric children.
+pub(super) fn input_projections(
+    inputs: &[usize],
+    width: usize,
+    eps: f64,
+    vb: VarBuilder,
+) -> Result<Vec<FastConv2d>, Error> {
+    inputs
+        .iter()
+        .enumerate()
+        .map(|(i, &channels)| {
+            let layer = vb.pp(i);
+            load_folded_conv(
+                channels,
+                width,
+                1,
+                Conv2dConfig::default(),
+                eps,
+                layer.pp(0),
+                layer.pp(1),
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -333,5 +279,92 @@ mod tests {
             );
         }
         Ok(())
+    }
+}
+
+/// Self-attention with position added to query and key before projection.
+#[derive(Debug)]
+pub(super) struct SelfAttention {
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    output: Linear,
+    heads: usize,
+    head_dim: usize,
+    scale: f64,
+}
+
+impl SelfAttention {
+    pub(super) fn load(width: usize, heads: usize, vb: VarBuilder) -> Result<Self, Error> {
+        let projection = |name| linear(width, width, vb.pp(name)).infer(name);
+        let head_dim = width / heads;
+        Ok(Self {
+            q: projection("q_proj")?,
+            k: projection("k_proj")?,
+            v: projection("v_proj")?,
+            output: projection("out_proj")?,
+            heads,
+            head_dim,
+            scale: (head_dim as f64).powf(-0.5),
+        })
+    }
+
+    pub(super) fn forward(
+        &self,
+        hidden: &Tensor,
+        query_key: &Tensor,
+    ) -> candle_core::Result<Tensor> {
+        let (batch, seq, width) = hidden.dims3()?;
+        let project = |layer: &Linear, input: &Tensor| {
+            layer
+                .forward(input)?
+                .reshape((batch, seq, self.heads, self.head_dim))?
+                .transpose(1, 2)?
+                .contiguous()
+        };
+        let query = project(&self.q, query_key)?;
+        let key = project(&self.k, query_key)?;
+        let value = project(&self.v, hidden)?;
+        let scores = (query.matmul(&key.transpose(2, 3)?.contiguous()?)? * self.scale)?;
+        let context = candle_nn::ops::softmax_last_dim(&scores)?.matmul(&value)?;
+        self.output
+            .forward(&context.transpose(1, 2)?.reshape((batch, seq, width))?)
+    }
+}
+
+/// Two feed-forward projections, residual addition and post-normalization.
+#[derive(Debug)]
+pub(super) struct FeedForward {
+    fc1: Linear,
+    fc2: Linear,
+    norm: LayerNorm,
+    activation: Activation,
+}
+
+impl FeedForward {
+    pub(super) fn load(
+        width: usize,
+        inner: usize,
+        eps: f64,
+        activation: &str,
+        vb: VarBuilder,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            fc1: linear(width, inner, vb.pp("fc1")).infer("load fc1")?,
+            fc2: linear(inner, width, vb.pp("fc2")).infer("load fc2")?,
+            norm: layer_norm(width, eps, vb.pp("final_layer_norm"))
+                .infer("load final_layer_norm")?,
+            activation: Activation::parse(activation)?,
+        })
+    }
+
+    pub(super) fn forward(&self, hidden: &Tensor) -> Result<Tensor, Error> {
+        let inner = self
+            .activation
+            .apply(&self.fc1.forward(hidden).infer("fc1")?)?;
+        let output = self.fc2.forward(&inner).infer("fc2")?;
+        self.norm
+            .forward(&(hidden + output).infer("ffn residual")?)
+            .infer("ffn norm")
     }
 }

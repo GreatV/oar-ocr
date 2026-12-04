@@ -9,8 +9,10 @@
 use super::config::PpDocLayoutV4Config;
 use super::d2ro::reading_order_ranks;
 use super::dw_conv2d::FastConv2d;
-use super::err::infer_err;
-use super::model::{Detection, Detector, TrunkOutput};
+use super::err::InferenceResult;
+use super::model::{
+    Detection, Detector, TrunkOutput, clip_bbox, limit_candidates, load_weights, sigmoid,
+};
 use super::processing::{PreprocessedImage, preprocess};
 use crate::error::Error;
 use crate::geometry::{BoundingBox, Point};
@@ -45,12 +47,12 @@ impl GlobalPointer {
     fn load(cfg: &PpDocLayoutV4Config, antisymmetric: bool, vb: VarBuilder) -> Result<Self, Error> {
         let head_size = cfg.global_pointer_head_size;
         let load = |name: &str| {
-            linear(cfg.hidden_size, head_size, vb.pp(name))
-                .map_err(|e| infer_err("load v4 global pointer", e))
+            linear(cfg.hidden_size, head_size, vb.pp(name)).infer("load v4 global pointer")
         };
         let diagonal = (!antisymmetric)
             .then(|| scaled_eye(cfg.num_queries, 1e4, vb.dtype(), vb.device()))
-            .transpose()?;
+            .transpose()
+            .infer("identity matrix")?;
         Ok(Self {
             q_proj: load("q_proj")?,
             k_proj: load("k_proj")?,
@@ -60,46 +62,30 @@ impl GlobalPointer {
         })
     }
 
-    fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
-        let err = |e| infer_err("v4 global pointer", e);
-        let queries = self.q_proj.forward(x).map_err(err)?;
-        let keys = self.k_proj.forward(x).map_err(err)?;
-        let logits = queries
-            .matmul(
-                &keys
-                    .transpose(1, 2)
-                    .and_then(|t| t.contiguous())
-                    .map_err(err)?,
-            )
-            .and_then(|t| t * (self.head_size as f64).powf(-0.5))
-            .map_err(err)?;
-        let transposed = logits
-            .transpose(1, 2)
-            .and_then(|t| t.contiguous())
-            .map_err(err)?;
+    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        let queries = self.q_proj.forward(x)?;
+        let keys = self.k_proj.forward(x)?.transpose(1, 2)?.contiguous()?;
+        let logits = (queries.matmul(&keys)? * (self.head_size as f64).powf(-0.5))?;
         if self.antisymmetric {
-            return (logits - transposed).map_err(err);
+            let transposed = logits.transpose(1, 2)?.contiguous()?;
+            return logits - transposed;
         }
-        let n = logits.dim(1).map_err(err)?;
+        let n = logits.dim(1)?;
         let eye = match &self.diagonal {
-            Some(eye) if eye.dim(0).map_err(err)? == n && eye.dtype() == logits.dtype() => {
-                eye.clone()
-            }
+            Some(eye) if eye.dim(0)? == n && eye.dtype() == logits.dtype() => eye.clone(),
             _ => scaled_eye(n, 1e4, logits.dtype(), logits.device())?,
         };
-        logits.broadcast_sub(&eye).map_err(err)
+        logits.broadcast_sub(&eye)
     }
 }
 
-/// `scale * I_n`.
-fn scaled_eye(n: usize, scale: f64, dtype: DType, device: &Device) -> Result<Tensor, Error> {
-    (Tensor::eye(n, dtype, device).map_err(|e| infer_err("identity matrix", e))? * scale)
-        .map_err(|e| infer_err("identity matrix", e))
+/// Scaled identity matrix for the pairwise masks.
+fn scaled_eye(n: usize, scale: f64, dtype: DType, device: &Device) -> candle_core::Result<Tensor> {
+    Tensor::eye(n, dtype, device)? * scale
 }
 
-/// `1 - I_n`.
-fn off_diagonal(n: usize, dtype: DType, device: &Device) -> Result<Tensor, Error> {
-    (1.0 - scaled_eye(n, 1.0, dtype, device)?).map_err(|e| infer_err("off-diagonal mask", e))
+fn off_diagonal(n: usize, dtype: DType, device: &Device) -> candle_core::Result<Tensor> {
+    1.0 - scaled_eye(n, 1.0, dtype, device)?
 }
 
 /// Fuses the successor matrix's soft transitive closure into the relative
@@ -126,7 +112,7 @@ impl S2rFusion {
                 .and_then(|t| t.to_dtype(DType::F64))
                 .and_then(|t| t.to_vec1::<f64>())
                 .map(|v| v[0])
-                .map_err(|e| infer_err("load v4 s2r fusion", e))
+                .infer("load v4 s2r fusion")
         };
         Ok(Self {
             a: scalar("a", cfg.s2r_a_init)?,
@@ -137,43 +123,34 @@ impl S2rFusion {
             },
             steps: cfg.s2r_steps,
             damping: cfg.s2r_damping,
-            off_diagonal: off_diagonal(cfg.num_queries, vb.dtype(), vb.device())?,
+            off_diagonal: off_diagonal(cfg.num_queries, vb.dtype(), vb.device())
+                .infer("off-diagonal mask")?,
         })
     }
 
-    fn forward(&self, relative: &Tensor, successor: &Tensor) -> Result<Tensor, Error> {
-        let err = |e| infer_err("v4 s2r fusion", e);
-        let n = successor.dim(1).map_err(err)?;
-        let off_diagonal = if self.off_diagonal.dim(0).map_err(err)? == n
-            && self.off_diagonal.dtype() == successor.dtype()
-        {
-            self.off_diagonal.clone()
-        } else {
-            off_diagonal(n, successor.dtype(), successor.device())?
-        };
-        let adjacency = candle_nn::ops::sigmoid(successor)
-            .and_then(|t| t.broadcast_mul(&off_diagonal))
-            .map_err(err)?;
+    fn forward(&self, relative: &Tensor, successor: &Tensor) -> candle_core::Result<Tensor> {
+        let n = successor.dim(1)?;
+        let off_diagonal =
+            if self.off_diagonal.dim(0)? == n && self.off_diagonal.dtype() == successor.dtype() {
+                self.off_diagonal.clone()
+            } else {
+                off_diagonal(n, successor.dtype(), successor.device())?
+            };
+        let adjacency = candle_nn::ops::sigmoid(successor)?.broadcast_mul(&off_diagonal)?;
         // Row sums are clamped from below at 1: dense rows are damped, weak
         // edges and terminal nodes are not amplified.
         let rows = adjacency
-            .sum_keepdim(D::Minus1)
-            .and_then(|t| t.clamp(1f64, f64::INFINITY))
-            .map_err(err)?;
-        let adjacency = adjacency.broadcast_div(&rows).map_err(err)?;
+            .sum_keepdim(D::Minus1)?
+            .clamp(1f64, f64::INFINITY)?;
+        let adjacency = adjacency.broadcast_div(&rows)?;
         let mut closure = adjacency.clone();
         let mut power = adjacency.clone();
         for _ in 1..self.steps {
-            power = (adjacency.matmul(&power).map_err(err)? * self.damping).map_err(err)?;
-            closure = (closure + &power).map_err(err)?;
+            power = (adjacency.matmul(&power)? * self.damping)?;
+            closure = (closure + &power)?;
         }
-        let antisymmetric = (&closure
-            - closure
-                .transpose(1, 2)
-                .and_then(|t| t.contiguous())
-                .map_err(err)?)
-        .map_err(err)?;
-        ((antisymmetric * self.a).map_err(err)? + (relative * self.b).map_err(err)?).map_err(err)
+        let antisymmetric = (&closure - closure.transpose(1, 2)?.contiguous()?)?;
+        (antisymmetric * self.a)? + (relative * self.b)?
     }
 }
 
@@ -184,7 +161,7 @@ struct DeformHead {
     body: [FastConv2d; 4],
     bin_centers: Vec<f32>,
     /// Normalized `(gx, gy)` grid `(1, 2, side, side)` for the fixed input.
-    cached_coords: Option<(usize, Tensor)>,
+    cached_coords: Tensor,
 }
 
 impl DeformHead {
@@ -204,7 +181,7 @@ impl DeformHead {
                 },
                 body_vb.pp(index),
             )
-            .map_err(|e| infer_err("load v4 deformation head", e))
+            .infer("load v4 deformation head")
             .and_then(FastConv2d::new)
         };
         // One attention logit, four quadrant logits, roll and shear
@@ -222,7 +199,7 @@ impl DeformHead {
                     .and_then(|t| t.to_device(&Device::Cpu))
                     .and_then(|t| t.to_dtype(DType::F32))
                     .and_then(|t| t.to_vec1::<f32>())
-                    .map_err(|e| infer_err("load v4 deformation bins", e))
+                    .infer("load v4 deformation bins")
             })
         };
         let bin_centers = read_centers(&vb, "bin_centers")
@@ -234,7 +211,8 @@ impl DeformHead {
                 .get(cfg.deform_level)
                 .copied()
                 .unwrap_or(16);
-        let cached_coords = Some((side, coordinate_grid(side, side, vb.dtype(), vb.device())?));
+        let cached_coords = coordinate_grid(side, side, vb.dtype(), vb.device())
+            .infer("deformation coordinate grid")?;
         Ok(Self {
             body,
             bin_centers,
@@ -242,47 +220,35 @@ impl DeformHead {
         })
     }
 
-    fn forward(&self, features: &Tensor) -> Result<PageDeformation, Error> {
-        let err = |e| infer_err("v4 deformation head", e);
-        let (batch, _, height, width) = features.dims4().map_err(err)?;
-        let coords = match &self.cached_coords {
-            Some((side, coords))
-                if *side == height && *side == width && coords.dtype() == features.dtype() =>
-            {
-                coords.clone()
-            }
-            _ => coordinate_grid(height, width, features.dtype(), features.device())?,
+    fn forward(&self, features: &Tensor) -> candle_core::Result<PageDeformation> {
+        let (batch, _, height, width) = features.dims4()?;
+        let coords = if self.cached_coords.dims() == [1, 2, height, width]
+            && self.cached_coords.dtype() == features.dtype()
+        {
+            self.cached_coords.clone()
+        } else {
+            coordinate_grid(height, width, features.dtype(), features.device())?
         };
-        let coords = coords
-            .broadcast_as((batch, 2, height, width))
-            .map_err(err)?;
-        let mut hidden = Tensor::cat(&[features, &coords], 1).map_err(err)?;
-        let last = self.body.len() - 1;
+        let coords = coords.broadcast_as((batch, 2, height, width))?;
+        let mut hidden = Tensor::cat(&[features, &coords], 1)?;
         for (index, conv) in self.body.iter().enumerate() {
-            hidden = conv.forward(&hidden).map_err(err)?;
-            if index != last {
-                hidden = hidden.relu().map_err(err)?;
+            hidden = conv.forward(&hidden)?;
+            if index + 1 < self.body.len() {
+                hidden = hidden.relu()?;
             }
         }
-        // Spatial-softmax pooling runs on the device in f32 (as upstream
-        // does for half precision); only the pooled logits reach the host.
+        // Pool on device in f32; only the pooled logits reach the host.
         let output = hidden
-            .narrow(0, 0, 1)
-            .and_then(|t| t.flatten_from(2))
-            .and_then(|t| t.to_dtype(DType::F32))
-            .map_err(err)?;
-        let channels = output.dim(1).map_err(err)?;
-        let attention = output
-            .narrow(1, 0, 1)
-            .and_then(|t| candle_nn::ops::softmax_last_dim(&t))
-            .map_err(err)?;
+            .narrow(0, 0, 1)?
+            .flatten_from(2)?
+            .to_dtype(DType::F32)?;
+        let attention = candle_nn::ops::softmax_last_dim(&output.narrow(1, 0, 1)?)?;
         let pooled = output
-            .narrow(1, 1, channels - 1)
-            .and_then(|t| t.broadcast_mul(&attention))
-            .and_then(|t| t.sum(D::Minus1))
-            .and_then(|t| t.flatten_all())
-            .and_then(|t| t.to_vec1::<f32>())
-            .map_err(err)?;
+            .narrow(1, 1, output.dim(1)? - 1)?
+            .broadcast_mul(&attention)?
+            .sum(D::Minus1)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
         Ok(decode_deformation(&pooled, &self.bin_centers))
     }
 }
@@ -293,15 +259,14 @@ fn coordinate_grid(
     width: usize,
     dtype: DType,
     device: &Device,
-) -> Result<Tensor, Error> {
+) -> candle_core::Result<Tensor> {
     let (xs, ys) = (linspace(-1.0, 1.0, width), linspace(-1.0, 1.0, height));
     let mut coords = Vec::with_capacity(2 * height * width);
     coords.extend((0..height).flat_map(|_| xs.iter().copied()));
     coords.extend(ys.iter().flat_map(|&y| std::iter::repeat_n(y, width)));
-    Tensor::from_vec(coords, (1, 2, height, width), &Device::Cpu)
-        .and_then(|t| t.to_dtype(dtype))
-        .and_then(|t| t.to_device(device))
-        .map_err(|e| infer_err("deformation coordinate grid", e))
+    Tensor::from_vec(coords, (1, 2, height, width), &Device::Cpu)?
+        .to_dtype(dtype)?
+        .to_device(device)
 }
 
 /// Decodes pooled deformation logits `[quadrant x4, roll, shear, kx bins,
@@ -361,10 +326,6 @@ fn linspace(start: f32, end: f32, steps: usize) -> Vec<f32> {
         .collect()
 }
 
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
-}
-
 /// Page-pixel corners (TL, TR, BR, BL) of a normalized 10-value quad:
 /// `centre + (offset - 0.5)`, scaled by the page size.
 fn quad_to_corners(quad: &[f32], width: f32, height: f32) -> [[f32; 2]; 4] {
@@ -408,7 +369,6 @@ pub struct PpDocLayoutV4 {
     deform_head: Option<DeformHead>,
     config: PpDocLayoutV4Config,
     device: Device,
-    dtype: DType,
     score_threshold: f32,
     max_elements: usize,
     postprocess_options: LayoutPostprocessOptions,
@@ -426,22 +386,7 @@ impl PpDocLayoutV4 {
     pub fn from_dir(dir: impl AsRef<Path>, device: Device) -> Result<Self, Error> {
         let dir = dir.as_ref();
         let config = PpDocLayoutV4Config::from_path(dir.join("config.json"))?;
-        let weights = dir.join("model.safetensors");
-        if !weights.exists() {
-            return Err(Error::Config {
-                message: format!(
-                    "{MODEL_NAME}: {} does not contain model.safetensors",
-                    dir.display()
-                ),
-            });
-        }
-        // Float32 checkpoint; the detector is sensitive to precision.
-        let dtype = DType::F32;
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(&[weights], dtype, &device)
-                .map_err(|e| infer_err("map safetensors", e))?
-        };
-
+        let vb = load_weights(dir, &device, MODEL_NAME)?;
         let trunk = config.detector_config();
         let detector = Detector::load(&trunk, false, false, config.num_coords, vb.clone())?;
         let model_vb = vb.pp("model");
@@ -453,7 +398,7 @@ impl PpDocLayoutV4 {
                 config.hidden_size,
                 model_vb.pp(name).pp(last),
             )
-            .map_err(|e| infer_err("load v4 order projection", e))
+            .infer("load v4 order projection")
         };
         let deform_head = if config.deform_pred {
             let head_vb = model_vb.pp("deform_head");
@@ -465,7 +410,7 @@ impl PpDocLayoutV4 {
                 head.bin_centers = model_vb
                     .get(config.deform_kbins, "deform_bin_centers")
                     .and_then(|t| t.to_vec1::<f32>())
-                    .map_err(|e| infer_err("load v4 deformation bins", e))?;
+                    .infer("load v4 deformation bins")?;
             }
             Some(head)
         } else {
@@ -492,7 +437,6 @@ impl PpDocLayoutV4 {
             deform_head,
             config,
             device,
-            dtype,
             score_threshold: Self::DEFAULT_SCORE_THRESHOLD,
             max_elements: Self::DEFAULT_MAX_ELEMENTS,
             postprocess_options: LayoutPostprocessOptions::paddlex(),
@@ -532,11 +476,7 @@ impl PpDocLayoutV4 {
         Ok(prediction
             .candidates
             .into_iter()
-            .map(|candidate| Detection {
-                bbox: candidate.bbox,
-                class_id: candidate.class_id,
-                score: candidate.score,
-            })
+            .map(Detection::from)
             .collect())
     }
 
@@ -545,28 +485,17 @@ impl PpDocLayoutV4 {
         image: &RgbImage,
         options: &LayoutPostprocessOptions,
     ) -> Result<V4Prediction, Error> {
-        let prepared = preprocess(image, &self.device, self.dtype)?;
+        let prepared = preprocess(image, &self.device, DType::F32)?;
         let output = self.forward(&prepared)?;
         let candidates = self.postprocess(&output, &prepared, options)?;
         let mut candidates = filter_candidates(candidates, image.width(), image.height(), options);
         if options.clip_boxes {
-            let (width, height) = (image.width() as f32, image.height() as f32);
             candidates.retain_mut(|candidate| {
-                let b = candidate.bbox;
-                candidate.bbox = [
-                    b[0].clamp(0., width).trunc(),
-                    b[1].clamp(0., height).trunc(),
-                    b[2].clamp(0., width).trunc(),
-                    b[3].clamp(0., height).trunc(),
-                ];
+                clip_bbox(&mut candidate.bbox, image);
                 candidate.bbox[2] > candidate.bbox[0] && candidate.bbox[3] > candidate.bbox[1]
             });
         }
-        if candidates.len() > self.max_elements {
-            candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
-            candidates.truncate(self.max_elements);
-            candidates.sort_by_key(|candidate| candidate.rank);
-        }
+        limit_candidates(&mut candidates, self.max_elements, |candidate| candidate);
         Ok(V4Prediction {
             candidates,
             deformation: output.deformation,
@@ -587,31 +516,31 @@ impl PpDocLayoutV4 {
                 .decoder
                 .forward(&queries, &source, &reference_points, &shapes, None)?;
         let hidden = &decoded.last_hidden_state;
-        let project = |proj: &Linear| {
-            proj.forward(hidden)
-                .map_err(|e| infer_err("v4 order projection", e))
-        };
+        let project = |proj: &Linear| proj.forward(hidden).infer("v4 order projection");
         let successor = self
             .successor_pointer
-            .forward(&project(&self.successor_proj)?)?;
+            .forward(&project(&self.successor_proj)?)
+            .infer("v4 global pointer")?;
         let relative = self
             .relative_pointer
-            .forward(&project(&self.relative_proj)?)?;
+            .forward(&project(&self.relative_proj)?)
+            .infer("v4 global pointer")?;
         let relative = match &self.s2r {
-            Some(s2r) => s2r.forward(&relative, &successor)?,
+            Some(s2r) => s2r.forward(&relative, &successor).infer("v4 s2r fusion")?,
             None => relative,
         };
         let deformation = match &self.deform_head {
-            Some(head) if self.config.deform_out => {
-                Some(head.forward(&encoded[self.config.deform_level])?)
-            }
+            Some(head) if self.config.deform_out => Some(
+                head.forward(&encoded[self.config.deform_level])
+                    .infer("v4 deformation head")?,
+            ),
             _ => None,
         };
         let host = |t: &Tensor, what: &'static str| {
             t.flatten_all()
                 .and_then(|t| t.to_dtype(DType::F32))
                 .and_then(|t| t.to_vec1::<f32>())
-                .map_err(|e| infer_err(what, e))
+                .infer(what)
         };
         Ok(V4Output {
             logits: host(&decoded.logits, "v4 logits to host")?,
@@ -748,11 +677,7 @@ fn layout_prediction(prediction: V4Prediction, quads: bool) -> LayoutPrediction 
     let elements = prediction
         .candidates
         .into_iter()
-        .map(|c| LayoutDetectionElement {
-            bbox: BoundingBox::from_coords(c.bbox[0], c.bbox[1], c.bbox[2], c.bbox[3]),
-            element_type: c.label,
-            score: c.score,
-        })
+        .map(LayoutDetectionElement::from)
         .collect();
     LayoutPrediction {
         detections: LayoutDetections::new(elements),

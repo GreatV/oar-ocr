@@ -15,3 +15,13 @@ pub(super) fn infer_err(context: &'static str, error: candle_core::Error) -> Err
 pub(super) fn proc_err(context: &'static str, error: candle_core::Error) -> Error {
     candle_to_ocr_processing(ProcessingStage::TensorOperation, context, error)
 }
+
+/// Attach the detector and operation to a fallible Candle call.
+pub(super) trait InferenceResult<T> {
+    fn infer(self, context: &'static str) -> Result<T, Error>;
+}
+impl<T> InferenceResult<T> for candle_core::Result<T> {
+    fn infer(self, context: &'static str) -> Result<T, Error> {
+        self.map_err(|error| infer_err(context, error))
+    }
+}

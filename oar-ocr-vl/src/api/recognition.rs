@@ -33,7 +33,7 @@ impl Default for BackendCapabilities {
 }
 
 /// Semantic task requested for a detected document region.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RecognitionTask {
     /// General OCR/text recognition.
     Ocr,
