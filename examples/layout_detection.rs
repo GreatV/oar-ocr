@@ -32,7 +32,7 @@
 mod utils;
 
 use clap::Parser;
-use oar_ocr::domain::tasks::layout_detection::LayoutDetectionConfig;
+use oar_ocr::predictors::LayoutDetectionConfig;
 use oar_ocr::predictors::LayoutDetectionPredictor;
 use oar_ocr::utils::load_image;
 use serde_json::json;
@@ -238,7 +238,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Run layout detection
         let start = Instant::now();
-        let output = match predictor.predict_detailed(vec![img]) {
+        let output = match predictor.predict_detailed(&[img]) {
             Ok(output) => output,
             Err(e) => {
                 error!("Layout detection failed for {:?}: {}", image_path, e);

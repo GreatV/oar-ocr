@@ -194,7 +194,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Run recognition
     info!("Running text recognition...");
     let start = Instant::now();
-    let output = predictor.predict(images.clone())?;
+    let output = predictor.predict(&images)?;
     let duration = start.elapsed();
 
     info!(

@@ -1,8 +1,6 @@
 //! Shared utilities for builder patterns in oarocr module.
 
 use oar_ocr_core::core::config::{OrtExecutionProvider, OrtSessionConfig};
-use oar_ocr_core::core::traits::OrtConfigurable;
-use oar_ocr_core::core::traits::adapter::AdapterBuilder;
 use oar_ocr_core::core::{ModelSource, OCRError};
 use std::path::{Path, PathBuf};
 
@@ -35,47 +33,6 @@ pub fn resolve_model_source(source: &ModelSource) -> Result<ModelSource, OCRErro
         ModelSource::Path(path) => Ok(ModelSource::Path(resolve_model_path(path)?)),
         memory @ ModelSource::Memory(_) => Ok(memory.clone()),
     }
-}
-
-/// Builds an optional adapter from a model path using a builder factory.
-///
-/// This helper reduces boilerplate when building adapters that only need
-/// a model path and optional ORT session configuration.
-///
-/// # Type Parameters
-///
-/// * `B` - A builder type that implements both `AdapterBuilder` and `OrtConfigurable`
-///
-/// # Arguments
-///
-/// * `model_path` - Optional path to the model file
-/// * `ort_config` - Optional ORT session configuration
-/// * `create_builder` - Factory function to create the builder
-///
-/// # Returns
-///
-/// * `Ok(Some(adapter))` if model_path is provided and build succeeds
-/// * `Ok(None)` if model_path is None
-/// * `Err(...)` if build fails
-pub fn build_optional_adapter<B>(
-    model_source: Option<&ModelSource>,
-    ort_config: Option<&OrtSessionConfig>,
-    create_builder: impl FnOnce() -> B,
-) -> Result<Option<B::Adapter>, OCRError>
-where
-    B: AdapterBuilder + OrtConfigurable,
-{
-    let Some(source) = model_source else {
-        return Ok(None);
-    };
-    let resolved = resolve_model_source(source)?;
-
-    let mut builder = create_builder();
-    if let Some(config) = ort_config {
-        builder = builder.with_ort_config(config.clone());
-    }
-
-    Ok(Some(builder.build(resolved)?))
 }
 
 /// Resolves high-level pipeline batch sizes from the configured execution device.

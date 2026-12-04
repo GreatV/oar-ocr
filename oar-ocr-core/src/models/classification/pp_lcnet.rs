@@ -6,7 +6,6 @@
 
 use crate::core::OCRError;
 use crate::core::inference::{OrtInfer, TensorInput};
-use crate::domain::adapters::preprocessing::rgb_to_dynamic;
 use crate::processors::{NormalizeImage, TensorLayout};
 use crate::utils::topk::Topk;
 use image::{RgbImage, imageops::FilterType};
@@ -190,8 +189,10 @@ impl PPLCNetModel {
                 .collect()
         };
 
-        // Convert to dynamic images and normalize using common helper
-        let dynamic_images = rgb_to_dynamic(resized_rgb);
+        let dynamic_images: Vec<image::DynamicImage> = resized_rgb
+            .into_iter()
+            .map(image::DynamicImage::ImageRgb8)
+            .collect();
         self.normalizer.normalize_batch_to(dynamic_images)
     }
 

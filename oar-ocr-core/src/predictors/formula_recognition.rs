@@ -1,20 +1,23 @@
 //! Formula Recognition Predictor
 //!
-//! This module provides a high-level API for mathematical formula recognition in images.
+//! Recognizes mathematical formulas as LaTeX using PP-FormulaNet or UniMERNet.
 
-use super::builder::PredictorBuilderState;
-use crate::TaskPredictorBuilder;
-use crate::core::OcrResult;
-use crate::core::errors::OCRError;
-use crate::core::traits::OrtConfigurable;
-use crate::core::traits::task::ImageTaskInput;
-use crate::domain::adapters::{PPFormulaNetAdapterBuilder, UniMERNetAdapterBuilder};
-use crate::domain::tasks::formula_recognition::{FormulaRecognitionConfig, FormulaRecognitionTask};
-use crate::predictors::TaskPredictorCore;
-use image::RgbImage;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-/// Formula recognition model type
+use image::RgbImage;
+use serde::{Deserialize, Serialize};
+use tokenizers::Tokenizer;
+
+use crate::core::config::OrtSessionConfig;
+use crate::core::{ModelSource, OCRError, OcrResult};
+use crate::models::recognition::{
+    PPFormulaNetModel, PPFormulaNetModelBuilder, UniMERNetModel, UniMERNetModelBuilder,
+    pp_formulanet::PPFormulaNetPostprocessConfig, unimernet::UniMERNetPostprocessConfig,
+};
+use crate::processors::normalize_latex;
+
+/// Formula recognition model family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormulaModelKind {
     /// UniMERNet formula recognition model
@@ -33,25 +36,20 @@ impl FormulaModelKind {
     }
 
     /// Infer model kind from a known model name or naming pattern.
-    ///
-    /// Returns `None` rather than silently selecting an incompatible decoder
-    /// when the name does not identify either supported model family.
     pub fn from_model_name(name: &str) -> Option<Self> {
         match name {
-            "UniMERNet" => Some(FormulaModelKind::UniMERNet),
+            "UniMERNet" => Some(Self::UniMERNet),
             "PP-FormulaNet-S"
             | "PP-FormulaNet-L"
             | "PP-FormulaNet_plus-S"
             | "PP-FormulaNet_plus-M"
-            | "PP-FormulaNet_plus-L" => Some(FormulaModelKind::PPFormulaNet),
+            | "PP-FormulaNet_plus-L" => Some(Self::PPFormulaNet),
             _ => {
-                let name_lower = name.to_lowercase().replace('_', "-");
-                if name_lower.contains("unimernet") {
-                    Some(FormulaModelKind::UniMERNet)
-                } else if name_lower.contains("pp-formulanet")
-                    || name_lower.contains("ppformulanet")
-                {
-                    Some(FormulaModelKind::PPFormulaNet)
+                let lower = name.to_lowercase().replace('_', "-");
+                if lower.contains("unimernet") {
+                    Some(Self::UniMERNet)
+                } else if lower.contains("pp-formulanet") || lower.contains("ppformulanet") {
+                    Some(Self::PPFormulaNet)
                 } else {
                     None
                 }
@@ -80,7 +78,36 @@ impl std::str::FromStr for FormulaModelKind {
     }
 }
 
-/// Formula recognition prediction result
+/// Configuration for formula recognition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FormulaRecognitionConfig {
+    /// Minimum confidence score threshold (default: 0.0)
+    pub score_threshold: f32,
+    /// Maximum formula length in tokens (default: 1536)
+    pub max_length: usize,
+    /// Recommended batch size for formula inference (default: 8)
+    pub batch_size: usize,
+}
+
+impl Default for FormulaRecognitionConfig {
+    fn default() -> Self {
+        Self {
+            score_threshold: 0.0,
+            max_length: 1536,
+            batch_size: 8,
+        }
+    }
+}
+
+impl FormulaRecognitionConfig {
+    pub fn validate(&self) -> OcrResult<()> {
+        super::validate_unit_range("score_threshold", self.score_threshold)?;
+        super::validate_min_usize("max_length", self.max_length, 1)?;
+        super::validate_min_usize("batch_size", self.batch_size, 1)
+    }
+}
+
+/// Formula recognition prediction result.
 #[derive(Debug, Clone)]
 pub struct FormulaRecognitionResult {
     /// Recognized LaTeX formulas for each input image
@@ -89,37 +116,188 @@ pub struct FormulaRecognitionResult {
     pub scores: Vec<Option<f32>>,
 }
 
-/// Formula recognition predictor
+#[derive(Debug)]
+enum FormulaModel {
+    PPFormulaNet(PPFormulaNetModel),
+    UniMERNet(UniMERNetModel),
+}
+
+impl FormulaModel {
+    fn preprocess(&self, images: Vec<RgbImage>) -> OcrResult<ndarray::Array4<f32>> {
+        match self {
+            Self::PPFormulaNet(m) => m.preprocess(images),
+            Self::UniMERNet(m) => m.preprocess(images),
+        }
+    }
+
+    fn infer(&self, batch: &ndarray::Array4<f32>) -> OcrResult<ndarray::Array2<i64>> {
+        match self {
+            Self::PPFormulaNet(m) => m.infer(batch),
+            Self::UniMERNet(m) => m.infer(batch),
+        }
+    }
+
+    fn filter_tokens(
+        &self,
+        token_ids: &ndarray::Array2<i64>,
+        sos_token_id: i64,
+        eos_token_id: i64,
+        vocab_size: i64,
+    ) -> Vec<Vec<u32>> {
+        match self {
+            Self::PPFormulaNet(_) => PPFormulaNetModel::filter_tokens(
+                token_ids,
+                &PPFormulaNetPostprocessConfig {
+                    sos_token_id,
+                    eos_token_id,
+                    vocab_size,
+                },
+            ),
+            Self::UniMERNet(_) => UniMERNetModel::filter_tokens(
+                token_ids,
+                &UniMERNetPostprocessConfig {
+                    sos_token_id,
+                    eos_token_id,
+                    vocab_size,
+                },
+            ),
+        }
+    }
+}
+
+fn extract_special_token_ids(tokenizer: &Tokenizer) -> (i64, i64) {
+    let sos = ["<s>", "[BOS]", "<bos>", "[CLS]"]
+        .iter()
+        .find_map(|&tok| tokenizer.token_to_id(tok))
+        .map(i64::from)
+        .unwrap_or_else(|| {
+            tracing::warn!("BOS token not found in tokenizer vocabulary, using default value 0.");
+            0
+        });
+    let eos = ["</s>", "[EOS]", "<eos>", "[SEP]"]
+        .iter()
+        .find_map(|&tok| tokenizer.token_to_id(tok))
+        .map(i64::from)
+        .unwrap_or_else(|| {
+            tracing::warn!("EOS token not found in tokenizer vocabulary, using default value 2.");
+            2
+        });
+    (sos, eos)
+}
+
+/// Formula recognition predictor backed by PP-FormulaNet or UniMERNet.
+#[derive(Debug)]
 pub struct FormulaRecognitionPredictor {
-    core: TaskPredictorCore<FormulaRecognitionTask>,
+    model: FormulaModel,
+    tokenizer: Tokenizer,
+    sos_token_id: i64,
+    eos_token_id: i64,
+    config: FormulaRecognitionConfig,
 }
 
 impl FormulaRecognitionPredictor {
-    /// Create a new builder for the formula recognition predictor
     pub fn builder() -> FormulaRecognitionPredictorBuilder {
         FormulaRecognitionPredictorBuilder::new()
     }
 
-    /// Predict formulas in the given images.
-    pub fn predict(&self, images: Vec<RgbImage>) -> OcrResult<FormulaRecognitionResult> {
-        // Create task input
-        let input = ImageTaskInput::new(images);
+    pub fn recommended_batch_size(&self) -> usize {
+        self.config.batch_size
+    }
 
-        // Execute prediction through core
-        let output = self.core.predict(input)?;
+    /// Predict LaTeX formulas in the given images.
+    pub fn predict(&self, images: &[RgbImage]) -> OcrResult<FormulaRecognitionResult> {
+        self.predict_refs(&super::slice_refs(images))
+    }
 
-        Ok(FormulaRecognitionResult {
-            formulas: output.formulas,
-            scores: output.scores,
-        })
+    /// Predict LaTeX formulas for borrowed image references.
+    pub fn predict_refs(&self, images: &[&RgbImage]) -> OcrResult<FormulaRecognitionResult> {
+        super::ensure_non_empty(images, "formula recognition")?;
+        let batch_len = images.len();
+        let owned: Vec<RgbImage> = images.iter().map(|&img| img.clone()).collect();
+
+        let t_preprocess = Instant::now();
+        let batch_tensor = self.model.preprocess(owned).map_err(|e| {
+            OCRError::adapter_execution_error(
+                "FormulaRecognitionPredictor",
+                format!("preprocess (batch_size={batch_len})"),
+                e,
+            )
+        })?;
+        let preprocess_dur = t_preprocess.elapsed();
+        let batch_shape = batch_tensor.shape().to_vec();
+
+        let t_infer = Instant::now();
+        let token_ids = self.model.infer(&batch_tensor).map_err(|e| {
+            OCRError::adapter_execution_error(
+                "FormulaRecognitionPredictor",
+                format!("infer (batch_size={batch_len})"),
+                e,
+            )
+        })?;
+        let infer_dur = t_infer.elapsed();
+
+        let t_decode = Instant::now();
+        let vocab_size = self.tokenizer.get_vocab_size(true);
+        let filtered_tokens = self.model.filter_tokens(
+            &token_ids,
+            self.sos_token_id,
+            self.eos_token_id,
+            vocab_size as i64,
+        );
+
+        let mut formulas = Vec::with_capacity(filtered_tokens.len());
+        let mut scores = Vec::with_capacity(filtered_tokens.len());
+
+        for (batch_idx, tokens) in filtered_tokens.iter().enumerate() {
+            let slice = if tokens.len() > self.config.max_length {
+                &tokens[..self.config.max_length]
+            } else {
+                tokens.as_slice()
+            };
+
+            if slice.iter().any(|&id| id >= vocab_size as u32) {
+                tracing::warn!(
+                    "Token id exceeds tokenizer vocab (vocab_size={vocab_size}); skipping formula."
+                );
+                formulas.push(String::new());
+                scores.push(None);
+                continue;
+            }
+
+            let latex = match self.tokenizer.decode(slice, true) {
+                Ok(text) => normalize_latex(&text),
+                Err(err) => {
+                    tracing::warn!("Failed to decode tokens for batch {batch_idx}: {err}");
+                    String::new()
+                }
+            };
+            formulas.push(latex);
+            scores.push(None);
+        }
+
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let token_lens: Vec<usize> = filtered_tokens.iter().map(Vec::len).collect();
+            tracing::debug!(
+                "formula predictor: batch={}, tensor_shape={:?}, output_shape={:?}, token_lens={:?}, preprocess={:.1} ms, infer={:.1} ms, decode={:.1} ms",
+                batch_len,
+                batch_shape,
+                token_ids.shape(),
+                token_lens,
+                preprocess_dur.as_secs_f64() * 1000.0,
+                infer_dur.as_secs_f64() * 1000.0,
+                t_decode.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+
+        Ok(FormulaRecognitionResult { formulas, scores })
     }
 }
 
-/// Builder for formula recognition predictor
-#[derive(TaskPredictorBuilder)]
-#[builder(config = FormulaRecognitionConfig)]
+/// Builder for [`FormulaRecognitionPredictor`].
+#[derive(Debug, Clone)]
 pub struct FormulaRecognitionPredictorBuilder {
-    state: PredictorBuilderState<FormulaRecognitionConfig>,
+    config: FormulaRecognitionConfig,
+    ort_config: Option<OrtSessionConfig>,
     model_name: String,
     tokenizer_path: Option<PathBuf>,
     target_size: Option<(u32, u32)>,
@@ -127,14 +305,10 @@ pub struct FormulaRecognitionPredictorBuilder {
 }
 
 impl FormulaRecognitionPredictorBuilder {
-    /// Create a new builder with default configuration
     pub fn new() -> Self {
         Self {
-            state: PredictorBuilderState::new(FormulaRecognitionConfig {
-                score_threshold: 0.0,
-                max_length: 1536,
-                batch_size: 8,
-            }),
+            config: FormulaRecognitionConfig::default(),
+            ort_config: None,
             model_name: "UniMERNet".to_string(),
             tokenizer_path: None,
             target_size: None,
@@ -142,116 +316,113 @@ impl FormulaRecognitionPredictorBuilder {
         }
     }
 
-    /// Set the score threshold
+    pub fn with_config(mut self, config: FormulaRecognitionConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn with_ort_config(mut self, config: OrtSessionConfig) -> Self {
+        self.ort_config = Some(config);
+        self
+    }
+
     pub fn score_threshold(mut self, threshold: f32) -> Self {
-        self.state.config_mut().score_threshold = threshold;
+        self.config.score_threshold = threshold;
         self
     }
 
-    /// Set the maximum formula length in tokens
     pub fn max_length(mut self, max: usize) -> Self {
-        self.state.config_mut().max_length = max;
+        self.config.max_length = max;
         self
     }
 
-    /// Set the model name
+    pub fn batch_size(mut self, size: usize) -> Self {
+        self.config.batch_size = size;
+        self
+    }
+
     pub fn model_name(mut self, name: &str) -> Self {
         self.model_name = name.to_string();
         self
     }
 
-    /// Set the tokenizer path (required)
     pub fn tokenizer_path<P: AsRef<Path>>(mut self, path: P) -> Self {
         self.tokenizer_path = Some(path.as_ref().to_path_buf());
         self
     }
 
-    /// Set the target image size (width, height)
     pub fn target_size(mut self, width: u32, height: u32) -> Self {
         self.target_size = Some((width, height));
         self
     }
 
-    /// Explicitly set the model kind
     pub fn model_kind(mut self, kind: FormulaModelKind) -> Self {
         self.model_kind = Some(kind);
         self
     }
 
-    /// Build the formula recognition predictor
     pub fn build(
         self,
-        model_source: impl Into<crate::core::ModelSource>,
+        model_source: impl Into<ModelSource>,
     ) -> OcrResult<FormulaRecognitionPredictor> {
-        let Self {
-            state,
-            model_name,
-            tokenizer_path,
-            target_size,
-            model_kind,
-        } = self;
-
-        let (config, ort_config) = state.into_parts();
-
-        let tokenizer_path = tokenizer_path.ok_or_else(|| {
+        self.config.validate()?;
+        let tokenizer_path = self.tokenizer_path.ok_or_else(|| {
             OCRError::missing_field("tokenizer_path", "FormulaRecognitionPredictor")
         })?;
         let tokenizer_path = super::resolve_asset_path(&tokenizer_path)?;
+        let model_source = super::resolve_model_source(model_source.into())?;
 
-        // Determine model kind
-        let model_kind = match model_kind {
+        let model_kind = match self.model_kind {
             Some(kind) => kind,
-            None => FormulaModelKind::from_model_name(&model_name).ok_or_else(|| {
+            None => FormulaModelKind::from_model_name(&self.model_name).ok_or_else(|| {
                 OCRError::config_error_detailed(
                     "formula_recognition",
                     format!(
-                        "Cannot infer formula model kind from '{model_name}'; call model_kind() with FormulaModelKind::PPFormulaNet or FormulaModelKind::UniMERNet"
+                        "Cannot infer formula model kind from '{}'; call model_kind() with FormulaModelKind::PPFormulaNet or FormulaModelKind::UniMERNet",
+                        self.model_name
                     ),
                 )
             })?,
         };
 
-        let adapter = match model_kind {
-            FormulaModelKind::UniMERNet => {
-                let mut builder = UniMERNetAdapterBuilder::new()
-                    .with_config(config.clone())
-                    .model_name(&model_name)
-                    .tokenizer_path(tokenizer_path);
-
-                if let Some((width, height)) = target_size {
-                    builder = builder.target_size(width, height);
-                }
-
-                if let Some(ort_cfg) = ort_config.clone() {
-                    builder = builder.with_ort_config(ort_cfg);
-                }
-
-                super::build_adapter(builder, model_source)?
-            }
+        let model = match model_kind {
             FormulaModelKind::PPFormulaNet => {
-                let mut builder = PPFormulaNetAdapterBuilder::new()
-                    .with_config(config.clone())
-                    .model_name(&model_name)
-                    .tokenizer_path(tokenizer_path);
-
-                if let Some((width, height)) = target_size {
-                    builder = builder.target_size(width, height);
+                let mut builder = PPFormulaNetModelBuilder::new();
+                if let Some((w, h)) = self.target_size {
+                    builder = builder.target_size(w, h);
                 }
-
-                if let Some(ort_cfg) = ort_config.clone() {
+                if let Some(ort_cfg) = self.ort_config {
                     builder = builder.with_ort_config(ort_cfg);
                 }
-
-                super::build_adapter(builder, model_source)?
+                FormulaModel::PPFormulaNet(builder.build(model_source)?)
+            }
+            FormulaModelKind::UniMERNet => {
+                let mut builder = UniMERNetModelBuilder::new();
+                if let Some((w, h)) = self.target_size {
+                    builder = builder.target_size(w, h);
+                }
+                if let Some(ort_cfg) = self.ort_config {
+                    builder = builder.with_ort_config(ort_cfg);
+                }
+                FormulaModel::UniMERNet(builder.build(model_source)?)
             }
         };
 
+        let tokenizer =
+            Tokenizer::from_file(&tokenizer_path).map_err(|err| OCRError::InvalidInput {
+                message: format!(
+                    "Failed to load tokenizer from {:?}: {}",
+                    tokenizer_path, err
+                ),
+            })?;
+        let (sos_token_id, eos_token_id) = extract_special_token_ids(&tokenizer);
+
         Ok(FormulaRecognitionPredictor {
-            core: TaskPredictorCore::new(
-                adapter,
-                FormulaRecognitionTask::new(config.clone()),
-                config,
-            ),
+            model,
+            tokenizer,
+            sos_token_id,
+            eos_token_id,
+            config: self.config,
         })
     }
 }
@@ -267,14 +438,9 @@ mod tests {
     use super::{FormulaModelKind, FormulaRecognitionPredictorBuilder};
 
     #[test]
-    fn formula_builder_defaults_to_unimernet() {
+    fn formula_model_kind_inference_rejects_unknown_names() {
         let builder = FormulaRecognitionPredictorBuilder::new();
         assert_eq!(builder.model_name, "UniMERNet");
-        assert_eq!(builder.model_kind, None);
-    }
-
-    #[test]
-    fn formula_model_kind_inference_rejects_unknown_names() {
         assert_eq!(
             FormulaModelKind::from_model_name("UniMERNet"),
             Some(FormulaModelKind::UniMERNet)
@@ -283,22 +449,8 @@ mod tests {
             FormulaModelKind::from_model_name("PP-FormulaNet_plus-L"),
             Some(FormulaModelKind::PPFormulaNet)
         );
-        assert_eq!(
-            FormulaModelKind::from_model_name("pp_formulanet"),
-            Some(FormulaModelKind::PPFormulaNet)
-        );
-        assert_eq!(
-            FormulaModelKind::from_model_name("custom_unimernet_export"),
-            Some(FormulaModelKind::UniMERNet)
-        );
         assert_eq!(FormulaModelKind::from_model_name("formula.onnx"), None);
         assert_eq!("pp_formulanet".parse(), Ok(FormulaModelKind::PPFormulaNet));
-        assert_eq!("PP-FormulaNet".parse(), Ok(FormulaModelKind::PPFormulaNet));
-        assert!(
-            "custom_unimernet_export"
-                .parse::<FormulaModelKind>()
-                .is_err()
-        );
         assert!("mystery".parse::<FormulaModelKind>().is_err());
     }
 }

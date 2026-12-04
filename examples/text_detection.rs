@@ -154,7 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Run detection
     info!("Running text detection...");
     let start = Instant::now();
-    let result = predictor.predict(images.clone())?;
+    let result = predictor.predict(&images)?;
     let duration = start.elapsed();
 
     info!(

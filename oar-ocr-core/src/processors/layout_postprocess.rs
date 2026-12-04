@@ -3,7 +3,7 @@
 //! This module implements post-processing for layout detection models including
 //! PicoDet, RT-DETR, and PP-DocLayout series models.
 
-use crate::domain::tasks::MergeBboxMode;
+use crate::predictors::MergeBboxMode;
 use crate::processors::{BoundingBox, ImageScaleInfo};
 use ndarray::{ArrayView3, Axis};
 use rayon::prelude::*;

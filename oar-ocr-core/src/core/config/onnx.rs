@@ -78,9 +78,6 @@ pub struct OrtCoreMLConfig {
     pub model_cache_dir: Option<String>,
 }
 
-pub(crate) const COREML_CONFIG_ENTRY: &str = "oar.internal.coreml_config";
-pub(crate) const AUTO_DEVICE_CONFIG_ENTRY: &str = "oar.internal.auto_device";
-
 /// Identifies automatic candidates by provider kind and device ID, ignoring
 /// tuning fields that model builders may adjust before resolution.
 fn auto_signature(providers: &[OrtExecutionProvider]) -> String {
@@ -210,6 +207,13 @@ pub struct OrtSessionConfig {
     /// unused arena chunks at the end of each run, at a small per-run cost.
     /// Only takes effect with a CUDA execution provider.
     pub arena_shrinkage: Option<bool>,
+    /// Advanced options for any CoreML execution provider in this session.
+    #[serde(default)]
+    pub coreml_config: Option<OrtCoreMLConfig>,
+    /// Pending automatic provider-selection signature (cleared once resolved or
+    /// when `execution_providers` is replaced).
+    #[serde(skip)]
+    auto_device_signature: Option<String>,
 }
 
 impl OrtSessionConfig {
@@ -259,17 +263,16 @@ impl OrtSessionConfig {
     ///
     /// The marker records the candidates' kinds and device IDs, so replacing
     /// `execution_providers` directly cancels the pending selection.
-    pub(crate) fn with_pending_auto_selection(self) -> Self {
-        let signature = auto_signature(&self.get_execution_providers());
-        self.add_config_entry(AUTO_DEVICE_CONFIG_ENTRY, signature)
+    pub(crate) fn with_pending_auto_selection(mut self) -> Self {
+        self.auto_device_signature = Some(auto_signature(&self.get_execution_providers()));
+        self
     }
 
     /// Whether automatic execution-provider selection is still pending.
     pub fn has_pending_auto_selection(&self) -> bool {
-        self.session_config_entries
-            .as_ref()
-            .and_then(|entries| entries.get(AUTO_DEVICE_CONFIG_ENTRY))
-            .is_some_and(|value| *value == auto_signature(&self.get_execution_providers()))
+        self.auto_device_signature
+            .as_deref()
+            .is_some_and(|sig| sig == auto_signature(&self.get_execution_providers()))
     }
 
     /// Resolve automatic provider preferences into available providers.
@@ -317,12 +320,7 @@ impl OrtSessionConfig {
     }
 
     fn clear_auto_selection(&mut self) {
-        if let Some(entries) = self.session_config_entries.as_mut() {
-            entries.remove(AUTO_DEVICE_CONFIG_ENTRY);
-            if entries.is_empty() {
-                self.session_config_entries = None;
-            }
-        }
+        self.auto_device_signature = None;
     }
 
     fn auto_with_probe(
@@ -434,20 +432,13 @@ impl OrtSessionConfig {
 
     /// Sets advanced options for any CoreML execution provider in this session.
     pub fn with_coreml_config(mut self, config: OrtCoreMLConfig) -> Self {
-        let value =
-            serde_json::to_string(&config).expect("serializing OrtCoreMLConfig cannot fail");
-        self.session_config_entries
-            .get_or_insert_with(Default::default)
-            .insert(COREML_CONFIG_ENTRY.to_owned(), value);
+        self.coreml_config = Some(config);
         self
     }
 
-    pub(crate) fn coreml_config(&self) -> Result<Option<OrtCoreMLConfig>, serde_json::Error> {
-        self.session_config_entries
-            .as_ref()
-            .and_then(|entries| entries.get(COREML_CONFIG_ENTRY))
-            .map(|value| serde_json::from_str(value))
-            .transpose()
+    /// Returns the advanced CoreML configuration if set.
+    pub fn coreml_config(&self) -> Option<&OrtCoreMLConfig> {
+        self.coreml_config.as_ref()
     }
 
     /// Effective intra-op thread count, defaulting to available parallelism.
@@ -796,6 +787,6 @@ mod tests {
             model_cache_dir: Some("cache".to_owned()),
         };
         let config = OrtSessionConfig::new().with_coreml_config(expected.clone());
-        assert_eq!(config.coreml_config().unwrap(), Some(expected));
+        assert_eq!(config.coreml_config(), Some(&expected));
     }
 }

@@ -14,14 +14,12 @@
 //!       are carried on the result (in page coordinates) for that later matching.
 
 use oar_ocr_core::core::OCRError;
-use oar_ocr_core::core::traits::adapter::ModelAdapter;
-use oar_ocr_core::core::traits::task::ImageTaskInput;
-use oar_ocr_core::domain::adapters::{
-    DocumentOrientationAdapter, TableCellDetectionAdapter, TableClassificationAdapter,
-    TableStructureRecognitionAdapter,
-};
 use oar_ocr_core::domain::structure::{
     LayoutElement, LayoutElementType, TableCell, TableResult, TableType,
+};
+use oar_ocr_core::predictors::{
+    DocumentOrientationPredictor, TableCellDetectionPredictor, TableClassificationPredictor,
+    TableStructureRecognitionPredictor,
 };
 use oar_ocr_core::processors::BoundingBox;
 use oar_ocr_core::utils::BBoxCrop;
@@ -32,14 +30,14 @@ type HtmlStructureResult = (Vec<String>, Vec<(usize, crate::processors::CellGrid
 
 #[derive(Debug, Default)]
 pub(crate) struct TableAnalyzer {
-    pub table_classification_adapter: Option<TableClassificationAdapter>,
-    pub table_orientation_adapter: Option<DocumentOrientationAdapter>,
-    pub table_structure_recognition_adapter: Option<TableStructureRecognitionAdapter>,
-    pub wired_table_structure_adapter: Option<TableStructureRecognitionAdapter>,
-    pub wireless_table_structure_adapter: Option<TableStructureRecognitionAdapter>,
-    pub table_cell_detection_adapter: Option<TableCellDetectionAdapter>,
-    pub wired_table_cell_adapter: Option<TableCellDetectionAdapter>,
-    pub wireless_table_cell_adapter: Option<TableCellDetectionAdapter>,
+    pub table_classification_adapter: Option<TableClassificationPredictor>,
+    pub table_orientation_adapter: Option<DocumentOrientationPredictor>,
+    pub table_structure_recognition_adapter: Option<TableStructureRecognitionPredictor>,
+    pub wired_table_structure_adapter: Option<TableStructureRecognitionPredictor>,
+    pub wireless_table_structure_adapter: Option<TableStructureRecognitionPredictor>,
+    pub table_cell_detection_adapter: Option<TableCellDetectionPredictor>,
+    pub wired_table_cell_adapter: Option<TableCellDetectionPredictor>,
+    pub wireless_table_cell_adapter: Option<TableCellDetectionPredictor>,
     pub use_e2e_wired_table_rec: bool,
     pub use_e2e_wireless_table_rec: bool,
     pub use_wired_table_cells_trans_to_html: bool,
@@ -284,11 +282,11 @@ impl TableAnalyzer {
                 (cropped_table_arc, None)
             };
 
-        let table_input = || ImageTaskInput::from_arc_images(vec![table_for_recognition.clone()]);
+        let table_refs = [table_for_recognition.as_ref()];
         let (table_type, classification_confidence) = self
             .table_classification_adapter
             .as_ref()
-            .and_then(|adapter| adapter.execute(table_input(), None).ok())
+            .and_then(|adapter| adapter.predict_refs(&table_refs).ok())
             .and_then(|result| {
                 result
                     .classifications
@@ -336,7 +334,7 @@ impl TableAnalyzer {
             None
         };
 
-        let payload = match structure_adapter.map(|adapter| adapter.execute(table_input(), None)) {
+        let payload = match structure_adapter.map(|adapter| adapter.predict_refs(&table_refs)) {
             Some(Ok(output)) => {
                 let data = output
                     .structures
@@ -403,7 +401,7 @@ impl TableAnalyzer {
             };
 
         let detected = cell_adapter
-            .and_then(|adapter| adapter.execute(table_input(), None).ok())
+            .and_then(|adapter| adapter.predict_refs(&table_refs).ok())
             .and_then(|output| output.cells.into_iter().next())
             .filter(|cells| !cells.is_empty());
         let mut detected_page_bboxes = None;

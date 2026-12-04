@@ -7,8 +7,8 @@ use crate::oarocr::processors::scripts::{
 };
 use image::{RgbImage, imageops};
 use oar_ocr_core::{
-    core::OCRError, domain::adapters::TextRecognitionAdapter,
-    models::classification::LineRouterModel, processors::BoundingBox,
+    core::OCRError, models::classification::LineRouterModel, predictors::TextRecognitionPredictor,
+    processors::BoundingBox,
 };
 use std::sync::Arc;
 
@@ -17,7 +17,7 @@ use std::sync::Arc;
 pub(in crate::oarocr) struct ScriptModels {
     pub(in crate::oarocr) router: LineRouterModel,
     /// CJK, right-to-left and other-script recognizers, each with whether it writes right-to-left text in visual order.
-    pub(in crate::oarocr) recognizers: [(TextRecognitionAdapter, bool); GROUPS - 1],
+    pub(in crate::oarocr) recognizers: [(TextRecognitionPredictor, bool); GROUPS - 1],
 }
 
 /// A routed reading this confident is a real reading, not the 0.5-0.7 junk of the wrong recognizer.

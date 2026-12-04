@@ -36,7 +36,7 @@ let detector = TextDetectionPredictor::builder()
     .unclip_ratio(1.4)
     .max_candidates(3000)
     .build("pp-ocrv6_tiny_det.onnx")?;
-let pages = detector.predict(vec![load_image("page.png")?])?;
+let pages = detector.predict(&[load_image("page.png")?])?;
 for region in &pages.detections[0] {
     println!("{:?} ({:.2})", region.bbox, region.score);
 }
@@ -50,7 +50,7 @@ use oar_ocr_core::{predictors::TextRecognitionPredictor, utils::load_image};
 let reader = TextRecognitionPredictor::builder()
     .dict_path("ppocrv6_tiny_dict.txt")
     .build("pp-ocrv6_tiny_rec.onnx")?;
-let lines = reader.predict(vec![load_image("line.png")?])?;
+let lines = reader.predict(&[load_image("line.png")?])?;
 for (text, score) in lines.texts.iter().zip(&lines.scores) {
     println!("{text} ({score:.2})");
 }
@@ -65,7 +65,7 @@ let layout = LayoutDetectionPredictor::builder()
     .model_name("PP-DocLayoutV4")
     .with_config(LayoutDetectionConfig::with_pp_doclayoutv4_defaults())
     .build("pp-doclayoutv4.onnx")?;
-let pages = layout.predict(vec![load_image("page.png")?])?;
+let pages = layout.predict(&[load_image("page.png")?])?;
 for block in &pages.elements[0] {
     println!("{} ({:.2})", block.element_type, block.score);
 }
