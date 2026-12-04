@@ -466,11 +466,18 @@ pub(crate) fn cv2_cubic_resize_to_chw_f32(
     let (red, rest) = data.split_at_mut(w * h);
     let (green, blue) = rest.split_at_mut(w * h);
     if image.dimensions() == (width, height) && w > 0 && h > 0 {
-        for (i, pixel) in image.as_raw().as_chunks::<3>().0.iter().enumerate() {
-            red[i] = lut[pixel[0] as usize];
-            green[i] = lut[pixel[1] as usize];
-            blue[i] = lut[pixel[2] as usize];
-        }
+        const CHUNK: usize = 8192;
+        red.par_chunks_mut(CHUNK)
+            .zip(green.par_chunks_mut(CHUNK))
+            .zip(blue.par_chunks_mut(CHUNK))
+            .zip(image.as_raw().par_chunks(3 * CHUNK))
+            .for_each(|(((r, g), b), pixels)| {
+                for (i, pixel) in pixels.as_chunks::<3>().0.iter().enumerate() {
+                    r[i] = lut[pixel[0] as usize];
+                    g[i] = lut[pixel[1] as usize];
+                    b[i] = lut[pixel[2] as usize];
+                }
+            });
         return Ok(data);
     }
     let pass = Cv2CubicPass::new(image, width, height)?;

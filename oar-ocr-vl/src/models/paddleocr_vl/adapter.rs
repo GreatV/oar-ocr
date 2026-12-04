@@ -83,6 +83,10 @@ impl RecognitionBackend for PaddleOcrVl {
         self.generate_pipeline_raw(&images, &tasks, max_tokens)
     }
 
+    fn recommended_region_batch_size(&self) -> usize {
+        self.preferred_batch_size()
+    }
+
     fn recognition_batch_key(&self, image: &RgbImage, _task: RecognitionTask) -> u64 {
         PaddleOcrVl::recognition_batch_key(self, image).unwrap_or(0)
     }

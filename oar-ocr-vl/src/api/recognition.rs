@@ -169,6 +169,11 @@ pub trait RecognitionBackend {
         None
     }
 
+    /// Preferred number of compatible regions per request unless the caller overrides it.
+    fn recommended_region_batch_size(&self) -> usize {
+        1
+    }
+
     /// Stable grouping key for requests with compatible prepared shapes.
     fn recognition_batch_key(&self, _image: &RgbImage, _task: RecognitionTask) -> u64 {
         0
@@ -181,6 +186,10 @@ pub trait RecognitionBackend {
 }
 
 impl<T: RecognitionBackend + ?Sized> RecognitionBackend for &T {
+    fn recommended_region_batch_size(&self) -> usize {
+        (**self).recommended_region_batch_size()
+    }
+
     fn page_preprocessor(&self) -> Option<&dyn crate::PagePreprocessor> {
         (**self).page_preprocessor()
     }

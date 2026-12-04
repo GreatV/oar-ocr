@@ -104,7 +104,7 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
             config_override,
             options: DocParserOptions::default(),
             profile: DocParserProfile::default(),
-            region_batch_size: 1,
+            region_batch_size: backend.recommended_region_batch_size().max(1),
             page_preprocessor: None,
         };
         parser.resolve_options();

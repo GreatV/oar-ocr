@@ -12,7 +12,7 @@ use crate::error::Error;
 use crate::runtime::decoder_graph::CudaGraphDrainGuard;
 pub use crate::runtime::trace::GenerationTrace;
 use crate::runtime::trace::top3;
-use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
+use crate::utils::candle_to_ocr_inference;
 use candle_core::{D, DType, Device, IndexOp, Tensor};
 use candle_nn::Module;
 use image::RgbImage;
@@ -31,7 +31,7 @@ fn greedy_batch_tokens(logits: &Tensor, finished: &[bool]) -> candle_core::Resul
     Ok(tokens)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PaddleOcrVlTask {
     Ocr,
     Table,
@@ -67,10 +67,17 @@ impl PaddleOcrVlTask {
     }
 }
 
+/// One unpadded image turn. The next text position follows the maximum
+/// spatial coordinate, which can be much smaller than the token count.
+pub(super) struct PreparedPrompt {
+    pub embeddings: Tensor,
+    pub positions: Tensor,
+    pub next_position: i64,
+}
+
 pub struct PaddleOcrVl {
     device: Device,
     dtype: DType,
-    cfg: PaddleOcrVlConfig,
     image_cfg: PaddleOcrVlImageProcessorConfig,
     tokenizer: Tokenizer,
     llm: Ernie4_5Model,
@@ -79,10 +86,8 @@ pub struct PaddleOcrVl {
     projector: SiglipNavitProjector,
     eos_token_id: u32,
     sep_token_id: Option<u32>,
-    /// Cached tokenized image placeholder (single token)
-    image_placeholder_token_id: u32,
-    /// Assistant prefix derived from chat template (e.g., "Assistant: " vs "Assistant:\n")
-    assistant_prefix: String,
+    prefix: Tensor,
+    suffixes: std::collections::HashMap<PaddleOcrVlTask, Tensor>,
     pub(super) use_chart_recognition: bool,
     // Must stay the last field: the captured decoder graphs read the LM head
     // owned here, so this guard drops last and drains CUDA errors the head's
@@ -131,14 +136,6 @@ impl PaddleOcrVl {
             "Assistant: ".to_string()
         };
 
-        // Pre-tokenize image placeholder to avoid repeated string allocation
-        let image_placeholder_token_id = tokenizer
-            .token_to_id("<|IMAGE_PLACEHOLDER|>")
-            .ok_or_else(|| Error::Config {
-                message: "PaddleOCR-VL: tokenizer is missing <|IMAGE_PLACEHOLDER|> token"
-                    .to_string(),
-            })?;
-
         let weight_files = crate::utils::collect_safetensors(model_dir, "PaddleOCR-VL")?;
         // SAFETY: from_mmaped_safetensors memory-maps the weight files directly;
         // the caller must ensure they are valid and not modified while in use.
@@ -148,6 +145,33 @@ impl PaddleOcrVl {
         };
 
         let llm = Ernie4_5Model::load(&cfg, vb.pp("model"))?;
+        let encode = |prompt: &str| {
+            tokenizer
+                .encode(prompt, false)
+                .map_err(|e| Error::invalid_input(format!("PaddleOCR-VL: invalid prompt: {e}")))
+        };
+        let prefix = encode("<|begin_of_sentence|>User: <|IMAGE_START|>")?;
+        if prefix.get_ids().last() != Some(&cfg.vision_start_token_id)
+            || tokenizer.token_to_id("<|IMAGE_PLACEHOLDER|>") != Some(cfg.image_token_id)
+            || cfg.vision_config.spatial_merge_size != image_cfg.merge_size
+        {
+            return Err(Error::invalid_input(
+                "PaddleOCR-VL: incompatible image prompt or spatial merge size",
+            ));
+        }
+        let prefix = llm.embed(&Tensor::new(prefix.get_ids(), &device)?)?;
+        use PaddleOcrVlTask::*;
+        let suffixes = [Ocr, Table, Chart, Formula, Spotting, Seal]
+            .into_iter()
+            .map(|task| {
+                let suffix = encode(&format!(
+                    "<|IMAGE_END|>{}\n{assistant_prefix}",
+                    task.prompt()
+                ))?;
+                Ok((task, llm.embed(&Tensor::new(suffix.get_ids(), &device)?)?))
+            })
+            .collect::<Result<_, Error>>()?;
+
         let lm_head = candle_nn::linear_no_bias(cfg.hidden_size, cfg.vocab_size, vb.pp("lm_head"))
             .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load lm_head", e))?;
 
@@ -160,7 +184,6 @@ impl PaddleOcrVl {
         Ok(Self {
             device,
             dtype,
-            cfg,
             image_cfg,
             tokenizer,
             llm,
@@ -169,9 +192,9 @@ impl PaddleOcrVl {
             projector,
             eos_token_id,
             sep_token_id,
-            image_placeholder_token_id,
             use_chart_recognition: false,
-            assistant_prefix,
+            prefix,
+            suffixes,
             #[cfg(feature = "cuda")]
             _drain_guard,
         })
@@ -208,8 +231,20 @@ impl PaddleOcrVl {
             .collect())
     }
 
+    pub(super) fn preferred_batch_size(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if self.llm.supports_batch_graph() {
+            return super::ernie::MAX_CONTINUOUS_SLOTS;
+        }
+        1
+    }
+
     /// Image-token count used to form padding-free document-parser batches.
     pub(crate) fn recognition_batch_key(&self, image: &RgbImage) -> Option<u64> {
+        #[cfg(feature = "cuda")]
+        if self.llm.supports_batch_graph() {
+            return Some(0);
+        }
         let patch = self.image_cfg.patch_size as u32;
         let merge = self.image_cfg.merge_size;
         let factor = patch.checked_mul(merge as u32)?;
@@ -353,44 +388,6 @@ impl PaddleOcrVl {
             self.dtype,
         )?;
 
-        // 2. Build prompts for each sample
-        let mut all_input_ids: Vec<Vec<u32>> = Vec::with_capacity(batch_size);
-        let mut all_image_token_counts: Vec<usize> = Vec::with_capacity(batch_size);
-
-        for (i, task) in tasks.iter().enumerate() {
-            let (t, h, w) = image_inputs.image_grid_thw[i];
-            let image_token_count =
-                (t * h * w) / (self.image_cfg.merge_size * self.image_cfg.merge_size);
-            all_image_token_counts.push(image_token_count);
-
-            let prefix = "<|begin_of_sentence|>User: <|IMAGE_START|>";
-            let suffix = format!("<|IMAGE_END|>{}\n{}", task.prompt(), self.assistant_prefix);
-
-            let prefix_enc =
-                self.tokenizer
-                    .encode(prefix, false)
-                    .map_err(|e| Error::InvalidInput {
-                        message: format!("tokenizer encode failed: {e}"),
-                    })?;
-            let suffix_enc =
-                self.tokenizer
-                    .encode(suffix.as_str(), false)
-                    .map_err(|e| Error::InvalidInput {
-                        message: format!("tokenizer encode failed: {e}"),
-                    })?;
-
-            let mut input_ids =
-                Vec::with_capacity(prefix_enc.len() + image_token_count + suffix_enc.len());
-            input_ids.extend_from_slice(prefix_enc.get_ids());
-            input_ids.extend(std::iter::repeat_n(
-                self.image_placeholder_token_id,
-                image_token_count,
-            ));
-            input_ids.extend_from_slice(suffix_enc.get_ids());
-            all_input_ids.push(input_ids);
-        }
-
-        // 3. Compute vision features
         let vision_feats = self
             .vision
             .forward(&image_inputs.pixel_values, &image_inputs.image_grid_thw)?;
@@ -398,110 +395,51 @@ impl PaddleOcrVl {
             .projector
             .forward(&vision_feats, &image_inputs.image_grid_thw)?;
 
-        // 4. Build embeddings per sample
-        let seq_lens: Vec<usize> = all_input_ids.iter().map(|ids| ids.len()).collect();
-        let Some(&max_seq_len) = seq_lens.iter().max() else {
-            return Err(Error::InvalidInput {
-                message: "PaddleOCR-VL: empty batch is not supported".to_string(),
-            });
-        };
-
-        let mut batch_embeds: Vec<Tensor> = Vec::with_capacity(batch_size);
-        let mut rope_deltas: Vec<i64> = Vec::with_capacity(batch_size);
-        let mut batch_position_ids: Vec<Tensor> = Vec::with_capacity(batch_size);
-        let mut embed_offset = 0usize;
-
-        for (i, input_ids) in all_input_ids.iter().enumerate() {
-            let seq_len = input_ids.len();
-            let pad_len = max_seq_len - seq_len;
-            let image_token_count = all_image_token_counts[i];
-
-            // Get image embeddings for this sample
-            let image_embeds = image_embeds_all
-                .narrow(0, embed_offset, image_token_count)
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "narrow image embeds", e))?;
-            embed_offset += image_token_count;
-
-            // Embed tokens
-            let input_ids_t = Tensor::new(input_ids.clone(), &self.device)
-                .and_then(|t| t.reshape((1, seq_len)))
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "create input_ids", e))?;
-            let mut inputs_embeds = self.llm.embed(&input_ids_t)?;
-
-            // Fuse image embeddings
-            let first_img_pos = input_ids
-                .iter()
-                .position(|&id| id == self.cfg.image_token_id);
-            if let Some(first_pos) = first_img_pos {
-                let image_end = first_pos + image_token_count;
-                let mut parts: Vec<Tensor> = Vec::with_capacity(3);
-
-                if first_pos > 0 {
-                    parts.push(inputs_embeds.narrow(1, 0, first_pos).map_err(|e| {
-                        candle_to_ocr_inference("PaddleOCR-VL", "narrow prefix", e)
-                    })?);
-                }
-                parts.push(
-                    image_embeds
-                        .unsqueeze(0)
-                        .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "unsqueeze img", e))?,
-                );
-                if image_end < seq_len {
-                    parts.push(
-                        inputs_embeds
-                            .narrow(1, image_end, seq_len - image_end)
-                            .map_err(|e| {
-                                candle_to_ocr_inference("PaddleOCR-VL", "narrow suffix", e)
-                            })?,
-                    );
-                }
-
-                let refs: Vec<&Tensor> = parts.iter().collect();
-                inputs_embeds = Tensor::cat(&refs, 1)
-                    .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "cat embeds", e))?;
-            }
-
-            // Left-pad if needed
-            if pad_len > 0 {
-                let pad = Tensor::zeros(
-                    (1, pad_len, self.cfg.hidden_size),
-                    inputs_embeds.dtype(),
-                    &self.device,
-                )
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "create pad", e))?;
-                inputs_embeds = Tensor::cat(&[&pad, &inputs_embeds], 1)
-                    .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "cat pad", e))?;
-            }
-            batch_embeds.push(inputs_embeds);
-
-            // Position IDs
-            let (pos_ids, delta) = get_rope_index(
-                &self.cfg,
-                input_ids,
-                &[image_inputs.image_grid_thw[i]],
-                &self.device,
-            )?;
-            rope_deltas.push(delta);
-
-            let pos_ids = if pad_len > 0 {
-                let pad_pos = Tensor::zeros((3, 1, pad_len), DType::I64, &self.device)
-                    .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "create pad pos", e))?;
-                Tensor::cat(&[&pad_pos, &pos_ids], 2)
-                    .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "cat pad pos", e))?
-            } else {
-                pos_ids
-            };
-            batch_position_ids.push(pos_ids);
+        let mut offset = 0;
+        let mut prompts = Vec::with_capacity(batch_size);
+        for (&task, &(time, height, width)) in tasks.iter().zip(&image_inputs.image_grid_thw) {
+            let merge = self.image_cfg.merge_size;
+            let grid = (time, height / merge, width / merge);
+            let image_tokens = grid.0 * grid.1 * grid.2;
+            let visual = image_embeds_all.narrow(0, offset, image_tokens)?;
+            offset += image_tokens;
+            prompts.push(PreparedPrompt::new(
+                &self.prefix,
+                &visual,
+                &self.suffixes[&task],
+                grid,
+            )?);
         }
-
-        // 5. Stack batched tensors
-        let batch_refs: Vec<&Tensor> = batch_embeds.iter().collect();
-        let inputs_embeds = Tensor::cat(&batch_refs, 0)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "stack embeds", e))?;
-
-        let pos_refs: Vec<&Tensor> = batch_position_ids.iter().collect();
-        let position_ids = Tensor::cat(&pos_refs, 1)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "stack pos", e))?;
+        let seq_lens = prompts
+            .iter()
+            .map(|p| p.embeddings.dim(1))
+            .collect::<candle_core::Result<Vec<_>>>()?;
+        let &max_seq_len = seq_lens
+            .iter()
+            .max()
+            .ok_or_else(|| Error::invalid_input("PaddleOCR-VL: empty batch"))?;
+        #[cfg(feature = "cuda")]
+        if batch_size > 1
+            && step_top.is_none()
+            && let Some(capacity) = self.llm.batch_capacity(max_seq_len, max_new_tokens)
+        {
+            return self.llm.generate_continuous(
+                &prompts,
+                max_new_tokens,
+                capacity,
+                &self.lm_head,
+                |token| token == self.eos_token_id || Some(token) == self.sep_token_id,
+            );
+        }
+        let mut embeddings = Vec::with_capacity(batch_size);
+        let mut positions = Vec::with_capacity(batch_size);
+        for (prompt, &length) in prompts.iter().zip(&seq_lens) {
+            let pad = max_seq_len - length;
+            embeddings.push(prompt.embeddings.pad_with_zeros(1, pad, 0)?);
+            positions.push(prompt.positions.pad_with_zeros(2, pad, 0)?);
+        }
+        let inputs_embeds = Tensor::cat(&embeddings, 0)?;
+        let position_ids = Tensor::cat(&positions, 1)?;
 
         // 6. Create attention mask
         let mask = if batch_size == 1 {
@@ -546,11 +484,7 @@ impl PaddleOcrVl {
         // 9. Autoregressive decode
         let mut generated: Vec<Vec<u32>> = vec![Vec::new(); batch_size];
         let mut finished: Vec<bool> = vec![false; batch_size];
-        let mut positions: Vec<i64> = seq_lens
-            .iter()
-            .zip(&rope_deltas)
-            .map(|(&len, &d)| (len as i64) + d)
-            .collect();
+        let mut positions: Vec<_> = prompts.iter().map(|prompt| prompt.next_position).collect();
 
         // Left-padding lengths per row, and current KV-cache length (grows by one
         // each decode step). Used to mask out padding KV during generation so a
@@ -667,124 +601,117 @@ impl PaddleOcrVl {
     }
 }
 
-fn get_rope_index(
-    cfg: &PaddleOcrVlConfig,
-    input_ids: &[u32],
-    image_grid_thw: &[(usize, usize, usize)],
-    device: &Device,
-) -> Result<(Tensor, i64), Error> {
-    let spatial_merge_size = cfg.vision_config.spatial_merge_size;
-    if spatial_merge_size == 0 {
-        return Err(Error::Config {
-            message: "PaddleOCR-VL: vision_config.spatial_merge_size must be > 0".to_string(),
-        });
-    }
-
-    let mut image_count = 0usize;
-    for i in 0..input_ids.len().saturating_sub(1) {
-        if input_ids[i] == cfg.vision_start_token_id && input_ids[i + 1] == cfg.image_token_id {
-            image_count += 1;
-        }
-        if input_ids[i] == cfg.vision_start_token_id && input_ids[i + 1] == cfg.video_token_id {
-            return Err(Error::InvalidInput {
-                message: "PaddleOCR-VL: video inputs are not supported".to_string(),
-            });
-        }
-    }
-    if image_count != image_grid_thw.len() {
-        return Err(Error::InvalidInput {
-            message: format!(
-                "PaddleOCR-VL: image count mismatch between prompt ({image_count}) and image_grid_thw ({})",
-                image_grid_thw.len()
-            ),
-        });
-    }
-
-    let mut positions: Vec<[i64; 3]> = Vec::with_capacity(input_ids.len());
-    let mut st = 0usize;
-    let mut current_max: i64 = -1;
-
-    for (image_idx, &(t, h, w)) in image_grid_thw.iter().enumerate() {
-        let ed = input_ids[st..]
-            .iter()
-            .position(|&id| id == cfg.image_token_id)
-            .map(|p| st + p)
-            .ok_or_else(|| Error::InvalidInput {
-                message: format!(
-                    "PaddleOCR-VL: expected image token for image[{image_idx}] but none found"
-                ),
-            })?;
-
-        let st_idx = current_max + 1;
-        let text_len = ed - st;
-        for i in 0..text_len {
-            let p = st_idx + i as i64;
-            positions.push([p, p, p]);
-            current_max = current_max.max(p);
-        }
-
-        let llm_t = t as i64;
-        let llm_h = (h / spatial_merge_size) as i64;
-        let llm_w = (w / spatial_merge_size) as i64;
-        let vision_base = st_idx + text_len as i64;
-
-        for _tt in 0..llm_t {
-            for hh in 0..llm_h {
-                for ww in 0..llm_w {
-                    let t_pos = vision_base;
-                    let h_pos = vision_base + hh;
-                    let w_pos = vision_base + ww;
-                    positions.push([t_pos, h_pos, w_pos]);
-                    current_max = current_max.max(t_pos).max(h_pos).max(w_pos);
+impl PreparedPrompt {
+    fn new(
+        prefix: &Tensor,
+        visual: &Tensor,
+        suffix: &Tensor,
+        (time, height, width): (usize, usize, usize),
+    ) -> Result<Self, Error> {
+        let embeddings = Tensor::cat(&[prefix, visual, suffix], 0)?.unsqueeze(0)?;
+        let seq = embeddings.dim(1)?;
+        let prefix_len = prefix.dim(0)? as i64;
+        let text_start = prefix_len + height.max(width) as i64;
+        let next_position = text_start + suffix.dim(0)? as i64;
+        // Image time coordinates are fixed at the start of the visual span.
+        // Text uses the same scalar position on all axes.
+        let mut ids = Vec::with_capacity(3 * seq);
+        for axis in 0..3 {
+            ids.extend(0..prefix_len);
+            for _ in 0..time {
+                for y in 0..height {
+                    for x in 0..width {
+                        let spatial = match axis {
+                            0 => 0,
+                            1 => y,
+                            _ => x,
+                        };
+                        ids.push(prefix_len + spatial as i64);
+                    }
                 }
             }
+            ids.extend(text_start..next_position);
         }
-
-        st = ed + (llm_t as usize) * (llm_h as usize) * (llm_w as usize);
+        let positions = Tensor::from_vec(ids, (3, 1, seq), prefix.device())?;
+        Ok(Self {
+            embeddings,
+            positions,
+            next_position,
+        })
     }
-
-    let st_idx = current_max + 1;
-    for i in st..input_ids.len() {
-        let p = st_idx + (i - st) as i64;
-        positions.push([p, p, p]);
-        current_max = p;
-    }
-
-    if positions.len() != input_ids.len() {
-        return Err(Error::InvalidInput {
-            message: format!(
-                "PaddleOCR-VL: rope position ids length mismatch: got {}, expected {}",
-                positions.len(),
-                input_ids.len()
-            ),
-        });
-    }
-
-    let mut pos_ids: Vec<i64> = vec![0; 3 * input_ids.len()];
-    let len = input_ids.len();
-    for (i, v) in positions.iter().enumerate() {
-        pos_ids[i] = v[0];
-        pos_ids[len + i] = v[1];
-        pos_ids[2 * len + i] = v[2];
-    }
-
-    let rope_deltas = (current_max + 1) - (input_ids.len() as i64);
-
-    let position_ids = Tensor::from_vec(pos_ids, (3usize, 1usize, input_ids.len()), device)
-        .map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "PaddleOCR-VL: build position_ids tensor failed",
-                e,
-            )
-        })?;
-
-    Ok((position_ids, rope_deltas))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA and PADDLEOCRVL_MODEL_DIR pointing to a PaddleOCR-VL checkpoint"]
+    fn continuous_decode_matches_individual_crops() -> Result<(), Error> {
+        let checkpoint =
+            std::env::var_os("PADDLEOCRVL_MODEL_DIR").expect("set PADDLEOCRVL_MODEL_DIR");
+        let model = PaddleOcrVl::from_dir(checkpoint, Device::new_cuda(0)?)?;
+        assert!(model.llm.supports_batch_graph());
+        let source = image::load_from_memory(include_bytes!(
+            "../../../tests/fixtures/table_figure_160.png"
+        ))
+        .unwrap()
+        .to_rgb8();
+        let images: Vec<_> = (0..9)
+            .map(|i| {
+                image::imageops::resize(
+                    &source,
+                    336 + 28 * i,
+                    336,
+                    image::imageops::FilterType::Triangle,
+                )
+            })
+            .collect();
+        let tasks: Vec<_> = (0..images.len())
+            .map(|i| {
+                if i % 2 == 0 {
+                    PaddleOcrVlTask::Ocr
+                } else {
+                    PaddleOcrVlTask::Table
+                }
+            })
+            .collect();
+        let expected = images
+            .iter()
+            .zip(&tasks)
+            .map(|(image, task)| {
+                Ok(model
+                    .generate_tokens(std::slice::from_ref(image), std::slice::from_ref(task), 12)?
+                    .remove(0))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        assert_eq!(model.generate_tokens(&images, &tasks, 12)?, expected);
+        // Same eight-slot graph, different first owner, and an unused last slot.
+        assert_eq!(
+            model.generate_tokens(&images[2..], &tasks[2..], 12)?,
+            expected[2..]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn image_positions_resume_after_longest_spatial_axis() -> Result<(), Error> {
+        let text = Tensor::zeros((2, 4), DType::F32, &Device::Cpu)?;
+        let visual = Tensor::zeros((6, 4), DType::F32, &Device::Cpu)?;
+        let prompt = PreparedPrompt::new(&text, &visual, &text, (1, 2, 3))?;
+        let axes = prompt.positions.squeeze(1)?.to_vec2::<i64>()?;
+        assert_eq!(
+            axes,
+            [
+                [0, 1, 2, 2, 2, 2, 2, 2, 5, 6],
+                [0, 1, 2, 2, 2, 3, 3, 3, 5, 6],
+                [0, 1, 2, 3, 4, 2, 3, 4, 5, 6],
+            ]
+        );
+        assert_eq!(prompt.next_position, 7);
+        Ok(())
+    }
 
     #[test]
     fn batched_greedy_matches_row_readbacks() -> candle_core::Result<()> {

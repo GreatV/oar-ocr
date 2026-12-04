@@ -11,8 +11,9 @@ use crate::runtime::decoder_graph::decoder_cache_capacity;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
     CudaGraphDrainGuard, CudaGraphInputs, CudaGraphKvLengths, DecoderCudaGraph,
-    capture_decoder_graph, cuda_graph_error, decoder_attention_is_causal,
+    capture_decoder_graph, cuda_graph_error,
 };
+use crate::runtime::layers::{ParallelLinear, silu_mul};
 use crate::runtime::tensor::rope_native;
 use crate::utils::candle_to_ocr_inference;
 #[cfg(feature = "cuda")]
@@ -22,31 +23,29 @@ use candle_nn::{Linear, Module};
 use std::cell::RefCell;
 
 #[cfg(feature = "cuda")]
+mod batch;
+#[cfg(feature = "cuda")]
+pub(super) const MAX_CONTINUOUS_SLOTS: usize = 8;
+#[cfg(feature = "cuda")]
 const PADDLE_DECODE_CACHE_LEN: usize = 16_384;
 
 #[derive(Debug, Clone)]
 struct Ernie4_5Mlp {
-    gate_proj: candle_nn::Linear,
-    up_proj: candle_nn::Linear,
+    gate_up_proj: ParallelLinear<2>,
     down_proj: candle_nn::Linear,
 }
 
 impl Ernie4_5Mlp {
     fn load(cfg: &PaddleOcrVlConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
-        let gate_proj = candle_nn::linear_b(
+        let gate_up_proj = ParallelLinear::load_with_bias(
             cfg.hidden_size,
-            cfg.intermediate_size,
+            [
+                ("gate_proj", cfg.intermediate_size),
+                ("up_proj", cfg.intermediate_size),
+            ],
             cfg.use_bias,
-            vb.pp("gate_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load gate_proj", e))?;
-        let up_proj = candle_nn::linear_b(
-            cfg.hidden_size,
-            cfg.intermediate_size,
-            cfg.use_bias,
-            vb.pp("up_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load up_proj", e))?;
+            vb.clone(),
+        )?;
         let down_proj = candle_nn::linear_b(
             cfg.intermediate_size,
             cfg.hidden_size,
@@ -55,25 +54,14 @@ impl Ernie4_5Mlp {
         )
         .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load down_proj", e))?;
         Ok(Self {
-            gate_proj,
-            up_proj,
+            gate_up_proj,
             down_proj,
         })
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
-        let gate = self
-            .gate_proj
-            .forward(xs)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "mlp gate_proj", e))?;
-        let gate = candle_nn::ops::silu(&gate)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "mlp silu", e))?;
-        let up = self
-            .up_proj
-            .forward(xs)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "mlp up_proj", e))?;
-        let prod =
-            (&gate * &up).map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "mlp gate*up", e))?;
+        let [gate, up] = self.gate_up_proj.forward(xs)?;
+        let prod = silu_mul(&gate, &up)?;
         self.down_proj
             .forward(&prod)
             .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "mlp down_proj", e))
@@ -82,9 +70,7 @@ impl Ernie4_5Mlp {
 
 #[derive(Debug)]
 struct Ernie4_5Attention {
-    q_proj: candle_nn::Linear,
-    k_proj: candle_nn::Linear,
-    v_proj: candle_nn::Linear,
+    qkv_proj: ParallelLinear<3>,
     o_proj: candle_nn::Linear,
     num_heads: usize,
     num_kv_heads: usize,
@@ -96,27 +82,17 @@ struct Ernie4_5Attention {
 
 impl Ernie4_5Attention {
     fn load(cfg: &PaddleOcrVlConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
-        let q_proj = candle_nn::linear_b(
+        let kv_width = cfg.num_key_value_heads * cfg.head_dim;
+        let qkv_proj = ParallelLinear::load_with_bias(
             cfg.hidden_size,
-            cfg.num_attention_heads * cfg.head_dim,
+            [
+                ("q_proj", cfg.num_attention_heads * cfg.head_dim),
+                ("k_proj", kv_width),
+                ("v_proj", kv_width),
+            ],
             cfg.use_bias,
-            vb.pp("q_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load q_proj", e))?;
-        let k_proj = candle_nn::linear_b(
-            cfg.hidden_size,
-            cfg.num_key_value_heads * cfg.head_dim,
-            cfg.use_bias,
-            vb.pp("k_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load k_proj", e))?;
-        let v_proj = candle_nn::linear_b(
-            cfg.hidden_size,
-            cfg.num_key_value_heads * cfg.head_dim,
-            cfg.use_bias,
-            vb.pp("v_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load v_proj", e))?;
+            vb.clone(),
+        )?;
         let o_proj = candle_nn::linear_b(
             cfg.num_attention_heads * cfg.head_dim,
             cfg.hidden_size,
@@ -143,9 +119,7 @@ impl Ernie4_5Attention {
         let kv_cache = TrimmableKvCache::new(2, 16384);
 
         Ok(Self {
-            q_proj,
-            k_proj,
-            v_proj,
+            qkv_proj,
             o_proj,
             num_heads: cfg.num_attention_heads,
             num_kv_heads: cfg.num_key_value_heads,
@@ -166,33 +140,14 @@ impl Ernie4_5Attention {
             .dims3()
             .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "attn hidden_states dims3", e))?;
 
-        let q = self
-            .q_proj
-            .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "attn q_proj", e))?
-            .reshape((b, seq_len, self.num_heads, self.head_dim))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "attn q reshape", e))?
-            .transpose(1, 2)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "attn q transpose", e))?;
-
-        let k = self
-            .k_proj
-            .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "attn k_proj", e))?
-            .reshape((b, seq_len, self.num_kv_heads, self.head_dim))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "attn k reshape", e))?
-            .transpose(1, 2)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "attn k transpose", e))?;
-
-        let v = self
-            .v_proj
-            .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "attn v_proj", e))?
-            .reshape((b, seq_len, self.num_kv_heads, self.head_dim))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "attn v reshape", e))?
-            .transpose(1, 2)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "attn v transpose", e))?;
-
+        let [q, k, v] = self.qkv_proj.forward(hidden_states)?;
+        let as_heads = |x: Tensor, heads| {
+            x.reshape((b, seq_len, heads, self.head_dim))?
+                .transpose(1, 2)
+        };
+        let q = as_heads(q, self.num_heads)?;
+        let k = as_heads(k, self.num_kv_heads)?;
+        let v = as_heads(v, self.num_kv_heads)?;
         let q = rope_native(&q, cos, sin, "PaddleOCR-VL")?;
         let k = rope_native(&k, cos, sin, "PaddleOCR-VL")?;
 
@@ -272,8 +227,8 @@ impl Ernie4_5Attention {
     fn prepare_dynamic_cache(&self, query_len: usize, cache_len: usize) -> Result<(), Error> {
         let template = Tensor::zeros(
             (1, self.num_kv_heads, query_len, self.head_dim),
-            self.k_proj.weight().dtype(),
-            self.k_proj.weight().device(),
+            self.qkv_proj.weight().dtype(),
+            self.qkv_proj.weight().device(),
         )
         .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "dynamic KV template", e))?;
         self.kv_cache
@@ -317,33 +272,15 @@ impl Ernie4_5Attention {
             candle_to_ocr_inference("PaddleOCR-VL", "dynamic value cache append", e)
         })?;
 
-        let q = q
-            .squeeze(0)
-            .and_then(|q| q.transpose(0, 1))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "dynamic Q layout", e))?;
-        let cache_k = cache_k
-            .squeeze(0)
-            .and_then(|k| k.transpose(0, 1))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "dynamic K layout", e))?;
-        let cache_v = cache_v
-            .squeeze(0)
-            .and_then(|v| v.transpose(0, 1))
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "dynamic V layout", e))?;
-        let attn = candle_flash_attn::flash_attn_varlen(
+        let attn = crate::attention::dynamic_decode_attention(
             &q,
             &cache_k,
             &cache_v,
             query_lengths,
             kv_lengths,
-            query_len,
-            cache_len,
-            self.scaling as f32,
-            decoder_attention_is_causal(query_len),
-        )
-        .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "dynamic flash attention", e))?
-        .transpose(0, 1)
-        .and_then(|attn| attn.unsqueeze(0))
-        .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "dynamic attention layout", e))?;
+            None,
+            self.scaling,
+        )?;
         self.project_attention_output(&attn, batch, query_len)
     }
 
@@ -409,19 +346,20 @@ impl Ernie4_5DecoderLayer {
         let attn_out = self
             .self_attn
             .forward(&hidden_states, cos, sin, causal_mask)?;
-        let hidden_states = (&residual + &attn_out)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "llm attn residual add", e))?;
+        self.finish(&residual, &attn_out)
+    }
 
-        let residual = hidden_states.clone();
-        let hidden_states = self
-            .post_attention_layernorm
-            .forward(&hidden_states)
-            .map_err(|e| {
-                candle_to_ocr_inference("PaddleOCR-VL", "llm post_attention_layernorm", e)
-            })?;
-        let mlp_out = self.mlp.forward(&hidden_states)?;
-        (&residual + &mlp_out)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "llm mlp residual add", e))
+    fn finish(&self, residual: &Tensor, attn: &Tensor) -> Result<Tensor, Error> {
+        let norm = &self.post_attention_layernorm;
+        #[cfg(feature = "cuda")]
+        if let Some((sum, normalized)) =
+            crate::runtime::layers::fused_residual_norm(residual, attn, norm.weight(), norm.eps())?
+        {
+            return Ok((sum + self.mlp.forward(&normalized)?)?);
+        }
+        let sum = (residual + attn)?;
+        let mlp = self.mlp.forward(&norm.forward(&sum)?)?;
+        Ok((sum + mlp)?)
     }
 
     #[cfg(feature = "cuda")]
@@ -441,19 +379,7 @@ impl Ernie4_5DecoderLayer {
         let attn_out =
             self.self_attn
                 .forward_dynamic(&hidden_states, cos, sin, query_lengths, kv_lengths)?;
-        let hidden_states = (&residual + &attn_out)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "llm attn residual add", e))?;
-
-        let residual = hidden_states.clone();
-        let hidden_states = self
-            .post_attention_layernorm
-            .forward(&hidden_states)
-            .map_err(|e| {
-                candle_to_ocr_inference("PaddleOCR-VL", "llm post_attention_layernorm", e)
-            })?;
-        let mlp_out = self.mlp.forward(&hidden_states)?;
-        (&residual + &mlp_out)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "llm mlp residual add", e))
+        self.finish(&residual, &attn_out)
     }
 
     fn clear_kv_cache(&self) {
@@ -477,6 +403,8 @@ pub struct Ernie4_5Model {
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
     decode_graph: RefCell<Option<DecoderCudaGraph<CudaGraphInputs>>>,
+    #[cfg(feature = "cuda")]
+    batch_graphs: RefCell<std::collections::BTreeMap<usize, DecoderCudaGraph<batch::BatchInputs>>>,
     embed_tokens: candle_nn::Embedding,
     layers: Vec<Ernie4_5DecoderLayer>,
     norm: candle_nn::RmsNorm,
@@ -495,6 +423,7 @@ impl Ernie4_5Model {
             self.cuda_graphs = enabled;
             if !enabled {
                 self.invalidate_cuda_graph();
+                self.clear_batch_graphs();
             }
         }
         #[cfg(not(feature = "cuda"))]
@@ -522,6 +451,8 @@ impl Ernie4_5Model {
             cuda_graphs: true,
             #[cfg(feature = "cuda")]
             decode_graph: RefCell::new(None),
+            #[cfg(feature = "cuda")]
+            batch_graphs: Default::default(),
             embed_tokens,
             layers,
             norm,
@@ -544,6 +475,11 @@ impl Ernie4_5Model {
         position_ids: &Tensor,
         causal_mask: Option<&Tensor>,
     ) -> Result<Tensor, Error> {
+        // A one-token step after prefill is text: all three MRoPE axes agree.
+        if inputs_embeds.dim(1)? == 1 {
+            let (cos, sin) = self.text_angles(&position_ids.get(0)?, inputs_embeds.dtype())?;
+            return self.forward_prepared(inputs_embeds, &cos, &sin, causal_mask);
+        }
         let (cos, sin) = self
             .rotary
             .forward_multi_axis(position_ids, inputs_embeds.dtype())?;
@@ -552,6 +488,23 @@ impl Ernie4_5Model {
         let sin = select_rope_sections(&sin, &self.mrope_section, 3)?;
 
         self.forward_prepared(inputs_embeds, &cos, &sin, causal_mask)
+    }
+
+    fn text_angles(
+        &self,
+        positions: &Tensor,
+        dtype: candle_core::DType,
+    ) -> Result<(Tensor, Tensor), Error> {
+        let RotaryEmbedding::Dynamic { inv_freq, .. } = &self.rotary;
+        let freqs = positions
+            .to_dtype(candle_core::DType::F32)?
+            .unsqueeze(2)?
+            .broadcast_mul(inv_freq)?;
+        let angles = Tensor::cat(&[&freqs, &freqs], 2)?.unsqueeze(1)?;
+        Ok((
+            angles.cos()?.to_dtype(dtype)?,
+            angles.sin()?.to_dtype(dtype)?,
+        ))
     }
 
     fn forward_prepared(
@@ -603,11 +556,7 @@ impl Ernie4_5Model {
         query_lengths: &Tensor,
         kv_lengths: &Tensor,
     ) -> Result<Tensor, Error> {
-        let (cos, sin) = self
-            .rotary
-            .forward_multi_axis(position_ids, inputs_embeds.dtype())?;
-        let cos = select_rope_sections(&cos, &self.mrope_section, 3)?;
-        let sin = select_rope_sections(&sin, &self.mrope_section, 3)?;
+        let (cos, sin) = self.text_angles(&position_ids.get(0)?, inputs_embeds.dtype())?;
         let mut hidden_states = inputs_embeds.clone();
         for layer in &self.layers {
             hidden_states =
@@ -779,6 +728,13 @@ impl Ernie4_5Model {
         }
     }
 
+    #[cfg(feature = "cuda")]
+    fn clear_batch_graphs(&self) {
+        for graph in std::mem::take(&mut *self.batch_graphs.borrow_mut()).into_values() {
+            graph.dispose();
+        }
+    }
+
     pub(crate) fn invalidate_ar_cuda_graph(&self) {
         #[cfg(feature = "cuda")]
         self.invalidate_cuda_graph();
@@ -804,5 +760,6 @@ impl Drop for Ernie4_5Model {
         // A cached graph must go through dispose: plainly dropping it returns
         // graph-bound buffers to the allocator and poisons it.
         self.invalidate_cuda_graph();
+        self.clear_batch_graphs();
     }
 }

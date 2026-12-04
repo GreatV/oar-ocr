@@ -539,11 +539,23 @@ impl PpDocLayout {
             options,
         )?;
         candidates = filter_candidates(candidates, image.width(), image.height(), options);
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
         let masks = output
             .masks
-            .map(|m| m.squeeze(0).and_then(|m| m.to_vec3::<f32>()))
+            .map(|masks| -> candle_core::Result<_> {
+                let indices = candidates
+                    .iter()
+                    .map(|c| c.query as u32)
+                    .collect::<Vec<_>>();
+                let indices = Tensor::new(indices, masks.device())?;
+                let masks = masks.squeeze(0)?.index_select(&indices, 0)?.gt(0.0f32)?;
+                let (_, height, width) = masks.dims3()?;
+                Ok((masks.flatten_all()?.to_vec1::<u8>()?, width, height))
+            })
             .transpose()
-            .map_err(|e| infer_err("instance masks to host", e))?;
+            .map_err(|e| infer_err("gather binary instance masks", e))?;
         // PaddleX uses xmax - ymin to select its custom-vertex distance.
         let max_box_width = candidates
             .iter()
@@ -551,34 +563,24 @@ impl PpDocLayout {
             .fold(f64::NEG_INFINITY, f64::max);
         let mut predicted = Vec::with_capacity(candidates.len());
         let mut previous = None;
-        for mut candidate in candidates {
-            let polygon = masks
-                .as_ref()
-                .and_then(|m| m.get(candidate.query))
-                .map(|mask| {
-                    let height = mask.len();
-                    let width = mask.first().map_or(0, Vec::len);
-                    // The exported Paddle detector thresholds mask probabilities at 0.5.
-                    let binary: Vec<_> = mask
-                        .iter()
-                        .flatten()
-                        .map(|&v| u8::from(sigmoid(v) > 0.5))
-                        .collect();
-                    let polygon = mask_polygon(
-                        &binary,
-                        width,
-                        height,
-                        candidate.bbox,
-                        image.dimensions(),
-                        max_box_width,
-                    );
-                    normalize_polygon(
-                        candidate.bbox,
-                        polygon,
-                        options.shape_mode,
-                        previous.as_ref(),
-                    )
-                });
+        for (index, mut candidate) in candidates.into_iter().enumerate() {
+            let polygon = masks.as_ref().map(|(bytes, width, height)| {
+                let area = width * height;
+                let polygon = mask_polygon(
+                    &bytes[index * area..(index + 1) * area],
+                    *width,
+                    *height,
+                    candidate.bbox,
+                    image.dimensions(),
+                    max_box_width,
+                );
+                normalize_polygon(
+                    candidate.bbox,
+                    polygon,
+                    options.shape_mode,
+                    previous.as_ref(),
+                )
+            });
             previous = polygon.clone();
             if options.clip_boxes {
                 candidate.bbox = [
