@@ -3,9 +3,8 @@ use super::processing::{MonkeyOcrV2ImageInputs, prepare_image, preprocess_image}
 use super::vision::MonkeyOcrV2VisionModel;
 use crate::backbones::sdar::{SdarKvCache, SdarModel};
 use crate::error::Error;
-#[cfg(feature = "cuda")]
-use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32};
-use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
+use crate::runtime::sampling::select_greedy_token as select_greedy;
+use crate::utils::candle_to_ocr_inference;
 use candle_core::{DType, Device, IndexOp, Tensor};
 use image::RgbImage;
 use std::path::Path;
@@ -501,35 +500,7 @@ fn validate_generation_length(
 }
 
 fn select_greedy_token(logits: &Tensor) -> Result<u32, Error> {
-    #[cfg(feature = "cuda")]
-    if logits.device().is_cuda() && matches!(logits.dtype(), DType::BF16 | DType::F32) {
-        let vocab_size = logits.elem_count();
-        let logits = logits
-            .reshape((1, vocab_size))
-            .and_then(|logits| logits.contiguous())
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "reshape GPU logits", e))?;
-        let tokens = match logits.dtype() {
-            DType::BF16 => logits.apply_op1_no_bwd(&ArgmaxFirstBf16),
-            DType::F32 => logits.apply_op1_no_bwd(&ArgmaxFirstF32),
-            _ => unreachable!("dtype checked above"),
-        }
-        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "stable GPU argmax", e))?;
-        return tokens
-            .i(0)
-            .and_then(|token| token.to_scalar::<u32>())
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "copy selected token", e));
-    }
-
-    logits
-        .argmax(candle_core::D::Minus1)
-        .and_then(|token| token.to_scalar::<u32>())
-        .map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "MonkeyOCRv2 greedy argmax",
-                e,
-            )
-        })
+    select_greedy(logits, MODEL_NAME)
 }
 
 #[cfg(test)]

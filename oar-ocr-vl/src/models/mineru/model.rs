@@ -4,23 +4,19 @@ use super::vision::Qwen2VlVisionModel;
 use crate::attention::{
     combine_masks, create_causal_mask, create_generation_mask_if_needed, create_left_padding_mask,
 };
+use crate::backbones::qwen_vl_processing::{build_mrope_position_ids, expand_image_tokens};
 use crate::backbones::qwen2_vl::Qwen2VlTextModel;
 use crate::error::Error;
 #[cfg(feature = "cuda")]
-use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32, MaskTokenIds};
-#[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::CudaGraphDrainGuard;
-use crate::runtime::sampling::sample_from_probs;
-use crate::runtime::sampling::{apply_repetition_penalty, argmax_token};
+use crate::runtime::sampling::{GenerationConfig, SamplingParams, select_next_token};
 pub use crate::runtime::trace::GenerationTrace;
 use crate::runtime::trace::top3;
 use crate::structure::LayoutElementType;
-use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
+use crate::utils::candle_to_ocr_inference;
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Linear, Module, VarBuilder, linear_no_bias};
 use image::RgbImage;
-use serde::Deserialize;
-use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -111,33 +107,6 @@ pub struct MinerU {
     // free may stash (see CudaGraphDrainGuard).
     #[cfg(feature = "cuda")]
     _drain_guard: CudaGraphDrainGuard,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum MinerUEosTokenId {
-    Single(u32),
-    Multi(Vec<u32>),
-}
-
-#[derive(Debug, Deserialize)]
-struct MinerUGenerationConfig {
-    #[serde(default)]
-    do_sample: Option<bool>,
-    #[serde(default)]
-    temperature: Option<f32>,
-    #[serde(default)]
-    top_p: Option<f32>,
-    #[serde(default)]
-    top_k: Option<u32>,
-    #[serde(default)]
-    repetition_penalty: Option<f32>,
-    #[serde(default)]
-    no_repeat_ngram_size: Option<usize>,
-    #[serde(default)]
-    eos_token_id: Option<MinerUEosTokenId>,
-    #[serde(default)]
-    pad_token_id: Option<u32>,
 }
 
 impl MinerU {
@@ -243,10 +212,7 @@ impl MinerU {
         let mut eos_token_ids = vec![cfg.eos_token_id];
         if let Some(gen_cfg) = &gen_cfg {
             if let Some(eos) = &gen_cfg.eos_token_id {
-                match eos {
-                    MinerUEosTokenId::Single(id) => eos_token_ids.push(*id),
-                    MinerUEosTokenId::Multi(ids) => eos_token_ids.extend(ids.iter().copied()),
-                }
+                eos.extend_into(&mut eos_token_ids);
             }
             if let Some(pad) = gen_cfg.pad_token_id {
                 eos_token_ids.push(pad);
@@ -428,8 +394,12 @@ impl MinerU {
                     message: format!("MinerU2.5: tokenizer encode failed: {e}"),
                 })?;
 
-            let input_ids =
-                expand_image_tokens(enc.get_ids(), self.image_token_id, &[image_token_count])?;
+            let input_ids = expand_image_tokens(
+                enc.get_ids(),
+                self.image_token_id,
+                &[image_token_count],
+                "MinerU2.5",
+            )?;
             all_input_ids.push(input_ids);
         }
 
@@ -542,13 +512,14 @@ impl MinerU {
             }
             batch_embeds.push(inputs_embeds);
 
-            let (pos_ids, delta) = get_rope_index(
-                &self.cfg,
+            let (pos_ids, delta) = build_mrope_position_ids(
                 input_ids,
                 &[image_inputs.image_grid_thw[i]],
-                self.vision_start_token_id,
-                self.video_token_id,
                 self.spatial_merge_size,
+                self.cfg.image_token_id,
+                Some((self.vision_start_token_id, Some(self.video_token_id))),
+                true,
+                "MinerU2.5",
                 &self.device,
             )?;
             rope_deltas.push(delta);
@@ -666,7 +637,13 @@ impl MinerU {
                 if finished[i] {
                     next_tokens.push(0);
                 } else {
-                    let tok = select_next_token(logits, &history_tokens[i], &sampling_params)?;
+                    let tok = select_next_token(
+                        "MinerU2.5",
+                        logits,
+                        &history_tokens[i],
+                        None,
+                        &sampling_params,
+                    )?;
                     if self.eos_token_ids.contains(&tok) {
                         finished[i] = true;
                     } else {
@@ -805,7 +782,7 @@ fn build_prompt(instruction: &str) -> String {
     )
 }
 
-fn load_generation_config(path: impl AsRef<Path>) -> Result<Option<MinerUGenerationConfig>, Error> {
+fn load_generation_config(path: impl AsRef<Path>) -> Result<Option<GenerationConfig>, Error> {
     crate::runtime::checkpoint::load_optional_json_config(
         path,
         "MinerU2.5",
@@ -818,530 +795,28 @@ mod batch;
 #[cfg(feature = "cuda")]
 use batch::RegionPrompt;
 
-struct SamplingParams {
-    repetition_penalty: f32,
-    no_repeat_ngram_size: usize,
-    do_sample: bool,
-    temperature: f32,
-    top_p: f32,
-    top_k: usize,
-    #[cfg(feature = "cuda")]
-    gpu_greedy_sampling: bool,
-}
-
-impl SamplingParams {
-    fn is_greedy(&self) -> bool {
-        !self.do_sample || self.top_k == 1
-    }
-}
-
-fn select_next_token(
-    logits: &Tensor,
-    history: &[u32],
-    params: &SamplingParams,
-) -> Result<u32, Error> {
-    // The official MinerU generation config uses top_k=1 and
-    // repetition_penalty=1, so decoding is greedy even though do_sample=true.
-    // Keep the full vocabulary on-device for that common path. The custom
-    // reduction preserves the CPU loop's lowest-index tie break, and the
-    // sparse mask retains no-repeat-ngram semantics exactly.
-    #[cfg(feature = "cuda")]
-    if params.gpu_greedy_sampling
-        && logits.device().is_cuda()
-        && params.is_greedy()
-        && params.repetition_penalty <= 1.0
-        && matches!(logits.dtype(), DType::BF16 | DType::F32)
-    {
-        return select_greedy_token_cuda(logits, history, params.no_repeat_ngram_size);
-    }
-
-    // Metal's generic argmax returns a scalar token without downloading and
-    // allocating the full vocabulary on the host. Preserve the CPU processor
-    // path whenever repetition or no-repeat-ngram would modify the logits.
-    if logits.device().is_metal()
-        && params.is_greedy()
-        && params.repetition_penalty <= 1.0
-        && matches!(logits.dtype(), DType::F16 | DType::BF16 | DType::F32)
-        && no_repeat_ngram_banned_tokens(history, params.no_repeat_ngram_size).is_empty()
-    {
-        let not_nan = logits
-            .eq(logits)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "Metal NaN mask", e))?;
-        let neg_inf = Tensor::new(f32::NEG_INFINITY, logits.device())
-            .and_then(|value| value.to_dtype(logits.dtype()))
-            .and_then(|value| value.broadcast_as(logits.dims()))
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "Metal NaN replacement", e))?;
-        return not_nan
-            .where_cond(logits, &neg_inf)
-            .and_then(|logits| logits.argmax(candle_core::D::Minus1))
-            .and_then(|token| token.to_scalar::<u32>())
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "Metal greedy argmax", e));
-    }
-
-    let logits = logits
-        .to_dtype(DType::F32)
-        .map_err(|e| candle_to_ocr_inference("MinerU2.5", "logits cast", e))?
-        .to_device(&Device::Cpu)
-        .map_err(|e| candle_to_ocr_inference("MinerU2.5", "logits to cpu", e))?;
-    let mut logits_vec = logits
-        .to_vec1::<f32>()
-        .map_err(|e| candle_to_ocr_inference("MinerU2.5", "logits to vec", e))?;
-
-    apply_sampling_processors(&mut logits_vec, history, params);
-
-    if params.is_greedy() {
-        return Ok(argmax_token(&logits_vec));
-    }
-
-    let probs = softmax(&logits_vec);
-    if let Some(idx) = sample_from_probs(&probs) {
-        Ok(idx as u32)
-    } else {
-        Ok(argmax_token(&logits_vec))
-    }
-}
-
-#[cfg(feature = "cuda")]
-fn select_greedy_token_cuda(
-    logits: &Tensor,
-    history: &[u32],
-    no_repeat_ngram_size: usize,
-) -> Result<u32, Error> {
-    let vocab_size = logits.elem_count();
-    let logits = logits
-        .reshape((1, vocab_size))
-        .and_then(|logits| logits.contiguous())
-        .map_err(|e| candle_to_ocr_inference("MinerU2.5", "reshape GPU logits", e))?;
-    mask_repeated_ngrams(&logits, history, no_repeat_ngram_size)?;
-    let tokens = match logits.dtype() {
-        DType::BF16 => logits.apply_op1_no_bwd(&ArgmaxFirstBf16),
-        DType::F32 => logits.apply_op1_no_bwd(&ArgmaxFirstF32),
-        dtype => {
-            return Err(Error::Config {
-                message: format!("MinerU2.5: unsupported GPU greedy logits dtype {dtype:?}"),
-            });
-        }
-    }
-    .map_err(|e| candle_to_ocr_inference("MinerU2.5", "stable GPU argmax", e))?;
-    tokens
-        .i(0)
-        .and_then(|token| token.to_scalar::<u32>())
-        .map_err(|e| candle_to_ocr_inference("MinerU2.5", "copy selected token", e))
-}
-
-#[cfg(feature = "cuda")]
-fn mask_repeated_ngrams(
-    logits: &Tensor,
-    history: &[u32],
-    no_repeat_ngram_size: usize,
-) -> Result<(), Error> {
-    let banned = no_repeat_ngram_banned_tokens(history, no_repeat_ngram_size);
-    if !banned.is_empty() {
-        let banned = Tensor::new(banned, logits.device())
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "upload banned token ids", e))?;
-        logits.inplace_op2(&banned, &MaskTokenIds).map_err(|e| {
-            candle_to_ocr_inference("MinerU2.5", "apply GPU no-repeat-ngram mask", e)
-        })?;
-    }
-    Ok(())
-}
-
-fn apply_sampling_processors(logits: &mut [f32], history: &[u32], params: &SamplingParams) {
-    apply_repetition_penalty(logits, history, params.repetition_penalty);
-    apply_no_repeat_ngram(logits, history, params.no_repeat_ngram_size);
-
-    if params.is_greedy() {
-        return;
-    }
-
-    let temp = if params.temperature <= 0.0 {
-        1.0
-    } else {
-        params.temperature
-    };
-    if (temp - 1.0).abs() > f32::EPSILON {
-        for val in logits.iter_mut() {
-            *val /= temp;
-        }
-    }
-
-    apply_top_k(logits, params.top_k);
-    apply_top_p(logits, params.top_p);
-}
-
-fn apply_top_k(logits: &mut [f32], top_k: usize) {
-    if top_k == 0 || top_k >= logits.len() {
-        return;
-    }
-    let mut indices: Vec<usize> = (0..logits.len()).collect();
-    indices.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(Ordering::Less));
-    for &idx in indices.iter().skip(top_k) {
-        logits[idx] = f32::NEG_INFINITY;
-    }
-}
-
-fn apply_top_p(logits: &mut [f32], top_p: f32) {
-    if !(0.0..1.0).contains(&top_p) {
-        return;
-    }
-    let mut indices: Vec<usize> = (0..logits.len()).collect();
-    indices.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(Ordering::Less));
-
-    let max = logits[indices[0]];
-    let mut exp_vals: Vec<f32> = Vec::with_capacity(indices.len());
-    let mut exp_sum = 0.0f32;
-    for &idx in &indices {
-        let val = logits[idx];
-        let exp = if val.is_finite() {
-            (val - max).exp()
-        } else {
-            0.0
-        };
-        exp_vals.push(exp);
-        exp_sum += exp;
-    }
-    if exp_sum == 0.0 {
-        return;
-    }
-
-    let mut cumulative = 0.0f32;
-    for (rank, _) in indices.iter().enumerate() {
-        let prob = exp_vals[rank] / exp_sum;
-        cumulative += prob;
-        if cumulative > top_p && rank > 0 {
-            for &drop in indices.iter().skip(rank) {
-                logits[drop] = f32::NEG_INFINITY;
-            }
-            break;
-        }
-    }
-}
-
-fn softmax(logits: &[f32]) -> Vec<f32> {
-    let mut max = f32::NEG_INFINITY;
-    for &val in logits {
-        if val.is_finite() && val > max {
-            max = val;
-        }
-    }
-    let mut exps = Vec::with_capacity(logits.len());
-    let mut sum = 0.0f32;
-    for &val in logits {
-        let exp = if val.is_finite() {
-            (val - max).exp()
-        } else {
-            0.0
-        };
-        exps.push(exp);
-        sum += exp;
-    }
-    if sum == 0.0 {
-        return vec![0.0; logits.len()];
-    }
-    exps.into_iter().map(|v| v / sum).collect()
-}
-
-fn apply_no_repeat_ngram(logits: &mut [f32], history: &[u32], ngram_size: usize) {
-    for token in no_repeat_ngram_banned_tokens(history, ngram_size) {
-        let idx = token as usize;
-        if idx < logits.len() {
-            logits[idx] = f32::NEG_INFINITY;
-        }
-    }
-}
-
-fn no_repeat_ngram_banned_tokens(history: &[u32], ngram_size: usize) -> Vec<u32> {
-    if ngram_size <= 1 || history.len() < ngram_size {
-        return Vec::new();
-    }
-    let prefix_len = ngram_size - 1;
-    let prefix_start = history.len() - prefix_len;
-    let prefix = &history[prefix_start..];
-    let mut banned = HashSet::new();
-    for i in 0..=history.len() - ngram_size {
-        if history[i..i + prefix_len] == *prefix {
-            banned.insert(history[i + prefix_len]);
-        }
-    }
-    let mut banned: Vec<u32> = banned.into_iter().collect();
-    banned.sort_unstable();
-    banned
-}
-
-fn expand_image_tokens(
-    input_ids: &[u32],
-    image_token_id: u32,
-    image_token_counts: &[usize],
-) -> Result<Vec<u32>, Error> {
-    let mut out: Vec<u32> = Vec::new();
-    let mut idx = 0usize;
-    for &id in input_ids {
-        if id == image_token_id {
-            let count = image_token_counts
-                .get(idx)
-                .ok_or_else(|| Error::InvalidInput {
-                    message: "MinerU2.5: image token count mismatch".to_string(),
-                })?;
-            out.extend(std::iter::repeat_n(image_token_id, *count));
-            idx += 1;
-        } else {
-            out.push(id);
-        }
-    }
-    if idx != image_token_counts.len() {
-        return Err(Error::InvalidInput {
-            message: "MinerU2.5: image token count mismatch".to_string(),
-        });
-    }
-    Ok(out)
-}
-
-fn get_rope_index(
-    cfg: &MinerUConfig,
-    input_ids: &[u32],
-    image_grid_thw: &[(usize, usize, usize)],
-    vision_start_token_id: u32,
-    video_token_id: u32,
-    spatial_merge_size: usize,
-    device: &Device,
-) -> Result<(Tensor, i64), Error> {
-    // Qwen2-VL multimodal RoPE has three position axes: temporal, height, width.
-    const NUM_ROPE_AXES: usize = 3;
-    let image_token_id = cfg.image_token_id;
-    let mut image_count = 0usize;
-    for i in 0..input_ids.len().saturating_sub(1) {
-        if input_ids[i] == vision_start_token_id && input_ids[i + 1] == image_token_id {
-            image_count += 1;
-        }
-        if input_ids[i] == vision_start_token_id && input_ids[i + 1] == video_token_id {
-            return Err(Error::InvalidInput {
-                message: "MinerU2.5: video inputs are not supported".to_string(),
-            });
-        }
-    }
-    if image_count != image_grid_thw.len() {
-        return Err(Error::InvalidInput {
-            message: format!(
-                "MinerU2.5: image count mismatch between prompt ({image_count}) and image_grid_thw ({})",
-                image_grid_thw.len()
-            ),
-        });
-    }
-
-    let mut positions: Vec<[i64; 3]> = Vec::with_capacity(input_ids.len());
-    let mut st = 0usize;
-    let mut current_max: i64 = -1;
-
-    for (image_index, &(t, h, w)) in image_grid_thw.iter().enumerate().take(image_count) {
-        let ed = input_ids[st..]
-            .iter()
-            .position(|&id| id == image_token_id)
-            .map(|p| st + p)
-            .ok_or_else(|| Error::InvalidInput {
-                message: format!(
-                    "MinerU2.5: expected image token for image[{image_index}] but none found"
-                ),
-            })?;
-
-        let st_idx = if current_max >= 0 { current_max + 1 } else { 0 };
-        let text_len = ed - st;
-        for i in 0..text_len {
-            let p = st_idx + i as i64;
-            positions.push([p, p, p]);
-            current_max = current_max.max(p);
-        }
-
-        let llm_t = t as i64;
-        let llm_h = (h / spatial_merge_size) as i64;
-        let llm_w = (w / spatial_merge_size) as i64;
-        let vision_base = st_idx + text_len as i64;
-
-        for tt in 0..llm_t {
-            for hh in 0..llm_h {
-                for ww in 0..llm_w {
-                    let t_pos = vision_base + tt;
-                    let h_pos = vision_base + hh;
-                    let w_pos = vision_base + ww;
-                    positions.push([t_pos, h_pos, w_pos]);
-                    current_max = current_max.max(t_pos).max(h_pos).max(w_pos);
-                }
-            }
-        }
-
-        st = ed + (llm_t as usize) * (llm_h as usize) * (llm_w as usize);
-    }
-
-    let st_idx = if current_max >= 0 { current_max + 1 } else { 0 };
-    for i in st..input_ids.len() {
-        let p = st_idx + (i - st) as i64;
-        positions.push([p, p, p]);
-        current_max = p;
-    }
-
-    if positions.len() != input_ids.len() {
-        return Err(Error::InvalidInput {
-            message: format!(
-                "MinerU2.5: rope position ids length mismatch: got {}, expected {}",
-                positions.len(),
-                input_ids.len()
-            ),
-        });
-    }
-
-    let mut pos_ids: Vec<i64> = vec![0; NUM_ROPE_AXES * input_ids.len()];
-    let len = input_ids.len();
-    for (i, v) in positions.iter().enumerate() {
-        pos_ids[i] = v[0];
-        pos_ids[len + i] = v[1];
-        pos_ids[2 * len + i] = v[2];
-    }
-
-    let rope_delta = (current_max + 1) - (input_ids.len() as i64);
-
-    let position_ids = Tensor::from_vec(pos_ids, (NUM_ROPE_AXES, 1usize, input_ids.len()), device)
-        .map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "MinerU2.5: build position_ids tensor failed",
-                e,
-            )
-        })?;
-
-    Ok((position_ids, rope_delta))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn no_repeat_ngram_collects_all_matching_continuations() {
-        assert_eq!(
-            no_repeat_ngram_banned_tokens(&[1, 2, 3, 1, 2, 4, 1, 2], 3),
-            vec![3, 4]
-        );
-        assert!(no_repeat_ngram_banned_tokens(&[1, 2], 3).is_empty());
-    }
-
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn mineru_cuda_greedy_matches_cpu_ties_and_no_repeat_ngram() -> candle_core::Result<()> {
-        let Ok(device) = Device::new_cuda(0) else {
-            return Ok(());
-        };
-        let mut values = vec![0.0f32; 1030];
-        values[1] = 10.0;
-        values[1024] = 10.0;
-        let gpu_logits = Tensor::from_vec(values, 1030, &device)?.to_dtype(DType::BF16)?;
-        let cpu_logits = gpu_logits.to_device(&Device::Cpu)?;
-        let params = SamplingParams {
-            repetition_penalty: 1.0,
-            no_repeat_ngram_size: 3,
-            do_sample: true,
-            temperature: 0.01,
-            top_p: 0.001,
-            top_k: 1,
-            gpu_greedy_sampling: true,
-        };
-        let history = [4, 5, 1, 8, 4, 5];
-        let cpu = select_next_token(&cpu_logits, &history, &params).unwrap();
-        let gpu = select_next_token(&gpu_logits, &history, &params).unwrap();
-        assert_eq!(cpu, 1024);
-        assert_eq!(gpu, cpu);
-        Ok(())
-    }
-
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    #[test]
-    fn mineru_metal_greedy_matches_cpu_and_preserves_first_tie() -> candle_core::Result<()> {
-        let Ok(device) = Device::new_metal(0) else {
-            return Ok(());
-        };
-        let mut values = vec![0.0f32; 151_936];
-        values[0] = f32::NAN;
-        values[1] = 10.0;
-        values[1024] = 10.0;
-        let metal_logits = Tensor::from_vec(values, 151_936, &device)?.to_dtype(DType::F16)?;
-        let cpu_logits = metal_logits.to_device(&Device::Cpu)?;
-        let params = SamplingParams {
-            repetition_penalty: 1.0,
-            no_repeat_ngram_size: 3,
-            do_sample: true,
-            temperature: 0.01,
-            top_p: 0.001,
-            top_k: 1,
-            #[cfg(feature = "cuda")]
-            gpu_greedy_sampling: false,
-        };
-
-        let cpu = select_next_token(&cpu_logits, &[], &params).unwrap();
-        let metal = select_next_token(&metal_logits, &[], &params).unwrap();
-        assert_eq!(cpu, 1);
-        assert_eq!(metal, cpu);
-
-        // The current bigram [4, 5] bans token 1, forcing the exact CPU
-        // processor fallback and selecting the other tied token.
-        let history = [4, 5, 1, 8, 4, 5];
-        assert_eq!(
-            select_next_token(&metal_logits, &history, &params).unwrap(),
-            1024
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn mineru_task_prompt_text_recognition_matches_official() {
-        assert_eq!(MinerUTaskPrompt::Text.prompt(), "\nText Recognition:");
-    }
-
-    #[test]
-    fn mineru_task_prompt_formula_recognition_matches_official() {
-        assert_eq!(MinerUTaskPrompt::Formula.prompt(), "\nFormula Recognition:");
-    }
-
-    #[test]
-    fn mineru_task_prompt_table_recognition_matches_official() {
-        assert_eq!(MinerUTaskPrompt::Table.prompt(), "\nTable Recognition:");
-    }
-
-    #[test]
-    fn mineru_task_prompt_image_analysis_matches_official() {
-        assert_eq!(
-            MinerUTaskPrompt::ImageAnalysis.prompt(),
-            "\nImage Analysis:"
-        );
-    }
-
-    #[test]
-    fn mineru_task_prompt_layout_detection_matches_official() {
-        assert_eq!(
-            MinerUTaskPrompt::LayoutDetection.prompt(),
-            "\nLayout Detection:"
-        );
-    }
-
-    #[test]
-    fn for_layout_routes_table_kinds_to_table() {
+    fn task_prompts_and_layout_routing_match_official() {
+        for (prompt, expected) in [
+            (MinerUTaskPrompt::Text, "\nText Recognition:"),
+            (MinerUTaskPrompt::Formula, "\nFormula Recognition:"),
+            (MinerUTaskPrompt::Table, "\nTable Recognition:"),
+            (MinerUTaskPrompt::ImageAnalysis, "\nImage Analysis:"),
+            (MinerUTaskPrompt::LayoutDetection, "\nLayout Detection:"),
+        ] {
+            assert_eq!(prompt.prompt(), expected);
+        }
         assert_eq!(
             MinerUTaskPrompt::for_layout(LayoutElementType::Table),
             MinerUTaskPrompt::Table
         );
-    }
-
-    #[test]
-    fn for_layout_routes_formula_kinds_to_formula() {
-        assert_eq!(
-            MinerUTaskPrompt::for_layout(LayoutElementType::Formula),
-            MinerUTaskPrompt::Formula
-        );
-        assert_eq!(
-            MinerUTaskPrompt::for_layout(LayoutElementType::FormulaNumber),
-            MinerUTaskPrompt::Formula
-        );
-    }
-
-    #[test]
-    fn for_layout_routes_visual_kinds_to_image_analysis() {
+        for ty in [LayoutElementType::Formula, LayoutElementType::FormulaNumber] {
+            assert_eq!(MinerUTaskPrompt::for_layout(ty), MinerUTaskPrompt::Formula);
+        }
         for ty in [
             LayoutElementType::Image,
             LayoutElementType::Chart,
@@ -1351,14 +826,9 @@ mod tests {
         ] {
             assert_eq!(
                 MinerUTaskPrompt::for_layout(ty),
-                MinerUTaskPrompt::ImageAnalysis,
-                "expected ImageAnalysis for {ty:?}",
+                MinerUTaskPrompt::ImageAnalysis
             );
         }
-    }
-
-    #[test]
-    fn for_layout_defaults_text_for_text_like_kinds() {
         for ty in [
             LayoutElementType::Text,
             LayoutElementType::Content,
@@ -1371,11 +841,7 @@ mod tests {
             LayoutElementType::Header,
             LayoutElementType::Footer,
         ] {
-            assert_eq!(
-                MinerUTaskPrompt::for_layout(ty),
-                MinerUTaskPrompt::Text,
-                "expected Text for {ty:?}",
-            );
+            assert_eq!(MinerUTaskPrompt::for_layout(ty), MinerUTaskPrompt::Text);
         }
     }
 }

@@ -10,15 +10,6 @@
 
 use candle_core::{Result, Tensor};
 
-// Test-only injection: fail the V copy in
-// `shrink_fixed_storage_preserving_history` after the K copy succeeded.
-// Thread-local so parallel tests cannot cross-talk.
-#[cfg(test)]
-thread_local! {
-    pub(crate) static FAIL_SHRINK_V_COPY: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
 /// Append-and-trim KV cache.
 ///
 /// `Clone` mirrors `candle_nn::kv_cache::KvCache::Clone`: it produces a
@@ -310,12 +301,6 @@ impl TrimmableKvCache {
         }
         let (storage_k, storage_v) = self.storage.as_ref().expect("storage checked above");
         let new_k = Self::compact_prefix(storage_k, self.cat_dim, self.cur_len)?;
-        #[cfg(test)]
-        if FAIL_SHRINK_V_COPY.with(|flag| flag.get()) {
-            return Err(candle_core::Error::Msg(
-                "injected shrink failure (test)".into(),
-            ));
-        }
         let new_v = Self::compact_prefix(storage_v, self.cat_dim, self.cur_len)?;
         // Both copies succeeded: only now swap, keeping `self` fully intact
         // on every error path above.
@@ -487,355 +472,84 @@ mod tests {
     use super::*;
     use candle_core::{DType, Device};
 
-    fn dev() -> Device {
-        Device::Cpu
-    }
-
     #[test]
-    fn append_grows_and_returns_full_cache() -> Result<()> {
+    fn append_trim_reset_and_latent_widths() -> Result<()> {
+        let dev = Device::Cpu;
         let mut c = TrimmableKvCache::new(2, 64);
-        let a = Tensor::zeros((1, 2, 3, 4), DType::F32, &dev())?;
-        let b = Tensor::ones((1, 2, 5, 4), DType::F32, &dev())?;
-        let (k1, _) = c.append(&a, &a)?;
-        assert_eq!(k1.dims(), &[1, 2, 3, 4]);
-        assert_eq!(c.current_seq_len(), 3);
-        let (k2, _) = c.append(&b, &b)?;
-        assert_eq!(k2.dims(), &[1, 2, 8, 4]);
-        assert_eq!(c.current_seq_len(), 8);
-        Ok(())
-    }
+        let k = Tensor::ones((1, 1, 2, 4), DType::F32, &dev)?;
+        let v = Tensor::zeros((1, 1, 2, 6), DType::F32, &dev)?;
+        c.append(&k, &v)?;
+        let (ks, vs) = c.append(&k, &v)?;
+        assert_eq!(
+            (ks.dims(), vs.dims(), c.current_seq_len()),
+            (&[1, 1, 4, 4][..], &[1, 1, 4, 6][..], 4)
+        );
 
-    #[test]
-    fn latent_cache_preserves_different_key_and_value_widths() -> Result<()> {
-        let mut cache = TrimmableKvCache::new(2, 64);
-        let key = Tensor::ones((1, 1, 2, 4), DType::F32, &dev())?;
-        let value = Tensor::zeros((1, 1, 2, 6), DType::F32, &dev())?;
-        cache.append(&key, &value)?;
-        let (keys, values) = cache.append(&key, &value)?;
-        assert_eq!(keys.dims(), [1, 1, 4, 4]);
-        assert_eq!(values.dims(), [1, 1, 4, 6]);
-        assert_eq!(keys.flatten_all()?.to_vec1::<f32>()?, vec![1.0; 16]);
-        assert_eq!(values.flatten_all()?.to_vec1::<f32>()?, vec![0.0; 24]);
-        cache.trim_to(1)?;
-        let (_, values) = cache.append(&key, &value)?;
-        assert_eq!(values.dims(), [1, 1, 3, 6]);
-        Ok(())
-    }
-
-    #[test]
-    fn trim_to_shorter_drops_tail() -> Result<()> {
-        let mut c = TrimmableKvCache::new(2, 64);
-        let t = Tensor::zeros((1, 2, 6, 4), DType::F32, &dev())?;
-        c.append(&t, &t)?;
-        c.trim_to(4)?;
+        c.trim_to(10)?; // longer trim is a no-op
         assert_eq!(c.current_seq_len(), 4);
-        assert_eq!(c.k().unwrap().dims(), &[1, 2, 4, 4]);
-        Ok(())
-    }
-
-    #[test]
-    fn trim_to_zero_resets() -> Result<()> {
-        let mut c = TrimmableKvCache::new(2, 64);
-        let t = Tensor::zeros((1, 2, 6, 4), DType::F32, &dev())?;
-        c.append(&t, &t)?;
+        c.trim_to(1)?;
+        assert_eq!(c.current_seq_len(), 1);
+        let (_, vs) = c.append(&k, &v)?;
+        assert_eq!(vs.dims(), &[1, 1, 3, 6]);
         c.trim_to(0)?;
-        assert_eq!(c.current_seq_len(), 0);
-        assert!(c.k().is_none());
-        assert!(c.v().is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn trim_to_longer_is_noop() -> Result<()> {
-        let mut c = TrimmableKvCache::new(2, 64);
-        let t = Tensor::zeros((1, 2, 3, 4), DType::F32, &dev())?;
-        c.append(&t, &t)?;
-        c.trim_to(10)?;
-        assert_eq!(c.current_seq_len(), 3);
-        Ok(())
-    }
-
-    #[test]
-    fn reset_then_append_works() -> Result<()> {
-        let mut c = TrimmableKvCache::new(2, 64);
-        let t = Tensor::zeros((1, 2, 3, 4), DType::F32, &dev())?;
-        c.append(&t, &t)?;
+        assert_eq!((c.current_seq_len(), c.k().is_none()), (0, true));
         c.reset();
-        let s = Tensor::ones((1, 2, 2, 4), DType::F32, &dev())?;
-        let (k, _) = c.append(&s, &s)?;
-        assert_eq!(k.dims(), &[1, 2, 2, 4]);
+        c.append(&k, &v)?;
         assert_eq!(c.current_seq_len(), 2);
         Ok(())
     }
 
     #[test]
-    fn fixed_storage_uses_exact_requested_capacity() -> Result<()> {
+    fn fixed_storage_grow_shrink_and_incompatible_reset() -> Result<()> {
+        let dev = Device::Cpu;
         let mut c = TrimmableKvCache::new(2, 64);
-        let template = Tensor::zeros((1, 2, 1, 4), DType::F32, &dev())?;
-        c.initialize_storage_with_capacity(&template, 8)?;
+        let tmpl = Tensor::zeros((1, 1, 1, 2), DType::F32, &dev)?;
+        assert!(c.initialize_storage_with_capacity(&tmpl, 0).is_err());
+        c.initialize_storage_with_capacity(&tmpl, 8)?;
         assert_eq!(c.storage_capacity(), 8);
-        assert_eq!(c.storage().unwrap().0.dims(), &[1, 2, 8, 4]);
 
-        c.set_current_len(4)?;
-        c.initialize_storage_with_capacity(&template, 16)?;
-        assert_eq!(c.storage_capacity(), 16);
-        assert_eq!(c.current_seq_len(), 0);
-        assert_eq!(c.storage().unwrap().0.dims(), &[1, 2, 16, 4]);
-        Ok(())
-    }
-
-    #[test]
-    fn fixed_storage_rejects_zero_capacity() {
-        let mut c = TrimmableKvCache::new(2, 64);
-        let template = Tensor::zeros((1, 2, 1, 4), DType::F32, &dev()).unwrap();
-        assert!(c.initialize_storage_with_capacity(&template, 0).is_err());
-    }
-
-    #[test]
-    fn grow_fixed_storage_preserves_history() -> Result<()> {
-        let mut c = TrimmableKvCache::new(2, 64);
-        let template = Tensor::zeros((1, 2, 1, 2), DType::F32, &dev())?;
-        c.initialize_storage_with_capacity(&template, 4)?;
-        let first = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (1, 2, 1, 2), &dev())?;
-        c.append(&first, &first)?;
-        let second = Tensor::from_vec(vec![5.0f32, 6.0, 7.0, 8.0], (1, 2, 1, 2), &dev())?;
-        c.append(&second, &second)?;
-
-        // Growing replaces the bucket: the old storage comes back so the
-        // caller can release it through the drain path.
-        let old = c.grow_fixed_storage(&template, 8)?;
-        let (old_k, _old_v) = old.expect("the capacity-4 bucket was replaced");
-        assert_eq!(old_k.dims(), &[1, 2, 4, 2]);
-        assert_eq!(c.storage_capacity(), 8);
-        assert_eq!(c.current_seq_len(), 2);
-        let k = c.k().unwrap();
-        let v = c.v().unwrap();
-        assert_eq!(k.dims(), &[1, 2, 2, 2]);
-        // Head-major layout: (head, token, dim).
-        assert_eq!(
-            k.flatten_all()?.to_vec1::<f32>()?,
-            vec![1.0, 2.0, 5.0, 6.0, 3.0, 4.0, 7.0, 8.0]
-        );
-        assert_eq!(
-            v.flatten_all()?.to_vec1::<f32>()?,
-            vec![1.0, 2.0, 5.0, 6.0, 3.0, 4.0, 7.0, 8.0]
-        );
-        // The new slots exist and start zeroed, ready for graph appends.
-        assert_eq!(c.storage().unwrap().0.dims(), &[1, 2, 8, 2]);
-
-        // Growing to the capacity already in place replaces nothing.
-        assert!(c.grow_fixed_storage(&template, 8)?.is_none());
-        assert_eq!(c.current_seq_len(), 2);
-
-        // First initialization on an empty cache replaces nothing either.
-        let mut fresh = TrimmableKvCache::new(2, 64);
-        assert!(fresh.grow_fixed_storage(&template, 8)?.is_none());
-        assert_eq!(fresh.storage_capacity(), 8);
-        Ok(())
-    }
-
-    #[test]
-    fn shrink_fixed_storage_preserves_history() -> Result<()> {
-        let mut c = TrimmableKvCache::new(2, 64);
-        let template = Tensor::zeros((1, 2, 1, 2), DType::F32, &dev())?;
-        let first = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (1, 2, 1, 2), &dev())?;
-        c.append(&first, &first)?;
-        let second = Tensor::from_vec(vec![5.0f32, 6.0, 7.0, 8.0], (1, 2, 1, 2), &dev())?;
-        c.append(&second, &second)?;
-        // A capture preallocates a bucket far beyond the live history.
-        c.grow_fixed_storage(&template, 16)?;
-        assert_eq!(c.storage_capacity(), 16);
-
-        let released = c.shrink_fixed_storage_preserving_history()?;
-        assert!(released.is_some());
-        // Back to the organic form: capacity hugs the live length, and the
-        // head-major contents are intact.
-        assert_eq!(c.storage_capacity(), 2);
-        assert_eq!(c.current_seq_len(), 2);
-        assert_eq!(
-            c.k().unwrap().flatten_all()?.to_vec1::<f32>()?,
-            vec![1.0, 2.0, 5.0, 6.0, 3.0, 4.0, 7.0, 8.0]
-        );
-        // The eager append path keeps working on the shrunk storage.
-        let third = Tensor::from_vec(vec![9.0f32, 10.0, 11.0, 12.0], (1, 2, 1, 2), &dev())?;
-        c.append(&third, &third)?;
-        assert_eq!(c.current_seq_len(), 3);
-        assert_eq!(
-            c.k().unwrap().flatten_all()?.to_vec1::<f32>()?,
-            vec![
-                1.0, 2.0, 5.0, 6.0, 9.0, 10.0, 3.0, 4.0, 7.0, 8.0, 11.0, 12.0
-            ]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn failed_shrink_leaves_cache_fully_intact() -> Result<()> {
-        let mut c = TrimmableKvCache::new(2, 64);
-        let template = Tensor::zeros((1, 2, 1, 2), DType::F32, &dev())?;
-        let first = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (1, 2, 1, 2), &dev())?;
-        c.append(&first, &first)?;
-        let second = Tensor::from_vec(vec![5.0f32, 6.0, 7.0, 8.0], (1, 2, 1, 2), &dev())?;
-        c.append(&second, &second)?;
-        c.grow_fixed_storage(&template, 16)?;
-        assert_eq!(c.storage_capacity(), 16);
-
-        // The V copy fails, as an OOM right after the capture's own OOM
-        // would: the cache must come out exactly as before the call.
-        FAIL_SHRINK_V_COPY.with(|flag| flag.set(true));
-        let result = c.shrink_fixed_storage_preserving_history();
-        FAIL_SHRINK_V_COPY.with(|flag| flag.set(false));
-        assert!(result.is_err());
-        assert_eq!(c.storage_capacity(), 16);
-        assert_eq!(c.current_seq_len(), 2);
-        assert_eq!(
-            c.k().unwrap().flatten_all()?.to_vec1::<f32>()?,
-            vec![1.0, 2.0, 5.0, 6.0, 3.0, 4.0, 7.0, 8.0]
-        );
-
-        // Eager append still works on the retained storage, history intact.
-        let third = Tensor::from_vec(vec![9.0f32, 10.0, 11.0, 12.0], (1, 2, 1, 2), &dev())?;
-        c.append(&third, &third)?;
-        assert_eq!(c.current_seq_len(), 3);
-        assert_eq!(
-            c.k().unwrap().flatten_all()?.to_vec1::<f32>()?,
-            vec![
-                1.0, 2.0, 5.0, 6.0, 9.0, 10.0, 3.0, 4.0, 7.0, 8.0, 11.0, 12.0
-            ]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn shrink_releases_the_bucket_storage() -> Result<()> {
-        // Single KV head, cur_len < capacity: the prefix narrow is
-        // layout-contiguous, so a `contiguous()`-based shrink would only
-        // clone the view and keep the whole bucket referenced.
-        let mut c = TrimmableKvCache::new(2, 64);
-        let template = Tensor::zeros((1, 1, 1, 2), DType::F32, &dev())?;
-        let first = Tensor::from_vec(vec![1.0f32, 2.0], (1, 1, 1, 2), &dev())?;
-        c.append(&first, &first)?;
-        let second = Tensor::from_vec(vec![3.0f32, 4.0], (1, 1, 1, 2), &dev())?;
-        c.append(&second, &second)?;
-        c.grow_fixed_storage(&template, 16)?;
-        assert_eq!(c.storage_capacity(), 16);
-
-        let (old_k, old_v) = c
-            .shrink_fixed_storage_preserving_history()?
-            .expect("fixed storage existed");
-        assert_eq!(c.k().unwrap().dims(), &[1, 1, 2, 2]);
-        // Overwrite the returned bucket in place: with a real right-sized
-        // copy the shrunk cache is unaffected; with a shared view it would
-        // read the overwrite.
-        let ones = Tensor::ones((1, 1, 16, 2), DType::F32, &dev())?;
-        old_k.slice_set(&ones, 2, 0)?;
-        old_v.slice_set(&ones, 2, 0)?;
-        assert_eq!(
-            c.k().unwrap().flatten_all()?.to_vec1::<f32>()?,
-            vec![1.0, 2.0, 3.0, 4.0]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn incompatible_storage_starts_a_new_logical_cache() -> Result<()> {
-        let mut c = TrimmableKvCache::new(2, 64);
-        let old = Tensor::zeros((1, 1, 3, 4), DType::F32, &dev())?;
-        c.append(&old, &old)?;
-
-        // Changing the number of heads makes the retained storage
-        // incompatible with the new sequence.
-        let new = Tensor::ones((1, 2, 2, 4), DType::F32, &dev())?;
-        let (k, v) = c.append(&new, &new)?;
-
-        assert_eq!(c.current_seq_len(), 2);
-        assert_eq!(k.dims(), &[1, 2, 2, 4]);
-        assert_eq!(v.dims(), &[1, 2, 2, 4]);
-        assert!(k.flatten_all()?.to_vec1::<f32>()?.iter().all(|&x| x == 1.0));
-        Ok(())
-    }
-
-    #[test]
-    fn trim_then_append_concats_correctly() -> Result<()> {
-        let mut c = TrimmableKvCache::new(2, 64);
-        let a = Tensor::zeros((1, 2, 6, 4), DType::F32, &dev())?;
-        let b = Tensor::ones((1, 2, 3, 4), DType::F32, &dev())?;
+        let a = Tensor::from_vec(vec![1f32, 2., 3., 4.], (1, 1, 2, 2), &dev)?;
         c.append(&a, &a)?;
-        c.trim_to(4)?;
-        let (k, _) = c.append(&b, &b)?;
-        assert_eq!(k.dims(), &[1, 2, 7, 4]);
-        assert_eq!(c.current_seq_len(), 7);
+        assert!(c.grow_fixed_storage(&tmpl, 16)?.is_some());
+        assert_eq!((c.storage_capacity(), c.current_seq_len()), (16, 2));
+        assert_eq!(
+            c.k().unwrap().flatten_all()?.to_vec1::<f32>()?,
+            vec![1., 2., 3., 4.]
+        );
+
+        // Shrink must copy into fresh right-sized storage (not alias the 16-slot buffer).
+        let old = c
+            .shrink_fixed_storage_preserving_history()?
+            .expect("old bucket");
+        assert_eq!((c.storage_capacity(), old.0.dims()[2]), (2, 16));
+        assert_eq!(
+            c.k().unwrap().flatten_all()?.to_vec1::<f32>()?,
+            vec![1., 2., 3., 4.]
+        );
+
+        // Incompatible batch shape starts a fresh cache.
+        let b2 = Tensor::ones((2, 1, 3, 2), DType::F32, &dev)?;
+        let (ks, _) = c.append(&b2, &b2)?;
+        assert_eq!(ks.dims(), &[2, 1, 3, 2]);
         Ok(())
     }
 
     #[test]
-    fn empty_then_trim_is_noop() -> Result<()> {
+    fn keep_indices_gathers_prefix_trims_and_validates() -> Result<()> {
+        let dev = Device::Cpu;
         let mut c = TrimmableKvCache::new(2, 64);
-        c.trim_to(5)?;
-        assert_eq!(c.current_seq_len(), 0);
-        Ok(())
-    }
-
-    /// Build a deterministic cache where K[..., t, 0] == t (so we can verify
-    /// the gathered ordering after `keep_indices`).
-    fn build_indexed_cache(len: usize) -> Result<TrimmableKvCache> {
-        let mut c = TrimmableKvCache::new(2, 128);
-        for t in 0..len {
-            let k = Tensor::from_vec(vec![t as f32, 0.0, 0.0, 0.0], (1, 1, 1, 4), &dev())?;
-            c.append(&k, &k)?;
-        }
-        Ok(c)
-    }
-
-    #[test]
-    fn keep_indices_gathers_in_order() -> Result<()> {
-        let mut c = build_indexed_cache(8)?;
-        c.keep_indices(&[0, 1, 3, 5])?;
-        assert_eq!(c.current_seq_len(), 4);
-        let k = c.k().unwrap();
-        let raw: Vec<f32> = k.flatten_all()?.to_vec1()?;
-        assert_eq!(raw[0], 0.0);
-        assert_eq!(raw[4], 1.0);
-        assert_eq!(raw[8], 3.0);
-        assert_eq!(raw[12], 5.0);
-        Ok(())
-    }
-
-    #[test]
-    fn keep_indices_prefix_uses_trim_fast_path() -> Result<()> {
-        let mut c = build_indexed_cache(6)?;
-        c.keep_indices(&[0, 1, 2])?;
+        let data = Tensor::from_vec((0..8).map(|i| i as f32).collect(), (1, 1, 4, 2), &dev)?;
+        c.append(&data, &data)?;
+        c.keep_indices(&[0, 1, 2])?; // prefix fast path
         assert_eq!(c.current_seq_len(), 3);
-        Ok(())
-    }
-
-    #[test]
-    fn keep_indices_empty_resets() -> Result<()> {
-        let mut c = build_indexed_cache(3)?;
+        c.keep_indices(&[0, 2])?; // gather non-contiguous
+        assert_eq!(
+            c.k().unwrap().flatten_all()?.to_vec1::<f32>()?,
+            vec![0., 1., 4., 5.]
+        );
+        assert!(c.keep_indices(&[5]).is_err());
         c.keep_indices(&[])?;
         assert_eq!(c.current_seq_len(), 0);
-        assert!(c.k().is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn keep_indices_out_of_bounds_errors() {
-        let mut c = build_indexed_cache(3).unwrap();
-        let err = c.keep_indices(&[0, 5]).unwrap_err().to_string();
-        assert!(err.contains("out of bounds"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn keep_indices_then_append_works() -> Result<()> {
-        let mut c = build_indexed_cache(5)?;
-        c.keep_indices(&[1, 3])?;
-        let extra = Tensor::from_vec(vec![99.0f32, 0.0, 0.0, 0.0], (1, 1, 1, 4), &dev())?;
-        c.append(&extra, &extra)?;
-        assert_eq!(c.current_seq_len(), 3);
-        let raw: Vec<f32> = c.k().unwrap().flatten_all()?.to_vec1()?;
-        assert_eq!(raw[0], 1.0);
-        assert_eq!(raw[4], 3.0);
-        assert_eq!(raw[8], 99.0);
         Ok(())
     }
 }

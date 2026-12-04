@@ -35,10 +35,47 @@ pub(crate) struct CudaGraphInputs {
     pub(crate) positions: Tensor,
     pub(crate) query_lengths: Tensor,
     pub(crate) kv_lengths: CudaGraphKvLengths,
+    /// Optional static `[0, cache_len)` slot positions retained for the graph's lifetime.
+    pub(crate) kv_positions: Option<Tensor>,
     /// The LM head read inside the captured region; the graph holds this
     /// clone so the body never needs an outer borrow.
     pub(crate) lm_head: candle_nn::Linear,
 }
+
+#[cfg(feature = "cuda")]
+impl CudaGraphInputs {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        model_name: &str,
+        hidden_size: usize,
+        query_len: usize,
+        pos_axes: usize,
+        pos_dtype: DType,
+        dtype: DType,
+        kv_len: usize,
+        kv_positions: Option<Tensor>,
+        lm_head: candle_nn::Linear,
+        device: &Device,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            hidden: Tensor::zeros((1, query_len, hidden_size), dtype, device)
+                .map_err(|e| candle_to_ocr_inference(model_name, "graph hidden input", e))?,
+            positions: Tensor::zeros((pos_axes, 1, query_len), pos_dtype, device)
+                .map_err(|e| candle_to_ocr_inference(model_name, "graph position input", e))?,
+            query_lengths: Tensor::new(&[0u32, query_len as u32], device)
+                .map_err(|e| candle_to_ocr_inference(model_name, "graph query lengths", e))?,
+            kv_lengths: CudaGraphKvLengths::new(kv_len, device)
+                .map_err(|e| candle_to_ocr_inference(model_name, "graph KV lengths", e))?,
+            kv_positions,
+            lm_head,
+        })
+    }
+}
+
+/// Serializes CUDA graph self-tests across the crate so concurrent stream
+/// captures do not collide on a shared GPU.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Field-wise teardown for a graph's input bundle.
 ///
@@ -60,10 +97,12 @@ impl DecoderGraphInputs for CudaGraphInputs {
             positions,
             query_lengths,
             kv_lengths,
+            kv_positions,
             lm_head,
         } = self;
         drop_and_drain(kv_lengths, device);
         drop_and_drain(query_lengths, device);
+        drop_and_drain(kv_positions, device);
         drop_and_drain(positions, device);
         drop_and_drain(hidden, device);
         drop_and_drain(lm_head, device);
@@ -103,6 +142,166 @@ impl<I: DecoderGraphInputs> DecoderCudaGraph<I> {
         // The bundle tears itself down field by field, draining after each
         // drop, so one field's stashed error cannot overwrite another's.
         inputs.dispose(&device);
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl DecoderCudaGraph<CudaGraphInputs> {
+    /// Copy `inputs_embeds` and `position_ids` into the graph's input buffers,
+    /// update `kv_len`, and launch. Returns `Ok(false)` when input shapes do not match.
+    pub(crate) fn replay(
+        &self,
+        model_name: &str,
+        inputs_embeds: &Tensor,
+        position_ids: &Tensor,
+        kv_len: usize,
+    ) -> Result<bool, Error> {
+        if inputs_embeds.shape() != self.inputs.hidden.shape()
+            || position_ids.shape() != self.inputs.positions.shape()
+        {
+            return Ok(false);
+        }
+        let positions = if position_ids.is_contiguous() {
+            position_ids.clone()
+        } else {
+            position_ids
+                .contiguous()
+                .map_err(|e| candle_to_ocr_inference(model_name, "contiguous graph positions", e))?
+        };
+        self.inputs
+            .positions
+            .slice_set(&positions, 0, 0)
+            .map_err(|e| candle_to_ocr_inference(model_name, "copy graph positions", e))?;
+        self.launch_hidden(model_name, inputs_embeds, kv_len)?;
+        Ok(true)
+    }
+
+    /// Copy `inputs_embeds`, update `kv_len`, and launch after the caller has
+    /// already populated `self.inputs.positions`.
+    pub(crate) fn launch_hidden(
+        &self,
+        model_name: &str,
+        inputs_embeds: &Tensor,
+        kv_len: usize,
+    ) -> Result<(), Error> {
+        let hidden = if inputs_embeds.is_contiguous() {
+            inputs_embeds.clone()
+        } else {
+            inputs_embeds
+                .contiguous()
+                .map_err(|e| candle_to_ocr_inference(model_name, "contiguous graph hidden", e))?
+        };
+        self.inputs
+            .hidden
+            .slice_set(&hidden, 0, 0)
+            .map_err(|e| candle_to_ocr_inference(model_name, "copy graph hidden", e))?;
+        self.inputs
+            .kv_lengths
+            .update(kv_len)
+            .map_err(|e| candle_to_ocr_inference(model_name, "update graph KV lengths", e))?;
+        self.graph
+            .launch()
+            .map_err(|e| cuda_graph_error(model_name, "launch decoder CUDA graph", e))
+    }
+}
+
+/// Shared CUDA-graph input bundle for single-token Multi-Token Prediction (MTP)
+/// draft heads (GLM-OCR and JinaOCR).
+#[cfg(feature = "cuda")]
+pub(crate) struct MtpGraphInputs {
+    pub(crate) token: Tensor,
+    pub(crate) previous_hidden: Tensor,
+    pub(crate) positions: Tensor,
+    pub(crate) query_lengths: Tensor,
+    pub(crate) kv_lengths: CudaGraphKvLengths,
+}
+
+#[cfg(feature = "cuda")]
+impl MtpGraphInputs {
+    pub(crate) fn new(
+        model_name: &'static str,
+        hidden_size: usize,
+        dtype: DType,
+        position_axes: usize,
+        position_dtype: DType,
+        device: &Device,
+    ) -> Result<Self, Error> {
+        let err = |ctx: &'static str| move |e| candle_to_ocr_inference(model_name, ctx, e);
+        Ok(Self {
+            token: Tensor::zeros((1, 1), DType::U32, device).map_err(err("MTP graph token"))?,
+            previous_hidden: Tensor::zeros((1, 1, hidden_size), dtype, device)
+                .map_err(err("MTP graph hidden input"))?,
+            positions: Tensor::zeros((position_axes, 1, 1), position_dtype, device)
+                .map_err(err("MTP graph positions"))?,
+            query_lengths: Tensor::new(&[0u32, 1u32], device).map_err(err("MTP query lengths"))?,
+            kv_lengths: CudaGraphKvLengths::new(1, device).map_err(err("MTP KV lengths"))?,
+        })
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl DecoderGraphInputs for MtpGraphInputs {
+    fn dispose(self, device: &Device) {
+        let Self {
+            token,
+            previous_hidden,
+            positions,
+            query_lengths,
+            kv_lengths,
+        } = self;
+        drop_and_drain(kv_lengths, device);
+        drop_and_drain(query_lengths, device);
+        drop_and_drain(positions, device);
+        drop_and_drain(previous_hidden, device);
+        drop_and_drain(token, device);
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl DecoderCudaGraph<MtpGraphInputs> {
+    /// Copy MTP inputs into the captured buffers, update `kv_len`, and launch.
+    /// Returns `Ok(false)` on shape mismatch so the caller can fall back to eager.
+    pub(crate) fn replay_mtp(
+        &self,
+        model_name: &str,
+        input_id: &Tensor,
+        previous_hidden_state: &Tensor,
+        position_ids: &Tensor,
+        kv_len: usize,
+    ) -> Result<bool, Error> {
+        if input_id.shape() != self.inputs.token.shape()
+            || previous_hidden_state.shape() != self.inputs.previous_hidden.shape()
+            || position_ids.shape() != self.inputs.positions.shape()
+        {
+            return Ok(false);
+        }
+        self.inputs
+            .token
+            .slice_set(input_id, 0, 0)
+            .map_err(|e| candle_to_ocr_inference(model_name, "copy MTP token", e))?;
+        self.inputs
+            .previous_hidden
+            .slice_set(previous_hidden_state, 0, 0)
+            .map_err(|e| candle_to_ocr_inference(model_name, "copy MTP hidden", e))?;
+        let positions = if position_ids.is_contiguous() {
+            position_ids.clone()
+        } else {
+            position_ids
+                .contiguous()
+                .map_err(|e| candle_to_ocr_inference(model_name, "contiguous MTP positions", e))?
+        };
+        self.inputs
+            .positions
+            .slice_set(&positions, 0, 0)
+            .map_err(|e| candle_to_ocr_inference(model_name, "copy MTP positions", e))?;
+        self.inputs
+            .kv_lengths
+            .update(kv_len)
+            .map_err(|e| candle_to_ocr_inference(model_name, "update MTP KV lengths", e))?;
+        self.graph
+            .launch()
+            .map_err(|e| cuda_graph_error(model_name, "launch MTP CUDA graph", e))?;
+        Ok(true)
     }
 }
 

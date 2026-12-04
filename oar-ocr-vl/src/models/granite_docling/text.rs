@@ -5,6 +5,7 @@ use crate::runtime::{
         scaled_dot_product_attention_gqa,
     },
     cache::TrimmableKvCache,
+    layers::SwiGluMlp,
 };
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{
@@ -13,21 +14,8 @@ use candle_nn::{
 
 /// Select the first vocabulary index on ties, including CUDA half-precision logits.
 pub(super) fn greedy_ids(logits: &Tensor) -> Result<Vec<u32>> {
-    let vocab = logits.dim(candle_core::D::Minus1)?;
-    let rows = logits.reshape(((), vocab))?;
-    #[cfg(feature = "cuda")]
-    if rows.device().is_cuda() {
-        use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32};
-        let tokens = if rows.dtype() == DType::BF16 {
-            rows.contiguous()?.apply_op1_no_bwd(&ArgmaxFirstBf16)?
-        } else {
-            rows.to_dtype(DType::F32)?
-                .contiguous()?
-                .apply_op1_no_bwd(&ArgmaxFirstF32)?
-        };
-        return tokens.to_vec1();
-    }
-    rows.argmax(1)?.to_vec1()
+    crate::runtime::sampling::select_greedy_rows(logits, "Granite-Docling")
+        .map_err(|e| candle_core::Error::Msg(e.to_string()))
 }
 
 /// Half-split RoPE tables shared by the target and the independently positioned MTP heads.
@@ -65,9 +53,7 @@ pub(super) struct Block {
     k: Linear,
     v: Linear,
     out: Linear,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
+    mlp: SwiGluMlp,
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
@@ -79,7 +65,6 @@ impl Block {
         let d = c.hidden_size;
         let hd = d / c.num_attention_heads;
         let attn = vb.pp("self_attn");
-        let mlp = vb.pp("mlp");
         Ok(Self {
             norm: rms_norm(d, c.rms_norm_eps, vb.pp("input_layernorm"))?,
             post: rms_norm(d, c.rms_norm_eps, vb.pp("post_attention_layernorm"))?,
@@ -87,9 +72,7 @@ impl Block {
             k: linear_no_bias(d, hd * c.num_key_value_heads, attn.pp("k_proj"))?,
             v: linear_no_bias(d, hd * c.num_key_value_heads, attn.pp("v_proj"))?,
             out: linear_no_bias(d, d, attn.pp("o_proj"))?,
-            gate: linear_no_bias(d, c.intermediate_size, mlp.pp("gate_proj"))?,
-            up: linear_no_bias(d, c.intermediate_size, mlp.pp("up_proj"))?,
-            down: linear_no_bias(c.intermediate_size, d, mlp.pp("down_proj"))?,
+            mlp: SwiGluMlp::load(d, c.intermediate_size, vb.pp("mlp"))?,
             heads: c.num_attention_heads,
             kv_heads: c.num_key_value_heads,
             head_dim: hd,
@@ -117,8 +100,7 @@ impl Block {
         let attn = attn.transpose(1, 2)?.reshape(x.shape())?;
         let x = (x + (self.out.forward(&attn)? * self.residual)?)?;
         let norm = self.post.forward(&x)?;
-        let mid = (self.gate.forward(&norm)?.silu()? * self.up.forward(&norm)?)?;
-        x + (self.down.forward(&mid)? * self.residual)?
+        x + (self.mlp.forward(&norm)? * self.residual)?
     }
     pub fn forward(
         &self,

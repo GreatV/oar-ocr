@@ -21,6 +21,7 @@ use crate::pipeline::layout::{
     LayoutDetectionElement, LayoutDetections, LayoutPostprocessOptions, LayoutPrediction,
     LayoutShapeMode, LayoutSource, PageDeformation, ScoreComparison,
 };
+use crate::runtime::sampling::softmax;
 use candle_core::{D, DType, Device, Tensor};
 use candle_nn::{Conv2dConfig, Linear, Module, VarBuilder, conv2d, linear};
 use image::RgbImage;
@@ -298,13 +299,6 @@ fn decode_deformation(pooled: &[f32], bin_centers: &[f32]) -> PageDeformation {
         expectation(&pooled[6..6 + bins]),
         expectation(&pooled[6 + bins..6 + 2 * bins]),
     )
-}
-
-fn softmax(values: &[f32]) -> Vec<f32> {
-    let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let exp: Vec<f32> = values.iter().map(|v| (v - max).exp()).collect();
-    let total: f32 = exp.iter().sum();
-    exp.into_iter().map(|e| e / total).collect()
 }
 
 /// `torch.linspace`, which steps from the start for the first half and from
@@ -718,52 +712,5 @@ mod tests {
         assert!(d.quadrant_conf > 0.99);
         assert!((d.shear + 4.5).abs() < 1e-4);
         assert!((d.kx - 1.5).abs() < 1e-4 && (d.ky + 1.5).abs() < 1e-4);
-    }
-
-    /// Loads the published checkpoint on CPU and prints one page's
-    /// detections.
-    ///
-    /// Ignored by default: it needs the checkpoint and a page image. Run it with
-    ///
-    /// ```text
-    /// OAR_PP_DOCLAYOUT_DIR=$PWD/PP-DocLayoutV4_safetensors \
-    /// OAR_PP_DOCLAYOUT_IMAGE=$PWD/page.jpg \
-    ///     cargo test --release -p oar-ocr-vl -- --ignored loads_the_published_checkpoint
-    /// ```
-    #[test]
-    #[ignore = "requires a local checkpoint and a page image"]
-    fn loads_the_published_checkpoint() {
-        let dir = std::env::var("OAR_PP_DOCLAYOUT_DIR").expect("checkpoint directory");
-        let image = std::env::var("OAR_PP_DOCLAYOUT_IMAGE").expect("page image");
-        let image = image::open(image).expect("open image").to_rgb8();
-        let model = PpDocLayoutV4::from_dir(dir, Device::Cpu).expect("load checkpoint");
-        let prediction = model
-            .detect_with_options(&image, &LayoutPostprocessOptions::paddlex())
-            .expect("detect");
-        for (element, polygon) in prediction
-            .detections
-            .elements
-            .iter()
-            .zip(&prediction.polygons)
-        {
-            println!(
-                "{:<18} {:.3} {:?} {:?}",
-                element.element_type,
-                element.score,
-                [
-                    element.bbox.x_min(),
-                    element.bbox.y_min(),
-                    element.bbox.x_max(),
-                    element.bbox.y_max()
-                ],
-                polygon.as_ref().map(|p| p.points.len())
-            );
-        }
-        println!("deformation: {:?}", prediction.page_deformation);
-        assert!(!prediction.detections.elements.is_empty());
-        assert_eq!(
-            prediction.polygons.len(),
-            prediction.detections.elements.len()
-        );
     }
 }

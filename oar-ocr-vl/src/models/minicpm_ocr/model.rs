@@ -4,8 +4,7 @@ use super::processing::{self, MiniCpmOcrImageInputs};
 use super::vision::VisionTower;
 use crate::backbones::qwen3_5::text::Qwen35TextModel;
 use crate::runtime::checkpoint::{collect_safetensors, load_json_config};
-#[cfg(feature = "cuda")]
-use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32};
+use crate::runtime::sampling::select_greedy_token as select_greedy;
 pub use crate::runtime::trace::GenerationTrace;
 use crate::runtime::trace::top3;
 use crate::{BatchResult, Error, RuntimeConfig};
@@ -443,28 +442,6 @@ impl MiniCpmOcr {
     }
 }
 
-/// Lowest-index argmax, matching the other greedy decoders on ties.
 fn select_greedy_token(logits: &Tensor) -> Result<u32, Error> {
-    #[cfg(feature = "cuda")]
-    if logits.device().is_cuda() && matches!(logits.dtype(), DType::BF16 | DType::F32) {
-        let logits = logits
-            .reshape((1, logits.elem_count()))
-            .and_then(|logits| logits.contiguous())
-            .map_err(infer)?;
-        let tokens = match logits.dtype() {
-            DType::BF16 => logits.apply_op1_no_bwd(&ArgmaxFirstBf16),
-            DType::F32 => logits.apply_op1_no_bwd(&ArgmaxFirstF32),
-            _ => unreachable!("dtype checked above"),
-        }
-        .map_err(infer)?;
-        return tokens
-            .i(0)
-            .and_then(|token| token.to_scalar::<u32>())
-            .map_err(infer);
-    }
-    logits
-        .flatten_all()
-        .and_then(|x| x.argmax(candle_core::D::Minus1))
-        .and_then(|token| token.to_scalar::<u32>())
-        .map_err(infer)
+    select_greedy(logits, MODEL_NAME)
 }

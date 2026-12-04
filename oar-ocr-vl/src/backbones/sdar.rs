@@ -22,7 +22,7 @@ use crate::error::Error;
 use crate::runtime::attention::CausalMaskCache;
 use crate::runtime::cache::TrimmableKvCache;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
-use crate::runtime::layers::{ParallelLinear, residual_rms_norm, silu_mul};
+use crate::runtime::layers::{ParallelLinear, SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::{RotaryTables, rope_native};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::{
@@ -595,41 +595,11 @@ impl SdarAttention {
 }
 
 #[derive(Debug)]
-struct SdarMlp {
-    gate_up: ParallelLinear<2>,
-    down: Linear,
-}
-
-impl SdarMlp {
-    fn load(cfg: &SdarConfig, vb: VarBuilder) -> Result<Self, Error> {
-        let gate_up = ParallelLinear::load(
-            cfg.hidden_size,
-            [
-                ("gate_proj", cfg.intermediate_size),
-                ("up_proj", cfg.intermediate_size),
-            ],
-            vb.clone(),
-        )?;
-        let down = linear_no_bias(cfg.intermediate_size, cfg.hidden_size, vb.pp("down_proj"))
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load down_proj", e))?;
-        Ok(Self { gate_up, down })
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
-        let [gate, up] = self.gate_up.forward(x)?;
-        let prod = silu_mul(&gate, &up)?;
-        self.down
-            .forward(&prod)
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "down_proj", e))
-    }
-}
-
-#[derive(Debug)]
 pub(crate) struct SdarLayer {
     input_layernorm: RmsNorm,
     self_attn: SdarAttention,
     post_attention_layernorm: RmsNorm,
-    mlp: SdarMlp,
+    mlp: SwiGluMlp,
 }
 
 impl SdarLayer {
@@ -643,7 +613,8 @@ impl SdarLayer {
         )
         .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load post_attn_ln", e))?;
         let self_attn = SdarAttention::load(cfg, vb.pp("self_attn"))?;
-        let mlp = SdarMlp::load(cfg, vb.pp("mlp"))?;
+        let mlp = SwiGluMlp::load(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp"))
+            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load mlp", e))?;
         Ok(Self {
             input_layernorm,
             self_attn,
@@ -945,6 +916,7 @@ mod tests {
     #[test]
     fn causal_graph_matches_eager_tokens_after_slot_reuse() -> Result<(), Error> {
         use crate::runtime::cuda::ArgmaxFirstBf16;
+        let _gpu = crate::runtime::decoder_graph::GPU_TEST_LOCK.lock();
         let Ok(device) = Device::new_cuda(0) else {
             return Ok(());
         };

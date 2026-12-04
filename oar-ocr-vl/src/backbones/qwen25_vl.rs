@@ -16,6 +16,7 @@ use crate::attention::{
 };
 use crate::error::Error;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
+use crate::runtime::layers::SwiGluMlp;
 use crate::runtime::tensor::{
     VisionRotaryEmbedding, apply_rotary_f32, merge_grouped_positions, vision_rotary_cos_sin,
 };
@@ -354,60 +355,11 @@ impl TeleOcrVisionAttention {
 }
 
 #[derive(Debug, Clone)]
-struct TeleOcrVisionMlp {
-    gate_proj: Linear,
-    up_proj: Linear,
-    down_proj: Linear,
-}
-
-impl TeleOcrVisionMlp {
-    fn load(cfg: &TeleOcrVisionConfig, vb: VarBuilder) -> Result<Self, Error> {
-        let gate_proj = linear(
-            cfg.hidden_size,
-            cfg.intermediate_size,
-            vb.pp("mlp.gate_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference("TeleOCR", "load vision gate_proj", e))?;
-        let up_proj = linear(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp.up_proj"))
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "load vision up_proj", e))?;
-        let down_proj = linear(
-            cfg.intermediate_size,
-            cfg.hidden_size,
-            vb.pp("mlp.down_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference("TeleOCR", "load vision down_proj", e))?;
-        Ok(Self {
-            gate_proj,
-            up_proj,
-            down_proj,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
-        let gate = self
-            .gate_proj
-            .forward(xs)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision gate_proj", e))?;
-        let gate = candle_nn::ops::silu(&gate)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision silu", e))?;
-        let up = self
-            .up_proj
-            .forward(xs)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision up_proj", e))?;
-        let prod =
-            (&gate * &up).map_err(|e| candle_to_ocr_inference("TeleOCR", "vision gate*up", e))?;
-        self.down_proj
-            .forward(&prod)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision down_proj", e))
-    }
-}
-
-#[derive(Debug, Clone)]
 struct TeleOcrVisionBlock {
     norm1: candle_nn::RmsNorm,
     norm2: candle_nn::RmsNorm,
     attn: TeleOcrVisionAttention,
-    mlp: TeleOcrVisionMlp,
+    mlp: SwiGluMlp,
 }
 
 impl TeleOcrVisionBlock {
@@ -419,7 +371,9 @@ impl TeleOcrVisionBlock {
         let norm2 = rms_norm(cfg.hidden_size, 1e-6, vb.pp("norm2"))
             .map_err(|e| candle_to_ocr_inference("TeleOCR", "load vision norm2", e))?;
         let attn = TeleOcrVisionAttention::load(cfg, vb.clone())?;
-        let mlp = TeleOcrVisionMlp::load(cfg, vb)?;
+        let mlp =
+            SwiGluMlp::load_with_bias(cfg.hidden_size, cfg.intermediate_size, true, vb.pp("mlp"))
+                .map_err(|e| candle_to_ocr_inference("TeleOCR", "load vision mlp", e))?;
         Ok(Self {
             norm1,
             norm2,

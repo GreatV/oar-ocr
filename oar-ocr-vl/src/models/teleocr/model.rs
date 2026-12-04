@@ -11,27 +11,22 @@ use super::vision::TeleOcrVisionModel;
 use crate::attention::{
     combine_masks, create_causal_mask, create_generation_mask_if_needed, create_left_padding_mask,
 };
-use crate::backbones::qwen_vl_processing::{QwenVlImageProcessorConfig, preprocess_images};
+use crate::backbones::qwen_vl_processing::{
+    QwenVlImageProcessorConfig, build_mrope_position_ids, expand_image_tokens, preprocess_images,
+};
 use crate::backbones::qwen2_vl::Qwen2VlTextModel;
 use crate::error::Error;
 #[cfg(feature = "cuda")]
-use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32, MaskTokenIds};
-#[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::CudaGraphDrainGuard;
-use crate::runtime::sampling::sample_from_probs;
-#[cfg(feature = "cuda")]
-use crate::runtime::sampling::select_penalized_greedy_token_cuda;
 use crate::runtime::sampling::{
-    RepetitionHistory, apply_repetition_penalty, apply_unique_repetition_penalty, argmax_token,
+    GenerationConfig, RepetitionHistory, SamplingParams, select_next_token,
 };
 pub use crate::runtime::trace::GenerationTrace;
 use crate::runtime::trace::top3;
-use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
+use crate::utils::candle_to_ocr_inference;
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Linear, Module, VarBuilder, linear_no_bias};
 use image::RgbImage;
-use serde::Deserialize;
-use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -62,33 +57,6 @@ pub struct TeleOcr {
     // free may stash (see CudaGraphDrainGuard).
     #[cfg(feature = "cuda")]
     _drain_guard: CudaGraphDrainGuard,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum TeleOcrEosTokenId {
-    Single(u32),
-    Multi(Vec<u32>),
-}
-
-#[derive(Debug, Deserialize)]
-struct TeleOcrGenerationConfig {
-    #[serde(default)]
-    do_sample: Option<bool>,
-    #[serde(default)]
-    temperature: Option<f32>,
-    #[serde(default)]
-    top_p: Option<f32>,
-    #[serde(default)]
-    top_k: Option<u32>,
-    #[serde(default)]
-    repetition_penalty: Option<f32>,
-    #[serde(default)]
-    no_repeat_ngram_size: Option<usize>,
-    #[serde(default)]
-    eos_token_id: Option<TeleOcrEosTokenId>,
-    #[serde(default)]
-    pad_token_id: Option<u32>,
 }
 
 impl TeleOcr {
@@ -188,10 +156,7 @@ impl TeleOcr {
         let mut eos_token_ids = vec![cfg.effective_eos_token_id()];
         if let Some(gen_cfg) = &gen_cfg {
             if let Some(eos) = &gen_cfg.eos_token_id {
-                match eos {
-                    TeleOcrEosTokenId::Single(id) => eos_token_ids.push(*id),
-                    TeleOcrEosTokenId::Multi(ids) => eos_token_ids.extend(ids.iter().copied()),
-                }
+                eos.extend_into(&mut eos_token_ids);
             }
             if let Some(pad) = gen_cfg.pad_token_id {
                 eos_token_ids.push(pad);
@@ -367,8 +332,12 @@ impl TeleOcr {
                     message: format!("TeleOCR: tokenizer encode failed: {e}"),
                 })?;
 
-            let input_ids =
-                expand_image_tokens(enc.get_ids(), self.image_token_id, &[image_token_count])?;
+            let input_ids = expand_image_tokens(
+                enc.get_ids(),
+                self.image_token_id,
+                &[image_token_count],
+                "TeleOCR",
+            )?;
             all_input_ids.push(input_ids);
         }
 
@@ -472,11 +441,17 @@ impl TeleOcr {
             }
             batch_embeds.push(inputs_embeds);
 
-            let (pos_ids, delta) = get_rope_index(
-                &self.cfg,
+            let (pos_ids, delta) = build_mrope_position_ids(
                 input_ids,
                 &[image_inputs.image_grid_thw[i]],
                 self.spatial_merge_size,
+                self.cfg.image_token_id,
+                Some((
+                    self.cfg.vision_start_token_id,
+                    Some(self.cfg.video_token_id),
+                )),
+                false,
+                "TeleOCR",
                 &self.device,
             )?;
             rope_deltas.push(delta);
@@ -576,8 +551,13 @@ impl TeleOcr {
                     let unique = repetition_histories
                         .get(i)
                         .map_or(&[][..], |history| history.unique.as_slice());
-                    let tok =
-                        select_next_token(logits, &history_tokens[i], unique, &sampling_params)?;
+                    let tok = select_next_token(
+                        "TeleOCR",
+                        logits,
+                        &history_tokens[i],
+                        Some(unique),
+                        &sampling_params,
+                    )?;
                     if self.eos_token_ids.contains(&tok) {
                         finished[i] = true;
                     } else {
@@ -696,488 +676,13 @@ fn build_prompt(instruction: &str) -> String {
     )
 }
 
-fn load_generation_config(
-    path: impl AsRef<Path>,
-) -> Result<Option<TeleOcrGenerationConfig>, Error> {
+fn load_generation_config(path: impl AsRef<Path>) -> Result<Option<GenerationConfig>, Error> {
     crate::runtime::checkpoint::load_optional_json_config(path, "TeleOCR", "generation_config.json")
-}
-
-struct SamplingParams {
-    repetition_penalty: f32,
-    no_repeat_ngram_size: usize,
-    do_sample: bool,
-    temperature: f32,
-    top_p: f32,
-    top_k: usize,
-    #[cfg(feature = "cuda")]
-    gpu_greedy_sampling: bool,
-}
-
-impl SamplingParams {
-    fn is_greedy(&self) -> bool {
-        !self.do_sample || self.top_k == 1
-    }
-}
-
-fn select_next_token(
-    logits: &Tensor,
-    history: &[u32],
-    unique_history: &[u32],
-    params: &SamplingParams,
-) -> Result<u32, Error> {
-    // TeleOCR's generation config sets top_k=1, so decoding is greedy
-    // even though do_sample=true. Keep the default repetition processor in
-    // F32 on CUDA and copy only the selected id back to the host.
-    #[cfg(feature = "cuda")]
-    if params.gpu_greedy_sampling
-        && logits.device().is_cuda()
-        && params.is_greedy()
-        && params.repetition_penalty > 1.0
-        && params.repetition_penalty.is_finite()
-        && params.no_repeat_ngram_size == 0
-        && matches!(logits.dtype(), DType::BF16 | DType::F32)
-    {
-        return select_penalized_greedy_token_cuda(
-            "TeleOCR",
-            logits,
-            unique_history,
-            params.repetition_penalty,
-        );
-    }
-
-    #[cfg(feature = "cuda")]
-    if params.gpu_greedy_sampling
-        && logits.device().is_cuda()
-        && params.is_greedy()
-        && params.repetition_penalty <= 1.0
-        && matches!(logits.dtype(), DType::BF16 | DType::F32)
-    {
-        return select_greedy_token_cuda(logits, history, params.no_repeat_ngram_size);
-    }
-
-    // Metal's generic argmax returns a scalar token without downloading and
-    // allocating the full vocabulary on the host. Preserve the CPU processor
-    // path whenever repetition or no-repeat-ngram would modify the logits.
-    if logits.device().is_metal()
-        && params.is_greedy()
-        && params.repetition_penalty <= 1.0
-        && matches!(logits.dtype(), DType::F16 | DType::BF16 | DType::F32)
-        && no_repeat_ngram_banned_tokens(history, params.no_repeat_ngram_size).is_empty()
-    {
-        let not_nan = logits
-            .eq(logits)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "Metal NaN mask", e))?;
-        let neg_inf = Tensor::new(f32::NEG_INFINITY, logits.device())
-            .and_then(|value| value.to_dtype(logits.dtype()))
-            .and_then(|value| value.broadcast_as(logits.dims()))
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "Metal NaN replacement", e))?;
-        return not_nan
-            .where_cond(logits, &neg_inf)
-            .and_then(|logits| logits.argmax(candle_core::D::Minus1))
-            .and_then(|token| token.to_scalar::<u32>())
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "Metal greedy argmax", e));
-    }
-
-    let logits = logits
-        .to_dtype(DType::F32)
-        .map_err(|e| candle_to_ocr_inference("TeleOCR", "logits cast", e))?
-        .to_device(&Device::Cpu)
-        .map_err(|e| candle_to_ocr_inference("TeleOCR", "logits to cpu", e))?;
-    let mut logits_vec = logits
-        .to_vec1::<f32>()
-        .map_err(|e| candle_to_ocr_inference("TeleOCR", "logits to vec", e))?;
-
-    if params.is_greedy() {
-        apply_unique_repetition_penalty(&mut logits_vec, unique_history, params.repetition_penalty);
-        apply_no_repeat_ngram(&mut logits_vec, history, params.no_repeat_ngram_size);
-        return Ok(argmax_token(&logits_vec));
-    }
-
-    apply_sampling_processors(&mut logits_vec, history, params);
-    let probs = softmax(&logits_vec);
-    if let Some(idx) = sample_from_probs(&probs) {
-        Ok(idx as u32)
-    } else {
-        Ok(argmax_token(&logits_vec))
-    }
-}
-
-#[cfg(feature = "cuda")]
-fn select_greedy_token_cuda(
-    logits: &Tensor,
-    history: &[u32],
-    no_repeat_ngram_size: usize,
-) -> Result<u32, Error> {
-    let vocab_size = logits.elem_count();
-    let logits = logits
-        .reshape((1, vocab_size))
-        .and_then(|logits| logits.contiguous())
-        .map_err(|e| candle_to_ocr_inference("TeleOCR", "reshape GPU logits", e))?;
-    let banned = no_repeat_ngram_banned_tokens(history, no_repeat_ngram_size);
-    if !banned.is_empty() {
-        let banned = Tensor::new(banned, logits.device())
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "upload banned token ids", e))?;
-        logits
-            .inplace_op2(&banned, &MaskTokenIds)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "apply GPU no-repeat-ngram mask", e))?;
-    }
-    let tokens = match logits.dtype() {
-        DType::BF16 => logits.apply_op1_no_bwd(&ArgmaxFirstBf16),
-        DType::F32 => logits.apply_op1_no_bwd(&ArgmaxFirstF32),
-        dtype => {
-            return Err(Error::Config {
-                message: format!("TeleOCR: unsupported GPU greedy logits dtype {dtype:?}"),
-            });
-        }
-    }
-    .map_err(|e| candle_to_ocr_inference("TeleOCR", "stable GPU argmax", e))?;
-    tokens
-        .i(0)
-        .and_then(|token| token.to_scalar::<u32>())
-        .map_err(|e| candle_to_ocr_inference("TeleOCR", "copy selected token", e))
-}
-
-fn apply_sampling_processors(logits: &mut [f32], history: &[u32], params: &SamplingParams) {
-    apply_repetition_penalty(logits, history, params.repetition_penalty);
-    apply_no_repeat_ngram(logits, history, params.no_repeat_ngram_size);
-
-    if params.is_greedy() {
-        return;
-    }
-
-    let temp = if params.temperature <= 0.0 {
-        1.0
-    } else {
-        params.temperature
-    };
-    if (temp - 1.0).abs() > f32::EPSILON {
-        for val in logits.iter_mut() {
-            *val /= temp;
-        }
-    }
-
-    apply_top_k(logits, params.top_k);
-    apply_top_p(logits, params.top_p);
-}
-
-fn apply_top_k(logits: &mut [f32], top_k: usize) {
-    if top_k == 0 || top_k >= logits.len() {
-        return;
-    }
-    let mut indices: Vec<usize> = (0..logits.len()).collect();
-    indices.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(Ordering::Less));
-    for &idx in indices.iter().skip(top_k) {
-        logits[idx] = f32::NEG_INFINITY;
-    }
-}
-
-fn apply_top_p(logits: &mut [f32], top_p: f32) {
-    if !(0.0..1.0).contains(&top_p) {
-        return;
-    }
-    let mut indices: Vec<usize> = (0..logits.len()).collect();
-    indices.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(Ordering::Less));
-
-    let max = logits[indices[0]];
-    let mut exp_vals: Vec<f32> = Vec::with_capacity(indices.len());
-    let mut exp_sum = 0.0f32;
-    for &idx in &indices {
-        let val = logits[idx];
-        let exp = if val.is_finite() {
-            (val - max).exp()
-        } else {
-            0.0
-        };
-        exp_vals.push(exp);
-        exp_sum += exp;
-    }
-    if exp_sum == 0.0 {
-        return;
-    }
-
-    let mut cumulative = 0.0f32;
-    for (rank, _) in indices.iter().enumerate() {
-        let prob = exp_vals[rank] / exp_sum;
-        cumulative += prob;
-        if cumulative > top_p && rank > 0 {
-            for &drop in indices.iter().skip(rank) {
-                logits[drop] = f32::NEG_INFINITY;
-            }
-            break;
-        }
-    }
-}
-
-fn softmax(logits: &[f32]) -> Vec<f32> {
-    let mut max = f32::NEG_INFINITY;
-    for &val in logits {
-        if val.is_finite() && val > max {
-            max = val;
-        }
-    }
-    let mut exps = Vec::with_capacity(logits.len());
-    let mut sum = 0.0f32;
-    for &val in logits {
-        let exp = if val.is_finite() {
-            (val - max).exp()
-        } else {
-            0.0
-        };
-        exps.push(exp);
-        sum += exp;
-    }
-    if sum == 0.0 {
-        return vec![0.0; logits.len()];
-    }
-    exps.into_iter().map(|v| v / sum).collect()
-}
-
-fn apply_no_repeat_ngram(logits: &mut [f32], history: &[u32], ngram_size: usize) {
-    for token in no_repeat_ngram_banned_tokens(history, ngram_size) {
-        let idx = token as usize;
-        if idx < logits.len() {
-            logits[idx] = f32::NEG_INFINITY;
-        }
-    }
-}
-
-fn no_repeat_ngram_banned_tokens(history: &[u32], ngram_size: usize) -> Vec<u32> {
-    if ngram_size <= 1 || history.len() < ngram_size {
-        return Vec::new();
-    }
-    let prefix_len = ngram_size - 1;
-    let prefix_start = history.len() - prefix_len;
-    let prefix = &history[prefix_start..];
-    let mut banned = HashSet::new();
-    for i in 0..=history.len() - ngram_size {
-        if history[i..i + prefix_len] == *prefix {
-            banned.insert(history[i + prefix_len]);
-        }
-    }
-    let mut banned: Vec<u32> = banned.into_iter().collect();
-    banned.sort_unstable();
-    banned
-}
-
-fn expand_image_tokens(
-    input_ids: &[u32],
-    image_token_id: u32,
-    image_token_counts: &[usize],
-) -> Result<Vec<u32>, Error> {
-    let mut out: Vec<u32> = Vec::new();
-    let mut idx = 0usize;
-    for &id in input_ids {
-        if id == image_token_id {
-            let count = image_token_counts
-                .get(idx)
-                .ok_or_else(|| Error::InvalidInput {
-                    message: "TeleOCR: image token count mismatch".to_string(),
-                })?;
-            out.extend(std::iter::repeat_n(image_token_id, *count));
-            idx += 1;
-        } else {
-            out.push(id);
-        }
-    }
-    if idx != image_token_counts.len() {
-        return Err(Error::InvalidInput {
-            message: "TeleOCR: image token count mismatch".to_string(),
-        });
-    }
-    Ok(out)
-}
-
-/// Qwen2.5-VL multimodal RoPE position ids: three axes (t, h, w). Text
-/// positions advance all three together; image positions hold t fixed and
-/// enumerate the merged grid (see `get_rope_index` in `modeling_naviocr.py`).
-fn get_rope_index(
-    cfg: &TeleOcrConfig,
-    input_ids: &[u32],
-    image_grid_thw: &[(usize, usize, usize)],
-    spatial_merge_size: usize,
-    device: &Device,
-) -> Result<(Tensor, i64), Error> {
-    const NUM_ROPE_AXES: usize = 3;
-    let image_token_id = cfg.image_token_id;
-    let mut image_count = 0usize;
-    for i in 0..input_ids.len().saturating_sub(1) {
-        if input_ids[i] == cfg.vision_start_token_id && input_ids[i + 1] == image_token_id {
-            image_count += 1;
-        }
-        if input_ids[i] == cfg.vision_start_token_id && input_ids[i + 1] == cfg.video_token_id {
-            return Err(Error::InvalidInput {
-                message: "TeleOCR: video inputs are not supported".to_string(),
-            });
-        }
-    }
-    if image_count != image_grid_thw.len() {
-        return Err(Error::InvalidInput {
-            message: format!(
-                "TeleOCR: image count mismatch between prompt ({image_count}) and image_grid_thw ({})",
-                image_grid_thw.len()
-            ),
-        });
-    }
-
-    let mut positions: Vec<[i64; 3]> = Vec::with_capacity(input_ids.len());
-    let mut st = 0usize;
-    let mut current_max: i64 = -1;
-
-    for (image_index, &(t, h, w)) in image_grid_thw.iter().enumerate().take(image_count) {
-        let ed = input_ids[st..]
-            .iter()
-            .position(|&id| id == image_token_id)
-            .map(|p| st + p)
-            .ok_or_else(|| Error::InvalidInput {
-                message: format!(
-                    "TeleOCR: expected image token for image[{image_index}] but none found"
-                ),
-            })?;
-
-        let st_idx = if current_max >= 0 { current_max + 1 } else { 0 };
-        let text_len = ed - st;
-        for i in 0..text_len {
-            let p = st_idx + i as i64;
-            positions.push([p, p, p]);
-            current_max = current_max.max(p);
-        }
-
-        let llm_h = (h / spatial_merge_size) as i64;
-        let llm_w = (w / spatial_merge_size) as i64;
-        let vision_base = st_idx + text_len as i64;
-
-        for _tt in 0..t {
-            for hh in 0..llm_h {
-                for ww in 0..llm_w {
-                    // Qwen2.5-VL keeps the temporal axis constant across an
-                    // image; only h and w enumerate the grid.
-                    let t_pos = vision_base;
-                    let h_pos = vision_base + hh;
-                    let w_pos = vision_base + ww;
-                    positions.push([t_pos, h_pos, w_pos]);
-                    current_max = current_max.max(t_pos).max(h_pos).max(w_pos);
-                }
-            }
-        }
-
-        st = ed + (t * llm_h as usize) * (llm_w as usize);
-    }
-
-    let st_idx = if current_max >= 0 { current_max + 1 } else { 0 };
-    for i in st..input_ids.len() {
-        let p = st_idx + (i - st) as i64;
-        positions.push([p, p, p]);
-        current_max = p;
-    }
-
-    if positions.len() != input_ids.len() {
-        return Err(Error::InvalidInput {
-            message: format!(
-                "TeleOCR: rope position ids length mismatch: got {}, expected {}",
-                positions.len(),
-                input_ids.len()
-            ),
-        });
-    }
-
-    let mut pos_ids: Vec<i64> = vec![0; NUM_ROPE_AXES * input_ids.len()];
-    let len = input_ids.len();
-    for (i, v) in positions.iter().enumerate() {
-        pos_ids[i] = v[0];
-        pos_ids[len + i] = v[1];
-        pos_ids[2 * len + i] = v[2];
-    }
-
-    let rope_deltas = (current_max + 1) - (input_ids.len() as i64);
-
-    let position_ids = Tensor::from_vec(pos_ids, (NUM_ROPE_AXES, 1usize, input_ids.len()), device)
-        .map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "TeleOCR: build position_ids tensor failed",
-                e,
-            )
-        })?;
-
-    Ok((position_ids, rope_deltas))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    fn assert_greedy_matches_processors(device: &Device) -> Result<(), Error> {
-        let mut tied = vec![0.0; 1030];
-        tied[1] = 10.0;
-        tied[1024] = 10.0;
-        let cases = [
-            vec![10.0f32, 9.0, 8.0, -1.0],
-            vec![-1.0, -1.05, -1.1, -1.3],
-            // Rounding a penalized BF16 value back to BF16 changes the winner.
-            vec![1.0, 0.953125, 0.94921875, 0.9],
-            vec![f32::NAN, -0.0, 0.0, f32::NEG_INFINITY],
-            vec![f32::NAN, f32::NEG_INFINITY, f32::NAN, f32::NEG_INFINITY],
-            vec![f32::NAN; 4],
-            vec![f32::INFINITY, f32::INFINITY, -1.0, f32::NEG_INFINITY],
-            tied,
-        ];
-        for values in cases {
-            for dtype in [DType::F32, DType::BF16] {
-                let cpu = Tensor::new(values.as_slice(), &Device::Cpu)?.to_dtype(dtype)?;
-                let original = cpu.to_dtype(DType::F32)?.to_vec1::<f32>()?;
-                let logits = cpu.to_device(device)?;
-                for no_repeat_ngram_size in [0, 2] {
-                    let params = SamplingParams {
-                        repetition_penalty: 1.05,
-                        no_repeat_ngram_size,
-                        do_sample: true,
-                        temperature: 0.7,
-                        top_p: 0.8,
-                        top_k: 1,
-                        #[cfg(feature = "cuda")]
-                        gpu_greedy_sampling: true,
-                    };
-                    let mut ordered = vec![0, 0, 2, 2, 99];
-                    let mut history = RepetitionHistory::from_tokens(values.len(), &ordered);
-                    for token in [1, 1, 3, 0] {
-                        let mut expected = original.clone();
-                        // Retain the original HashSet-based processors as the oracle.
-                        apply_sampling_processors(&mut expected, &ordered, &params);
-                        assert_eq!(
-                            select_next_token(&logits, &ordered, &history.unique, &params)?,
-                            argmax_token(&expected),
-                            "dtype {dtype:?}, ngram {no_repeat_ngram_size}, history {ordered:?}"
-                        );
-                        let unchanged = logits
-                            .to_device(&Device::Cpu)?
-                            .to_dtype(DType::F32)?
-                            .to_vec1::<f32>()?;
-                        assert_eq!(
-                            unchanged.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                            original.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-                        );
-                        ordered.push(token);
-                        history.insert(token);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn incremental_greedy_history_matches_existing_processors() -> Result<(), Error> {
-        assert_greedy_matches_processors(&Device::Cpu)
-    }
-
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn device_greedy_matches_existing_processors() -> Result<(), Error> {
-        let Ok(device) = Device::new_cuda(0) else {
-            return Ok(());
-        };
-        assert_greedy_matches_processors(&device)
-    }
+    use super::build_prompt;
 
     #[test]
     fn build_prompt_places_instruction_directly_after_vision_end() {
@@ -1186,102 +691,5 @@ mod tests {
             prompt,
             "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Please output the text content from the image.<|im_end|>\n<|im_start|>assistant\n"
         );
-    }
-
-    #[test]
-    fn expand_image_tokens_repeats_placeholder_per_count() {
-        let ids = vec![1, 2, 9, 3];
-        let out = expand_image_tokens(&ids, 9, &[3]).unwrap();
-        assert_eq!(out, vec![1, 2, 9, 9, 9, 3]);
-    }
-
-    #[test]
-    fn expand_image_tokens_rejects_count_mismatch() {
-        let ids = vec![1, 9, 9];
-        assert!(expand_image_tokens(&ids, 9, &[3]).is_err());
-    }
-
-    #[test]
-    fn expand_image_tokens_requires_placeholder() {
-        let ids = vec![1, 2, 3];
-        assert!(expand_image_tokens(&ids, 9, &[1]).is_err());
-    }
-
-    fn rope_cfg() -> TeleOcrConfig {
-        serde_json::from_str(&super::super::config::test_config_json()).unwrap()
-    }
-
-    #[test]
-    fn rope_index_text_only_positions_advance_together() {
-        let cfg = rope_cfg();
-        let ids = vec![7u32, 8, 9];
-        let (pos, delta) = get_rope_index(&cfg, &ids, &[], 2, &Device::Cpu).unwrap();
-        assert_eq!(pos.dims(), &[3usize, 1, 3]);
-        let values = pos.to_vec3::<i64>().unwrap();
-        for (i, &p) in values[0][0].iter().enumerate() {
-            assert_eq!(p, i as i64);
-            assert_eq!(values[1][0][i], p);
-            assert_eq!(values[2][0][i], p);
-        }
-        assert_eq!(delta, 0);
-    }
-
-    #[test]
-    fn rope_index_image_positions_enumerate_grid_axes() {
-        let cfg = rope_cfg();
-        let image_token_id = cfg.image_token_id;
-        // 2 text tokens + vision_start, one 2x2 merged image (4 image
-        // tokens), 1 trailing text token.
-        let ids = vec![
-            7u32,
-            8,
-            cfg.vision_start_token_id,
-            image_token_id,
-            image_token_id,
-            image_token_id,
-            image_token_id,
-            9,
-        ];
-        let (pos, delta) = get_rope_index(&cfg, &ids, &[(1, 4, 4)], 2, &Device::Cpu).unwrap();
-        let values = pos.to_vec3::<i64>().unwrap();
-        // Text prefix (7, 8, vision_start): positions 0..2 on all axes.
-        assert_eq!(values[0][0][0], 0);
-        assert_eq!(values[0][0][1], 1);
-        assert_eq!(values[0][0][2], 2);
-        // Image tokens enumerate (hh, ww) row-major with vision_base = 3:
-        // (0,0), (0,1), (1,0), (1,1) → h/w axes advance per the grid.
-        assert_eq!(values[0][0][3], 3);
-        assert_eq!(values[1][0][3], 3);
-        assert_eq!(values[2][0][3], 3);
-        assert_eq!(values[1][0][4], 3); // (0,1): h unchanged
-        assert_eq!(values[2][0][4], 4); // (0,1): w advances
-        assert_eq!(values[1][0][5], 4); // (1,0): h advances
-        assert_eq!(values[2][0][5], 3); // (1,0): w unchanged
-        assert_eq!(values[1][0][6], 4); // (1,1)
-        assert_eq!(values[2][0][6], 4);
-        // Trailing text resumes at current_max + 1 = 5 on all axes.
-        assert_eq!(values[0][0][7], 5);
-        assert_eq!(values[1][0][7], 5);
-        assert_eq!(values[2][0][7], 5);
-        // current_max = 5 (trailing text) → delta = 6 - 8 = -2.
-        assert_eq!(delta, -2);
-    }
-
-    #[test]
-    fn rope_index_rejects_video_tokens() {
-        let cfg = rope_cfg();
-        let ids = vec![cfg.vision_start_token_id, cfg.video_token_id];
-        let err = get_rope_index(&cfg, &ids, &[(1, 4, 4)], 2, &Device::Cpu).unwrap_err();
-        assert!(err.to_string().contains("video"), "{err}");
-    }
-
-    #[test]
-    fn rope_index_rejects_image_count_mismatch() {
-        let cfg = rope_cfg();
-        // A vision_start + image_pad pair counts as one image; the empty
-        // grid list then disagrees.
-        let ids = vec![cfg.vision_start_token_id, cfg.image_token_id];
-        let err = get_rope_index(&cfg, &ids, &[], 2, &Device::Cpu).unwrap_err();
-        assert!(err.to_string().contains("image count"), "{err}");
     }
 }

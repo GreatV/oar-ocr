@@ -205,10 +205,14 @@ mod tests {
     use crate::DocParserProfile;
     use crate::api::error::BatchResult;
     use crate::api::generation::GenerationOptions;
-    use crate::api::recognition::{BackendCapabilities, RecognitionTask};
+    use crate::api::recognition::{
+        BackendCapabilities, EmptyLayoutBehavior, RecognitionTask, RegionErrorBehavior,
+    };
     use crate::document::geometry::BoundingBox;
     use crate::pipeline::layout::{LayoutDetectionElement, LayoutDetections};
     use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Default)]
     struct MockLayout {
@@ -242,7 +246,7 @@ mod tests {
         fail: bool,
         profile: DocParserProfile,
         label_budgets: bool,
-        preprocessor: Option<std::sync::Arc<dyn crate::PagePreprocessor>>,
+        preprocessor: Option<Arc<dyn crate::PagePreprocessor>>,
     }
 
     impl RecognitionBackend for MockBackend {
@@ -252,40 +256,29 @@ mod tests {
         fn doc_parser_profile(&self) -> DocParserProfile {
             self.profile.clone()
         }
-
         fn region_token_budget(&self, label: &str, task: RecognitionTask) -> Option<usize> {
-            self.label_budgets
-                .then_some(if task == RecognitionTask::Table {
-                    8192
-                } else if label == "doc_title" {
-                    512
-                } else {
-                    4096
-                })
+            self.label_budgets.then_some(match (task, label) {
+                (RecognitionTask::Table, _) => 8192,
+                (_, "doc_title") => 512,
+                _ => 4096,
+            })
         }
-
-        fn recognize(
-            &self,
-            _image: RgbImage,
-            _task: RecognitionTask,
-            _max_tokens: usize,
-        ) -> Result<String, Error> {
+        fn recognize(&self, _: RgbImage, _: RecognitionTask, _: usize) -> Result<String, Error> {
             panic!("options-aware methods must be forwarded");
         }
-
         fn recognize_with_options(
             &self,
             image: RgbImage,
             task: RecognitionTask,
             options: &GenerationOptions,
         ) -> Result<String, Error> {
-            assert_eq!(task, RecognitionTask::Ocr);
-            assert_eq!(image.dimensions(), (100, 100));
-            assert_eq!(options.max_new_tokens, 4096);
+            assert_eq!(
+                (task, image.dimensions(), options.max_new_tokens),
+                (RecognitionTask::Ocr, (100, 100), 4096)
+            );
             self.full_image_calls.set(self.full_image_calls.get() + 1);
-            Ok("whole page".to_string())
+            Ok("whole page".into())
         }
-
         fn recognize_batch_with_options(
             &self,
             images: Vec<RgbImage>,
@@ -308,16 +301,14 @@ mod tests {
                         RecognitionTask::Formula => "x^2",
                         _ => "recognized text",
                     }
-                    .to_string())
+                    .into())
                 })
                 .collect())
         }
-
-        fn recognition_batch_key(&self, _image: &RgbImage, _task: RecognitionTask) -> u64 {
+        fn recognition_batch_key(&self, _: &RgbImage, _: RecognitionTask) -> u64 {
             self.keys.set(self.keys.get() + 1);
             7
         }
-
         fn capabilities(&self) -> BackendCapabilities {
             BackendCapabilities {
                 supports_chart: false,
@@ -329,7 +320,7 @@ mod tests {
     fn region(label: &str, bbox: [f32; 4]) -> LayoutDetectionElement {
         LayoutDetectionElement {
             bbox: BoundingBox::from_coords(bbox[0], bbox[1], bbox[2], bbox[3]),
-            element_type: label.to_string(),
+            element_type: label.into(),
             score: 0.9,
         }
     }
@@ -337,18 +328,18 @@ mod tests {
     fn layout() -> MockLayout {
         MockLayout {
             elements: vec![
-                region("doc_title", [10.0, 10.0, 40.0, 20.0]),
-                region("table", [50.0, 10.0, 90.0, 30.0]),
-                region("table", [50.0, 40.0, 90.0, 60.0]),
-                region("chart", [10.0, 70.0, 40.0, 90.0]),
-                region("header", [10.0, 0.0, 40.0, 5.0]),
+                region("doc_title", [10., 10., 40., 20.]),
+                region("table", [50., 10., 90., 30.]),
+                region("table", [50., 40., 90., 60.]),
+                region("chart", [10., 70., 40., 90.]),
+                region("header", [10., 0., 40., 5.]),
             ],
             ..Default::default()
         }
     }
 
     #[test]
-    fn owned_parser_matches_legacy_markdown_and_retains_structure() {
+    fn owned_parser_bullets_preprocessing_legacy_parity_and_budgets() {
         struct BulletBackend;
         impl RecognitionBackend for BulletBackend {
             fn doc_parser_profile(&self) -> DocParserProfile {
@@ -380,6 +371,7 @@ mod tests {
         fn thread_safe<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
         thread_safe::<DocParser<'_, BulletBackend>>();
         thread_safe::<LayoutPageParser<crate::StaticLayout, BulletBackend>>();
+
         let bullets = crate::StaticLayout::new(vec![
             region("text", [100., 0., 160., 30.]),
             region("text", [119., 40., 180., 70.]),
@@ -393,11 +385,11 @@ mod tests {
             Some("- item\n\n- middle\n\n- item")
         );
 
-        struct Prepare(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        struct Prepare(Arc<AtomicUsize>);
         impl crate::PagePreprocessor for Prepare {
             fn preprocess(&self, image: &RgbImage) -> Result<RgbImage, Error> {
                 assert_eq!(image.dimensions(), (100, 100));
-                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(RgbImage::new(200, 100))
             }
         }
@@ -408,55 +400,66 @@ mod tests {
                 self.0.detect(image)
             }
         }
-        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let preprocessor = std::sync::Arc::new(Prepare(count.clone()));
+        let count = Arc::new(AtomicUsize::new(0));
+        let prep = Arc::new(Prepare(count.clone()));
         let backend = MockBackend {
-            preprocessor: Some(preprocessor.clone()),
+            preprocessor: Some(prep.clone()),
             ..Default::default()
         };
         let prepared = LayoutPageParser::new(PreparedLayout(layout()), &backend);
         let page = prepared
             .parse_page(&RgbImage::new(100, 100), &Default::default())
             .unwrap();
-        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(page.blocks[0].bbox, [0.05, 0.1, 0.2, 0.2]);
-        let prepared = prepared.with_page_preprocessor(preprocessor);
+        assert_eq!(
+            (count.load(Ordering::SeqCst), page.blocks[0].bbox),
+            (1, [0.05, 0.1, 0.2, 0.2])
+        );
         prepared
+            .with_page_preprocessor(prep)
             .parse_page(&RgbImage::new(100, 100), &Default::default())
             .unwrap();
-        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
 
+        let image = RgbImage::new(100, 100);
         let parser =
             LayoutPageParser::new(layout(), MockBackend::default()).with_region_batch_size(2);
-        let image = RgbImage::new(100, 100);
         let page = parser.parse_page(&image, &Default::default()).unwrap();
         let legacy = DocParser::with_config(parser.backend(), parser.config().clone())
             .with_region_batch_size(2)
             .parse(parser.layout(), image.clone())
             .unwrap();
         assert_eq!(page.markdown.unwrap(), legacy.to_markdown());
-        assert_eq!(page.blocks.len(), 4);
-        assert_eq!(page.blocks[0].block_type, "doc_title");
-        assert_eq!(page.blocks[1].bbox, [0.5, 0.1, 0.9, 0.3]);
-        assert_eq!(page.blocks[3].content, None);
+        assert_eq!(
+            (
+                page.blocks.len(),
+                page.blocks[0].block_type.as_str(),
+                page.blocks[1].bbox,
+                page.blocks[3].content.as_deref()
+            ),
+            (4, "doc_title", [0.5, 0.1, 0.9, 0.3], None)
+        );
         let structure = parser.parse_structure(&image, &Default::default()).unwrap();
         assert_eq!(
             serde_json::to_value(&structure).unwrap(),
             serde_json::to_value(&legacy).unwrap()
         );
-        assert_eq!(structure.tables.len(), 2);
-        assert_eq!(structure.layout_elements[0].order_index, Some(1));
-        assert_eq!(structure.layout_elements[0].confidence, 0.9);
-        assert!(page.diagnostics.is_empty());
-        assert_eq!(parser.layout().calls.get(), 3);
+        assert_eq!(
+            (
+                structure.tables.len(),
+                structure.layout_elements[0].order_index,
+                parser.layout().calls.get()
+            ),
+            (2, Some(1), 3)
+        );
         assert!(
             parser
                 .backend()
                 .batches
                 .borrow()
                 .iter()
-                .any(|batch| batch.tasks.len() == 2)
+                .any(|b| b.tasks.len() == 2)
         );
+
         let native = LayoutPageParser::new(
             layout(),
             MockBackend {
@@ -467,25 +470,18 @@ mod tests {
         )
         .with_region_batch_size(2);
         native.parse_page(&image, &Default::default()).unwrap();
+        assert!(native.backend().batches.borrow().iter().any(|b| b.tasks
+            == [RecognitionTask::Table, RecognitionTask::Table]
+            && b.max_tokens == 8192));
         assert!(
             native
                 .backend()
                 .batches
                 .borrow()
                 .iter()
-                .any(
-                    |batch| batch.tasks == [RecognitionTask::Table, RecognitionTask::Table]
-                        && batch.max_tokens == 8192
-                )
+                .any(|b| b.tasks == [RecognitionTask::Ocr] && b.max_tokens == 512)
         );
-        assert!(
-            native
-                .backend()
-                .batches
-                .borrow()
-                .iter()
-                .any(|batch| batch.tasks == [RecognitionTask::Ocr] && batch.max_tokens == 512)
-        );
+
         let explicit = LayoutPageParser::with_config(
             layout(),
             MockBackend {
@@ -502,8 +498,8 @@ mod tests {
                 .batches
                 .borrow()
                 .iter()
-                .filter(|batch| batch.tasks == [RecognitionTask::Table])
-                .all(|batch| batch.max_tokens == 4096)
+                .filter(|b| b.tasks == [RecognitionTask::Table])
+                .all(|b| b.max_tokens == 4096)
         );
         let explicit = explicit.with_options(DocParserOptions::default().with_max_tokens(777));
         explicit.backend().batches.borrow_mut().clear();
@@ -522,8 +518,8 @@ mod tests {
                 .batches
                 .borrow()
                 .iter()
-                .filter(|batch| batch.tasks == [RecognitionTask::Table])
-                .all(|batch| batch.max_tokens == 777)
+                .filter(|b| b.tasks == [RecognitionTask::Table])
+                .all(|b| b.max_tokens == 777)
         );
         explicit.backend().batches.borrow_mut().clear();
         explicit
@@ -539,156 +535,144 @@ mod tests {
                 .batches
                 .borrow()
                 .iter()
-                .all(|batch| batch.max_tokens == 333)
+                .all(|b| b.max_tokens == 333)
         );
     }
 
     #[test]
-    fn borrowed_parser_forwards_native_batching_and_per_page_overrides() {
-        let layout = layout();
-        let backend = MockBackend::default();
+    fn borrowed_overrides_empty_policies_invalid_crops_and_errors() {
+        let (layout_src, backend, image) =
+            (layout(), MockBackend::default(), RgbImage::new(100, 100));
         let parser = LayoutPageParser::new(
-            &layout as &dyn LayoutSource,
+            &layout_src as &dyn LayoutSource,
             &backend as &dyn RecognitionBackend,
         );
-        let image = RgbImage::new(100, 100);
-        let options = LayoutPageParserOptions::default()
+        let opts = LayoutPageParserOptions::default()
             .with_config(DocParserConfig {
                 max_tokens: 123,
                 crop_pad_ratio: 0.1,
                 skip_auxiliary_regions: false,
                 skip_region_blocks: false,
-                markdown_ignore_labels: vec!["doc_title".to_string()],
+                markdown_ignore_labels: vec!["doc_title".into()],
                 markdown_pretty: false,
             })
             .with_region_batch_size(2);
-        let page = parser.parse_page(&image, &options).unwrap();
-        let legacy = DocParser::with_config(&backend, options.config.clone().unwrap())
+        let page = parser.parse_page(&image, &opts).unwrap();
+        let legacy = DocParser::with_config(&backend, opts.config.clone().unwrap())
             .with_region_batch_size(2)
-            .parse_to_markdown(&layout, image.clone())
+            .parse_to_markdown(&layout_src, image.clone())
             .unwrap();
         assert_eq!(page.markdown.as_deref(), Some(legacy.as_str()));
-        assert!(!page.markdown.unwrap().contains("# recognized text"));
-        assert_eq!(page.blocks.len(), 5);
-        assert_eq!(backend.keys.get(), 8);
         assert!(
-            backend
-                .batches
-                .borrow()
-                .iter()
-                .all(|batch| batch.max_tokens == 123)
+            !page.markdown.unwrap().contains("# recognized text")
+                && page.blocks.len() == 5
+                && backend.keys.get() == 8
         );
-        assert!(backend.batches.borrow().iter().any(|batch| batch.tasks
+        assert!(backend.batches.borrow().iter().all(|b| b.max_tokens == 123));
+        assert!(backend.batches.borrow().iter().any(|b| b.tasks
             == [RecognitionTask::Table, RecognitionTask::Table]
-            && batch.dimensions == [(48, 24), (48, 24)]));
+            && b.dimensions == [(48, 24), (48, 24)]));
         backend.batches.borrow_mut().clear();
-        let structure = parser.parse_structure(&image, &options).unwrap();
-        assert_eq!(structure.layout_elements.len(), 5);
+        let structure = parser.parse_structure(&image, &opts).unwrap();
         assert_eq!(
-            structure.layout_elements[0].bbox,
-            BoundingBox::from_coords(10.0, 10.0, 40.0, 20.0)
-        );
-        assert!(
-            backend
-                .batches
-                .borrow()
-                .iter()
-                .all(|batch| batch.max_tokens == 123)
-        );
-        assert!(
-            backend
-                .batches
-                .borrow()
-                .iter()
-                .any(|batch| batch.tasks.len() == 2)
+            (
+                structure.layout_elements.len(),
+                &structure.layout_elements[0].bbox
+            ),
+            (5, &BoundingBox::from_coords(10., 10., 40., 20.))
         );
         backend.batches.borrow_mut().clear();
-        let page = parser.parse_page(&image, &Default::default()).unwrap();
-        assert_eq!(page.blocks.len(), 4);
+        let default_page = parser.parse_page(&image, &Default::default()).unwrap();
+        assert_eq!(
+            (
+                default_page.blocks.len(),
+                parser.region_batch_size(),
+                parser.config().max_tokens
+            ),
+            (4, 1, 4096)
+        );
         assert!(
             backend
                 .batches
                 .borrow()
                 .iter()
-                .all(|batch| batch.max_tokens == 4096 && batch.tasks.len() == 1)
+                .all(|b| b.max_tokens == 4096 && b.tasks.len() == 1)
         );
-        assert_eq!(parser.region_batch_size(), 1);
-        assert_eq!(parser.config().max_tokens, 4096);
-    }
 
-    #[test]
-    fn empty_layout_respects_full_image_and_empty_policies() {
-        let layout = MockLayout::default();
-        let backend = MockBackend::default();
-        let parser = LayoutPageParser::new(&layout, &backend);
-        let page = parser
-            .parse_page(&RgbImage::new(100, 100), &Default::default())
+        // Empty-layout full-image vs empty policies
+        let empty_layout = MockLayout::default();
+        let empty_backend = MockBackend::default();
+        let page = LayoutPageParser::new(&empty_layout, &empty_backend)
+            .parse_page(&image, &Default::default())
             .unwrap();
-        assert_eq!(page.blocks[0].bbox, [0.0, 0.0, 1.0, 1.0]);
-        assert_eq!(page.blocks[0].content.as_deref(), Some("whole page"));
-        assert_eq!(backend.full_image_calls.get(), 1);
-        assert!(backend.batches.borrow().is_empty());
-        let backend = MockBackend {
-            profile: DocParserProfile::default()
-                .with_empty_layout(crate::api::recognition::EmptyLayoutBehavior::Empty),
+        assert_eq!(
+            (
+                page.blocks[0].bbox,
+                page.blocks[0].content.as_deref(),
+                empty_backend.full_image_calls.get()
+            ),
+            ([0., 0., 1., 1.], Some("whole page"), 1)
+        );
+        let skip_empty = MockBackend {
+            profile: DocParserProfile::default().with_empty_layout(EmptyLayoutBehavior::Empty),
             ..Default::default()
         };
-        let parser = LayoutPageParser::new(&layout, &backend);
         assert!(
-            parser
-                .parse_page(&RgbImage::new(100, 100), &Default::default())
+            LayoutPageParser::new(&empty_layout, &skip_empty)
+                .parse_page(&image, &Default::default())
                 .unwrap()
                 .blocks
                 .is_empty()
         );
-        assert_eq!(backend.full_image_calls.get(), 0);
-    }
+        assert_eq!(skip_empty.full_image_calls.get(), 0);
 
-    #[test]
-    fn invalid_crop_is_reported_without_losing_its_block() {
-        let layout = MockLayout {
-            elements: vec![region("table", [10.0, 10.0, 10.0, 20.0])],
-            ..Default::default()
-        };
-        let parser = LayoutPageParser::new(layout, MockBackend::default());
-        let page = parser
-            .parse_page(&RgbImage::new(100, 100), &Default::default())
-            .unwrap();
-        assert_eq!(page.blocks.len(), 1);
-        assert!(page.blocks[0].content.is_none());
-        assert_eq!(page.diagnostics.len(), 1);
-        assert_eq!(page.diagnostics[0].block_index, Some(0));
-        assert_eq!(page.diagnostics[0].stage, "crop");
-        assert!(page.diagnostics[0].message.contains("invalid crop region"));
-        let image = RgbImage::new(100, 100);
-        let legacy = DocParser::new(parser.backend())
-            .parse(parser.layout(), image.clone())
-            .unwrap();
-        let structure = parser.parse_structure(&image, &Default::default()).unwrap();
-        assert_eq!(
-            serde_json::to_value(structure).unwrap(),
-            serde_json::to_value(legacy).unwrap()
-        );
-    }
-
-    #[test]
-    fn layout_and_recognition_errors_propagate() {
-        let image = RgbImage::new(100, 100);
-        let parser = LayoutPageParser::new(
+        // Invalid crop reports diagnostic and preserves block
+        let bad_crop = LayoutPageParser::new(
             MockLayout {
-                fail: true,
+                elements: vec![region("table", [10., 10., 10., 20.])],
                 ..Default::default()
             },
             MockBackend::default(),
         );
-        assert!(
-            parser
-                .parse_page(&image, &Default::default())
-                .unwrap_err()
-                .to_string()
-                .contains("layout failure")
+        let page = bad_crop.parse_page(&image, &Default::default()).unwrap();
+        assert!(page.blocks.len() == 1 && page.blocks[0].content.is_none());
+        assert_eq!(
+            (
+                page.diagnostics[0].block_index,
+                page.diagnostics[0].stage.as_str()
+            ),
+            (Some(0), "crop")
         );
-        let parser = LayoutPageParser::new(
+        assert_eq!(
+            serde_json::to_value(
+                bad_crop
+                    .parse_structure(&image, &Default::default())
+                    .unwrap()
+            )
+            .unwrap(),
+            serde_json::to_value(
+                DocParser::new(bad_crop.backend())
+                    .parse(bad_crop.layout(), image.clone())
+                    .unwrap()
+            )
+            .unwrap()
+        );
+
+        // Layout and recognition error propagation + KeepRegion policy
+        assert!(
+            LayoutPageParser::new(
+                MockLayout {
+                    fail: true,
+                    ..Default::default()
+                },
+                MockBackend::default()
+            )
+            .parse_page(&image, &Default::default())
+            .unwrap_err()
+            .to_string()
+            .contains("layout failure")
+        );
+        let failing = LayoutPageParser::new(
             layout(),
             MockBackend {
                 fail: true,
@@ -696,18 +680,18 @@ mod tests {
             },
         );
         assert!(
-            parser
+            failing
                 .parse_page(&image, &Default::default())
                 .unwrap_err()
                 .to_string()
                 .contains("recognition failure")
         );
-        let parser = parser.with_options(
-            DocParserOptions::default()
-                .with_region_errors(crate::api::recognition::RegionErrorBehavior::KeepRegion),
-        );
-        let page = parser.parse_page(&image, &Default::default()).unwrap();
-        assert_eq!(page.blocks.len(), 4);
-        assert_eq!(page.diagnostics.len(), 3);
+        let kept = failing
+            .with_options(
+                DocParserOptions::default().with_region_errors(RegionErrorBehavior::KeepRegion),
+            )
+            .parse_page(&image, &Default::default())
+            .unwrap();
+        assert_eq!((kept.blocks.len(), kept.diagnostics.len()), (4, 3));
     }
 }

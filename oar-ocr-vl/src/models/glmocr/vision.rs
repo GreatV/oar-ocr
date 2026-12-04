@@ -1,6 +1,7 @@
 use super::config::GlmOcrVisionConfig;
 use crate::error::Error;
 use crate::runtime::attention::on_compute_device;
+use crate::runtime::layers::SwiGluMlp;
 use crate::runtime::tensor::rope_native;
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
 use candle_core::{D, DType, Device, IndexOp, Tensor};
@@ -368,71 +369,12 @@ impl GlmOcrVisionAttention {
 }
 
 #[derive(Debug, Clone)]
-struct GlmOcrVisionMlp {
-    gate_proj: Linear,
-    up_proj: Linear,
-    down_proj: Linear,
-    act_fn: candle_nn::Activation,
-}
-
-impl GlmOcrVisionMlp {
-    fn load(cfg: &GlmOcrVisionConfig, vb: VarBuilder) -> Result<Self, Error> {
-        let gate_proj = candle_nn::linear_b(
-            cfg.hidden_size,
-            cfg.intermediate_size,
-            true,
-            vb.pp("mlp").pp("gate_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision mlp gate_proj", e))?;
-        let up_proj = candle_nn::linear_b(
-            cfg.hidden_size,
-            cfg.intermediate_size,
-            true,
-            vb.pp("mlp").pp("up_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision mlp up_proj", e))?;
-        let down_proj = candle_nn::linear_b(
-            cfg.intermediate_size,
-            cfg.hidden_size,
-            true,
-            vb.pp("mlp").pp("down_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision mlp down_proj", e))?;
-
-        Ok(Self {
-            gate_proj,
-            up_proj,
-            down_proj,
-            act_fn: cfg.hidden_act,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
-        let gate = self
-            .gate_proj
-            .forward(xs)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision mlp gate_proj forward", e))?;
-        let gate = gate
-            .apply(&self.act_fn)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision mlp act", e))?;
-        let up = self
-            .up_proj
-            .forward(xs)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision mlp up_proj forward", e))?;
-        let prod = (&gate * &up)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision mlp gate*up", e))?;
-        self.down_proj
-            .forward(&prod)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision mlp down_proj forward", e))
-    }
-}
-
-#[derive(Debug, Clone)]
 struct GlmOcrVisionBlock {
     norm1: RmsNorm,
     norm2: RmsNorm,
     attn: GlmOcrVisionAttention,
-    mlp: GlmOcrVisionMlp,
+    mlp: SwiGluMlp,
+    mlp_act: candle_nn::Activation,
 }
 
 impl GlmOcrVisionBlock {
@@ -442,12 +384,15 @@ impl GlmOcrVisionBlock {
         let norm2 = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm2"))
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision norm2", e))?;
         let attn = GlmOcrVisionAttention::load(cfg, vb.clone())?;
-        let mlp = GlmOcrVisionMlp::load(cfg, vb)?;
+        let mlp =
+            SwiGluMlp::load_with_bias(cfg.hidden_size, cfg.intermediate_size, true, vb.pp("mlp"))
+                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision mlp", e))?;
         Ok(Self {
             norm1,
             norm2,
             attn,
             mlp,
+            mlp_act: cfg.hidden_act,
         })
     }
 
@@ -468,7 +413,10 @@ impl GlmOcrVisionBlock {
             .norm2
             .forward(&hidden_states)
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision norm2 forward", e))?;
-        let mlp_out = self.mlp.forward(&normed)?;
+        let mlp_out = self
+            .mlp
+            .forward_with_activation(&normed, self.mlp_act)
+            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision mlp forward", e))?;
         (hidden_states + mlp_out).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,

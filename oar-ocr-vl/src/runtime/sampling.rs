@@ -1,5 +1,74 @@
-//! Greedy and weighted token selection and signed repetition penalties.
+//! Greedy and weighted token selection, repetition penalties, and sampling filters.
+use crate::error::Error;
+use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
+#[cfg(feature = "cuda")]
+use candle_core::IndexOp;
+use candle_core::{D, DType, Device, Tensor};
+use serde::Deserialize;
+use std::cmp::Ordering;
 use std::collections::HashSet;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum EosTokenId {
+    Single(u32),
+    Multi(Vec<u32>),
+}
+
+impl EosTokenId {
+    pub(crate) fn extend_into(&self, dst: &mut Vec<u32>) {
+        match self {
+            Self::Single(id) => dst.push(*id),
+            Self::Multi(ids) => dst.extend(ids.iter().copied()),
+        }
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<u32> {
+        match self {
+            Self::Single(id) => vec![id],
+            Self::Multi(ids) => ids,
+        }
+    }
+}
+
+/// Optional Hugging Face `generation_config.json` fields shared across VLM decoders.
+#[derive(Debug, Deserialize)]
+pub(crate) struct GenerationConfig {
+    #[serde(default)]
+    pub(crate) do_sample: Option<bool>,
+    #[serde(default)]
+    pub(crate) temperature: Option<f32>,
+    #[serde(default)]
+    pub(crate) top_p: Option<f32>,
+    #[serde(default)]
+    pub(crate) top_k: Option<u32>,
+    #[serde(default)]
+    pub(crate) repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub(crate) no_repeat_ngram_size: Option<usize>,
+    #[serde(default)]
+    pub(crate) eos_token_id: Option<EosTokenId>,
+    #[serde(default)]
+    pub(crate) pad_token_id: Option<u32>,
+}
+
+/// Parameters controlling autoregressive next-token selection.
+pub(crate) struct SamplingParams {
+    pub(crate) repetition_penalty: f32,
+    pub(crate) no_repeat_ngram_size: usize,
+    pub(crate) do_sample: bool,
+    pub(crate) temperature: f32,
+    pub(crate) top_p: f32,
+    pub(crate) top_k: usize,
+    #[cfg(feature = "cuda")]
+    pub(crate) gpu_greedy_sampling: bool,
+}
+
+impl SamplingParams {
+    pub(crate) fn is_greedy(&self) -> bool {
+        !self.do_sample || self.top_k == 1
+    }
+}
 
 /// SplitMix64 state for sampling model outputs. An explicit seed reproduces the stream.
 pub(crate) struct Sampler(u64);
@@ -186,9 +255,487 @@ pub(crate) fn select_penalized_greedy_token_cuda(
         .map_err(|e| candle_to_ocr_inference(model, "GPU penalized argmax", e))
 }
 
+/// Lowest-index greedy token selection on a 1D/flat logit row, running on CUDA when available.
+pub(crate) fn select_greedy_token(logits: &Tensor, model: &str) -> Result<u32, Error> {
+    select_greedy_token_masked(logits, &[], model)
+}
+
+/// Lowest-index greedy token selection with an optional list of banned token IDs.
+pub(crate) fn select_greedy_token_masked(
+    logits: &Tensor,
+    banned: &[u32],
+    model: &str,
+) -> Result<u32, Error> {
+    #[cfg(feature = "cuda")]
+    if logits.device().is_cuda() && matches!(logits.dtype(), DType::BF16 | DType::F16 | DType::F32)
+    {
+        use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32, MaskTokenIds};
+        let row = logits
+            .reshape((1, logits.elem_count()))
+            .and_then(|l| l.contiguous())
+            .map_err(|e| candle_to_ocr_inference(model, "reshape GPU logits", e))?;
+        let row = if row.dtype() == DType::F16 {
+            row.to_dtype(DType::F32)
+                .map_err(|e| candle_to_ocr_inference(model, "upcast f16 logits", e))?
+        } else {
+            row
+        };
+        let row = if !banned.is_empty() {
+            let row = row
+                .copy()
+                .map_err(|e| candle_to_ocr_inference(model, "copy GPU logits before mask", e))?;
+            let ids = Tensor::new(banned, logits.device())
+                .map_err(|e| candle_to_ocr_inference(model, "upload banned token ids", e))?;
+            row.inplace_op2(&ids, &MaskTokenIds)
+                .map_err(|e| candle_to_ocr_inference(model, "apply GPU token ban mask", e))?;
+            row
+        } else {
+            row
+        };
+        let tokens = match row.dtype() {
+            DType::BF16 => row.apply_op1_no_bwd(&ArgmaxFirstBf16),
+            DType::F32 => row.apply_op1_no_bwd(&ArgmaxFirstF32),
+            _ => unreachable!("dtype checked above"),
+        }
+        .map_err(|e| candle_to_ocr_inference(model, "stable GPU argmax", e))?;
+        return tokens
+            .i(0)
+            .and_then(|token| token.to_scalar::<u32>())
+            .map_err(|e| candle_to_ocr_inference(model, "copy selected token", e));
+    }
+
+    if banned.is_empty() {
+        return logits
+            .flatten_all()
+            .and_then(|x| x.argmax(D::Minus1))
+            .and_then(|token| token.to_scalar::<u32>())
+            .map_err(|e| {
+                candle_to_ocr_processing(
+                    crate::error::ProcessingStage::TensorOperation,
+                    format!("{model}: greedy argmax"),
+                    e,
+                )
+            });
+    }
+
+    let mut scores = logits
+        .flatten_all()
+        .and_then(|x| x.to_dtype(DType::F32))
+        .and_then(|x| x.to_device(&Device::Cpu))
+        .and_then(|x| x.to_vec1::<f32>())
+        .map_err(|e| candle_to_ocr_inference(model, "read greedy scores", e))?;
+    for &token in banned {
+        if let Some(slot) = scores.get_mut(token as usize) {
+            *slot = f32::NEG_INFINITY;
+        }
+    }
+    Ok(argmax_token(&scores))
+}
+
+/// Lowest-index greedy token for every row of `(..., vocab)` logits.
+pub(crate) fn select_greedy_rows(logits: &Tensor, model: &str) -> Result<Vec<u32>, Error> {
+    let vocab = logits
+        .dim(D::Minus1)
+        .map_err(|e| candle_to_ocr_inference(model, "greedy logits shape", e))?;
+    let rows = logits
+        .reshape(((), vocab))
+        .map_err(|e| candle_to_ocr_inference(model, "reshape greedy rows", e))?;
+    #[cfg(feature = "cuda")]
+    if rows.device().is_cuda() && matches!(rows.dtype(), DType::BF16 | DType::F16 | DType::F32) {
+        use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32};
+        let rows = rows
+            .contiguous()
+            .map_err(|e| candle_to_ocr_inference(model, "contiguous greedy rows", e))?;
+        let tokens = if rows.dtype() == DType::BF16 {
+            rows.apply_op1_no_bwd(&ArgmaxFirstBf16)
+        } else {
+            let rows = if rows.dtype() == DType::F32 {
+                rows
+            } else {
+                rows.to_dtype(DType::F32)
+                    .map_err(|e| candle_to_ocr_inference(model, "upcast greedy rows", e))?
+            };
+            rows.apply_op1_no_bwd(&ArgmaxFirstF32)
+        }
+        .map_err(|e| candle_to_ocr_inference(model, "GPU row argmax", e))?;
+        return tokens
+            .to_vec1::<u32>()
+            .map_err(|e| candle_to_ocr_inference(model, "copy greedy rows", e));
+    }
+    let host_rows = rows
+        .to_dtype(DType::F32)
+        .and_then(|l| l.to_device(&Device::Cpu))
+        .and_then(|l| l.to_vec2::<f32>())
+        .map_err(|e| candle_to_ocr_inference(model, "host greedy rows", e))?;
+    Ok(host_rows.iter().map(|row| argmax_token(row)).collect())
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn mask_repeated_ngrams(
+    model: &str,
+    logits: &Tensor,
+    history: &[u32],
+    no_repeat_ngram_size: usize,
+) -> Result<(), Error> {
+    let banned = no_repeat_ngram_banned_tokens(history, no_repeat_ngram_size);
+    if !banned.is_empty() {
+        let ids = Tensor::new(banned, logits.device())
+            .map_err(|e| candle_to_ocr_inference(model, "upload banned token ids", e))?;
+        logits
+            .inplace_op2(&ids, &crate::runtime::cuda::MaskTokenIds)
+            .map_err(|e| candle_to_ocr_inference(model, "apply GPU no-repeat-ngram mask", e))?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn select_greedy_token_cuda(
+    model: &str,
+    logits: &Tensor,
+    history: &[u32],
+    no_repeat_ngram_size: usize,
+) -> Result<u32, Error> {
+    let banned = no_repeat_ngram_banned_tokens(history, no_repeat_ngram_size);
+    select_greedy_token_masked(logits, &banned, model)
+}
+
+/// Full next-token selection supporting GPU greedy fast paths (with optional
+/// repetition penalty or no-repeat-ngram masking), Metal greedy argmax, and
+/// host-side temperature / top-k / top-p sampling.
+pub(crate) fn select_next_token(
+    model: &str,
+    logits: &Tensor,
+    history: &[u32],
+    unique_history: Option<&[u32]>,
+    params: &SamplingParams,
+) -> Result<u32, Error> {
+    #[cfg(feature = "cuda")]
+    if params.gpu_greedy_sampling
+        && logits.device().is_cuda()
+        && params.is_greedy()
+        && params.repetition_penalty > 1.0
+        && params.repetition_penalty.is_finite()
+        && params.no_repeat_ngram_size == 0
+        && matches!(logits.dtype(), DType::BF16 | DType::F32)
+        && let Some(unique) = unique_history
+    {
+        return select_penalized_greedy_token_cuda(
+            model,
+            logits,
+            unique,
+            params.repetition_penalty,
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    if params.gpu_greedy_sampling
+        && logits.device().is_cuda()
+        && params.is_greedy()
+        && params.repetition_penalty <= 1.0
+        && matches!(logits.dtype(), DType::BF16 | DType::F32)
+    {
+        return select_greedy_token_cuda(model, logits, history, params.no_repeat_ngram_size);
+    }
+
+    if logits.device().is_metal()
+        && params.is_greedy()
+        && params.repetition_penalty <= 1.0
+        && matches!(logits.dtype(), DType::F16 | DType::BF16 | DType::F32)
+        && no_repeat_ngram_banned_tokens(history, params.no_repeat_ngram_size).is_empty()
+    {
+        let not_nan = logits
+            .eq(logits)
+            .map_err(|e| candle_to_ocr_inference(model, "Metal NaN mask", e))?;
+        let neg_inf = Tensor::new(f32::NEG_INFINITY, logits.device())
+            .and_then(|value| value.to_dtype(logits.dtype()))
+            .and_then(|value| value.broadcast_as(logits.dims()))
+            .map_err(|e| candle_to_ocr_inference(model, "Metal NaN replacement", e))?;
+        return not_nan
+            .where_cond(logits, &neg_inf)
+            .and_then(|logits| logits.argmax(D::Minus1))
+            .and_then(|token| token.to_scalar::<u32>())
+            .map_err(|e| candle_to_ocr_inference(model, "Metal greedy argmax", e));
+    }
+
+    let mut logits_vec = logits
+        .to_dtype(DType::F32)
+        .and_then(|l| l.to_device(&Device::Cpu))
+        .and_then(|l| l.to_vec1::<f32>())
+        .map_err(|e| candle_to_ocr_inference(model, "read logits to cpu", e))?;
+
+    if params.is_greedy() {
+        if let Some(unique) = unique_history {
+            apply_unique_repetition_penalty(&mut logits_vec, unique, params.repetition_penalty);
+        } else {
+            apply_repetition_penalty(&mut logits_vec, history, params.repetition_penalty);
+        }
+        apply_no_repeat_ngram(&mut logits_vec, history, params.no_repeat_ngram_size);
+        return Ok(argmax_token(&logits_vec));
+    }
+
+    apply_sampling_processors(&mut logits_vec, history, params);
+    let probs = softmax(&logits_vec);
+    Ok(sample_from_probs(&probs)
+        .map(|idx| idx as u32)
+        .unwrap_or_else(|| argmax_token(&logits_vec)))
+}
+
+pub(crate) fn apply_sampling_processors(
+    logits: &mut [f32],
+    history: &[u32],
+    params: &SamplingParams,
+) {
+    apply_repetition_penalty(logits, history, params.repetition_penalty);
+    apply_no_repeat_ngram(logits, history, params.no_repeat_ngram_size);
+
+    if params.is_greedy() {
+        return;
+    }
+
+    let temp = if params.temperature <= 0.0 {
+        1.0
+    } else {
+        params.temperature
+    };
+    if (temp - 1.0).abs() > f32::EPSILON {
+        for val in logits.iter_mut() {
+            *val /= temp;
+        }
+    }
+
+    apply_top_k(logits, params.top_k);
+    apply_top_p(logits, params.top_p);
+}
+
+pub(crate) fn apply_top_k(logits: &mut [f32], top_k: usize) {
+    if top_k == 0 || top_k >= logits.len() {
+        return;
+    }
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.select_nth_unstable_by(top_k, |&a, &b| {
+        logits[b].partial_cmp(&logits[a]).unwrap_or(Ordering::Less)
+    });
+    for &idx in order.iter().skip(top_k) {
+        logits[idx] = f32::NEG_INFINITY;
+    }
+}
+
+pub(crate) fn apply_top_p(logits: &mut [f32], top_p: f32) {
+    if !(0.0..1.0).contains(&top_p) {
+        return;
+    }
+    let mut indices: Vec<usize> = (0..logits.len()).collect();
+    indices.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(Ordering::Less));
+
+    let max = logits[indices[0]];
+    let mut exp_vals = Vec::with_capacity(indices.len());
+    let mut exp_sum = 0.0f32;
+    for &idx in &indices {
+        let val = logits[idx];
+        let exp = if val.is_finite() {
+            (val - max).exp()
+        } else {
+            0.0
+        };
+        exp_vals.push(exp);
+        exp_sum += exp;
+    }
+    if exp_sum == 0.0 {
+        return;
+    }
+
+    let mut cumulative = 0.0f32;
+    for (rank, _) in indices.iter().enumerate() {
+        cumulative += exp_vals[rank] / exp_sum;
+        if cumulative > top_p && rank > 0 {
+            for &drop in indices.iter().skip(rank) {
+                logits[drop] = f32::NEG_INFINITY;
+            }
+            break;
+        }
+    }
+}
+
+pub(crate) fn softmax(logits: &[f32]) -> Vec<f32> {
+    let mut max = f32::NEG_INFINITY;
+    for &val in logits {
+        if val.is_finite() && val > max {
+            max = val;
+        }
+    }
+    let mut exps = Vec::with_capacity(logits.len());
+    let mut sum = 0.0f32;
+    for &val in logits {
+        let exp = if val.is_finite() {
+            (val - max).exp()
+        } else {
+            0.0
+        };
+        exps.push(exp);
+        sum += exp;
+    }
+    if sum == 0.0 {
+        return vec![0.0; logits.len()];
+    }
+    exps.into_iter().map(|v| v / sum).collect()
+}
+
+pub(crate) fn apply_no_repeat_ngram(logits: &mut [f32], history: &[u32], ngram_size: usize) {
+    for token in no_repeat_ngram_banned_tokens(history, ngram_size) {
+        if let Some(slot) = logits.get_mut(token as usize) {
+            *slot = f32::NEG_INFINITY;
+        }
+    }
+}
+
+pub(crate) fn no_repeat_ngram_banned_tokens(history: &[u32], ngram_size: usize) -> Vec<u32> {
+    if ngram_size <= 1 || history.len() < ngram_size {
+        return Vec::new();
+    }
+    let prefix_len = ngram_size - 1;
+    let prefix = &history[history.len() - prefix_len..];
+    let mut banned = HashSet::new();
+    for i in 0..=history.len() - ngram_size {
+        if history[i..i + prefix_len] == *prefix {
+            banned.insert(history[i + prefix_len]);
+        }
+    }
+    let mut banned: Vec<u32> = banned.into_iter().collect();
+    banned.sort_unstable();
+    banned
+}
+
+/// Top-3 `(token_id, logit)` pairs of a score row, ties broken toward the lower id.
+pub(crate) fn top3(scores: &[f32]) -> [(u32, f32); 3] {
+    let mut best = [(0u32, f32::NEG_INFINITY); 3];
+    for (id, &value) in scores.iter().enumerate() {
+        if let Some(rank) = best.iter().position(|&(_, v)| value > v) {
+            for index in (rank + 1..3).rev() {
+                best[index] = best[index - 1];
+            }
+            best[rank] = (id as u32, value);
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Sampler;
+    use super::*;
+
+    fn assert_greedy_matches_processors(device: &Device) -> Result<(), Error> {
+        let mut tied = vec![0.0; 1030];
+        tied[1] = 10.0;
+        tied[1024] = 10.0;
+        let cases = [
+            vec![10.0f32, 9.0, 8.0, -1.0],
+            vec![-1.0, -1.05, -1.1, -1.3],
+            vec![1.0, 0.953125, 0.94921875, 0.9],
+            vec![f32::NAN, -0.0, 0.0, f32::NEG_INFINITY],
+            vec![f32::NAN, f32::NEG_INFINITY, f32::NAN, f32::NEG_INFINITY],
+            vec![f32::NAN; 4],
+            vec![f32::INFINITY, f32::INFINITY, -1.0, f32::NEG_INFINITY],
+            tied,
+        ];
+        for values in cases {
+            for dtype in [DType::F32, DType::BF16] {
+                let cpu = Tensor::new(values.as_slice(), &Device::Cpu)?.to_dtype(dtype)?;
+                let original = cpu.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+                let logits = cpu.to_device(device)?;
+                for no_repeat_ngram_size in [0, 2] {
+                    let params = SamplingParams {
+                        repetition_penalty: 1.05,
+                        no_repeat_ngram_size,
+                        do_sample: true,
+                        temperature: 0.7,
+                        top_p: 0.8,
+                        top_k: 1,
+                        #[cfg(feature = "cuda")]
+                        gpu_greedy_sampling: true,
+                    };
+                    let mut ordered = vec![0, 0, 2, 2, 99];
+                    let mut history = RepetitionHistory::from_tokens(values.len(), &ordered);
+                    for token in [1, 1, 3, 0] {
+                        let mut expected = original.clone();
+                        apply_sampling_processors(&mut expected, &ordered, &params);
+                        assert_eq!(
+                            select_next_token(
+                                "test",
+                                &logits,
+                                &ordered,
+                                Some(&history.unique),
+                                &params
+                            )?,
+                            argmax_token(&expected),
+                            "dtype={dtype:?}, ngram={no_repeat_ngram_size}, history={ordered:?}"
+                        );
+                        let unchanged = logits
+                            .to_device(&Device::Cpu)?
+                            .to_dtype(DType::F32)?
+                            .to_vec1::<f32>()?;
+                        assert_eq!(
+                            unchanged.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            original.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                        );
+                        ordered.push(token);
+                        history.insert(token);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_greedy_history_matches_existing_processors() -> Result<(), Error> {
+        assert_greedy_matches_processors(&Device::Cpu)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn device_greedy_matches_existing_processors() -> Result<(), Error> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        assert_greedy_matches_processors(&device)
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_greedy_matches_cpu_and_preserves_first_tie() -> candle_core::Result<()> {
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let mut values = vec![0.0f32; 151_936];
+        values[0] = f32::NAN;
+        values[1] = 10.0;
+        values[1024] = 10.0;
+        let metal_logits = Tensor::from_vec(values, 151_936, &device)?.to_dtype(DType::F16)?;
+        let cpu_logits = metal_logits.to_device(&Device::Cpu)?;
+        let params = SamplingParams {
+            repetition_penalty: 1.0,
+            no_repeat_ngram_size: 3,
+            do_sample: true,
+            temperature: 0.01,
+            top_p: 0.001,
+            top_k: 1,
+            #[cfg(feature = "cuda")]
+            gpu_greedy_sampling: false,
+        };
+        assert_eq!(
+            select_next_token("test", &metal_logits, &[], None, &params).unwrap(),
+            1
+        );
+        assert_eq!(
+            select_next_token("test", &cpu_logits, &[], None, &params).unwrap(),
+            1
+        );
+        assert_eq!(
+            select_next_token("test", &metal_logits, &[4, 5, 1, 8, 4, 5], None, &params).unwrap(),
+            1024
+        );
+        Ok(())
+    }
 
     #[test]
     fn weighted_sampling_skips_zero_weights_and_rejects_invalid_distributions() {

@@ -1,26 +1,5 @@
+pub(super) use crate::runtime::layers::SwiGluMlp as Mlp;
 use candle_core::{D, DType, Device, Result, Tensor};
-use candle_nn::{Linear, Module, VarBuilder, linear_no_bias};
-
-pub(super) struct Mlp {
-    gate: Linear,
-    up: Linear,
-    down: Linear,
-}
-
-impl Mlp {
-    pub fn load(hidden: usize, intermediate: usize, vb: VarBuilder<'_>) -> Result<Self> {
-        Ok(Self {
-            gate: linear_no_bias(hidden, intermediate, vb.pp("gate_proj"))?,
-            up: linear_no_bias(hidden, intermediate, vb.pp("up_proj"))?,
-            down: linear_no_bias(intermediate, hidden, vb.pp("down_proj"))?,
-        })
-    }
-
-    pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        self.down
-            .forward(&(candle_nn::ops::silu(&self.gate.forward(xs)?)? * self.up.forward(xs)?)?)
-    }
-}
 
 pub(super) fn rotary(
     xs: &Tensor,

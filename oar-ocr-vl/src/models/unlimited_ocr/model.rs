@@ -4,6 +4,7 @@ use super::infer;
 use super::processing::{self, UnlimitedOcrPage, UnlimitedOcrViewMode};
 use crate::backbones::deep_encoder::DeepEncoder;
 use crate::runtime::checkpoint::collect_safetensors;
+use crate::runtime::sampling::argmax_token;
 pub use crate::runtime::trace::GenerationTrace;
 use crate::runtime::trace::top3;
 use crate::{Error, RuntimeConfig};
@@ -352,7 +353,7 @@ impl UnlimitedOcr {
                     ngram_window,
                 );
                 guard.apply(&mut scores, &generated, page_token, eos);
-                let token = argmax(&scores);
+                let token = argmax_token(&scores);
                 if token == eos {
                     break;
                 }
@@ -368,17 +369,6 @@ impl UnlimitedOcr {
         self.decoder.clear_cache();
         result
     }
-}
-
-/// First index of the largest score, like `torch.argmax`.
-fn argmax(scores: &[f32]) -> u32 {
-    scores
-        .iter()
-        .enumerate()
-        .fold((0, f32::NEG_INFINITY), |best, (index, &value)| {
-            if value > best.1 { (index, value) } else { best }
-        })
-        .0 as u32
 }
 
 /// The reference no-repeat n-gram guard (vLLM/SGLang DeepSeek-OCR
@@ -487,7 +477,7 @@ mod tests {
         let mut scores = vec![0.0f32; 4];
         scores[page as usize] = f32::NEG_INFINITY;
         guard.apply(&mut scores, &[page, 3], page, eos);
-        assert_eq!(argmax(&scores), page);
+        assert_eq!(argmax_token(&scores), page);
 
         let mut guard = PageCountGuard::new(2, 0);
         let mut scores = vec![0.0f32; 4];
@@ -496,7 +486,7 @@ mod tests {
         assert_eq!(scores[eos as usize], 0.0);
         let mut scores = vec![0.0f32; 4];
         guard.apply(&mut scores, &[page, 3, page, page], page, eos);
-        assert_eq!(argmax(&scores), eos);
+        assert_eq!(argmax_token(&scores), eos);
         assert_eq!(scores.iter().filter(|s| s.is_finite()).count(), 1);
 
         let mut guard = PageCountGuard::new(0, 3);

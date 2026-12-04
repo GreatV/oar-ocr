@@ -10,13 +10,13 @@ use super::vlm_config::{Qwen35VlConfig, Qwen35VlProcessorConfig};
 use super::vlm_processing::{
     Qwen35VlImageInputs, Qwen35VlPipeline, Qwen35VlResize, preprocess_validated,
 };
+use crate::backbones::qwen_vl_processing::{build_mrope_position_ids, text_position_ids};
 use crate::backbones::qwen3_vl::Qwen3VlVisionModel;
 use crate::backbones::qwen3_vl::vision::Qwen3VlVisionConfig;
 use crate::error::Error;
-#[cfg(feature = "cuda")]
-use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32};
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
 use crate::runtime::image::torchvision_normalization;
+pub(crate) use crate::runtime::sampling::select_greedy_token;
 use crate::runtime::trace::top3;
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Linear, Module, VarBuilder};
@@ -325,7 +325,7 @@ impl<C: CheckpointConfig> Qwen35Vlm<C> {
             })?;
             let token_embed = self.text.embed(&token_ids)?;
             let position = prompt_len as i64 + step as i64 + rope_delta;
-            let position_ids = text_position_ids(position, self.model_name, &self.device)?;
+            let position_ids = text_position_ids(position, 1, self.model_name, &self.device)?;
             logits =
                 match self
                     .text
@@ -567,104 +567,21 @@ pub(crate) fn build_position_ids(
     model: &str,
     device: &Device,
 ) -> Result<(Tensor, i64), Error> {
-    let spans = image_spans(input_ids, image_token_id);
-    if merge == 0 || spans.len() != grids.len() || spans.is_empty() {
+    if grids.is_empty() {
         return Err(Error::invalid_input(
             "image grids do not match prompt groups",
         ));
     }
-    let mut axes: [Vec<i64>; 3] = std::array::from_fn(|_| Vec::with_capacity(input_ids.len()));
-    let mut cursor = 0;
-    let mut position = 0i64;
-    for ((start, len), &(t, h, w)) in spans.into_iter().zip(grids) {
-        if !h.is_multiple_of(merge)
-            || !w.is_multiple_of(merge)
-            || t == 0
-            || h == 0
-            || w == 0
-            || len != t * (h / merge) * (w / merge)
-        {
-            return Err(Error::invalid_input(
-                "prompt image tokens do not match merged grid",
-            ));
-        }
-        for _ in cursor..start {
-            for axis in &mut axes {
-                axis.push(position);
-            }
-            position += 1;
-        }
-        let (h, w) = (h / merge, w / merge);
-        for temporal in 0..t {
-            for row in 0..h {
-                for col in 0..w {
-                    axes[0].push(position + temporal as i64);
-                    axes[1].push(position + row as i64);
-                    axes[2].push(position + col as i64);
-                }
-            }
-        }
-        position += t.max(h).max(w) as i64;
-        cursor = start + len;
-    }
-    for _ in cursor..input_ids.len() {
-        for axis in &mut axes {
-            axis.push(position);
-        }
-        position += 1;
-    }
-    let delta = position - input_ids.len() as i64;
-    let tensor = Tensor::from_vec(
-        axes.into_iter().flatten().collect::<Vec<_>>(),
-        (3, 1, input_ids.len()),
+    build_mrope_position_ids(
+        input_ids,
+        grids,
+        merge,
+        image_token_id,
+        None,
+        true,
+        model,
         device,
     )
-    .map_err(|e| candle_to_ocr_inference(model, "multimodal positions", e))?;
-    Ok((tensor, delta))
-}
-
-fn text_position_ids(position: i64, model: &str, device: &Device) -> Result<Tensor, Error> {
-    Tensor::new(position, device)
-        .and_then(|value| value.broadcast_as((3, 1, 1)))
-        .map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                format!("{model}: create decode position ids"),
-                e,
-            )
-        })
-}
-
-pub(crate) fn select_greedy_token(logits: &Tensor, model: &str) -> Result<u32, Error> {
-    #[cfg(feature = "cuda")]
-    if logits.device().is_cuda() && matches!(logits.dtype(), DType::BF16 | DType::F32) {
-        let vocab_size = logits.elem_count();
-        let logits = logits
-            .reshape((1, vocab_size))
-            .and_then(|logits| logits.contiguous())
-            .map_err(|e| candle_to_ocr_inference(model, "reshape GPU logits", e))?;
-        let tokens = match logits.dtype() {
-            DType::BF16 => logits.apply_op1_no_bwd(&ArgmaxFirstBf16),
-            DType::F32 => logits.apply_op1_no_bwd(&ArgmaxFirstF32),
-            _ => unreachable!("dtype checked above"),
-        }
-        .map_err(|e| candle_to_ocr_inference(model, "stable GPU argmax", e))?;
-        return tokens
-            .i(0)
-            .and_then(|token| token.to_scalar::<u32>())
-            .map_err(|e| candle_to_ocr_inference(model, "copy selected token", e));
-    }
-
-    logits
-        .argmax(candle_core::D::Minus1)
-        .and_then(|token| token.to_scalar::<u32>())
-        .map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                format!("{model}: greedy argmax"),
-                e,
-            )
-        })
 }
 
 /// The fast processor's fused normalization constants, from the `f64` values in `processor_config.json`.
