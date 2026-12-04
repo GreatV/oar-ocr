@@ -19,25 +19,31 @@ use std::path::Path;
 
 /// Bits per token unless the archive says more.
 const BITS: u32 = 11;
-/// The history length goes in the top 3 bits of a key.
-const TAG_SHIFT: u32 = 61;
 /// A step whose blank probability is above this only extends every beam
 /// with the blank.
 const BLANK_SKIP: f64 = 0.999;
 
-/// Sorted keys, their values, and the largest value of each history length.
-type Table = (Vec<u64>, Vec<f32>, Vec<f32>);
+/// Sorted keys for a single history length.
+struct Table {
+    keys: Vec<u64>,
+    values: Vec<f32>,
+}
 
-/// An n-gram language model.
+impl Table {
+    fn get(&self, key: u64) -> Option<f64> {
+        self.keys
+            .binary_search(&key)
+            .ok()
+            .map(|i| f64::from(self.values[i]))
+    }
+}
+
 pub(super) struct NgramLm {
     order: usize,
-    vocab_size: usize,
+    uniform: f64,
     bits: u32,
-    /// Every history length in one sorted table, the length in the top bits.
-    p_keys: Vec<u64>,
-    p_vals: Vec<f32>,
-    h_keys: Vec<u64>,
-    h_vals: Vec<f32>,
+    probabilities: Vec<Table>,
+    histories: Vec<Table>,
     /// An upper bound of every log-probability [`Self::logp`] returns.
     max_logp: f64,
 }
@@ -46,8 +52,14 @@ impl std::fmt::Debug for NgramLm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NgramLm")
             .field("order", &self.order)
-            .field("vocab_size", &self.vocab_size)
-            .field("entries", &self.p_keys.len())
+            .field(
+                "entries",
+                &self
+                    .probabilities
+                    .iter()
+                    .map(|t| t.keys.len())
+                    .sum::<usize>(),
+            )
             .finish()
     }
 }
@@ -76,10 +88,14 @@ impl NgramLm {
         };
         let need = |a: Option<Npy>, name: &str| a.ok_or_else(|| fail(format!("no {name}")));
         let scalar = |a: Npy, name: &str| {
-            a.int()
-                .filter(|v| v.len() == 1 && v[0] > 0)
-                .map(|v| v[0] as usize)
-                .ok_or_else(|| fail(format!("{name} must be a positive integer")))
+            if let Npy::Int(v) = a
+                && let [value] = v[..]
+                && value > 0
+            {
+                Ok(value as usize)
+            } else {
+                Err(fail(format!("{name} must be a positive integer")))
+            }
         };
         let order = scalar(need(array("order")?, "order")?, "order")?;
         let vocab_size = scalar(need(array("vocab_size")?, "vocab_size")?, "vocab_size")?;
@@ -87,57 +103,58 @@ impl NgramLm {
             Some(a) => scalar(a, "bits")? as u32,
             None => BITS,
         };
-        if order > 7 || order as u32 * bits > TAG_SHIFT {
+        if order > 7 || bits > 61 / order as u32 {
             return Err(fail(format!(
                 "order {order} x {bits} bits do not fit a key"
             )));
         }
-        // Every history length in one sorted table; also the largest value
-        // of each length.
-        let mut table = |key: &str, val: &str| -> Result<Table, OCRError> {
-            let (mut pairs, mut max) = (Vec::new(), Vec::new());
-            for n in 0..order {
-                let name = format!("{key}{n}");
-                let keys = need(array(&name)?, &name)?
-                    .uint()
-                    .ok_or_else(|| fail(format!("{key}{n} must be uint64")))?;
-                let name = format!("{val}{n}");
-                let vals = need(array(&name)?, &name)?
-                    .float()
-                    .filter(|v| v.len() == keys.len())
-                    .ok_or_else(|| fail(format!("{val}{n} must be float32 like {key}{n}")))?;
-                max.extend(vals.iter().copied().reduce(f32::max));
-                let tag = (n as u64) << TAG_SHIFT;
-                pairs.extend(keys.into_iter().map(|k| k | tag).zip(vals));
-            }
-            pairs.sort_unstable_by_key(|p| p.0);
-            let (keys, vals) = pairs.into_iter().unzip();
-            Ok((keys, vals, max))
+        let mut table = |key: &str, val: &str| -> Result<Vec<Table>, OCRError> {
+            (0..order)
+                .map(|n| {
+                    let name = format!("{key}{n}");
+                    let Npy::Uint(keys) = need(array(&name)?, &name)? else {
+                        return Err(fail(format!("{name} must be uint64")));
+                    };
+                    let name = format!("{val}{n}");
+                    let invalid = || fail(format!("{name} must be float32 like {key}{n}"));
+                    let Npy::Float(vals) = need(array(&name)?, &name)? else {
+                        return Err(invalid());
+                    };
+                    if keys.len() != vals.len() {
+                        return Err(invalid());
+                    }
+                    let (keys, values) = if keys.is_sorted() {
+                        (keys, vals)
+                    } else {
+                        let mut pairs: Vec<_> = keys.into_iter().zip(vals).collect();
+                        pairs.sort_unstable_by_key(|p| p.0);
+                        pairs.into_iter().unzip()
+                    };
+                    Ok(Table { keys, values })
+                })
+                .collect()
         };
-        let (p_keys, p_vals, p_max) = table("k", "v")?;
-        let (h_keys, h_vals, h_max) = table("hk", "hb")?;
-        // The largest log-probability plus every positive backoff weight a
-        // back-off can add.
-        let top = p_max
+        let probabilities = table("k", "v")?;
+        let histories = table("hk", "hb")?;
+        let uniform = -(vocab_size as f64).ln();
+        let maximum = |t: &Table| t.values.iter().copied().reduce(f32::max).map(f64::from);
+        let top = probabilities
             .iter()
-            .map(|&v| v as f64)
-            .fold(f64::NEG_INFINITY, f64::max)
-            .max(-(vocab_size as f64).ln());
-        let backoff: f64 = h_max.iter().map(|&v| (v as f64).max(0.0)).sum();
+            .filter_map(maximum)
+            .fold(uniform, f64::max);
+        let backoff: f64 = histories
+            .iter()
+            .filter_map(maximum)
+            .map(|v| v.max(0.0))
+            .sum();
         Ok(Self {
             order,
-            vocab_size,
+            uniform,
             bits,
-            p_keys,
-            p_vals,
-            h_keys,
-            h_vals,
+            probabilities,
+            histories,
             max_logp: top + backoff,
         })
-    }
-
-    fn find(keys: &[u64], vals: &[f32], key: u64) -> Option<f64> {
-        keys.binary_search(&key).ok().map(|i| vals[i] as f64)
     }
 
     /// The log-probability of a (history, token) pair packed in one key: the
@@ -146,38 +163,31 @@ impl NgramLm {
     /// of the longer seen histories; with none, all backoffs and a uniform
     /// floor.
     fn logp(&self, key: u64) -> f64 {
-        let (n_max, bits) = (self.order, self.bits);
-        let token = key & ((1 << bits) - 1);
-        let hist = key >> bits;
-        let mut hb = [0f64; 8];
-        let mut pv = [None; 8];
-        // m: the longest history length seen, all shorter ones seen too.
-        let mut m = 0;
-        let mut counting = true;
-        for n in 0..n_max {
-            let tag = (n as u64) << TAG_SHIFT;
-            let h = hist & ((1u64 << (bits * n as u32)) - 1);
-            let found = Self::find(&self.h_keys, &self.h_vals, h | tag);
-            hb[n] = found.unwrap_or(0.0);
-            if n > 0 {
-                counting &= found.is_some();
-                if counting {
-                    m = n;
-                }
+        let mut backoffs = [0.0; 7];
+        let mut seen = 0;
+        for (n, table) in self.histories.iter().enumerate() {
+            let history = (key >> self.bits) & ((1 << (self.bits * n as u32)) - 1);
+            match table.get(history) {
+                Some(weight) => backoffs[n] = weight,
+                None if n > 0 => break,
+                None => {}
             }
-            pv[n] = Self::find(&self.p_keys, &self.p_vals, (h << bits) | token | tag);
+            seen = n + 1;
         }
-        // Backoff weights of the histories n..=m, summed from the longest
-        // as numpy's reversed cumulative sum does.
-        let mut suffix = [0f64; 9];
-        for n in (0..n_max).rev() {
-            let x = if n <= m { hb[n] } else { 0.0 };
-            suffix[n] = if n == n_max - 1 { x } else { suffix[n + 1] + x };
+        let mut sum = 0.0;
+        for n in (0..seen).rev() {
+            let suffix = key & ((1 << (self.bits * (n as u32 + 1))) - 1);
+            if let Some(p) = self.probabilities[n].get(suffix) {
+                return sum + p;
+            }
+            // The longest history initializes the reverse cumulative sum.
+            sum = if n + 1 == self.order {
+                backoffs[n]
+            } else {
+                sum + backoffs[n]
+            };
         }
-        match (0..=m).rev().find_map(|n| pv[n].map(|v| (n, v))) {
-            Some((n, v)) => suffix[n + 1] + v,
-            None => suffix[0] - (self.vocab_size as f64).ln(),
-        }
+        sum + self.uniform
     }
 }
 
@@ -222,51 +232,20 @@ impl Npy {
             "<f4" => 4,
             _ => return None,
         };
-        let data = data.get(..n * width)?;
+        let data = data.get(..n.checked_mul(width)?)?;
+        fn decode<const N: usize, T>(data: &[u8], from_le: fn([u8; N]) -> T) -> Vec<T> {
+            data.as_chunks::<N>()
+                .0
+                .iter()
+                .copied()
+                .map(from_le)
+                .collect()
+        }
         Some(match descr {
-            "<i8" => Self::Int(
-                data.as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|&c| i64::from_le_bytes(c))
-                    .collect(),
-            ),
-            "<u8" => Self::Uint(
-                data.as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|&c| u64::from_le_bytes(c))
-                    .collect(),
-            ),
-            _ => Self::Float(
-                data.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&c| f32::from_le_bytes(c))
-                    .collect(),
-            ),
+            "<i8" => Self::Int(decode(data, i64::from_le_bytes)),
+            "<u8" => Self::Uint(decode(data, u64::from_le_bytes)),
+            _ => Self::Float(decode(data, f32::from_le_bytes)),
         })
-    }
-
-    fn int(self) -> Option<Vec<i64>> {
-        match self {
-            Self::Int(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    fn uint(self) -> Option<Vec<u64>> {
-        match self {
-            Self::Uint(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    fn float(self) -> Option<Vec<f32>> {
-        match self {
-            Self::Float(v) => Some(v),
-            _ => None,
-        }
     }
 }
 
@@ -282,49 +261,22 @@ fn lse(a: f64, b: f64) -> f64 {
     m + ((a - m).exp() + (b - m).exp()).ln()
 }
 
-/// A beam: log-probabilities of the prefix ending in a blank and in a
-/// non-blank, its LM score, the step of each token, and its last
-/// `order - 1` tokens packed.
-#[derive(Clone)]
+/// Prefix identity is independent of alignment. When a prefix drops out and
+/// later re-enters, it can have a new sequence of emission steps.
+#[derive(Clone, Copy)]
 struct Beam {
+    edge: (usize, i64),
+    id: usize,
+    path: usize,
+    hist: u64,
     b: f64,
     nb: f64,
     s: f64,
-    steps: Vec<usize>,
-    hist: u64,
 }
 
 impl Beam {
     fn score(&self) -> f64 {
         lse(self.b, self.nb) + self.s
-    }
-}
-
-/// Beams in insertion order, as the reference's dict keeps them (ties in
-/// the ranking keep this order).
-#[derive(Default)]
-struct Beams {
-    prefixes: Vec<Vec<i64>>,
-    beams: Vec<Beam>,
-    index: HashMap<Vec<i64>, usize>,
-}
-
-impl Beams {
-    /// Adds probability mass to a prefix; a new prefix takes `beam`'s LM
-    /// score, steps and history, an existing one keeps its own.
-    fn add(&mut self, prefix: &[i64], b: f64, nb: f64, beam: impl FnOnce() -> Beam) {
-        if let Some(&i) = self.index.get(prefix) {
-            let old = &mut self.beams[i];
-            old.b = lse(old.b, b);
-            old.nb = lse(old.nb, nb);
-        } else {
-            let mut new = beam();
-            new.b = b;
-            new.nb = nb;
-            self.index.insert(prefix.to_vec(), self.prefixes.len());
-            self.prefixes.push(prefix.to_vec());
-            self.beams.push(new);
-        }
     }
 }
 
@@ -355,122 +307,210 @@ pub(super) fn beam_search(steps: &Steps, lm: &NgramLm, w: Weights) -> (Vec<i64>,
     let log_skip = BLANK_SKIP.ln();
     let log_floor = w.cand_floor.ln();
     let reach = w.beta + w.alpha * lm.max_logp;
-    let mut beams = Beams::default();
-    beams.add(&[], 0.0, f64::NEG_INFINITY, || Beam {
+    const NEW: usize = usize::MAX;
+    let root = Beam {
+        edge: (0, 0),
+        id: 0,
+        path: 0,
+        hist: 0,
         b: 0.0,
         nb: f64::NEG_INFINITY,
         s: 0.0,
-        steps: Vec::new(),
-        hist: 0,
-    });
-    for t in 0..steps.blank.len() {
-        let b0 = steps.blank[t] as f64;
-        if b0 > log_skip {
-            for beam in &mut beams.beams {
-                beam.b = lse(beam.b, beam.nb) + b0;
+    };
+    let mut beams = vec![root];
+    let mut prefixes = HashMap::new();
+    let mut paths = vec![(0, 0, 0)];
+    let mut next = Vec::new();
+    let mut index = HashMap::new();
+    let mut ranked = Vec::new();
+    for (t, &blank) in steps.blank.iter().enumerate() {
+        let blank = f64::from(blank);
+        if blank > log_skip {
+            for beam in &mut beams {
+                beam.b = lse(beam.b, beam.nb) + blank;
                 beam.nb = f64::NEG_INFINITY;
             }
             continue;
         }
-        let cands: Vec<(i64, f64)> = (0..steps.k)
-            .map(|j| {
-                (
-                    steps.topi[t * steps.k + j],
-                    steps.topv[t * steps.k + j] as f64,
-                )
-            })
-            .filter(|&(c, v)| c != 0 && v >= log_floor)
-            .collect();
-        // Every beam's own entries first (the blank, and a repeat that
-        // collapses): with a full beam the lowest of them is a floor that a
-        // new prefix must be able to reach.
-        let mut next = Beams::default();
-        for (prefix, beam) in beams.prefixes.iter().zip(&beams.beams) {
-            next.add(prefix, lse(beam.b, beam.nb) + b0, f64::NEG_INFINITY, || {
-                beam.clone()
-            });
-            let last = prefix.last().copied();
-            for &(c, lp) in &cands {
-                if Some(c) == last {
-                    next.add(prefix, f64::NEG_INFINITY, beam.nb + lp, || beam.clone());
-                }
-            }
+        let range = t * steps.k..(t + 1) * steps.k;
+        let candidates = steps.topi[range.clone()]
+            .iter()
+            .copied()
+            .zip(steps.topv[range].iter().copied().map(f64::from))
+            .filter(|&(c, p)| c != 0 && p >= log_floor);
+        next.clear();
+        index.clear();
+        // Insert all incumbents first, keeping their original alignments.
+        for beam in &beams {
+            let b = lse(beam.b, beam.nb) + blank;
+            let nb = candidates
+                .clone()
+                .filter(|&(c, _)| c == beam.edge.1)
+                .fold(f64::NEG_INFINITY, |sum, (_, p)| lse(sum, beam.nb + p));
+            index.insert(beam.edge, next.len());
+            next.push(Beam { b, nb, ..*beam });
         }
-        let floor = if beams.beams.len() >= w.beam {
-            next.beams
-                .iter()
-                .map(Beam::score)
-                .fold(f64::INFINITY, f64::min)
+        let floor = if beams.len() >= w.beam {
+            next.iter().map(Beam::score).fold(f64::INFINITY, f64::min)
         } else {
             f64::NEG_INFINITY
         };
-        // (beam, class, log p of the new token)
-        let mut ext: Vec<(usize, i64, f64)> = Vec::new();
-        for (i, (prefix, beam)) in beams.prefixes.iter().zip(&beams.beams).enumerate() {
+        for beam in &beams {
             let total = lse(beam.b, beam.nb);
-            let last = prefix.last().copied();
-            for &(c, lp) in &cands {
-                // After a blank, the same class is a new token.
-                let new_from = if Some(c) == last {
-                    beam.b + lp
-                } else {
-                    total + lp
-                };
-                if new_from == f64::NEG_INFINITY {
+            for (c, p) in candidates.clone() {
+                let mass = if c == beam.edge.1 { beam.b } else { total } + p;
+                if mass == f64::NEG_INFINITY {
                     continue;
                 }
-                let mut q = prefix.clone();
-                q.push(c);
-                if next.index.contains_key(&q) {
-                    // An existing beam: it merges and keeps its LM score.
-                    next.add(&q, f64::NEG_INFINITY, new_from, || beam.clone());
-                } else if new_from + beam.s + reach >= floor - 1e-9 {
-                    ext.push((i, c, new_from));
+                let edge = (beam.id, c);
+                let existing = index.get(&edge).copied();
+                let reaches_floor = mass + beam.s + reach >= floor - 1e-9;
+                if existing.is_none_or(|i| i >= beams.len()) && !reaches_floor {
+                    continue;
+                }
+                if let Some(i) = existing {
+                    next[i].nb = lse(next[i].nb, mass);
+                } else {
+                    let key = (beam.hist << bits) | (c as u64 + 1);
+                    index.insert(edge, next.len());
+                    next.push(Beam {
+                        edge,
+                        id: NEW,
+                        path: beam.path,
+                        hist: key & hmask,
+                        b: f64::NEG_INFINITY,
+                        nb: mass,
+                        s: beam.s + w.alpha * lm.logp(key) + w.beta,
+                    });
                 }
             }
         }
-        for (i, c, new_from) in ext {
-            let beam = &beams.beams[i];
-            let key = (beam.hist << bits) | (c as u64 + 1);
-            let lmp = lm.logp(key);
-            let mut q = beams.prefixes[i].clone();
-            q.push(c);
-            next.add(&q, f64::NEG_INFINITY, new_from, || {
-                let mut steps = beam.steps.clone();
-                steps.push(t);
-                Beam {
-                    b: 0.0,
-                    nb: 0.0,
-                    s: beam.s + w.alpha * lmp + w.beta,
-                    steps,
-                    hist: key & hmask,
-                }
-            });
-        }
-        // The best beams; a stable sort keeps insertion order among ties.
-        let mut rank: Vec<usize> = (0..next.beams.len()).collect();
-        rank.sort_by(|&a, &b| {
-            next.beams[b]
-                .score()
-                .partial_cmp(&next.beams[a].score())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        rank.truncate(w.beam);
-        let mut kept = Beams::default();
-        for i in rank {
-            let beam = next.beams[i].clone();
-            kept.add(&next.prefixes[i], beam.b, beam.nb, || beam.clone());
-        }
-        beams = kept;
-    }
-    let mut best = 0;
-    for (i, beam) in beams.beams.iter().enumerate() {
-        if beam.score() > beams.beams[best].score() {
-            best = i;
+        // Stable ties retain insertion order. Only survivors need persistent trie nodes.
+        ranked.clear();
+        ranked.extend(next.iter().map(|b| (b.score(), *b)));
+        ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        beams.clear();
+        for &(_, mut beam) in ranked.iter().take(w.beam) {
+            if beam.id == NEW {
+                let id = prefixes.len() + 1;
+                beam.id = *prefixes.entry(beam.edge).or_insert(id);
+                paths.push((beam.path, beam.edge.1, t));
+                beam.path = paths.len() - 1;
+            }
+            beams.push(beam);
         }
     }
-    (
-        beams.prefixes[best].clone(),
-        beams.beams[best].steps.clone(),
-    )
+    let mut best = &beams[0];
+    for beam in &beams[1..] {
+        if beam.score() > best.score() {
+            best = beam;
+        }
+    }
+    let (mut tokens, mut emitted) = (Vec::new(), Vec::new());
+    let mut node = best.path;
+    while node != 0 {
+        let (parent, token, step) = paths[node];
+        tokens.push(token);
+        emitted.push(step);
+        node = parent;
+    }
+    tokens.reverse();
+    emitted.reverse();
+    (tokens, emitted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model() -> NgramLm {
+        let table = |entries: &[(u64, f32)]| {
+            let (keys, values) = entries.iter().copied().unzip();
+            Table { keys, values }
+        };
+        NgramLm {
+            bits: 2,
+            order: 3,
+            uniform: -4f64.ln(),
+            max_logp: 0.6,
+            probabilities: vec![
+                table(&[(2, -0.5), (3, -1.0)]),
+                table(&[(11, -0.2)]),
+                table(&[(46, -0.1)]),
+            ],
+            histories: vec![
+                table(&[(0, 0.3)]),
+                table(&[(2, -0.15), (3, 0.2)]),
+                table(&[(9, 0.1), (11, -0.1)]),
+            ],
+        }
+    }
+
+    /// Build all suffix lookups first, then apply the original reverse cumulative backoff.
+    fn reference_logp(lm: &NgramLm, key: u64) -> f64 {
+        let mut backoff = Vec::new();
+        let mut probs = Vec::new();
+        for n in 0..lm.order {
+            let mask = (1 << (lm.bits * n as u32)) - 1;
+            backoff.push(lm.histories[n].get((key >> lm.bits) & mask));
+            probs.push(lm.probabilities[n].get(key & ((mask << lm.bits) | ((1 << lm.bits) - 1))));
+        }
+        let count = (1..lm.order)
+            .find(|&n| backoff[n].is_none())
+            .unwrap_or(lm.order);
+        let mut sum = 0.0;
+        for n in (0..count).rev() {
+            if let Some(p) = probs[n] {
+                return sum + p;
+            }
+            sum += backoff[n].unwrap_or(0.0);
+        }
+        sum + lm.uniform
+    }
+
+    #[test]
+    fn indexed_backoff_matches_all_suffix_lookups() {
+        let mut lm = model();
+        for _ in 0..2 {
+            for key in 0..64 {
+                assert_eq!(lm.logp(key).to_bits(), reference_logp(&lm, key).to_bits());
+            }
+            lm.histories[0].keys.clear();
+        }
+    }
+
+    #[test]
+    fn trie_matches_vec_prefixes_and_emission_steps() {
+        let lm = model();
+        let blank = [-2., -1., 0., -3., -4., -0.8, -1., -2., -2., 0.];
+        let topi = [1, 2, 0].repeat(blank.len());
+        let topv: Vec<_> = (0..blank.len())
+            .flat_map(|t| match t % 4 {
+                0 => [-0.4, -0.4, -2.],
+                1 => [-1., -0.1, -2.],
+                2 => [-0.2, -4., -2.],
+                _ => [-0.1, -0.8, -2.],
+            })
+            .collect();
+        let decode = |beam| {
+            let w = Weights {
+                alpha: 0.3,
+                beta: 0.25,
+                beam,
+                cand_floor: 0.03,
+            };
+            let steps = Steps {
+                blank: &blank,
+                topi: &topi,
+                topv: &topv,
+                k: 3,
+            };
+            beam_search(&steps, &lm, w)
+        };
+        // Golden tokens and emission steps from the original Vec-keyed prefix search.
+        // Widths 4 and 12 agree on text but retain different first-insertion alignments.
+        assert_eq!(decode(1), (vec![1, 2, 1, 2, 1, 2], vec![0, 1, 3, 4, 6, 8]));
+        assert_eq!(decode(4), (vec![2, 1, 2, 1, 2], vec![0, 1, 4, 6, 7]));
+        assert_eq!(decode(12), (vec![2, 1, 2, 1, 2], vec![0, 1, 3, 5, 7]));
+    }
 }

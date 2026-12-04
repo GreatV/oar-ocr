@@ -2,8 +2,9 @@
 //! a new block starts wherever the same-block logit between consecutive
 //! lines is negative, and each block renders by its class.
 
-use super::order::{BLOCK_CLASSES, Square, cluster, group_class, median_f32};
+use super::order::{BLOCK_CLASSES, Square, cluster, group_class, median_f32, median_height};
 use regex::Regex;
+use std::fmt::Write;
 use std::sync::LazyLock;
 
 const HEADER: usize = 2;
@@ -59,14 +60,10 @@ pub(super) fn join_lines<S: AsRef<str>>(texts: &[S]) -> String {
 /// Runs of the reading order with a positive same-block logit between
 /// neighbours.
 pub(super) fn split_blocks(order: &[usize], same: &Square) -> Vec<Vec<usize>> {
-    let mut blocks: Vec<Vec<usize>> = Vec::new();
-    for &i in order {
-        match blocks.last_mut() {
-            Some(b) if same.at(*b.last().expect("blocks are non-empty"), i) > 0.0 => b.push(i),
-            _ => blocks.push(vec![i]),
-        }
-    }
-    blocks
+    order
+        .chunk_by(|&i, &j| same.at(i, j) > 0.0)
+        .map(<[_]>::to_vec)
+        .collect()
 }
 
 fn escape_html(text: &str) -> String {
@@ -78,8 +75,7 @@ fn escape_html(text: &str) -> String {
 /// Cell lines grouped into rows by vertical center, each row left to right.
 fn rows(boxes: &[[f32; 4]]) -> Vec<Vec<usize>> {
     let cy: Vec<f32> = boxes.iter().map(|b| (b[1] + b[3]) / 2.0).collect();
-    let mut heights: Vec<f32> = boxes.iter().map(|b| b[3] - b[1]).collect();
-    let h = median_f32(&mut heights);
+    let h = median_height(boxes);
     let mut idx: Vec<usize> = (0..boxes.len()).collect();
     idx.sort_by(|&i, &j| cy[i].total_cmp(&cy[j]));
     let mut rows: Vec<Vec<usize>> = Vec::new();
@@ -119,8 +115,7 @@ fn merge_wrapped(rows: Vec<Vec<usize>>, boxes: &[[f32; 4]]) -> Vec<Vec<usize>> {
     if rows.len() < 3 {
         return rows;
     }
-    let mut heights: Vec<f32> = boxes.iter().map(|b| b[3] - b[1]).collect();
-    let h = median_f32(&mut heights) as f64;
+    let h = median_height(boxes) as f64;
     let gaps: Vec<f64> = rows
         .windows(2)
         .map(|w| {
@@ -149,6 +144,24 @@ fn merge_wrapped(rows: Vec<Vec<usize>>, boxes: &[[f32; 4]]) -> Vec<Vec<usize>> {
     out
 }
 
+fn sort_lines(lines: &mut [usize], boxes: &[[f32; 4]]) {
+    lines.sort_by(|&a, &b| {
+        boxes[a][1]
+            .total_cmp(&boxes[b][1])
+            .then(boxes[a][0].total_cmp(&boxes[b][0]))
+    });
+}
+
+pub(super) fn bounds(lines: &[usize], boxes: &[[f32; 4]]) -> [f32; 4] {
+    let edge = |k: usize| lines.iter().map(move |&i| boxes[i][k]);
+    [
+        edge(0).fold(f32::INFINITY, f32::min),
+        edge(1).fold(f32::INFINITY, f32::min),
+        edge(2).fold(f32::NEG_INFINITY, f32::max),
+        edge(3).fold(f32::NEG_INFINITY, f32::max),
+    ]
+}
+
 /// An HTML table from cell lines, and the titles that go before it in the
 /// Markdown: a first row that is one line across most of the table is a
 /// title. The first remaining row is the header.
@@ -169,7 +182,6 @@ pub(super) fn table_html(boxes: &[[f32; 4]], texts: &[String]) -> (Vec<String>, 
         }
     }
     let full: Vec<&Vec<usize>> = rows.iter().filter(|r| r.len() == width).collect();
-    let rows = merge_wrapped(rows.clone(), boxes);
     // Column bands from the rows with the most cells: those rarely span.
     let bands: Vec<(f32, f32)> = (0..width)
         .map(|c| {
@@ -184,21 +196,11 @@ pub(super) fn table_html(boxes: &[[f32; 4]], texts: &[String]) -> (Vec<String>, 
     edges.push(f32::INFINITY);
     let band_of = |x: f32| edges.partition_point(|&e| e <= x) as i64 - 1;
     let last_col = width as i64 - 1;
-    let mut out = vec!["<table>".to_string()];
-    for (ri, r) in rows.iter().enumerate() {
-        let tag = if ri == 0 && rows.len() > 1 {
-            "th"
-        } else {
-            "td"
-        };
-        let mut cells: std::collections::HashMap<usize, (usize, String)> = Default::default();
-        let mut order = r.clone();
-        order.sort_by(|&a, &b| {
-            boxes[a][1]
-                .total_cmp(&boxes[b][1])
-                .then(boxes[a][0].total_cmp(&boxes[b][0]))
-        });
-        for k in order {
+    let mut rows = merge_wrapped(rows, boxes);
+    let mut grid = Grid::new();
+    for (ri, order) in rows.iter_mut().enumerate() {
+        sort_lines(order, boxes);
+        for &k in order.iter() {
             let (x0, x1) = (boxes[k][0], boxes[k][2]);
             let (first, last) = (band_of(x0), band_of(x1));
             // A cell spans every band it covers by more than half of the band.
@@ -212,38 +214,15 @@ pub(super) fn table_html(boxes: &[[f32; 4]], texts: &[String]) -> (Vec<String>, 
             if span.is_empty() {
                 span.push(first.max(0).min(last_col) as usize);
             }
-            let c0 = span[0];
-            let cell = match cells.remove(&c0) {
-                None => (span.len(), texts[k].clone()),
-                Some((n, text)) => (n.max(span.len()), format!("{text} {}", texts[k])),
-            };
-            cells.insert(c0, cell);
+            add_cell(&mut grid, (ri, span[0]), span.len(), &texts[k]);
         }
-        let mut tds = String::new();
-        let mut c = 0;
-        while c < width {
-            if let Some((n, text)) = cells.get(&c) {
-                let attr = if *n > 1 {
-                    format!(" colspan=\"{n}\"")
-                } else {
-                    String::new()
-                };
-                tds.push_str(&format!("<{tag}{attr}>{}</{tag}>", escape_html(text)));
-                c += n;
-            } else {
-                tds.push_str(&format!("<{tag}></{tag}>"));
-                c += 1;
-            }
-        }
-        out.push(format!("<tr>{tds}</tr>"));
     }
-    out.push("</table>".to_string());
-    (Vec::new(), out.join("\n"))
+    (Vec::new(), render_table(&grid, rows.len(), width, false))
 }
 
 /// The order model's table heads for some lines: same row, same column and
 /// same cell logits, `[3, n, n]` row-major.
-pub(super) struct TableHeads<'a> {
+struct TableHeads<'a> {
     pub n: usize,
     pub data: &'a [f32],
 }
@@ -261,11 +240,7 @@ impl TableHeads<'_> {
 /// The lines of one cell are stacked (they overlap horizontally). When the
 /// cell head joins side-by-side lines in more than 10% of its cells, it has
 /// failed on this table and the geometric assembly is used instead.
-fn heads_plausible(boxes: &[[f32; 4]], same_cell: &[f32]) -> bool {
-    let cells = cluster(&Square {
-        n: boxes.len(),
-        data: same_cell,
-    });
+fn heads_plausible(boxes: &[[f32; 4]], cells: &[Vec<usize>]) -> bool {
     let bad = cells
         .iter()
         .filter(|c| {
@@ -282,31 +257,19 @@ fn heads_plausible(boxes: &[[f32; 4]], same_cell: &[f32]) -> bool {
 /// An HTML table from the order model's table heads (`tab`: the heads of
 /// the table's own lines): cells from the same-cell head, then rows and
 /// columns of cells from the mean same-row and same-column logits.
-fn table_html_heads(boxes: &[[f32; 4]], texts: &[&str], tab: &[Vec<f32>; 3]) -> String {
+fn table_html_heads(boxes: &[[f32; 4]], texts: &[&str], tab: &[Vec<f32>; 3]) -> Option<String> {
     let n = boxes.len();
     let cells = cluster(&Square { n, data: &tab[2] });
+    if !heads_plausible(boxes, &cells) {
+        return None;
+    }
     let m = cells.len();
-    let cb: Vec<[f32; 4]> = cells
-        .iter()
-        .map(|c| {
-            let bx = |k: usize| c.iter().map(move |&i| boxes[i][k]);
-            [
-                bx(0).fold(f32::INFINITY, f32::min),
-                bx(1).fold(f32::INFINITY, f32::min),
-                bx(2).fold(f32::NEG_INFINITY, f32::max),
-                bx(3).fold(f32::NEG_INFINITY, f32::max),
-            ]
-        })
-        .collect();
+    let cb: Vec<[f32; 4]> = cells.iter().map(|c| bounds(c, boxes)).collect();
     let ctext: Vec<String> = cells
         .iter()
         .map(|c| {
             let mut c = c.clone();
-            c.sort_by(|&a, &b| {
-                boxes[a][1]
-                    .total_cmp(&boxes[b][1])
-                    .then(boxes[a][0].total_cmp(&boxes[b][0]))
-            });
+            sort_lines(&mut c, boxes);
             c.iter().map(|&k| texts[k]).collect::<Vec<_>>().join(" ")
         })
         .collect();
@@ -336,18 +299,16 @@ fn table_html_heads(boxes: &[[f32; 4]], texts: &[&str], tab: &[Vec<f32>; 3]) -> 
     };
     let rows = groups(0, 1);
     let cols = groups(1, 0);
-    let mut row_of = vec![0; m];
-    let mut col_of = vec![0; m];
-    for (r, g) in rows.iter().enumerate() {
-        for &c in g {
-            row_of[c] = r;
+    let group_ids = |groups: &[Vec<usize>]| {
+        let mut ids = vec![0; m];
+        for (i, group) in groups.iter().enumerate() {
+            for &c in group {
+                ids[c] = i;
+            }
         }
-    }
-    for (k, g) in cols.iter().enumerate() {
-        for &c in g {
-            col_of[c] = k;
-        }
-    }
+        ids
+    };
+    let (row_of, col_of) = (group_ids(&rows), group_ids(&cols));
     let centers: Vec<f32> = cols
         .iter()
         .map(|g| {
@@ -359,8 +320,8 @@ fn table_html_heads(boxes: &[[f32; 4]], texts: &[&str], tab: &[Vec<f32>; 3]) -> 
             )
         })
         .collect();
-    let h = median_f32(&mut boxes.iter().map(|b| b[3] - b[1]).collect::<Vec<_>>());
-    let mut grid: std::collections::HashMap<(usize, usize), (usize, String)> = Default::default();
+    let h = median_height(boxes);
+    let mut grid = Grid::new();
     for c in 0..m {
         let c0 = col_of[c];
         let mut span = 1;
@@ -370,41 +331,48 @@ fn table_html_heads(boxes: &[[f32; 4]], texts: &[&str], tab: &[Vec<f32>; 3]) -> 
         {
             span += 1;
         }
-        // Two cells on one slot keep both texts.
-        let cell = match grid.remove(&(row_of[c], c0)) {
-            Some((n, text)) => (n.max(span), format!("{text} {}", ctext[c])),
-            None => (span, ctext[c].clone()),
-        };
-        grid.insert((row_of[c], c0), cell);
+        add_cell(&mut grid, (row_of[c], c0), span, &ctext[c]);
     }
-    let mut out = vec!["<table>".to_string()];
-    for r in 0..rows.len() {
-        let tag = if r == 0 && rows.len() > 1 { "th" } else { "td" };
-        let mut tds = String::new();
+    Some(render_table(&grid, rows.len(), cols.len(), true))
+}
+
+type Grid = std::collections::HashMap<(usize, usize), (usize, String)>;
+
+fn add_cell(grid: &mut Grid, slot: (usize, usize), span: usize, text: &str) {
+    grid.entry(slot)
+        .and_modify(|(n, s)| {
+            *n = (*n).max(span);
+            s.push(' ');
+            s.push_str(text);
+        })
+        .or_insert_with(|| (span, text.to_owned()));
+}
+
+fn render_table(grid: &Grid, rows: usize, cols: usize, clip_spans: bool) -> String {
+    let mut out = String::from("<table>");
+    for r in 0..rows {
+        let tag = if r == 0 && rows > 1 { "th" } else { "td" };
+        out.push_str("\n<tr>");
         let mut c = 0;
-        while c < cols.len() {
-            if let Some((span, text)) = grid.get(&(r, c)) {
-                // A span stops at the next occupied slot, so close columns
-                // keep their cells (the reference skips them, dropping text).
-                let span = (1..*span)
+        while c < cols {
+            let (mut span, text) = grid.get(&(r, c)).map_or((1, ""), |(n, s)| (*n, s.as_str()));
+            if clip_spans {
+                // Inferred spans stop at the next occupied slot.
+                span = (1..span)
                     .find(|&k| grid.contains_key(&(r, c + k)))
-                    .unwrap_or(*span);
-                let attr = if span > 1 {
-                    format!(" colspan=\"{span}\"")
-                } else {
-                    String::new()
-                };
-                tds.push_str(&format!("<{tag}{attr}>{}</{tag}>", escape_html(text)));
-                c += span;
-            } else {
-                tds.push_str(&format!("<{tag}></{tag}>"));
-                c += 1;
+                    .unwrap_or(span);
             }
+            write!(out, "<{tag}").unwrap();
+            if span > 1 {
+                write!(out, " colspan=\"{span}\"").unwrap();
+            }
+            write!(out, ">{}</{tag}>", escape_html(text)).unwrap();
+            c += span;
         }
-        out.push(format!("<tr>{tds}</tr>"));
+        out.push_str("</tr>");
     }
-    out.push("</table>".to_string());
-    out.join("\n")
+    out.push_str("\n</table>");
+    out
 }
 
 /// One layout block of a page, in reading order.
@@ -417,60 +385,49 @@ pub(super) struct Block {
     pub html: Option<String>,
 }
 
-/// The order model's layout heads for a page's lines.
-pub(super) struct Heads<'a> {
-    /// Block class logits, `[n, classes]`.
-    pub cls: &'a [f32],
-    /// Same-block logits.
-    pub same: Square<'a>,
-    /// The table heads, when tables are built from them.
-    pub tab: Option<TableHeads<'a>>,
-}
-
-/// Splits the reading order into blocks and renders each. `cells` holds a
-/// line's table cells `(box, text)` when it splits into several.
+/// Render each block, splitting lines into cells only for the geometry-based table fallback.
 pub(super) fn page_blocks(
     boxes: &[[f32; 4]],
     texts: &[String],
-    order: &[usize],
-    heads: &Heads,
+    layout: &super::Layout,
+    blocks: Vec<Vec<usize>>,
     keep_furniture: bool,
-    cells: &[Vec<([f32; 4], String)>],
+    cells: impl Fn(usize) -> Vec<([f32; 4], String)>,
 ) -> Vec<Block> {
-    let (cls, tab) = (heads.cls, heads.tab.as_ref());
-    split_blocks(order, &heads.same)
+    let tab = layout.tab.as_deref().map(|data| TableHeads {
+        n: boxes.len(),
+        data,
+    });
+    blocks
         .into_iter()
         .map(|blk| {
-            let class = group_class(cls, &blk);
+            let class = group_class(&layout.cls, &blk);
             let lines: Vec<&str> = blk.iter().map(|&i| texts[i].as_str()).collect();
             // Every table block gets HTML (the page JSON content); its
             // Markdown renders as a table only with two or more lines, as in
             // the reference. With the table heads, a table of two or more
             // lines is built from them when they look sound.
-            let heads = tab
-                .filter(|_| class == TABLE && blk.len() > 1)
-                .and_then(|tab| {
-                    let bx: Vec<[f32; 4]> = blk.iter().map(|&i| boxes[i]).collect();
+            let table = (class == TABLE).then(|| {
+                if let Some(tab) = &tab
+                    && blk.len() > 1
+                {
+                    let bx: Vec<_> = blk.iter().map(|&i| boxes[i]).collect();
                     let sub = [0, 1, 2].map(|k| tab.sub(k, &blk));
-                    heads_plausible(&bx, &sub[2])
-                        .then(|| (Vec::new(), table_html_heads(&bx, &lines, &sub)))
-                });
-            let table = heads.or_else(|| {
-                (class == TABLE).then(|| {
-                    let (mut cb, mut ct) = (Vec::new(), Vec::new());
-                    for &i in &blk {
-                        if cells[i].is_empty() {
-                            cb.push(boxes[i]);
-                            ct.push(texts[i].clone());
-                        } else {
-                            for (b, t) in &cells[i] {
-                                cb.push(*b);
-                                ct.push(t.clone());
-                            }
-                        }
+                    if let Some(html) = table_html_heads(&bx, &lines, &sub) {
+                        return (Vec::new(), html);
                     }
-                    table_html(&cb, &ct)
-                })
+                }
+                let (cb, ct): (Vec<_>, Vec<_>) = blk
+                    .iter()
+                    .flat_map(|&i| {
+                        let mut pieces = cells(i);
+                        if pieces.is_empty() {
+                            pieces.push((boxes[i], texts[i].clone()));
+                        }
+                        pieces
+                    })
+                    .unzip();
+                table_html(&cb, &ct)
             });
             let markdown = if matches!(class, HEADER | FOOTER) && !keep_furniture {
                 None
@@ -493,17 +450,10 @@ pub(super) fn page_blocks(
                 parts.push(html.clone());
                 Some(parts.join("\n\n"))
             } else if class == LIST {
-                let mut items: Vec<Vec<&str>> = Vec::new();
-                for t in &lines {
-                    match items.last_mut() {
-                        Some(item) if !ITEM.is_match(t) => item.push(t),
-                        _ => items.push(vec![t]),
-                    }
-                }
                 Some(
-                    items
-                        .iter()
-                        .map(|it| join_lines(it))
+                    lines
+                        .chunk_by(|_, next| !ITEM.is_match(next))
+                        .map(join_lines)
                         .collect::<Vec<_>>()
                         .join("\n"),
                 )
@@ -561,7 +511,7 @@ mod tests {
             logits(&|i, j| i == j),
         ];
         assert_eq!(
-            table_html_heads(&boxes, &["A", "B", "C", "D"], &tab),
+            table_html_heads(&boxes, &["A", "B", "C", "D"], &tab).unwrap(),
             "<table>\n<tr><th>A</th><th>B</th></tr>\n<tr><td>C</td><td>D</td></tr>\n</table>"
         );
     }

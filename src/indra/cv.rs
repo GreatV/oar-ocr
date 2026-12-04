@@ -1,6 +1,6 @@
 //! The OpenCV operations Indra OCR's reference pipeline uses, on grayscale
 //! planes: the gray conversion of `imread`, `resize` with `INTER_LINEAR` and `INTER_AREA`,
-//! `warpAffine` rotations, quarter turns, and 4-connected components.
+//! `warpAffine` rotations, and quarter turns.
 //!
 //! The models were trained on crops made by OpenCV, so these reproduce its
 //! arithmetic (fixed-point linear coefficients, area tables, round half to
@@ -19,13 +19,7 @@ pub(crate) fn rgb_to_gray(image: &RgbImage) -> GrayImage {
         .as_chunks::<3>()
         .0
         .iter()
-        .map(|&[r, g, b]| {
-            if r == g && r == b {
-                r
-            } else {
-                ((r as u32 * 9797 + g as u32 * 19234 + b as u32 * 3737) >> 15) as u8
-            }
-        })
+        .map(|&[r, g, b]| ((r as u32 * 9797 + g as u32 * 19234 + b as u32 * 3737) >> 15) as u8)
         .collect();
     GrayImage::from_raw(w, h, data).expect("buffer matches dimensions")
 }
@@ -36,7 +30,8 @@ fn sat_u8(v: f32) -> u8 {
 }
 
 /// `cv2.invertAffineTransform`.
-fn invert_affine(m: &[f64; 6]) -> [f64; 6] {
+fn inverse_rotation(w: usize, h: usize, degrees: f64) -> [f32; 6] {
+    let m = rotation_matrix(w as f64 / 2.0, h as f64 / 2.0, degrees);
     let d = m[0] * m[4] - m[1] * m[3];
     let d = if d != 0.0 { 1.0 / d } else { 0.0 };
     let (a11, a22, a12, a21) = (m[4] * d, m[0] * d, -m[1] * d, -m[3] * d);
@@ -48,119 +43,137 @@ fn invert_affine(m: &[f64; 6]) -> [f64; 6] {
         a22,
         -a21 * m[2] - a22 * m[5],
     ]
-}
-
-/// A plane element [`warp`] samples.
-trait Pixel: Copy + Default + Send + Sync {
-    fn get(self) -> f32;
-    fn put(v: f32) -> Self;
-}
-
-impl Pixel for u8 {
-    fn get(self) -> f32 {
-        self as f32
-    }
-    fn put(v: f32) -> Self {
-        sat_u8(v)
-    }
-}
-
-/// Bilinear `cv2.warpAffine` of a plane onto a same-size plane, with
-/// `BORDER_REPLICATE` (`replicate`) or a constant zero border. Rows are
-/// computed in parallel.
-fn warp<T: Pixel>(src: &[T], w: usize, h: usize, m: &[f64; 6], replicate: bool) -> Vec<T> {
-    let im = invert_affine(m).map(|v| v as f32);
-    let mut out = vec![T::default(); w * h];
-    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        warp_row(src, w, h, &im, y, replicate, |x, value| row[x] = value);
-    });
-    out
+    .map(|v| v as f32)
 }
 
 // Both sinks consume the same rounded pixels: coordinate arithmetic,
 // interpolation order, border handling and saturation stay in one place.
-fn warp_row<T: Pixel>(
-    src: &[T],
+#[inline(always)]
+fn warp_row(
+    src: &[u8],
     w: usize,
     h: usize,
     im: &[f32; 6],
     y: usize,
     replicate: bool,
-    mut put: impl FnMut(usize, T),
+    mut put: impl FnMut(usize, u8),
 ) {
-    let at = |x: i64, y: i64| -> f32 {
+    let at = |x: i64, y: i64| {
         if replicate {
-            T::get(src[y.clamp(0, h as i64 - 1) as usize * w + x.clamp(0, w as i64 - 1) as usize])
+            src[y.clamp(0, h as i64 - 1) as usize * w + x.clamp(0, w as i64 - 1) as usize]
         } else if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
-            0.0
+            0
         } else {
-            T::get(src[y as usize * w + x as usize])
+            src[y as usize * w + x as usize]
         }
     };
     let yf = y as f32;
     let (bx, by) = (yf * im[1] + im[2], yf * im[4] + im[5]);
-    for x in 0..w {
-        // OpenCV 5's float-coordinate warp: a fused multiply-add per
-        // coordinate and lerp-form interpolation.
-        let xf = x as f32;
-        let sx = xf.mul_add(im[0], bx);
-        let sy = xf.mul_add(im[3], by);
-        let (x0, y0) = (sx.floor(), sy.floor());
-        let (fx, fy) = (sx - x0, sy - y0);
-        let (x0, y0) = (x0 as i64, y0 as i64);
-        let (p00, p01, p10, p11) = if x0 >= 0 && y0 >= 0 && x0 + 1 < w as i64 && y0 + 1 < h as i64 {
-            let i = y0 as usize * w + x0 as usize;
-            (
-                T::get(src[i]),
-                T::get(src[i + 1]),
-                T::get(src[i + w]),
-                T::get(src[i + w + 1]),
-            )
+    let coords = |x: usize| ((x as f32).mul_add(im[0], bx), (x as f32).mul_add(im[3], by));
+    let interior = |(x, y)| x >= 0.0 && y >= 0.0 && x < (w - 1) as f32 && y < (h - 1) as f32;
+    for start in (0..w).step_by(32) {
+        let end = (start + 32).min(w);
+        // Affine coordinates are monotone across a row. Check the endpoints once.
+        let (first, last) = (coords(start), coords(end - 1));
+        if !replicate
+            && (first.0.max(last.0) <= -1.0
+                || first.1.max(last.1) <= -1.0
+                || first.0.min(last.0) >= w as f32
+                || first.1.min(last.1) >= h as f32)
+        {
+            // The zero-initialized plane and the row-sum sink both ignore zeros.
+            continue;
+        }
+        if interior(first) && interior(last) {
+            for x in start..end {
+                let (sx, sy) = coords(x);
+                let (ix, iy) = (sx as usize, sy as usize);
+                let i = iy * w + ix;
+                let pixels = [src[i], src[i + 1], src[i + w], src[i + w + 1]];
+                put(x, interpolate(pixels, sx - ix as f32, sy - iy as f32));
+            }
         } else {
-            (
-                at(x0, y0),
-                at(x0 + 1, y0),
-                at(x0, y0 + 1),
-                at(x0 + 1, y0 + 1),
-            )
-        };
-        let top = p00 + fx * (p01 - p00);
-        let bottom = p10 + fx * (p11 - p10);
-        put(x, T::put(top + fy * (bottom - top)));
+            for x in start..end {
+                let (sx, sy) = coords(x);
+                let (ix, iy) = (sx.floor() as i64, sy.floor() as i64);
+                put(
+                    x,
+                    interpolate(
+                        [
+                            at(ix, iy),
+                            at(ix + 1, iy),
+                            at(ix, iy + 1),
+                            at(ix + 1, iy + 1),
+                        ],
+                        sx - ix as f32,
+                        sy - iy as f32,
+                    ),
+                );
+            }
+        }
     }
+}
+
+#[inline(always)]
+fn interpolate(pixels: [u8; 4], fx: f32, fy: f32) -> u8 {
+    if pixels == [0; 4] {
+        return 0;
+    }
+    let [a, b, c, d] = pixels.map(f32::from);
+    let top = a + fx * (b - a);
+    let bottom = c + fx * (d - c);
+    sat_u8(top + fy * (bottom - top))
 }
 
 /// Integer row sums of the zero-bordered rotation, without storing its pixels.
 pub(super) fn rotated_row_sums(src: &GrayImage, degrees: f64) -> Vec<i64> {
     let (w, h) = (src.width() as usize, src.height() as usize);
-    let m = rotation_matrix(w as f64 / 2.0, h as f64 / 2.0, degrees);
-    let im = invert_affine(&m).map(|v| v as f32);
-    let mut rows = vec![0i64; h];
-    rows.par_iter_mut().enumerate().for_each(|(y, sum)| {
-        warp_row(src.as_raw(), w, h, &im, y, false, |_, value| {
-            *sum += value as i64;
+    let im = inverse_rotation(w, h, degrees);
+    if degrees == 0.0 && w != 0 {
+        return src
+            .as_raw()
+            .chunks_exact(w)
+            .take(h)
+            .map(|row| row.iter().map(|&v| i64::from(v)).sum())
+            .collect();
+    }
+    // Angles already run in parallel. Keep each profile on one worker.
+    #[inline(always)]
+    fn sums(src: &[u8], w: usize, h: usize, im: &[f32; 6]) -> Vec<i64> {
+        let mut rows = Vec::with_capacity(h);
+        for y in 0..h {
+            let mut sum = 0;
+            warp_row(src, w, h, im, y, false, |_, v| sum += i64::from(v));
+            rows.push(sum);
+        }
+        rows
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("fma") {
+        #[target_feature(enable = "fma")]
+        unsafe fn sums_fma(src: &[u8], w: usize, h: usize, im: &[f32; 6]) -> Vec<i64> {
+            sums(src, w, h, im)
+        }
+        // SAFETY: the CPU supports FMA. Both paths use the same fused coordinate rounding.
+        return unsafe { sums_fma(src.as_raw(), w, h, &im) };
+    }
+    sums(src.as_raw(), w, h, &im)
+}
+
+/// Rotate about the page center, replicating edges for OCR or using zero ink outside the page.
+pub(super) fn rotate(src: &GrayImage, degrees: f64, replicate: bool) -> GrayImage {
+    let (w, h) = src.dimensions();
+    let (width, height) = (w as usize, h as usize);
+    let im = inverse_rotation(width, height, degrees);
+    let mut out = GrayImage::new(w, h);
+    out.par_chunks_mut(width.max(1))
+        .enumerate()
+        .for_each(|(y, row)| {
+            warp_row(src.as_raw(), width, height, &im, y, replicate, |x, v| {
+                row[x] = v
+            });
         });
-    });
-    rows
-}
-
-/// An 8-bit plane rotated by `degrees` counter-clockwise about its center,
-/// zero outside (`cv2.warpAffine` defaults).
-#[cfg(test)]
-pub(crate) fn rotate_u8_zero(src: &GrayImage, degrees: f64) -> GrayImage {
-    let (w, h) = (src.width() as usize, src.height() as usize);
-    let m = rotation_matrix(w as f64 / 2.0, h as f64 / 2.0, degrees);
-    let data = warp(src.as_raw(), w, h, &m, false);
-    GrayImage::from_raw(w as u32, h as u32, data).expect("buffer matches dimensions")
-}
-
-/// An 8-bit page rotated by `degrees` counter-clockwise about its center,
-/// edges replicated.
-pub(crate) fn rotate_u8(src: &GrayImage, degrees: f64) -> GrayImage {
-    let (w, h) = (src.width() as usize, src.height() as usize);
-    let m = rotation_matrix(w as f64 / 2.0, h as f64 / 2.0, degrees);
-    let data = warp(src.as_raw(), w, h, &m, true);
-    GrayImage::from_raw(w as u32, h as u32, data).expect("buffer matches dimensions")
+    out
 }
 
 /// `np.rot90(img, -k)`: `k` quarter turns clockwise.
@@ -171,92 +184,6 @@ pub(crate) fn rot90_cw(src: &GrayImage, k: u32) -> GrayImage {
         3 => image::imageops::rotate270(src),
         _ => src.clone(),
     }
-}
-
-/// A 4-connected component of a binary mask.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Component {
-    pub left: usize,
-    pub right: usize,
-    pub area: usize,
-}
-
-/// `cv2.connectedComponentsWithStats(mask, connectivity=4)`: per-pixel labels
-/// (0 = background, components numbered 1.. in raster order of their first
-/// pixel) and the stats of component `i` at index `i - 1`.
-pub(crate) fn connected_components(
-    mask: &[bool],
-    w: usize,
-    h: usize,
-) -> (Vec<u32>, Vec<Component>) {
-    fn find(parent: &mut [u32], mut i: u32) -> u32 {
-        while parent[i as usize] != i {
-            parent[i as usize] = parent[parent[i as usize] as usize];
-            i = parent[i as usize];
-        }
-        i
-    }
-    let mut labels = vec![0u32; w * h];
-    let mut parent = vec![0u32];
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            if !mask[i] {
-                continue;
-            }
-            let up = if y > 0 { labels[i - w] } else { 0 };
-            let left = if x > 0 { labels[i - 1] } else { 0 };
-            labels[i] = match (up, left) {
-                (0, 0) => {
-                    let l = parent.len() as u32;
-                    parent.push(l);
-                    l
-                }
-                (a, 0) | (0, a) => a,
-                (a, b) => {
-                    let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-                    // The smaller root wins, so numbering stays in raster order.
-                    let (lo, hi) = (ra.min(rb), ra.max(rb));
-                    parent[hi as usize] = lo;
-                    lo
-                }
-            };
-        }
-    }
-    let mut final_label = vec![0u32; parent.len()];
-    let mut n = 0u32;
-    for i in 1..parent.len() {
-        let r = find(&mut parent, i as u32);
-        if r == i as u32 {
-            n += 1;
-            final_label[i] = n;
-        } else {
-            final_label[i] = final_label[r as usize];
-        }
-    }
-    let mut stats = vec![
-        Component {
-            left: usize::MAX,
-            right: 0,
-            area: 0
-        };
-        n as usize
-    ];
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            if labels[i] == 0 {
-                continue;
-            }
-            let l = final_label[labels[i] as usize];
-            labels[i] = l;
-            let c = &mut stats[l as usize - 1];
-            c.left = c.left.min(x);
-            c.right = c.right.max(x + 1);
-            c.area += 1;
-        }
-    }
-    (labels, stats)
 }
 
 #[cfg(test)]
@@ -280,7 +207,7 @@ mod tests {
             patterned,
         ] {
             for a in [-45.0, -3.5, -0.3, 0.0, 0.1, 2.5, 45.0] {
-                let rotated = rotate_u8_zero(&ink, a);
+                let rotated = rotate(&ink, a, false);
                 let expected: Vec<i64> = rotated
                     .as_raw()
                     .chunks_exact(ink.width() as usize)

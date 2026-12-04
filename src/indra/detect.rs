@@ -2,7 +2,7 @@
 //! and line boxes from the core-band probability and the top / bottom
 //! distance maps.
 
-use super::cv::{Interp, connected_components, resize};
+use super::cv::{Interp, resize};
 use image::GrayImage;
 
 /// Output stride of the detector.
@@ -40,42 +40,123 @@ pub(super) fn page_to_input(gray: &GrayImage, long_side: usize) -> (Vec<f32>, us
 /// Line boxes `[x0, y0, x1, y1, score]` in input pixels from one page's
 /// `[3, h, w]` output (core logit, top distance, bottom distance).
 pub(super) fn decode(out: &[f32], h: usize, w: usize) -> Vec<[f32; 5]> {
-    let plane = h * w;
-    let prob: Vec<f32> = out[..plane]
-        .iter()
-        .map(|&v| 1.0 / (1.0 + (-v).exp()))
-        .collect();
-    let mask: Vec<bool> = prob.iter().map(|&p| p > 0.5).collect();
-    let (labels, stats) = connected_components(&mask, w, h);
-    let n = stats.len();
-    let (mut top, mut bot, mut score) = (vec![0f64; n], vec![0f64; n], vec![0f64; n]);
-    for (i, &l) in labels.iter().enumerate() {
-        if l == 0 {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let stride = w + 2;
+    let mut mask = vec![false; (h + 2) * stride];
+    for (row, logits) in mask[stride..]
+        .chunks_exact_mut(stride)
+        .zip(out[..h * w].chunks_exact(w))
+    {
+        for (ink, &v) in row[1..].iter_mut().zip(logits) {
+            // Tiny positive logits can still round to exactly 0.5 in float32.
+            *ink = v > f32::EPSILON || (v > 0.0 && sigmoid(v) > 0.5);
+        }
+    }
+
+    // Consume a horizontal run. The empty one-pixel border terminates each scan.
+    let take_run = |mask: &mut [bool], i: usize| {
+        let (mut lo, mut hi) = (i, i + 1);
+        while mask[lo - 1] {
+            lo -= 1;
+        }
+        while mask[hi] {
+            hi += 1;
+        }
+        mask[lo..hi].fill(false);
+        (lo, hi)
+    };
+    let mut boxes = Vec::new();
+    let mut runs = Vec::new();
+    for seed in stride..(h + 1) * stride {
+        if !mask[seed] {
             continue;
         }
-        let ys = ((i / w) as f32 + 0.5) * OUT_STRIDE as f32;
-        let c = l as usize - 1;
-        top[c] += (ys - out[plane + i]) as f64;
-        bot[c] += (ys + out[2 * plane + i]) as f64;
-        score[c] += prob[i] as f64;
+        runs.clear();
+        runs.push(take_run(&mut mask, seed));
+        let mut next = 0;
+        while next < runs.len() {
+            let (lo, hi) = runs[next];
+            next += 1;
+            for start in [lo - stride, lo + stride] {
+                let mut i = start;
+                while i < start + (hi - lo) {
+                    if mask[i] {
+                        let run = take_run(&mut mask, i);
+                        i = run.1;
+                        runs.push(run);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        if runs.len() == 1 && runs[0].1 - runs[0].0 == 1 {
+            continue;
+        }
+        // Match the reference's float accumulation and component numbering in raster order.
+        runs.sort_unstable();
+        let (mut left, mut right, mut area) = (w, 0, 0);
+        let (mut top, mut bottom, mut score) = (0.0, 0.0, 0.0);
+        for &(lo, hi) in &runs {
+            let (y, x) = (lo / stride - 1, lo % stride - 1);
+            let len = hi - lo;
+            left = left.min(x);
+            right = right.max(x + len);
+            area += len;
+            let ys = (y as f32 + 0.5) * OUT_STRIDE as f32;
+            for i in y * w + x..y * w + x + len {
+                top += f64::from(ys - out[h * w + i]);
+                bottom += f64::from(ys + out[2 * h * w + i]);
+                score += f64::from(sigmoid(out[i]));
+            }
+        }
+        let (y0, y1) = (top / area as f64, bottom / area as f64);
+        let ex = CORE_X_SHRINK * (y1 - y0).max(1.0);
+        boxes.push([
+            (left as f64 * OUT_STRIDE as f64 - ex) as f32,
+            y0 as f32,
+            (right as f64 * OUT_STRIDE as f64 + ex) as f32,
+            y1 as f32,
+            (score / area as f64) as f32,
+        ]);
     }
-    let s = OUT_STRIDE as f64;
-    stats
-        .iter()
-        .enumerate()
-        .filter(|(_, st)| st.area >= 2)
-        .map(|(c, st)| {
-            let cnt = st.area as f64;
-            let (y0, y1) = (top[c] / cnt, bot[c] / cnt);
-            let lh = (y1 - y0).max(1.0);
-            let ex = (CORE_X_SHRINK * lh).min(0.5 * lh);
-            [
-                (st.left as f64 * s - ex) as f32,
-                y0 as f32,
-                (st.right as f64 * s + ex) as f32,
-                y1 as f32,
-                (score[c] / cnt) as f32,
-            ]
-        })
-        .collect()
+    boxes
+}
+
+fn sigmoid(v: f32) -> f32 {
+    1.0 / (1.0 + (-v).exp())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sparse_decode_matches_dense_sigmoid() {
+        let logits = [
+            [3.0, 0.1, f32::MIN_POSITIVE, -0.0, 7.0, -9.0],
+            [2.0, -1.0, f32::NAN, f32::EPSILON, -0.4, 0.0],
+            [-2.0, 4.0, -1.0, f32::INFINITY, 0.6, -1.0],
+        ];
+        let mut out = logits.as_flattened().to_vec();
+        let prob: Vec<_> = out.iter().copied().map(sigmoid).collect();
+        out.extend((0..36).map(|i| i as f32 / 7.0));
+        let boxes = decode(&out, 3, 6);
+        assert_eq!(boxes.len(), 2);
+        // Pixels in the two surviving 4-connected components of the dense reference.
+        for (bbox, indices) in boxes.iter().zip([[0, 1, 6], [9, 15, 16]]) {
+            let mean = |v: [f32; 3]| (v.map(f64::from).iter().sum::<f64>() / 3.0) as f32;
+            let ys = |i: usize| (i / 6) as f32 * 2.0 + 1.0;
+            assert_eq!(
+                bbox[1].to_bits(),
+                mean(indices.map(|i| ys(i) - out[18 + i])).to_bits()
+            );
+            assert_eq!(
+                bbox[3].to_bits(),
+                mean(indices.map(|i| ys(i) + out[36 + i])).to_bits()
+            );
+            assert_eq!(bbox[4].to_bits(), mean(indices.map(|i| prob[i])).to_bits());
+        }
+    }
 }
