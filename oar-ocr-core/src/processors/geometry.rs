@@ -762,32 +762,6 @@ impl BoundingBox {
             && sy_max - tolerance <= cy_max
     }
 
-    /// Checks if this bounding box overlaps with another bounding box.
-    ///
-    /// Two boxes are considered overlapping if their intersection has both width and height
-    /// greater than the specified threshold.
-    ///
-    /// This follows standard approach for checking box overlap.
-    ///
-    /// # Arguments
-    ///
-    /// * `other` - The other bounding box to check overlap with.
-    /// * `threshold` - Minimum intersection dimension (default: 3.0 pixels).
-    ///
-    /// # Returns
-    ///
-    /// `true` if the boxes overlap significantly, `false` otherwise.
-    #[inline]
-    pub fn overlaps_with(&self, other: &BoundingBox, threshold: f32) -> bool {
-        let (x1_min, y1_min, x1_max, y1_max) = self.aabb();
-        let (x2_min, y2_min, x2_max, y2_max) = other.aabb();
-
-        let inter_width = x1_max.min(x2_max) - x1_min.max(x2_min);
-        let inter_height = y1_max.min(y2_max) - y1_min.max(y2_min);
-
-        inter_width > threshold && inter_height > threshold
-    }
-
     /// Rotates this bounding box to compensate for document orientation correction.
     ///
     /// When a document is rotated during preprocessing (e.g., 90°, 180°, 270°),
@@ -1206,29 +1180,6 @@ mod tests {
         let cell_outside = BoundingBox::from_coords(250.0, 250.0, 300.0, 300.0);
         assert!(!cell_outside.is_fully_inside(&table_region, 0.0));
         assert_eq!(cell_outside.iou(&table_region), 0.0);
-    }
-
-    #[test]
-    fn test_bounding_box_overlaps_with() {
-        // Two boxes with significant overlap
-        let box1 = BoundingBox::from_coords(0.0, 0.0, 100.0, 100.0);
-        let box2 = BoundingBox::from_coords(50.0, 50.0, 150.0, 150.0);
-
-        // Overlap width and height are both 50, which is > 3
-        assert!(box1.overlaps_with(&box2, 3.0));
-        assert!(box2.overlaps_with(&box1, 3.0));
-
-        // Boxes with minimal overlap (< 3 pixels)
-        let box3 = BoundingBox::from_coords(99.0, 99.0, 150.0, 150.0);
-        assert!(!box1.overlaps_with(&box3, 3.0));
-
-        // Non-overlapping boxes
-        let box4 = BoundingBox::from_coords(200.0, 200.0, 300.0, 300.0);
-        assert!(!box1.overlaps_with(&box4, 3.0));
-
-        // Adjacent boxes (touching but not overlapping)
-        let box5 = BoundingBox::from_coords(100.0, 0.0, 200.0, 100.0);
-        assert!(!box1.overlaps_with(&box5, 3.0));
     }
 
     #[test]

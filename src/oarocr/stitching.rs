@@ -1764,7 +1764,6 @@ impl ResultStitcher {
     }
 
     /// Checks if two bounding boxes overlap significantly (intersection dimensions > 3px).
-    /// Matches `get_overlap_boxes_idx` logic.
     fn is_overlapping(bbox1: &BoundingBox, bbox2: &BoundingBox, cfg: &StitchConfig) -> bool {
         let x1_min = bbox1.x_min();
         let y1_min = bbox1.y_min();

@@ -1794,7 +1794,6 @@ impl DetectionStructure {
         };
 
         // Build overlap maps: ocr_idx -> layout_idxes.
-        // `get_sub_regions_ocr_res` uses get_overlap_boxes_idx:
         // any overlap with intersection width/height >3px counts as a match (no ratio threshold).
         let min_pixels = 3.0;
         let mut matched_ocr: Vec<Vec<usize>> = vec![Vec::new(); text_regions.len()];

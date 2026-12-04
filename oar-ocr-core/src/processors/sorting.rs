@@ -88,40 +88,6 @@ pub fn quad_box_order(boxes: &[BoundingBox]) -> Vec<usize> {
     sorted
 }
 
-/// Sort polygon boxes (N-point bounding boxes) in reading order.
-///
-/// The boxes are sorted by their minimum y-coordinate (top edge), from top to bottom.
-/// This is a simpler sorting strategy suitable for arbitrary polygon shapes.
-///
-/// This follows standard poly box sorting implementation.
-///
-/// # Arguments
-///
-/// * `boxes` - Slice of bounding boxes to sort
-///
-/// # Returns
-///
-/// A vector of sorted bounding boxes
-pub fn sort_poly_boxes(boxes: &[BoundingBox]) -> Vec<BoundingBox> {
-    if boxes.is_empty() {
-        return Vec::new();
-    }
-
-    let mut indexed_boxes: Vec<(usize, f32, &BoundingBox)> = boxes
-        .iter()
-        .enumerate()
-        .map(|(idx, bbox)| (idx, bbox.y_min(), bbox))
-        .collect();
-
-    // Sort by minimum y-coordinate
-    indexed_boxes.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    indexed_boxes
-        .into_iter()
-        .map(|(_, _, bbox)| bbox.clone())
-        .collect()
-}
-
 // XY-cut Algorithm Implementation (PP-StructureV3 compatible)
 
 /// Direction for XY-cut sorting.
@@ -194,21 +160,6 @@ pub fn sort_by_xycut(boxes: &[BoundingBox], direction: SortDirection, min_gap: i
     }
 
     result
-}
-
-/// Sort bounding boxes using XY-cut and return sorted boxes (convenience wrapper).
-///
-/// # Arguments
-///
-/// * `boxes` - Slice of bounding boxes to sort
-/// * `direction` - Initial cut direction
-///
-/// # Returns
-///
-/// A vector of sorted bounding boxes
-pub fn sort_boxes_xycut(boxes: &[BoundingBox], direction: SortDirection) -> Vec<BoundingBox> {
-    let indices = sort_by_xycut(boxes, direction, 1);
-    indices.into_iter().map(|i| boxes[i].clone()).collect()
 }
 
 /// Generate a 1D projection histogram from bounding boxes along a specified axis.
@@ -501,65 +452,6 @@ fn recursive_xy_cut(boxes: &[[i32; 4]], indices: &[usize], result: &mut Vec<usiz
     }
 }
 
-/// Represents a sortable region for hierarchical sorting.
-///
-/// This is a lightweight internal structure used for sorting regions.
-/// For document structure regions, use `RegionBlock` from `domain::structure`.
-#[derive(Debug, Clone)]
-pub struct SortableRegion {
-    /// Region bounding box
-    pub bbox: BoundingBox,
-    /// Original index of this region in the input
-    pub original_index: usize,
-}
-
-impl SortableRegion {
-    /// Creates a new sortable region.
-    pub fn new(bbox: BoundingBox, original_index: usize) -> Self {
-        Self {
-            bbox,
-            original_index,
-        }
-    }
-
-    /// Calculates the area of this region.
-    pub fn area(&self) -> f32 {
-        let width = self.bbox.x_max() - self.bbox.x_min();
-        let height = self.bbox.y_max() - self.bbox.y_min();
-        width * height
-    }
-
-    /// Gets the center point of this region.
-    pub fn center(&self) -> (f32, f32) {
-        (
-            (self.bbox.x_min() + self.bbox.x_max()) / 2.0,
-            (self.bbox.y_min() + self.bbox.y_max()) / 2.0,
-        )
-    }
-}
-
-/// Calculates the IoU (Intersection over Union) between two bounding boxes.
-pub fn calculate_iou(a: &BoundingBox, b: &BoundingBox) -> f32 {
-    let x1 = a.x_min().max(b.x_min());
-    let y1 = a.y_min().max(b.y_min());
-    let x2 = a.x_max().min(b.x_max());
-    let y2 = a.y_max().min(b.y_max());
-
-    let intersection_width = (x2 - x1).max(0.0);
-    let intersection_height = (y2 - y1).max(0.0);
-    let intersection_area = intersection_width * intersection_height;
-
-    let area_a = (a.x_max() - a.x_min()) * (a.y_max() - a.y_min());
-    let area_b = (b.x_max() - b.x_min()) * (b.y_max() - b.y_min());
-    let union_area = area_a + area_b - intersection_area;
-
-    if union_area > 0.0 {
-        intersection_area / union_area
-    } else {
-        0.0
-    }
-}
-
 /// Calculates the overlap ratio of box a covered by box b.
 /// Returns intersection_area / area_a
 pub fn calculate_overlap_ratio(a: &BoundingBox, b: &BoundingBox) -> f32 {
@@ -579,175 +471,6 @@ pub fn calculate_overlap_ratio(a: &BoundingBox, b: &BoundingBox) -> f32 {
     } else {
         0.0
     }
-}
-
-/// Assigns elements to regions based on overlap threshold.
-///
-/// # Arguments
-///
-/// * `elements` - Bounding boxes of layout elements
-/// * `regions` - Sortable regions for hierarchical ordering
-/// * `threshold` - Minimum overlap ratio to assign element to region (0.0-1.0)
-///
-/// # Returns
-///
-/// A vector where index i contains the region index that element i belongs to,
-/// or None if the element doesn't belong to any region.
-pub fn assign_elements_to_regions(
-    elements: &[BoundingBox],
-    regions: &[SortableRegion],
-    threshold: f32,
-) -> Vec<Option<usize>> {
-    elements
-        .iter()
-        .map(|element| {
-            // Find the region with the highest overlap ratio
-            let mut best_region: Option<usize> = None;
-            let mut best_overlap = threshold;
-
-            for (region_idx, region) in regions.iter().enumerate() {
-                let overlap = calculate_overlap_ratio(element, &region.bbox);
-                if overlap > best_overlap {
-                    best_overlap = overlap;
-                    best_region = Some(region_idx);
-                }
-            }
-
-            best_region
-        })
-        .collect()
-}
-
-/// Sorts regions in reading order (top-to-bottom, left-to-right).
-///
-/// Uses XY-cut algorithm for consistent ordering.
-pub fn sort_regions(regions: &[SortableRegion]) -> Vec<usize> {
-    if regions.is_empty() {
-        return Vec::new();
-    }
-
-    let bboxes: Vec<BoundingBox> = regions.iter().map(|r| r.bbox.clone()).collect();
-    sort_by_xycut(&bboxes, SortDirection::Vertical, 1)
-}
-
-/// Sorts elements within each region using XY-cut, then orders regions.
-///
-/// This implements the PP-StructureV3 hierarchical reading order:
-/// 1. Group elements by their assigned regions
-/// 2. Apply XY-cut sorting within each region
-/// 3. Sort regions themselves
-/// 4. Concatenate results following region order
-///
-/// # Arguments
-///
-/// * `elements` - Bounding boxes of layout elements
-/// * `regions` - Sortable regions for hierarchical grouping
-/// * `assignments` - Region assignment for each element (from `assign_elements_to_regions`)
-///
-/// # Returns
-///
-/// Indices representing the sorted order of input elements
-pub fn sort_elements_with_regions(
-    elements: &[BoundingBox],
-    regions: &[SortableRegion],
-    assignments: &[Option<usize>],
-) -> Vec<usize> {
-    if elements.is_empty() {
-        return Vec::new();
-    }
-
-    // If no regions, fall back to simple XY-cut
-    if regions.is_empty() {
-        return sort_by_xycut(elements, SortDirection::Vertical, 1);
-    }
-
-    // Sort regions first
-    let sorted_region_indices = sort_regions(regions);
-
-    // Group elements by region
-    let mut region_elements: Vec<Vec<usize>> = vec![Vec::new(); regions.len()];
-    let mut unassigned_elements: Vec<usize> = Vec::new();
-
-    for (elem_idx, assignment) in assignments.iter().enumerate() {
-        match assignment {
-            Some(region_idx) => region_elements[*region_idx].push(elem_idx),
-            None => unassigned_elements.push(elem_idx),
-        }
-    }
-
-    // Sort elements within each region
-    let mut result: Vec<usize> = Vec::new();
-
-    for region_idx in sorted_region_indices {
-        let region_elem_indices = &region_elements[region_idx];
-        if region_elem_indices.is_empty() {
-            continue;
-        }
-
-        // Extract boxes for this region
-        let region_boxes: Vec<BoundingBox> = region_elem_indices
-            .iter()
-            .map(|&idx| elements[idx].clone())
-            .collect();
-
-        // Sort within region
-        let sorted_within = sort_by_xycut(&region_boxes, SortDirection::Vertical, 1);
-
-        // Map back to original indices
-        for sorted_idx in sorted_within {
-            result.push(region_elem_indices[sorted_idx]);
-        }
-    }
-
-    // Handle unassigned elements - sort and append
-    if !unassigned_elements.is_empty() {
-        let unassigned_boxes: Vec<BoundingBox> = unassigned_elements
-            .iter()
-            .map(|&idx| elements[idx].clone())
-            .collect();
-        let sorted_unassigned = sort_by_xycut(&unassigned_boxes, SortDirection::Vertical, 1);
-
-        for sorted_idx in sorted_unassigned {
-            result.push(unassigned_elements[sorted_idx]);
-        }
-    }
-
-    result
-}
-
-/// Convenience function that combines region detection output with layout elements
-/// to produce a hierarchically sorted reading order.
-///
-/// # Arguments
-///
-/// * `elements` - Bounding boxes of layout elements (from layout detection)
-/// * `region_bboxes` - Bounding boxes of regions (from PP-DocBlockLayout)
-/// * `overlap_threshold` - Minimum overlap to assign element to region
-///
-/// # Returns
-///
-/// Indices representing the sorted order of input elements
-pub fn sort_with_region_hierarchy(
-    elements: &[BoundingBox],
-    region_bboxes: &[BoundingBox],
-    overlap_threshold: f32,
-) -> Vec<usize> {
-    if elements.is_empty() {
-        return Vec::new();
-    }
-
-    // Convert to SortableRegions
-    let regions: Vec<SortableRegion> = region_bboxes
-        .iter()
-        .enumerate()
-        .map(|(idx, bbox)| SortableRegion::new(bbox.clone(), idx))
-        .collect();
-
-    // Assign elements to regions
-    let assignments = assign_elements_to_regions(elements, &regions, overlap_threshold);
-
-    // Sort with hierarchy
-    sort_elements_with_regions(elements, &regions, &assignments)
 }
 
 #[cfg(test)]
@@ -800,27 +523,9 @@ mod tests {
     }
 
     #[test]
-    fn test_sort_poly_boxes() {
-        // Create boxes at different vertical positions
-        let box1 = BoundingBox::from_coords(10.0, 50.0, 50.0, 70.0); // bottom
-        let box2 = BoundingBox::from_coords(10.0, 10.0, 50.0, 30.0); // top
-        let box3 = BoundingBox::from_coords(10.0, 30.0, 50.0, 50.0); // middle
-
-        let boxes = vec![box1, box2, box3];
-        let sorted = sort_poly_boxes(&boxes);
-
-        assert_eq!(sorted[0].y_min(), 10.0); // top box first
-        assert_eq!(sorted[1].y_min(), 30.0); // middle box second
-        assert_eq!(sorted[2].y_min(), 50.0); // bottom box third
-    }
-
-    #[test]
     fn test_sort_empty_boxes() {
         let boxes: Vec<BoundingBox> = Vec::new();
         let sorted = sort_quad_boxes(&boxes);
-        assert!(sorted.is_empty());
-
-        let sorted = sort_poly_boxes(&boxes);
         assert!(sorted.is_empty());
     }
 
@@ -869,20 +574,6 @@ mod tests {
         let boxes: Vec<BoundingBox> = Vec::new();
         let sorted_indices = sort_by_xycut(&boxes, SortDirection::Vertical, 1);
         assert!(sorted_indices.is_empty());
-    }
-
-    #[test]
-    fn test_sort_boxes_xycut_wrapper() {
-        let boxes = vec![
-            BoundingBox::from_coords(10.0, 50.0, 50.0, 70.0), // bottom
-            BoundingBox::from_coords(10.0, 10.0, 50.0, 30.0), // top
-        ];
-
-        let sorted = sort_boxes_xycut(&boxes, SortDirection::Vertical);
-
-        // Top box should come first
-        assert_eq!(sorted.len(), 2);
-        assert!(sorted[0].y_min() < sorted[1].y_min());
     }
 
     #[test]

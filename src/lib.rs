@@ -25,8 +25,8 @@
 //!
 //! ## Modules
 //!
-//! * [`core`] - Core traits, error handling, and batch processing
-//! * [`domain`] - Domain types like orientation helpers and prediction models
+//! * [`core`] - Core traits, error handling, and inference
+//! * [`domain`] - OCR tasks, model adapters, text regions, and document structure
 //! * [`models`] - Model adapters for different OCR tasks
 //! * [`oarocr`] - High-level OCR pipeline builders
 //! * [`processors`] - Image processing utilities
@@ -155,7 +155,6 @@ pub use oar_ocr_derive::{ConfigValidator, TaskPredictorBuilder};
 ///
 /// Included items focus on the most common tasks:
 /// - Builder APIs (`OAROCRBuilder`, `OARStructureBuilder`)
-/// - Edge processors (`EdgeProcessorConfig`)
 /// - Results (`OAROCRResult`, `TextRegion`)
 /// - Essential error and result types (`OCRError`, `OcrResult`)
 /// - Basic image loading (`load_image`, `load_images`)
@@ -165,8 +164,8 @@ pub use oar_ocr_derive::{ConfigValidator, TaskPredictorBuilder};
 pub mod prelude {
     // High-level builder APIs
     pub use crate::oarocr::{
-        EdgeProcessorConfig, OAROCR, OAROCRBuilder, OAROCRPageWithRows, OAROCRResult, OARStructure,
-        OARStructureBuilder, PpOcrV6Size, TextRegion,
+        OAROCR, OAROCRBuilder, OAROCRPageWithRows, OAROCRResult, OARStructure, OARStructureBuilder,
+        PpOcrV6Size, TextRegion,
     };
 
     // Error Handling
