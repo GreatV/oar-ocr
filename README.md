@@ -29,7 +29,7 @@ oar ocr --preset openthai22 thai-page.png --device cpu
 oar ocr --preset ocria-nano page.png --device cpu
 oar indra page.png --device cpu
 oar structure page.png -o documents
-oar parse --model PaddlePaddle/PaddleOCR-VL-1.5 page.png
+oar parse page.png
 oar structure report.pdf --pages 1-3 --format json
 ```
 
@@ -100,7 +100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Document Structure Analysis
 
-The `pp_structurev3` preset configures the PP-StructureV3-style stack: PP-DocLayoutV3 layout, PP-OCRv6 Tiny text recognition, table classification, SLANeXt wired and SLANet+ wireless table structure, wired cell detection, and the table dictionary.
+The `pp_structurev3` preset configures the PP-StructureV3-style stack: PP-DocLayoutV4 layout, PP-OCRv6 Tiny text recognition, table classification, SLANeXt wired and SLANet+ wireless table structure, wired cell detection, and the table dictionary.
 
 ```rust
 use oar_ocr::prelude::*;
@@ -121,8 +121,8 @@ The exact chain the preset expands to, for swapping individual models:
 use oar_ocr::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let structure = OARStructureBuilder::new("pp-doclayoutv3.onnx")
-        .layout_model_name("PP-DocLayoutV3")
+    let structure = OARStructureBuilder::new("pp-doclayoutv4.onnx")
+        .layout_model_name("PP-DocLayoutV4")
         .with_ocr(
             "pp-ocrv6_tiny_det.onnx",
             "pp-ocrv6_tiny_rec.onnx",
@@ -142,11 +142,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-PP-DocLayoutV4 also runs in this pipeline: pass the `inference.onnx` from [`PaddlePaddle/PP-DocLayoutV4_onnx`](https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_onnx) with `.layout_model_name("PP-DocLayoutV4")`. Its regions are filtered by their predicted quadrilaterals and returned in the reading order the model decodes, as axis-aligned boxes. `OARStructure::predict_detailed()` and `LayoutDetectionPredictor::predict_detailed()` also return the page deformation the model estimates (`PageDeformation`, PaddleX's `warp_params`). The file is not in the auto-download registry.
+With `auto-download`, the preset fetches `pp-doclayoutv4.onnx` from the registry. Its regions are filtered by their predicted quadrilaterals and returned in the reading order the model decodes, as axis-aligned boxes. `OARStructure::predict_detailed()` and `LayoutDetectionPredictor::predict_detailed()` also return the page deformation the model estimates (`PageDeformation`, PaddleX's `warp_params`).
 
 ### Vision-Language Page Parsing
 
-With `cargo add oar-ocr-vl --features auto-download` (plus `cargo add image` for decoding), any supported VLM loads by its Hugging Face model ID; the checkpoint downloads from ModelScope (or Hugging Face) on first use and is cached under `~/.oar`.
+`oar parse page.png` uses PaddleOCR-VL-1.8 with PP-DocLayoutV4. With `cargo add oar-ocr-vl --features auto-download` (plus `cargo add image` for decoding), any supported VLM loads by its Hugging Face model ID; the checkpoint downloads from ModelScope (or Hugging Face) on first use and is cached under `~/.oar`.
 
 ```rust
 use oar_ocr_vl::{
@@ -156,7 +156,7 @@ use oar_ocr_vl::{
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let parser = AnyPageParser::from_pretrained(
-        AnyPageParserModel::PaddleOcrVl1_5,
+        AnyPageParserModel::PaddleOcrVl1_8,
         auto_device(),
         &AnyPageParserPretrainedOptions::default(),
     )?;
@@ -228,7 +228,7 @@ The [`oar-ocr-vl`](oar-ocr-vl/README.md) crate provides native [Candle](https://
 | [PaddleOCR-VL-1.8](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8) | 0.9B | Page parsing with PP-DocLayoutV4 quadrilaterals, D²RO reading order and optional crop rectification |
 | [TeleOCR](https://huggingface.co/XingChen-AGI/TeleOCR) | 1.2B | Text, table (OTSL), formula, code, and layout recognition for digital and camera-captured documents (formerly NaviDC-OCR) |
 | [Typhoon OCR V2 0.8B](https://huggingface.co/typhoon-ai/typhoon-ocr2-0.8b) / [2B](https://huggingface.co/typhoon-ai/typhoon-ocr2-2b) | 0.8B / 2B | Thai and English page parsing to layout JSON (reading-ordered blocks with categories and boxes) rendered to Markdown; key-information extraction and questions on the 2B (Qwen3.5; OpenTyphoon Terms and Conditions) |
-| [VenusOCR 2.0](https://huggingface.co/flow3rdown/VenusOCR) | 1B | PP-DocLayoutV3 page parsing and text, formula, and OTSL table recognition (SigLIP NaViT + Qwen3), with optional PTPv2 decoding |
+| [VenusOCR 2.0](https://huggingface.co/flow3rdown/VenusOCR) | 1B | PP-DocLayoutV4 page parsing and text, formula, and OTSL table recognition (SigLIP NaViT + Qwen3), with optional PTPv2 decoding |
 | [Unlimited-OCR-2](https://huggingface.co/baidu/Unlimited-OCR-2) | 3B (570M active) | Single- and multi-page document-to-Markdown parsing (DeepEncoder over a DeepSeek-V2 MoE decoder with DASH block-sparse attention) |
 | [WeVisDoc-2B](https://huggingface.co/tencent/WeVisDoc-2B) / [4B](https://huggingface.co/tencent/WeVisDoc-4B) | 2B / 4B | Model-native full-page document-to-Markdown parsing (Qwen3-VL with DeepStack) |
 | [Xiaomi-OCR-0](https://huggingface.co/SeerRay-Lab/Xiaomi-OCR-0) | 0.8B | Model-native full-page document-to-Markdown parsing (Qwen3.5; tables as OTSL converted to HTML) |
@@ -238,11 +238,11 @@ PaddleOCR-VL variants, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, VenusOCR, jina-ocr-v1
 
 `PageParser::parse_document` returns a `DocumentOutput` with pages and document Markdown. Unlimited-OCR-2 uses one joint request with tiled views by default; HunyuanOCR 1.5 and OvisOCR3 offer explicit joint-generation methods. See the [page and document API guide](oar-ocr-vl/README.md#unified-page-parsing).
 
-MiniCPM-OCR uses the explicit repository ID `openbmb/MiniCPM-OCR-1.0` through `AnyPageParser` and, like its official SDK, reads the regions PP-DocLayoutV3 detects; see the [MiniCPM-OCR guide](oar-ocr-vl/README.md#minicpm-ocr-10).
+MiniCPM-OCR uses the explicit repository ID `openbmb/MiniCPM-OCR-1.0` through `AnyPageParser` and reads the regions PP-DocLayoutV4 detects; see the [MiniCPM-OCR guide](oar-ocr-vl/README.md#minicpm-ocr-10).
 
 OXR uses the explicit repository ID `SoMarkAI/OXR-1.0` through `AnyPageParser`. PP-DocLayout supplies regions, and OXR predicts their reading order with its grounding prompt by default. `Oxr::with_reading_order(false)` selects detector order. See the [OXR guide](oar-ocr-vl/README.md#oxr-10) for details and weight-license terms.
 
-VenusOCR uses the explicit repository ID `flow3rdown/VenusOCR` through `AnyPageParser` and, like the VenusOCR SDK, reads the text, formula, and table regions PP-DocLayoutV3 detects while keeping charts and seals as images. `VenusOcr::from_dir_with_ptp2` adds the checkpoint's PTPv2 draft for lossless speculative decoding; see the [VenusOCR guide](oar-ocr-vl/README.md#venusocr-20).
+VenusOCR uses the explicit repository ID `flow3rdown/VenusOCR` through `AnyPageParser` and reads the text, formula, and table regions PP-DocLayoutV4 detects while keeping charts and seals as images. `VenusOcr::from_dir_with_ptp2` adds the checkpoint's PTPv2 draft for lossless speculative decoding; see the [VenusOCR guide](oar-ocr-vl/README.md#venusocr-20).
 
 LightOnOCR-3 uses the explicit repository IDs `lightonai/LightOnOCR-3-0.8B`, `lightonai/LightOnOCR-3-1B`, and `lightonai/LightOnOCR-3-4B` through `AnyPageParser`, which transcribes pages to Markdown; `LightOnOcr3ParseOptions::with_mode(LightOnOcr3Mode::Grounding)` returns labeled blocks with boxes instead. See the [LightOnOCR-3 guide](oar-ocr-vl/README.md#lightonocr-3).
 

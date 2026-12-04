@@ -35,9 +35,9 @@
 //!
 //! ```bash
 //! cargo run --example ocr -- \
-//!   --det-model pp-ocrv4_mobile_det.onnx \
-//!   --rec-model pp-ocrv4_mobile_rec.onnx \
-//!   --dict-path ppocr_keys_v1.txt \
+//!   --det-model pp-ocrv6_tiny_det.onnx \
+//!   --rec-model pp-ocrv6_tiny_rec.onnx \
+//!   --dict-path ppocrv6_tiny_dict.txt \
 //!   document1.jpg document2.jpg
 //! ```
 

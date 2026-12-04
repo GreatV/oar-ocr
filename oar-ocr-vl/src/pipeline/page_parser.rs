@@ -114,6 +114,21 @@ impl<L: LayoutSource, B: RecognitionBackend> LayoutPageParser<L, B> {
         self
     }
 
+    pub(crate) fn into_layout<T: LayoutSource>(self) -> LayoutPageParser<T, B>
+    where
+        L: Into<T>,
+    {
+        LayoutPageParser {
+            layout: self.layout.into(),
+            backend: self.backend,
+            config: self.config,
+            config_override: self.config_override,
+            options: self.options,
+            region_batch_size: self.region_batch_size,
+            page_preprocessor: self.page_preprocessor,
+        }
+    }
+
     /// Returns the layout source.
     pub fn layout(&self) -> &L {
         &self.layout

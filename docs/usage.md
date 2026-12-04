@@ -41,9 +41,9 @@ use std::path::Path;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Build OCR pipeline with required models
     let ocr = OAROCRBuilder::new(
-        "pp-ocrv5_mobile_det.onnx",
-        "pp-ocrv5_mobile_rec.onnx",
-        "ppocrv5_dict.txt",
+        "pp-ocrv6_tiny_det.onnx",
+        "pp-ocrv6_tiny_rec.onnx",
+        "ppocrv6_tiny_dict.txt",
     )
     .build()?;
 
@@ -97,17 +97,17 @@ use oar_ocr::oarocr::OAROCRBuilder;
 
 // Basic OCR pipeline
 let ocr = OAROCRBuilder::new(
-    "pp-ocrv5_mobile_det.onnx",
-    "pp-ocrv5_mobile_rec.onnx",
-    "ppocrv5_dict.txt",
+    "pp-ocrv6_tiny_det.onnx",
+    "pp-ocrv6_tiny_rec.onnx",
+    "ppocrv6_tiny_dict.txt",
 )
 .build()?;
 
 // OCR with optional preprocessing
 let ocr = OAROCRBuilder::new(
-    "pp-ocrv5_mobile_det.onnx",
-    "pp-ocrv5_mobile_rec.onnx",
-    "ppocrv5_dict.txt",
+    "pp-ocrv6_tiny_det.onnx",
+    "pp-ocrv6_tiny_rec.onnx",
+    "ppocrv6_tiny_dict.txt",
 )
 .with_document_image_orientation_classification("pp-lcnet_x1_0_doc_ori.onnx")
 .with_text_line_orientation_classification("pp-lcnet_x1_0_textline_ori.onnx")
@@ -151,7 +151,7 @@ In-memory sources skip auto-download resolution, and models that reference exter
 
 ### OARStructureBuilder - Document Structure Analysis
 
-The `OARStructureBuilder` enables document structure analysis with layout detection, table recognition, and formula extraction. The `pp_structurev3` preset wires the full PP-StructureV3-style stack in one call — PP-DocLayoutV3 layout, PP-OCRv6 Tiny OCR, table classification, SLANeXt wired and SLANet+ wireless table structure, wired cell detection, and the table dictionary:
+The `OARStructureBuilder` enables document structure analysis with layout detection, table recognition, and formula extraction. The `pp_structurev3` preset wires the full PP-StructureV3-style stack in one call — PP-DocLayoutV4 layout, PP-OCRv6 Tiny OCR, table classification, SLANeXt wired and SLANet+ wireless table structure, wired cell detection, and the table dictionary:
 
 ```rust
 use oar_ocr::oarocr::OARStructureBuilder;
@@ -160,7 +160,7 @@ use oar_ocr::oarocr::OARStructureBuilder;
 let structure = OARStructureBuilder::pp_structurev3().build()?;
 ```
 
-To use PP-DocLayoutV4 for layout, download `inference.onnx` from [`PaddlePaddle/PP-DocLayoutV4_onnx`](https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_onnx) and select its preset with `.layout_model_name("PP-DocLayoutV4")`; `LayoutDetectionConfig::with_pp_doclayoutv4_defaults()` holds the matching thresholds and merge modes. Duplicate suppression, the large-image filter and containment compare the predicted quadrilaterals, and regions come back in the reading order decoded from the model's successor and relative-order logits. Downstream stages receive each region's axis-aligned box. `OARStructure::predict_detailed()` (and `predict_image_detailed` / `predict_images_detailed`) and `LayoutDetectionPredictor::predict_detailed()` also return the page deformation the model estimates as a `PageDeformation` (roll, quadrant confidence, shear and keystone `kx`/`ky`, PaddleX's `warp_params`); models without a deformation head report `None`.
+The preset selects the registered `pp-doclayoutv4.onnx` checkpoint and its matching thresholds and merge modes from `LayoutDetectionConfig::with_pp_doclayoutv4_defaults()`. Duplicate suppression, the large-image filter and containment compare the predicted quadrilaterals, and regions come back in the reading order decoded from the model's successor and relative-order logits. Downstream stages receive each region's axis-aligned box. `OARStructure::predict_detailed()` (and `predict_image_detailed` / `predict_images_detailed`) and `LayoutDetectionPredictor::predict_detailed()` also return the page deformation the model estimates as a `PageDeformation` (roll, quadrant confidence, shear and keystone `kx`/`ky`, PaddleX's `warp_params`); models without a deformation head report `None`.
 
 Each component can also be selected explicitly to build a custom pipeline, for example with a single wired table model:
 
@@ -168,11 +168,13 @@ Each component can also be selected explicitly to build a custom pipeline, for e
 use oar_ocr::oarocr::OARStructureBuilder;
 
 // Basic layout detection
-let structure = OARStructureBuilder::new("picodet-l_layout_17cls.onnx")
+let structure = OARStructureBuilder::new("pp-doclayoutv4.onnx")
+    .layout_model_name("PP-DocLayoutV4")
     .build()?;
 
 // Full document structure analysis
-let structure = OARStructureBuilder::new("picodet-l_layout_17cls.onnx")
+let structure = OARStructureBuilder::new("pp-doclayoutv4.onnx")
+    .layout_model_name("PP-DocLayoutV4")
     .with_table_classification("pp-lcnet_x1_0_table_cls.onnx")
     .with_table_cell_detection("rt-detr-l_wired_table_cell_det.onnx", "wired")
     .with_table_structure_recognition("slanext_wired.onnx", "wired")
@@ -185,9 +187,10 @@ let structure = OARStructureBuilder::new("picodet-l_layout_17cls.onnx")
     .build()?;
 
 // Structure analysis with integrated OCR
-let structure = OARStructureBuilder::new("picodet-l_layout_17cls.onnx")
+let structure = OARStructureBuilder::new("pp-doclayoutv4.onnx")
+    .layout_model_name("PP-DocLayoutV4")
     .with_table_classification("pp-lcnet_x1_0_table_cls.onnx")
-    .with_ocr("pp-ocrv5_mobile_det.onnx", "pp-ocrv5_mobile_rec.onnx", "ppocrv5_dict.txt")
+    .with_ocr("pp-ocrv6_tiny_det.onnx", "pp-ocrv6_tiny_rec.onnx", "ppocrv6_tiny_dict.txt")
     .build()?;
 ```
 
@@ -295,9 +298,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Build OCR pipeline with CUDA
     let ocr = OAROCRBuilder::new(
-        "pp-ocrv5_mobile_det.onnx",
-        "pp-ocrv5_mobile_rec.onnx",
-        "ppocrv5_dict.txt",
+        "pp-ocrv6_tiny_det.onnx",
+        "pp-ocrv6_tiny_rec.onnx",
+        "ppocrv6_tiny_dict.txt",
     )
     .ort_session(ort_config)
     .build()?;
@@ -366,6 +369,8 @@ let ort_config = OrtSessionConfig::new()
 
 ## PaddleOCR-VL
 
+`oar parse page.png` downloads `PaddlePaddle/PaddleOCR-VL-1.8` and `PaddlePaddle/PP-DocLayoutV4_safetensors`. In Rust, pass `AnyPageParserModel::PaddleOcrVl1_8` to `AnyPageParser::from_pretrained` for the same pair.
+
 [PaddleOCR-VL](https://huggingface.co/PaddlePaddle/PaddleOCR-VL) is a 0.9B document Vision-Language Model from the PaddlePaddle team. It supports 109 languages and task-specific recognition for text, tables, formulas, and charts.
 
 This functionality is available in the separate `oar-ocr-vl` crate, using [Candle](https://github.com/huggingface/candle) for native Rust inference.
@@ -396,12 +401,10 @@ Layout-first parsing with `DocParser` uses `PpDocLayout`, a native Candle port o
 
 ```bash
 git lfs install
-git clone https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_safetensors
-# or the V2 checkpoint, which predicts reading order with a pointer network
-git clone https://huggingface.co/PaddlePaddle/PP-DocLayoutV2_safetensors
-# or the V4 checkpoint used by PaddleOCR-VL-1.8: quadrilateral regions,
-# D²RO reading order and page-deformation prediction
 git clone https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_safetensors
+# Optional V3 or V2 layouts for any layout-composed parser
+git clone https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_safetensors
+git clone https://huggingface.co/PaddlePaddle/PP-DocLayoutV2_safetensors
 ```
 
 PP-DocLayoutV4 crops each region by its quadrilateral outside `LayoutShapeMode::Rect`. Its predicted page deformation is unused by default; `DocParserOptions::with_layout_deform(LayoutDeformOptions::default().with_enabled(true))` rectifies region crops of rotated, sheared or photographed pages, as PaddleOCR-VL-1.8's `use_layout_deform` does.
@@ -413,23 +416,10 @@ The unsuffixed `PaddlePaddle/PP-DocLayoutV3` repository ships Paddle inference w
 Download the PaddleOCR-VL model from Hugging Face:
 
 ```bash
-# Recommended git download
 git lfs install
-git clone https://huggingface.co/PaddlePaddle/PaddleOCR-VL
-
-# PaddleOCR-VL-1.5
-git clone https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5
-
-# PaddleOCR-VL-1.6
-git clone https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6
-
-# PaddleOCR-VL-1.8
 git clone https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8
 
-# Or using hf
-hf download PaddlePaddle/PaddleOCR-VL --local-dir PaddleOCR-VL
-hf download PaddlePaddle/PaddleOCR-VL-1.5 --local-dir PaddleOCR-VL-1.5
-hf download PaddlePaddle/PaddleOCR-VL-1.6 --local-dir PaddleOCR-VL-1.6
+# Or use the Hugging Face CLI
 hf download PaddlePaddle/PaddleOCR-VL-1.8 --local-dir PaddleOCR-VL-1.8
 ```
 
@@ -444,7 +434,7 @@ use std::path::Path;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let image = load_image(Path::new("document.png"))?;
     let device = parse_device("cpu")?; // or "cuda", "cuda:0", "metal"
-    let vl = PaddleOcrVl::from_dir("PaddlePaddle/PaddleOCR-VL", device)?;
+    let vl = PaddleOcrVl::from_dir("PaddlePaddle/PaddleOCR-VL-1.8", device)?;
 
     // Element-level OCR. The API is batch-oriented, so pass one task per image.
     let result = vl
@@ -606,7 +596,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "openbmb/MiniCPM-OCR-1.0",
         Device::Cpu,
         &AnyPageParserLoadOptions::default()
-            .with_layout_dir("PaddlePaddle/PP-DocLayoutV3_safetensors"),
+            .with_layout_dir("PaddlePaddle/PP-DocLayoutV4_safetensors"),
     )?;
     let page = parser.parse_page(&load_image("document.png")?, &AnyPageParserOptions::default())?;
     println!("{}", page.markdown.unwrap_or_default());
@@ -631,7 +621,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "SoMarkAI/OXR-1.0",
         Device::Cpu,
         &AnyPageParserLoadOptions::default()
-            .with_layout_dir("PaddlePaddle/PP-DocLayoutV3_safetensors"),
+            .with_layout_dir("PaddlePaddle/PP-DocLayoutV4_safetensors"),
     )?;
     let page = parser.parse_page(&load_image("document.png")?, &AnyPageParserOptions::default())?;
     println!("{}", page.markdown.unwrap_or_default());
@@ -970,47 +960,20 @@ Use `parser.render_markdown(&result)` for the selected profile's formatting. See
 ```rust
 use oar_ocr_vl::utils::image::load_image;
 use oar_ocr_vl::utils::parse_device;
-use oar_ocr_vl::{DocParser, GlmOcr, PaddleOcrVl, PpDocLayout, PpDocLayoutV4};
+use oar_ocr_vl::{DocParser, GlmOcr, PaddleOcrVl, PpDocLayoutV4};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let device = parse_device("cpu")?;
-
-    // Initialize layout detector
-    let layout = PpDocLayout::from_dir("PaddlePaddle/PP-DocLayoutV3_safetensors", device.clone())?;
-
-    // Load document image
+    let layout = PpDocLayoutV4::from_dir("PaddlePaddle/PP-DocLayoutV4_safetensors", device.clone())?;
     let image = load_image("document.jpg")?;
 
-    // Option 1: Using PaddleOCR-VL
-    let paddleocr_vl = PaddleOcrVl::from_dir("PaddlePaddle/PaddleOCR-VL", device.clone())?;
+    // Use the same recognition and layout models as the CLI default.
+    let paddleocr_vl = PaddleOcrVl::from_dir("PaddlePaddle/PaddleOCR-VL-1.8", device.clone())?;
     let parser = DocParser::new(&paddleocr_vl);
     let result = parser.parse(&layout, image.clone())?;
     println!("{}", result.to_markdown());
 
-    // Option 2: Using PaddleOCR-VL-1.5
-    let paddleocr_vl_15 =
-        PaddleOcrVl::from_dir("PaddlePaddle/PaddleOCR-VL-1.5", device.clone())?;
-    let parser = DocParser::new(&paddleocr_vl_15);
-    let result = parser.parse(&layout, image.clone())?;
-    println!("{}", result.to_markdown());
-
-    // Option 3: Using PaddleOCR-VL-1.6
-    let paddleocr_vl_16 =
-        PaddleOcrVl::from_dir("PaddlePaddle/PaddleOCR-VL-1.6", device.clone())?;
-    let parser = DocParser::new(&paddleocr_vl_16);
-    let result = parser.parse(&layout, image.clone())?;
-    println!("{}", result.to_markdown());
-
-    // Option 4: Using PaddleOCR-VL-1.8 with PP-DocLayoutV4
-    let layout_v4 =
-        PpDocLayoutV4::from_dir("PaddlePaddle/PP-DocLayoutV4_safetensors", device.clone())?;
-    let paddleocr_vl_18 =
-        PaddleOcrVl::from_dir("PaddlePaddle/PaddleOCR-VL-1.8", device.clone())?;
-    let parser = DocParser::new(&paddleocr_vl_18);
-    let result = parser.parse(&layout_v4, image.clone())?;
-    println!("{}", result.to_markdown());
-
-    // Option 5: Using GLM-OCR with external layout
+    // Reuse the layout detector with GLM-OCR
     let glmocr = GlmOcr::from_dir("zai-org/GLM-OCR", device)?;
     let parser = DocParser::new(&glmocr);
     let result = parser.parse(&layout, image)?;
@@ -1023,11 +986,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Running the Example
 
 ```bash
-# Using PaddleOCR-VL
+# Using PaddleOCR-VL-1.8
 cargo run -p oar-ocr-vl --features cuda --example doc_parser -- \
-    --model-name paddleocr-vl \
-    --model-dir PaddlePaddle/PaddleOCR-VL \
-    --layout-dir PaddlePaddle/PP-DocLayoutV3_safetensors \
+    --model-name paddleocr-vl-1.8 \
+    --model-dir PaddlePaddle/PaddleOCR-VL-1.8 \
+    --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors \
     --device cuda \
     document.jpg
 
@@ -1035,7 +998,7 @@ cargo run -p oar-ocr-vl --features cuda --example doc_parser -- \
 cargo run -p oar-ocr-vl --features cuda --example doc_parser -- \
     --model-name paddleocr-vl-1.5 \
     --model-dir PaddlePaddle/PaddleOCR-VL-1.5 \
-    --layout-dir PaddlePaddle/PP-DocLayoutV3_safetensors \
+    --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors \
     --device cuda \
     document.jpg
 
@@ -1043,7 +1006,7 @@ cargo run -p oar-ocr-vl --features cuda --example doc_parser -- \
 cargo run -p oar-ocr-vl --features cuda --example doc_parser -- \
     --model-name paddleocr-vl-1.6 \
     --model-dir PaddlePaddle/PaddleOCR-VL-1.6 \
-    --layout-dir PaddlePaddle/PP-DocLayoutV3_safetensors \
+    --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors \
     --device cuda \
     document.jpg
 
@@ -1061,7 +1024,7 @@ cargo run -p oar-ocr-vl --features cuda --example doc_parser -- \
 cargo run -p oar-ocr-vl --features cuda --example doc_parser -- \
     --model-name glmocr \
     --model-dir zai-org/GLM-OCR \
-    --layout-dir PaddlePaddle/PP-DocLayoutV3_safetensors \
+    --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors \
     --device cuda \
     document.jpg
 
@@ -1328,7 +1291,7 @@ Pages whose short side is under 1,536 pixels are enlarged to it first, as the pa
 
 ## VenusOCR 2.0
 
-[VenusOCR 2.0](https://huggingface.co/flow3rdown/VenusOCR) is a 1B region recognizer for text, LaTeX formulas and OTSL tables. The explicit ID `flow3rdown/VenusOCR` selects it through `AnyPageParser` and `oar parse --model flow3rdown/VenusOCR`, which pair it with PP-DocLayoutV3 like the VenusOCR SDK: text, formula and table regions are recognized, tables are converted to HTML, and charts and seals stay images.
+[VenusOCR 2.0](https://huggingface.co/flow3rdown/VenusOCR) is a 1B region recognizer for text, LaTeX formulas and OTSL tables. The explicit ID `flow3rdown/VenusOCR` selects it through `AnyPageParser` and `oar parse --model flow3rdown/VenusOCR`, which pair it with PP-DocLayoutV4 by default: text, formula and table regions are recognized, tables are converted to HTML, and charts and seals stay images.
 
 ```rust
 use candle_core::Device;

@@ -2,7 +2,7 @@
 //!
 //! Recognizes cropped document regions with the 1B VenusOCR checkpoint: text, formula (LaTeX) or table (OTSL,
 //! printed as HTML unless `--raw`). `--ptp2` loads the checkpoint's PTPv2 draft for lossless speculative decoding.
-//! With `--layout-dir`, parses full pages to Markdown with PP-DocLayoutV3 regions instead.
+//! With `--layout-dir`, parses full pages to Markdown with PP-DocLayout regions instead.
 //!
 //! # Usage
 //!
@@ -30,7 +30,7 @@ use tracing::{error, info};
 use oar_ocr_vl::utils::image::load_image;
 use oar_ocr_vl::utils::{convert_otsl_to_html, parse_device};
 use oar_ocr_vl::{
-    LayoutPageParser, PageParser, PpDocLayout, RuntimeConfig, VenusOcr, VenusOcrTask,
+    LayoutPageParser, PageParser, PpDocLayoutSource, RuntimeConfig, VenusOcr, VenusOcrTask,
 };
 use utils::token_fingerprint;
 
@@ -92,7 +92,7 @@ struct Args {
     #[arg(long, default_value_t = false)]
     raw: bool,
 
-    /// Parse full pages with this PP-DocLayoutV3 checkpoint instead of recognizing crops
+    /// Parse full pages with this PP-DocLayoutV2/V3/V4 checkpoint instead of recognizing crops
     #[arg(long)]
     layout_dir: Option<PathBuf>,
 }
@@ -130,7 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     if let Some(layout_dir) = &args.layout_dir {
-        let parser = LayoutPageParser::new(PpDocLayout::from_dir(layout_dir, device)?, model);
+        let parser = LayoutPageParser::new(PpDocLayoutSource::from_dir(layout_dir, device)?, model);
         if args.warmup
             && let Some(first) = args.images.first()
         {

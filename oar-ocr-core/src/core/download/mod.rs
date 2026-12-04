@@ -1,7 +1,7 @@
 //! Auto-download of OCR model files from ModelScope (feature `auto-download`).
 //!
 //! When this feature is enabled, callers can pass *just a filename* (such as
-//! `"pp-ocrv5_mobile_det.onnx"`) anywhere the OCR builders accept a model
+//! `"pp-ocrv6_tiny_det.onnx"`) anywhere the OCR builders accept a model
 //! path. If the file is not already on disk it is fetched from
 //! [`greatv/oar-ocr`](https://www.modelscope.cn/models/greatv/oar-ocr),
 //! its SHA-256 verified against [`registry::REGISTRY`], and cached under

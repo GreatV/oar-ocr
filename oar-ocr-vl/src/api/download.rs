@@ -24,10 +24,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Default layout checkpoint downloaded for layout-composed models.
-pub const DEFAULT_LAYOUT_REPO: &str = "PaddlePaddle/PP-DocLayoutV3_safetensors";
+pub const DEFAULT_LAYOUT_REPO: &str = DEFAULT_LAYOUT_V4_REPO;
 
-/// Default layout checkpoint downloaded for PaddleOCR-VL-1.8, which its
-/// official pipeline pairs with PP-DocLayoutV4.
+/// PP-DocLayoutV4 checkpoint repository.
 pub const DEFAULT_LAYOUT_V4_REPO: &str = "PaddlePaddle/PP-DocLayoutV4_safetensors";
 
 /// Checkpoints ModelScope publishes under a different organization than
@@ -166,8 +165,7 @@ fn encode_path(value: &str) -> String {
 /// Download options for [`AnyPageParser::from_pretrained`](crate::AnyPageParser::from_pretrained).
 ///
 /// Defaults download from ModelScope at the source's default revision, and
-/// the layout-composed models get [`DEFAULT_LAYOUT_REPO`] ([`DEFAULT_LAYOUT_V4_REPO`] for
-/// PaddleOCR-VL-1.8).
+/// layout-composed models use [`DEFAULT_LAYOUT_REPO`].
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct AnyPageParserPretrainedOptions {
@@ -182,7 +180,7 @@ pub struct AnyPageParserPretrainedOptions {
     /// Override the model revision. The Hugging Face defaults pin their release commits.
     pub revision: Option<String>,
     /// Layout checkpoint repo downloaded for layout-composed models. `None`
-    /// means [`DEFAULT_LAYOUT_V4_REPO`] for PaddleOCR-VL-1.8 and [`DEFAULT_LAYOUT_REPO`] otherwise.
+    /// means [`DEFAULT_LAYOUT_REPO`].
     pub layout: Option<String>,
     /// Use a local PP-DocLayout directory instead of downloading one.
     pub layout_dir: Option<PathBuf>,
@@ -239,12 +237,8 @@ impl AnyPageParserPretrainedOptions {
         self.source.unwrap_or_default()
     }
 
-    /// The layout repo downloaded for `model`.
-    pub(crate) fn layout_for(&self, model: crate::AnyPageParserModel) -> &str {
-        self.layout.as_deref().unwrap_or(match model {
-            crate::AnyPageParserModel::PaddleOcrVl1_8 => DEFAULT_LAYOUT_V4_REPO,
-            _ => DEFAULT_LAYOUT_REPO,
-        })
+    pub(crate) fn layout_repo(&self) -> &str {
+        self.layout.as_deref().unwrap_or(DEFAULT_LAYOUT_REPO)
     }
 }
 
@@ -986,23 +980,15 @@ fn encode_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    /// PaddleOCR-VL-1.8 pairs with PP-DocLayoutV4 unless a layout repo is
-    /// named; every other layout-composed model keeps PP-DocLayoutV3.
     #[test]
-    fn default_layout_repo_follows_the_model() {
-        use crate::AnyPageParserModel;
+    fn layout_repo_defaults_to_v4_and_accepts_an_override() {
         let options = AnyPageParserPretrainedOptions::default();
         assert_eq!(
-            options.layout_for(AnyPageParserModel::PaddleOcrVl1_8),
-            DEFAULT_LAYOUT_V4_REPO
+            options.layout_repo(),
+            "PaddlePaddle/PP-DocLayoutV4_safetensors"
         );
         assert_eq!(
-            options.layout_for(AnyPageParserModel::PaddleOcrVl1_6),
-            DEFAULT_LAYOUT_REPO
-        );
-        let options = options.with_layout("custom/layout");
-        assert_eq!(
-            options.layout_for(AnyPageParserModel::PaddleOcrVl1_8),
+            options.with_layout("custom/layout").layout_repo(),
             "custom/layout"
         );
     }

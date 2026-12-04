@@ -187,8 +187,8 @@ pub(crate) enum Source {
 
 #[derive(Args)]
 pub(crate) struct Parse {
-    /// Explicit Hugging Face model ID; see --list-models
-    #[arg(long, required_unless_present = "list_models", value_parser = model)]
+    /// Hugging Face model ID (default: PaddlePaddle/PaddleOCR-VL-1.8). See --list-models
+    #[arg(long, value_parser = model)]
     pub(crate) model: Option<AnyPageParserModel>,
     /// Load the model from a local checkpoint directory
     #[arg(long, value_name = "DIR")]
@@ -351,6 +351,11 @@ mod tests {
             };
             assert_eq!(PpOcrV6Size::from(args.size), expected);
         }
+        let cli = Cli::try_parse_from(["oar", "parse", "page.png"]).unwrap();
+        let Command::Parse(args) = cli.command else {
+            panic!("expected parsing")
+        };
+        assert_eq!(args.model, None);
         let cli = Cli::try_parse_from(["oar", "parse", "--list-models"]).unwrap();
         let Command::Parse(args) = cli.command else {
             panic!("expected parsing")
@@ -367,7 +372,17 @@ mod tests {
         assert!(Cli::try_parse_from(["oar", "ocr", "page.png", "--format", "yaml"]).is_err());
         assert!(Cli::try_parse_from(["oar", "ocr", "page.png", "--size", "large"]).is_err());
         assert!(Cli::try_parse_from(["oar", "ocr", "page.png", "--det", "det.onnx"]).is_err());
-        assert!(Cli::try_parse_from(["oar", "parse", "page.png"]).is_err());
+        assert!(Cli::try_parse_from(["oar", "parse"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "oar",
+                "parse",
+                "--model",
+                "PaddlePaddle/PaddleOCR-VL-1.8",
+                "--list-models"
+            ])
+            .is_err()
+        );
         assert!(
             Cli::try_parse_from(["oar", "parse", "--model", "unknown/model", "page.png"]).is_err()
         );

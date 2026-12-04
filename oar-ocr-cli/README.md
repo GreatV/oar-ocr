@@ -16,13 +16,13 @@ On macOS, use `--features metal` for CoreML and Metal acceleration. Explicit acc
 ```bash
 oar ocr page.png
 oar structure page.png -o documents
-oar parse --model PaddlePaddle/PaddleOCR-VL-1.5 page.png -o parsed
+oar parse page.png -o parsed
 
 # Earlier PP-OCR versions, e.g. PP-OCRv5 mobile
 oar ocr --det pp-ocrv5_mobile_det.onnx --rec pp-ocrv5_mobile_rec.onnx --dict ppocrv5_dict.txt page.png
 ```
 
-OCR uses the PP-OCRv6 builder preset, defaulting to Tiny for fast initial downloads, low memory use, and responsive CPU inference. Select another preset size with `--size small` or `--size medium`. Custom models require `--det`, `--rec`, and `--dict` together, accepting local files or registered names; they cannot be combined with `--size` and use generic detection defaults (the PaddleX values for PP-OCRv4/v5) rather than the PP-OCRv6 preset's tuned thresholds. Structure uses the PP-StructureV3 builder preset with PP-DocLayoutV3, PP-OCRv6 Tiny, and wired/wireless table models; the same three custom OCR options replace its OCR combination while retaining the layout and table preset.
+OCR uses the PP-OCRv6 builder preset, defaulting to Tiny for fast initial downloads, low memory use, and responsive CPU inference. Select another preset size with `--size small` or `--size medium`. Custom models require `--det`, `--rec`, and `--dict` together, accepting local files or registered names; they cannot be combined with `--size` and use generic detection defaults (the PaddleX values for PP-OCRv4/v5) rather than the PP-OCRv6 preset's tuned thresholds. Structure uses the PP-StructureV3 builder preset with PP-DocLayoutV4, PP-OCRv6 Tiny, and wired/wireless table models; the same three custom OCR options replace its OCR combination while retaining the layout and table preset.
 
 All four commands accept a comma-separated `--device` list such as `cuda:0,cuda:1` and run one pipeline replica per entry, splitting pages across them while keeping output in input order; a repeated entry like `cuda:0,cuda:0` runs two replicas on one GPU. For Indra, CPU and CUDA recognized text matched in testing, but near-tie reading-order or table-column decisions can differ on a few pages. Each `oar parse` replica loads its own copy of the VL model, so GPU memory grows with the number of replicas.
 
@@ -40,7 +40,7 @@ Granite Docling downloads from ModelScope by default and supports `--source hugg
 
 Use `--format json` for structured results. Structure, Indra, and parse emit the shared [page JSON format](https://github.com/GreatV/oar-ocr/blob/main/docs/page-format.md), with pixel dimensions from the rendered page image (Indra uses the upright page after orientation correction). `page.index` is the 0-based position within the input file: images use `0`, and PDF page N uses `N-1`, including when selecting a subset of pages. The only CLI-specific addition to that format is top-level `source`, containing the input path. OCR keeps its text-region JSON with pixel coordinates and confidence scores. Text output goes to stdout without headers. `-o/--output DIR` instead writes `<image-stem>.md` or `.json` per image, and refuses to overwrite existing files. Multiple images on JSON stdout produce an array; a single image produces an object. Logs go to stderr at warn level; `-v` enables info progress.
 
-`oar parse --list-models` lists the supported Hugging Face IDs without downloading anything. IDs are explicit, and downloading from ModelScope does not change their spelling. Use `--source huggingface` to choose that source, or `--model-dir DIR` to load a local checkpoint; local PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, and VenusOCR checkpoints also require `--layout-dir DIR`. Remote loading automatically downloads the required layout checkpoint unless `--layout-dir` is supplied: `PaddlePaddle/PaddleOCR-VL-1.8` gets PP-DocLayoutV4 (quadrilateral regions and D²RO reading order), and the other layout-composed models get PP-DocLayoutV3. A local PaddleOCR-VL checkpoint runs with whichever PP-DocLayout version `--layout-dir` holds. `--max-tokens N` limits VL generation and can produce partial output with warnings.
+`oar parse page.png` uses `PaddlePaddle/PaddleOCR-VL-1.8`. Select another checkpoint with `--model`, or list the supported IDs with `oar parse --list-models`. Use `--source huggingface` to choose that source or `--model-dir DIR` to load local weights. PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, and VenusOCR download `PaddlePaddle/PP-DocLayoutV4_safetensors` for layout by default. All six accept a V2, V3, or V4 checkpoint with `--layout-dir DIR`, which is required with `--model-dir`. `--max-tokens N` limits VL generation and can produce partial output with warnings.
 
 `oar parse --model baidu/Unlimited-OCR-2 document.pdf` sends up to 10 pages of one input per request, the official SGLang page window. Pages in different requests share no context, and each page is still written separately, so a table the model merges across pages stays split in the output.
 
@@ -63,7 +63,7 @@ With `-o DIR`, PDFs produce `<stem>_p<N>.md` or `.json` for each selected page, 
 ```bash
 oar ocr document.pdf --pages 1-3,5 --dpi 144 -o pages
 oar structure document.pdf --format json
-oar parse --model PaddlePaddle/PaddleOCR-VL-1.5 document.pdf --pages 2
+oar parse document.pdf --pages 2
 ```
 
 ## OpenThai Text

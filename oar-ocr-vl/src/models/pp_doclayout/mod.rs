@@ -10,7 +10,7 @@
 //!
 //! Running these on Candle is what lets `oar-ocr-vl` stay ONNX-free.
 //! [`PpDocLayout`] (V2/V3) and [`PpDocLayoutV4`] implement
-//! [`LayoutSource`](crate::layout::LayoutSource), so they drop straight into
+//! [`LayoutSource`], so they drop straight into
 //! [`DocParser`](crate::DocParser):
 //!
 //! ```no_run
@@ -54,9 +54,76 @@ mod processing;
 mod reading_order;
 mod v4;
 
+use crate::error::Error;
+use crate::layout::{LayoutDetections, LayoutPostprocessOptions, LayoutPrediction, LayoutSource};
+use image::RgbImage;
+
 pub use config::{PpDocLayoutConfig, PpDocLayoutV4Config, PpDocLayoutVersion, ReadingOrderConfig};
 pub use model::{Detection, PpDocLayout};
 pub use v4::PpDocLayoutV4;
+
+/// A native layout detector selected from the checkpoint's model type.
+#[non_exhaustive]
+pub enum PpDocLayoutSource {
+    /// PP-DocLayoutV2 or V3.
+    V2V3(Box<PpDocLayout>),
+    /// PP-DocLayoutV4.
+    V4(Box<PpDocLayoutV4>),
+}
+
+impl PpDocLayoutSource {
+    /// Load a V2, V3, or V4 safetensors checkpoint.
+    pub fn from_dir(
+        dir: impl AsRef<std::path::Path>,
+        device: candle_core::Device,
+    ) -> Result<Self, Error> {
+        let dir = dir.as_ref();
+        match checkpoint_model_type(dir)?.as_str() {
+            "pp_doclayout_v2" | "pp_doclayout_v3" => Ok(PpDocLayout::from_dir(dir, device)?.into()),
+            "pp_doclayout_v4" => Ok(PpDocLayoutV4::from_dir(dir, device)?.into()),
+            other => Err(Error::config(format!(
+                "unsupported PP-DocLayout model_type {other:?}"
+            ))),
+        }
+    }
+
+    fn source(&self) -> &dyn LayoutSource {
+        match self {
+            Self::V2V3(layout) => layout.as_ref(),
+            Self::V4(layout) => layout.as_ref(),
+        }
+    }
+}
+
+impl From<PpDocLayout> for PpDocLayoutSource {
+    fn from(layout: PpDocLayout) -> Self {
+        Self::V2V3(Box::new(layout))
+    }
+}
+
+impl From<PpDocLayoutV4> for PpDocLayoutSource {
+    fn from(layout: PpDocLayoutV4) -> Self {
+        Self::V4(Box::new(layout))
+    }
+}
+
+impl LayoutSource for PpDocLayoutSource {
+    fn detect(&self, image: &RgbImage) -> Result<LayoutDetections, Error> {
+        self.source().detect(image)
+    }
+
+    fn detect_with_options(
+        &self,
+        image: &RgbImage,
+        options: &LayoutPostprocessOptions,
+    ) -> Result<LayoutPrediction, Error> {
+        self.source().detect_with_options(image, options)
+    }
+
+    fn detect_prediction(&self, image: &RgbImage) -> Result<LayoutPrediction, Error> {
+        self.source().detect_prediction(image)
+    }
+}
 
 /// The `model_type` of a PP-DocLayout checkpoint directory's `config.json`,
 /// for choosing between [`PpDocLayout`] and [`PpDocLayoutV4`].

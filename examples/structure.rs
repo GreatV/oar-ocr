@@ -13,7 +13,7 @@
 //! # Common Options
 //!
 //! * `--layout-model` - Path to the layout detection model (required)
-//! * `--layout-model-name` - Layout model preset name (default: PP-DocLayout_plus-L)
+//! * `--layout-model-name` - Layout model preset name (default: PP-DocLayoutV4)
 //! * `--orientation-model` / `--rectification-model` - Optional document preprocessing
 //! * `--region-model` - Optional region detection (PP-DocBlockLayout) for hierarchical ordering
 //! * Table analysis (PP-StructureV3 auto-switch mode):
@@ -36,7 +36,8 @@
 //! # Supported Model Names
 //!
 //! ## Layout Detection Models
-//! - `PP-DocLayout_plus-L` (default, 800x800, 20 classes)
+//! - `PP-DocLayoutV4` (default), `PP-DocLayoutV3`, `PP-DocLayoutV2`
+//! - `PP-DocLayout_plus-L` (800x800, 20 classes)
 //! - `PP-DocLayout-L`, `PP-DocLayout-M`, `PP-DocLayout-S` (640x640/480x480, 23 classes)
 //! - `PP-DocBlockLayout` (640x640, region detection)
 //! - `PicoDet-L_layout_17cls`, `PicoDet-S_layout_17cls` (640x640/480x480, 17 classes)
@@ -53,12 +54,14 @@
 //! - `RT-DETR-L_wireless_table_cell_det` (default for wireless)
 //!
 //! ## Text Detection Models
-//! - `PP-OCRv5_server_det` (default, high accuracy)
+//! - `PP-OCRv6_tiny_det` (default)
+//! - `PP-OCRv5_server_det` (high accuracy)
 //! - `PP-OCRv5_mobile_det` (faster, mobile)
 //! - `PP-OCRv4_server_det`, `PP-OCRv4_mobile_det`
 //!
 //! ## Text Recognition Models
-//! - `PP-OCRv5_server_rec` (default, high accuracy)
+//! - `PP-OCRv6_tiny_rec` (default)
+//! - `PP-OCRv5_server_rec` (high accuracy)
 //! - `PP-OCRv5_mobile_rec` (faster, mobile)
 //! - `PP-OCRv4_server_rec`, `PP-OCRv4_mobile_rec`
 //!
@@ -68,7 +71,7 @@
 //!
 //! ```bash
 //! cargo run --release --features cuda --example structure -- \
-//!   --layout-model pp-doclayout_plus-l.onnx \
+//!   --layout-model pp-doclayoutv4.onnx \
 //!   --region-model pp-docblocklayout.onnx \
 //!   document.jpg
 //! ```
@@ -77,11 +80,11 @@
 //!
 //! ```bash
 //! cargo run --release --features cuda --example structure -- \
-//!   --layout-model pp-doclayout_plus-l.onnx \
+//!   --layout-model pp-doclayoutv4.onnx \
 //!   --region-model pp-docblocklayout.onnx \
-//!   --text-det-model pp-ocrv5_server_det.onnx \
-//!   --text-rec-model pp-ocrv5_server_rec.onnx \
-//!   --text-dict-path ppocrv5_dict.txt \
+//!   --text-det-model pp-ocrv6_tiny_det.onnx \
+//!   --text-rec-model pp-ocrv6_tiny_rec.onnx \
+//!   --text-dict-path ppocrv6_tiny_dict.txt \
 //!   document.jpg
 //! ```
 //!
@@ -98,7 +101,7 @@
 //!
 //! ```bash
 //! cargo run --release --features cuda --example structure -- \
-//!   --layout-model pp-doclayout_plus-l.onnx \
+//!   --layout-model pp-doclayoutv4.onnx \
 //!   --region-model pp-docblocklayout.onnx \
 //!   --orientation-model pp-lcnet_x1_0_doc_ori.onnx \
 //!   --rectification-model uvdoc.onnx \
@@ -112,9 +115,9 @@
 //!   --formula-tokenizer pp-formulanet-tokenizer.json \
 //!   --formula-type pp_formulanet \
 //!   --seal-model pp-ocrv4_server_seal_det.onnx \
-//!   --text-det-model pp-ocrv5_server_det.onnx \
-//!   --text-rec-model pp-ocrv5_server_rec.onnx \
-//!   --text-dict-path ppocrv5_dict.txt \
+//!   --text-det-model pp-ocrv6_tiny_det.onnx \
+//!   --text-rec-model pp-ocrv6_tiny_rec.onnx \
+//!   --text-dict-path ppocrv6_tiny_dict.txt \
 //!   --to-json --to-markdown \
 //!   -o output/structure \
 //!   document.jpg
@@ -124,7 +127,7 @@
 //!
 //! | Component | Model Name | Model Path Arg | Model Name Arg |
 //! |-----------|------------|----------------|----------------|
-//! | Layout Detection | PP-DocLayout_plus-L | `--layout-model` | `--layout-model-name` |
+//! | Layout Detection | PP-DocLayoutV4 | `--layout-model` | `--layout-model-name` |
 //! | Region Detection | PP-DocBlockLayout | `--region-model` | `--region-model-name` |
 //! | Document Orientation | PP-LCNet_x1_0_doc_ori | `--orientation-model` | - |
 //! | Document Rectification | UVDoc | `--rectification-model` | - |
@@ -136,9 +139,9 @@
 //! | Table Structure Dict | table_structure_dict_ch.txt | `--table-structure-dict` | - |
 //! | Formula Recognition | PP-FormulaNet_plus-L | `--formula-model` | `--formula-type` |
 //! | Seal Detection | PP-OCRv4_server_seal_det | `--seal-model` | - |
-//! | Text Detection | PP-OCRv5_server_det | `--text-det-model` | `--text-det-model-name` |
-//! | Text Recognition | PP-OCRv5_server_rec | `--text-rec-model` | `--text-rec-model-name` |
-//! | Character Dict | ppocrv5_dict.txt | `--text-dict-path` | - |
+//! | Text Detection | PP-OCRv6_tiny_det | `--text-det-model` | `--text-det-model-name` |
+//! | Text Recognition | PP-OCRv6_tiny_rec | `--text-rec-model` | `--text-rec-model-name` |
+//! | Character Dict | ppocrv6_tiny_dict.txt | `--text-dict-path` | - |
 
 mod utils;
 
@@ -171,13 +174,14 @@ struct Args {
     ///
     /// Used to select the correct built-in preprocessing/postprocessing preset.
     /// Supported values:
-    /// - `PP-DocLayout_plus-L` (default, 800x800, 20 classes)
+    /// - `PP-DocLayoutV4` (default), `PP-DocLayoutV3`, `PP-DocLayoutV2`
+    /// - `PP-DocLayout_plus-L` (800x800, 20 classes)
     /// - `PP-DocLayout-L`, `PP-DocLayout-M`, `PP-DocLayout-S`
     /// - `PP-DocBlockLayout` (region detection)
     /// - `PicoDet-L_layout_17cls`, `PicoDet-S_layout_17cls`
     /// - `PicoDet-L_layout_3cls`, `PicoDet-S_layout_3cls`
     /// - `RT-DETR-H_layout_17cls`, `RT-DETR-H_layout_3cls`
-    #[arg(long = "layout-model-name", default_value = "PP-DocLayout_plus-L")]
+    #[arg(long = "layout-model-name", default_value = "PP-DocLayoutV4")]
     layout_model_name: String,
 
     /// Input images to analyze
@@ -289,8 +293,8 @@ struct Args {
     text_det_model: Option<PathBuf>,
 
     /// Text detection model name (default: PP-OCRv5_server_det)
-    /// Supported: PP-OCRv5_server_det, PP-OCRv5_mobile_det, PP-OCRv4_server_det, PP-OCRv4_mobile_det
-    #[arg(long = "text-det-model-name", default_value = "PP-OCRv5_server_det")]
+    /// Supported: PP-OCRv6_tiny_det, PP-OCRv6_small_det, PP-OCRv6_medium_det, PP-OCRv5_server_det, PP-OCRv5_mobile_det, PP-OCRv4_server_det, PP-OCRv4_mobile_det
+    #[arg(long = "text-det-model-name", default_value = "PP-OCRv6_tiny_det")]
     text_det_model_name: String,
 
     /// Text recognition model for OCR integration
@@ -298,8 +302,8 @@ struct Args {
     text_rec_model: Option<PathBuf>,
 
     /// Text recognition model name (default: PP-OCRv5_server_rec)
-    /// Supported: PP-OCRv5_server_rec, PP-OCRv5_mobile_rec, PP-OCRv4_server_rec, PP-OCRv4_mobile_rec
-    #[arg(long = "text-rec-model-name", default_value = "PP-OCRv5_server_rec")]
+    /// Supported: PP-OCRv6_tiny_rec, PP-OCRv6_small_rec, PP-OCRv6_medium_rec, PP-OCRv5_server_rec, PP-OCRv5_mobile_rec, PP-OCRv4_server_rec, PP-OCRv4_mobile_rec
+    #[arg(long = "text-rec-model-name", default_value = "PP-OCRv6_tiny_rec")]
     text_rec_model_name: String,
 
     /// Character dictionary for OCR integration
@@ -348,9 +352,9 @@ struct Args {
     #[arg(long)]
     ort_parallel_execution: bool,
 
-    /// Layout detection score threshold (varies by class, 0.3-0.5)
-    #[arg(long, default_value = "0.5")]
-    layout_score_thresh: f32,
+    /// Override the layout preset’s score threshold
+    #[arg(long)]
+    layout_score_thresh: Option<f32>,
 
     /// Layout detection NMS threshold
     #[arg(long, default_value = "0.5")]
@@ -578,8 +582,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Build layout config (PP-StructureV3 defaults + CLI overrides)
-    let mut layout_config = LayoutDetectionConfig::with_pp_structurev3_defaults();
-    layout_config.score_threshold = args.layout_score_thresh;
+    let mut layout_config = match args
+        .layout_model_name
+        .to_ascii_lowercase()
+        .replace(['-', '_'], "")
+        .as_str()
+    {
+        "ppdoclayoutv4" => LayoutDetectionConfig::with_pp_doclayoutv4_defaults(),
+        "ppdoclayoutv3" => LayoutDetectionConfig::with_pp_doclayoutv3_defaults(),
+        "ppdoclayoutv2" => LayoutDetectionConfig::with_pp_doclayoutv2_defaults(),
+        _ => LayoutDetectionConfig::with_pp_structurev3_defaults(),
+    };
+    if let Some(threshold) = args.layout_score_thresh {
+        layout_config.score_threshold = threshold;
+    }
     layout_config.layout_nms = args.layout_nms;
 
     let formula_config = FormulaRecognitionConfig {
