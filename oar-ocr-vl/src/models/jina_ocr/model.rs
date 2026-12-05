@@ -583,9 +583,18 @@ impl JinaOcr {
             });
         }
         let embeds = embeds.squeeze(0)?;
-        for (row, &position) in placeholder_positions.iter().enumerate() {
-            let feature = visual.i(row..row + 1)?;
-            embeds.slice_set(&feature, 0, position)?;
+        if let Some(&first) = placeholder_positions.first()
+            && placeholder_positions
+                .iter()
+                .enumerate()
+                .all(|(offset, &pos)| pos == first + offset)
+        {
+            embeds.slice_set(&visual.contiguous()?, 0, first)?;
+        } else {
+            for (row, &position) in placeholder_positions.iter().enumerate() {
+                let feature = visual.i(row..row + 1)?;
+                embeds.slice_set(&feature, 0, position)?;
+            }
         }
         embeds
             .unsqueeze(0)

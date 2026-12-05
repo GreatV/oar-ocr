@@ -911,19 +911,26 @@ fn trailing_decode_loop(tokens: &[u32]) -> Option<(usize, usize)> {
     for period in (1..=MAX_PERIOD.min(len / MIN_REPEATS)).rev() {
         let unit = &tokens[len - period..];
         // Slots where the last two units disagree — the counter positions.
-        let near_slots: Vec<usize> = if period >= MIN_NEAR_PERIOD {
+        let mut near_slots = [0usize; MAX_NEAR_DIFF];
+        let mut near_len = 0usize;
+        if period >= MIN_NEAR_PERIOD {
             let previous = &tokens[len - 2 * period..len - period];
-            unit.iter()
-                .zip(previous.iter())
-                .enumerate()
-                .filter_map(|(slot, (a, b))| (a != b).then_some(slot))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if near_slots.len() > MAX_NEAR_DIFF {
-            continue;
+            let mut too_many = false;
+            for (slot, (a, b)) in unit.iter().zip(previous.iter()).enumerate() {
+                if a != b {
+                    if near_len == MAX_NEAR_DIFF {
+                        too_many = true;
+                        break;
+                    }
+                    near_slots[near_len] = slot;
+                    near_len += 1;
+                }
+            }
+            if too_many {
+                continue;
+            }
         }
+        let near_slots = &near_slots[..near_len];
         let mut repeats = 1;
         let near = !near_slots.is_empty();
         while (repeats + 1) * period <= len {

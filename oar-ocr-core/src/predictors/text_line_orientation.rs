@@ -120,9 +120,10 @@ impl TextLineOrientationPredictorBuilder {
     ) -> OcrResult<TextLineOrientationPredictor> {
         self.config.validate()?;
         let labels = ["0", "180"].into_iter().map(str::to_owned).collect();
+        let ort_config = self.ort_config.map(super::prefer_heuristic_cudnn_search);
         let classifier = PplcnetClassifier::build(
             model_source.into(),
-            self.ort_config,
+            ort_config,
             self.input_shape,
             true,
             labels,

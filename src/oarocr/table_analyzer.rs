@@ -340,8 +340,8 @@ impl TableAnalyzer {
             let wireless = self.wireless_table_cell_adapter.as_ref();
             let generic = self.table_cell_detection_adapter.as_ref();
             match table_type {
-                TableType::Wired => wired.or(generic).or(wireless),
-                TableType::Wireless => wireless.or(generic).or(wired),
+                TableType::Wired => wired.or(generic),
+                TableType::Wireless => wireless.or(generic),
                 TableType::Unknown => generic.or(wired).or(wireless),
             }
         } else {
@@ -446,14 +446,9 @@ impl TableAnalyzer {
             });
         }
 
-        // A missing token sequence is generated first, then cells-to-HTML uses the resulting cell order.
-        for (regenerate, default_score) in [
-            (structure_tokens_opt.is_none(), false),
-            (use_cells_trans_to_html, true),
-        ] {
-            if !regenerate {
-                continue;
-            }
+        // Generate structure tokens from detected/inferred cell boxes once when
+        // no structure sequence exists or when cells-to-HTML mode is active.
+        if structure_tokens_opt.is_none() || use_cells_trans_to_html {
             let crop_boxes: Vec<_> = cells
                 .iter()
                 .map(|c| c.bbox.translate(-table_x_offset, -table_y_offset))
@@ -471,7 +466,7 @@ impl TableAnalyzer {
                     })
                     .collect();
                 structure_tokens_opt = Some(tokens);
-                if default_score {
+                if use_cells_trans_to_html {
                     structure_score_opt.get_or_insert(1.0);
                 }
             }
