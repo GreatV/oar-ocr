@@ -20,7 +20,7 @@ use std::path::Path;
 ///
 /// * `RgbImage` - The converted RGB image
 pub fn dynamic_to_rgb(img: DynamicImage) -> RgbImage {
-    img.to_rgb8()
+    img.into_rgb8()
 }
 
 /// Loads an image from a file path and converts it to RgbImage.

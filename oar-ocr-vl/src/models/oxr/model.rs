@@ -4,7 +4,10 @@ use super::processing::{self, IMAGE_BEGIN, MERGE_SIZE, OxrImageInputs};
 use super::vision::ImageEncoder;
 use crate::backbones::sdar::{SdarKvCache, SdarModel};
 use crate::runtime::checkpoint::{collect_safetensors, load_json_config};
-use crate::runtime::sampling::{select_greedy_token as select_greedy, top3};
+use crate::runtime::sampling::{
+    RepetitionHistory, SamplingParams, select_greedy_token as select_greedy, select_next_token,
+    top3,
+};
 use crate::{BatchResult, Error, RuntimeConfig};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use image::RgbImage;
@@ -106,6 +109,8 @@ pub struct GenerationTrace {
 /// Weights use SoMark's OXR License; see the module documentation for its terms.
 /// This implementation does not execute checkpoint Python code.
 pub struct Oxr {
+    #[cfg(feature = "cuda")]
+    ar_graph: Option<std::sync::Mutex<ArGraph>>,
     config: Config,
     image_config: ImageConfig,
     tokenizer: Tokenizer,
@@ -116,6 +121,28 @@ pub struct Oxr {
     dtype: DType,
     pub(super) generation_options: OxrGenerationOptions,
     pub(super) use_reading_order: bool,
+    // Must stay the last field: drops after `text` so any CUDA error stashed
+    // while freeing graph-referenced buffers is drained.
+    #[cfg(feature = "cuda")]
+    _drain_guard: crate::runtime::decoder_graph::CudaGraphDrainGuard,
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+struct ArGraph(Option<crate::runtime::decoder_graph::slots::SlotGraph>);
+
+// SAFETY: CUDA graph handles may move across threads when externally serialized.
+// `Oxr` holds the mutex for capture, all slot writes, and all replays of a request.
+#[cfg(feature = "cuda")]
+unsafe impl Send for ArGraph {}
+
+#[cfg(feature = "cuda")]
+impl Drop for ArGraph {
+    fn drop(&mut self) {
+        if let Some(graph) = self.0.take() {
+            graph.dispose();
+        }
+    }
 }
 
 impl Oxr {
@@ -165,7 +192,15 @@ impl Oxr {
             .map_err(infer)?;
         let vision = ImageEncoder::load(&config, vb.clone())?;
         let text = SdarModel::load(&config.llm_config.decoder, vb.pp("llm"), dtype)?;
+        #[cfg(feature = "cuda")]
+        let ar_graph = device
+            .is_cuda()
+            .then(|| std::sync::Mutex::new(ArGraph::default()));
+        #[cfg(feature = "cuda")]
+        let _drain_guard = crate::runtime::decoder_graph::CudaGraphDrainGuard::new(&device);
         Ok(Self {
+            #[cfg(feature = "cuda")]
+            ar_graph,
             config,
             image_config,
             tokenizer,
@@ -176,7 +211,21 @@ impl Oxr {
             dtype,
             generation_options: OxrGenerationOptions::default(),
             use_reading_order: true,
+            #[cfg(feature = "cuda")]
+            _drain_guard,
         })
+    }
+
+    /// Enable or disable CUDA-graph decoding (enabled by default on CUDA).
+    pub fn with_cuda_graphs(mut self, enabled: bool) -> Self {
+        #[cfg(feature = "cuda")]
+        {
+            self.ar_graph = (enabled && self.device.is_cuda())
+                .then(|| std::sync::Mutex::new(ArGraph::default()));
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = (&mut self, enabled);
+        self
     }
 
     /// Set defaults for [`generate`](Self::generate) and region recognition.
@@ -372,10 +421,60 @@ impl Oxr {
             return Ok(trace);
         }
         let (embeds, ids) = self.encode_prompt(image, prompt, options)?;
-        let mut seen = vec![false; self.config.llm_config.decoder.vocab_size];
         let prompt_len = ids.len();
         trace.prompt_ids = ids;
         let positions: Vec<i64> = (0..prompt_len as i64).collect();
+        let vocab_size = self.config.llm_config.decoder.vocab_size;
+        let sampling_params = SamplingParams {
+            repetition_penalty: options.repetition_penalty,
+            no_repeat_ngram_size: 0,
+            do_sample: false,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            #[cfg(feature = "cuda")]
+            gpu_greedy_sampling: true,
+        };
+        let mut generated_history = RepetitionHistory::from_tokens(vocab_size, &[]);
+
+        #[cfg(feature = "cuda")]
+        if !traced && let Some(graph) = &self.ar_graph {
+            let mut guard = graph
+                .lock()
+                .map_err(|_| Error::config("OXR graph mutex poisoned"))?;
+            if self
+                .text
+                .prepare_ar_cuda_graph(&mut guard.0, prompt_len, options.max_new_tokens)?
+            {
+                let graph = guard.0.as_ref().expect("graph prepared");
+                let pos = Tensor::from_slice(&positions, (1, 1, prompt_len), &self.device)
+                    .map_err(infer)?;
+                let mut logits = graph.prefill(&self.text, 0, &embeds, &pos)?;
+                for step in 0..options.max_new_tokens {
+                    let token = select_oxr_token(
+                        &logits,
+                        &trace.tokens,
+                        &generated_history.unique,
+                        options.repetition_penalty,
+                        &sampling_params,
+                        false,
+                        &mut trace.step_top,
+                    )?;
+                    if self.stops.contains(&token) {
+                        break;
+                    }
+                    trace.tokens.push(token);
+                    generated_history.insert(token);
+                    if step + 1 == options.max_new_tokens {
+                        break;
+                    }
+                    let position = (prompt_len + step) as u32;
+                    logits = graph.decode(&[token, position, 0, position + 1])?.get(0)?;
+                }
+                return Ok(trace);
+            }
+        }
+
         let mut cache = SdarKvCache::new(self.text.num_layers());
         let hidden = self
             .text
@@ -383,40 +482,20 @@ impl Oxr {
         let hidden = hidden.narrow(1, prompt_len - 1, 1).map_err(infer)?;
         let mut logits = self.text.lm_logits(&hidden)?.i((0, 0, ..)).map_err(infer)?;
         for step in 0..options.max_new_tokens {
-            let token = if !traced && options.repetition_penalty == 1.0 {
-                select_greedy_token(&logits)?
-            } else {
-                let mut scores = logits
-                    .to_dtype(DType::F32)
-                    .and_then(|t| t.to_vec1::<f32>())
-                    .map_err(infer)?;
-                if traced {
-                    trace.step_top.push(top3(&scores));
-                }
-                if options.repetition_penalty != 1.0 {
-                    for (score, &used) in scores.iter_mut().zip(&seen) {
-                        if used {
-                            *score = if *score < 0.0 {
-                                *score * options.repetition_penalty
-                            } else {
-                                *score / options.repetition_penalty
-                            };
-                        }
-                    }
-                }
-                scores
-                    .iter()
-                    .enumerate()
-                    .fold((0, f32::NEG_INFINITY), |best, (id, &value)| {
-                        if value > best.1 { (id, value) } else { best }
-                    })
-                    .0 as u32
-            };
+            let token = select_oxr_token(
+                &logits,
+                &trace.tokens,
+                &generated_history.unique,
+                options.repetition_penalty,
+                &sampling_params,
+                traced,
+                &mut trace.step_top,
+            )?;
             if self.stops.contains(&token) {
                 break;
             }
             trace.tokens.push(token);
-            seen[token as usize] = true;
+            generated_history.insert(token);
             if step + 1 == options.max_new_tokens {
                 break;
             }
@@ -432,6 +511,56 @@ impl Oxr {
         }
         Ok(trace)
     }
+}
+
+fn select_oxr_token(
+    logits: &Tensor,
+    history: &[u32],
+    unique_history: &[u32],
+    repetition_penalty: f32,
+    sampling_params: &SamplingParams,
+    traced: bool,
+    step_top: &mut Vec<[(u32, f32); 3]>,
+) -> Result<u32, Error> {
+    if !traced {
+        if repetition_penalty == 1.0 {
+            return select_greedy_token(logits);
+        }
+        if repetition_penalty > 1.0 {
+            return select_next_token(
+                "OXR",
+                logits,
+                history,
+                Some(unique_history),
+                sampling_params,
+            );
+        }
+    }
+    let mut scores = logits
+        .to_dtype(DType::F32)
+        .and_then(|t| t.to_vec1::<f32>())
+        .map_err(infer)?;
+    if traced {
+        step_top.push(top3(&scores));
+    }
+    if repetition_penalty != 1.0 {
+        for &used in unique_history {
+            if let Some(score) = scores.get_mut(used as usize) {
+                *score = if *score < 0.0 {
+                    *score * repetition_penalty
+                } else {
+                    *score / repetition_penalty
+                };
+            }
+        }
+    }
+    Ok(scores
+        .iter()
+        .enumerate()
+        .fold((0, f32::NEG_INFINITY), |best, (id, &value)| {
+            if value > best.1 { (id, value) } else { best }
+        })
+        .0 as u32)
 }
 
 fn select_greedy_token(logits: &Tensor) -> Result<u32, Error> {

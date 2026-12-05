@@ -104,19 +104,35 @@ impl TrimmableKvCache {
                 Tensor::zeros(v_shape.as_slice(), v_new.dtype(), v_new.device())?,
             ));
         } else if required > self.capacity {
-            let grow_by = self.capacity.max(new_len);
-            let mut shape = k_new.dims().to_vec();
-            shape[self.cat_dim] = grow_by;
+            let new_capacity = self.capacity + self.capacity.max(new_len);
+            let mut k_shape = k_new.dims().to_vec();
+            k_shape[self.cat_dim] = new_capacity;
             let mut v_shape = v_new.dims().to_vec();
-            v_shape[self.cat_dim] = grow_by;
-            let (old_k, old_v) = self.storage.as_ref().expect("storage initialized");
-            let extra_k = Tensor::zeros(shape.as_slice(), k_new.dtype(), k_new.device())?;
-            let extra_v = Tensor::zeros(v_shape.as_slice(), v_new.dtype(), v_new.device())?;
-            self.storage = Some((
-                Tensor::cat(&[old_k, &extra_k], self.cat_dim)?.contiguous()?,
-                Tensor::cat(&[old_v, &extra_v], self.cat_dim)?.contiguous()?,
-            ));
-            self.capacity += grow_by;
+            v_shape[self.cat_dim] = new_capacity;
+            // Grow K and drop the old K buffer before allocating V so transient
+            // VRAM stays near 2.5x rather than peaking at 4x (old + extra + cat).
+            // Clear metadata before taking storage so an OOM leaves an empty,
+            // internally consistent cache rather than `storage: None` with `cur_len > 0`.
+            self.kv = None;
+            let cur_len = self.cur_len;
+            self.cur_len = 0;
+            self.capacity = 0;
+            let (old_k, old_v) = self.storage.take().expect("storage initialized");
+            let new_k = Tensor::zeros(k_shape.as_slice(), k_new.dtype(), k_new.device())?;
+            if cur_len > 0 {
+                let live_k = old_k.narrow(self.cat_dim, 0, cur_len)?.contiguous()?;
+                new_k.slice_set(&live_k, self.cat_dim, 0)?;
+            }
+            drop(old_k);
+            let new_v = Tensor::zeros(v_shape.as_slice(), v_new.dtype(), v_new.device())?;
+            if cur_len > 0 {
+                let live_v = old_v.narrow(self.cat_dim, 0, cur_len)?.contiguous()?;
+                new_v.slice_set(&live_v, self.cat_dim, 0)?;
+            }
+            drop(old_v);
+            self.storage = Some((new_k, new_v));
+            self.capacity = new_capacity;
+            self.cur_len = cur_len;
         }
 
         let (storage_k, storage_v) = self.storage.as_mut().expect("storage initialized");
@@ -351,11 +367,15 @@ impl TrimmableKvCache {
                 "TrimmableKvCache capacity must be non-zero".into(),
             ));
         }
-        let reusable = self.storage.as_ref().is_some_and(|(storage_k, _)| {
+        let reusable = self.storage.as_ref().is_some_and(|(storage_k, storage_v)| {
             self.capacity == capacity
                 && storage_k.dtype() == template.dtype()
+                && storage_v.dtype() == template.dtype()
                 && storage_k.device().same_device(template.device())
+                && storage_v.device().same_device(template.device())
                 && storage_k.dims().len() == template.dims().len()
+                && storage_v.dims().len() == template.dims().len()
+                && storage_v.dims()[self.cat_dim] == capacity
                 && storage_k
                     .dims()
                     .iter()
@@ -372,11 +392,15 @@ impl TrimmableKvCache {
         if reusable {
             return Ok(None);
         }
-        let growable = self.storage.as_ref().is_some_and(|(storage_k, _)| {
+        let growable = self.storage.as_ref().is_some_and(|(storage_k, storage_v)| {
             self.cur_len > 0
+                && self.cur_len <= capacity
                 && storage_k.dtype() == template.dtype()
+                && storage_v.dtype() == template.dtype()
                 && storage_k.device().same_device(template.device())
+                && storage_v.device().same_device(template.device())
                 && storage_k.dims().len() == template.dims().len()
+                && storage_v.dims().len() == template.dims().len()
                 && storage_k
                     .dims()
                     .iter()
@@ -385,11 +409,23 @@ impl TrimmableKvCache {
                     .all(|(dim, (stored, new))| dim == self.cat_dim || stored == new)
         });
         // Allocate the fresh bucket before replacing anything, so an
-        // allocation failure leaves the old storage in place.
-        let mut shape = template.dims().to_vec();
-        shape[self.cat_dim] = capacity;
-        let new_k = Tensor::zeros(shape.as_slice(), template.dtype(), template.device())?;
-        let new_v = Tensor::zeros(shape.as_slice(), template.dtype(), template.device())?;
+        // allocation failure leaves the old storage in place. Preserve V's own
+        // width when growing an existing cache with asymmetric K/V head dims.
+        let mut k_shape = template.dims().to_vec();
+        k_shape[self.cat_dim] = capacity;
+        let mut v_shape = if growable {
+            self.storage
+                .as_ref()
+                .expect("storage checked above")
+                .1
+                .dims()
+                .to_vec()
+        } else {
+            k_shape.clone()
+        };
+        v_shape[self.cat_dim] = capacity;
+        let new_k = Tensor::zeros(k_shape.as_slice(), template.dtype(), template.device())?;
+        let new_v = Tensor::zeros(v_shape.as_slice(), template.dtype(), template.device())?;
         if growable {
             let (storage_k, storage_v) = self.storage.as_ref().expect("storage checked above");
             let old_k = storage_k

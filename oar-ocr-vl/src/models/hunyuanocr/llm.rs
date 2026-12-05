@@ -11,7 +11,7 @@ use crate::runtime::decoder_graph::decoder_cache_capacity;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
     CudaGraphDrainGuard, CudaGraphKvLengths, DecoderCudaGraph, DecoderGraphInputs,
-    capture_decoder_graph, cuda_graph_error, decoder_attention_is_causal, drop_and_drain,
+    capture_decoder_graph, cuda_graph_error, drop_and_drain,
 };
 use crate::runtime::layers::{SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::apply_rotary_f32;
@@ -451,33 +451,16 @@ impl HunyuanAttention {
             .inplace_op3(v, kv_lengths, &append)
             .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "dynamic value cache append", e))?;
 
-        let q = q
-            .squeeze(0)
-            .and_then(|x| x.transpose(0, 1))
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "dynamic Q layout", e))?;
-        let cache_k = cache_k
-            .squeeze(0)
-            .and_then(|x| x.transpose(0, 1))
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "dynamic K layout", e))?;
-        let cache_v = cache_v
-            .squeeze(0)
-            .and_then(|x| x.transpose(0, 1))
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "dynamic V layout", e))?;
-        let output = candle_flash_attn::flash_attn_varlen(
-            &q,
+        let output = crate::runtime::attention::dynamic_decode_attention(
+            q,
             &cache_k,
             &cache_v,
             query_lengths,
             kv_lengths,
-            query_len,
-            cache_len,
-            self.scaling as f32,
-            decoder_attention_is_causal(query_len),
+            None,
+            self.scaling,
         )
-        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "dynamic flash attention", e))?
-        .transpose(0, 1)
-        .and_then(|x| x.unsqueeze(0))
-        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "dynamic attention layout", e))?;
+        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "dynamic decode attention", e))?;
         self.project_attention_output(&output, model_dtype, batch, query_len)
     }
 

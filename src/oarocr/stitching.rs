@@ -387,7 +387,7 @@ impl ResultStitcher {
                         tokens,
                         &ocr_candidates,
                         cfg.same_line_y_tolerance,
-                        table.detected_cell_bboxes.as_deref(),
+                        !e2e_like_cells,
                     )
                 });
             let (td_to_cell_mapping, matched) = if let Some((mapping, matched)) = row_matches {
@@ -793,7 +793,7 @@ impl ResultStitcher {
         structure_tokens: &[String],
         ocr_candidates: &[(OcrSource, TextRegion)],
         row_y_tolerance: f32,
-        cell_bboxes_override: Option<&[BoundingBox]>,
+        use_cross_row_dedup: bool,
     ) -> Option<(Vec<Option<usize>>, std::collections::HashSet<usize>)> {
         if cells.is_empty() || structure_tokens.is_empty() || ocr_candidates.is_empty() {
             return None;
@@ -834,13 +834,9 @@ impl ResultStitcher {
 
         // --- Per-row matching between cells and OCR results (PaddleX style) ---
         // For each cell in the row, collect ALL OCR boxes with IoA > 0.7.
-        // When using detected cell bboxes (cell_bboxes_override is Some), apply
-        // cross-row deduplication: an OCR box already claimed by an earlier row is
-        // not re-matched in a later row.  This prevents large detected cells that
-        // span multiple structure rows from duplicating their content across those rows.
-        // In pure E2E mode (cell_bboxes_override is None) the PaddleX v2 behavior of
-        // independent per-row matching is preserved.
-        let use_cross_row_dedup = cell_bboxes_override.is_some();
+        // In non-E2E structure mode (`use_cross_row_dedup = true`), an OCR box
+        // already claimed by an earlier row is not re-matched in a later row.
+        // In pure E2E mode, independent per-row matching is preserved.
         let mut globally_matched_ocr: std::collections::HashSet<usize> =
             std::collections::HashSet::new();
         let mut all_matched: Vec<std::collections::HashMap<usize, Vec<usize>>> = Vec::new();
@@ -1737,7 +1733,7 @@ mod tests {
             &structure_tokens,
             &ocr_candidates,
             10.0,
-            None,
+            false,
         )
         .expect("expected row-aware matching result");
 

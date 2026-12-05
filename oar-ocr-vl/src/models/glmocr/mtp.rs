@@ -167,7 +167,17 @@ impl GlmOcrMtpModel {
             self.fuse_inputs(input_ids, previous_hidden_states, mask_first_position)?;
         let (cos, sin) = self.rotary_emb.forward(&hidden_states, position_ids)?;
         let hidden_states = self.layer.forward(&hidden_states, &cos, &sin, None)?;
-        let tokens = self.tokens_from_hidden(&hidden_states)?;
+        let seq_len = hidden_states
+            .dim(1)
+            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "MTP hidden length", e))?;
+        let last_hidden = if seq_len > 1 {
+            hidden_states
+                .narrow(1, seq_len - 1, 1)
+                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "MTP last hidden", e))?
+        } else {
+            hidden_states.clone()
+        };
+        let tokens = self.tokens_from_hidden(&last_hidden)?;
         Ok((hidden_states, tokens))
     }
 

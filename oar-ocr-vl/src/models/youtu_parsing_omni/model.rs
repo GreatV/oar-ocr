@@ -268,7 +268,7 @@ impl YoutuParsingOmni {
         let mut embeddings = Tensor::cat(&segments, 1)?;
         let mut offset = 0;
         let mut tokens = Vec::new();
-        for _ in 0..options.max_new_tokens {
+        for step in 0..options.max_new_tokens {
             let len = embeddings.dim(1)?;
             let hidden = self.text.forward(&embeddings, offset)?;
             let logits = self.head.forward(&hidden.i((.., len - 1, ..))?)?;
@@ -277,6 +277,9 @@ impl YoutuParsingOmni {
                 return Ok((tokens, true));
             }
             tokens.push(token);
+            if step + 1 == options.max_new_tokens {
+                break;
+            }
             offset += len;
             embeddings = self
                 .text

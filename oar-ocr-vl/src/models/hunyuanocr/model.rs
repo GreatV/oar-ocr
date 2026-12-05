@@ -1017,7 +1017,7 @@ impl HunyuanOcr {
         let pad_lens: Vec<usize> = seq_lens.iter().map(|&len| max_seq_len - len).collect();
         let mut kv_len = max_seq_len;
 
-        for _ in 0..max_new_tokens {
+        for step in 0..max_new_tokens {
             if finished.iter().all(|&f| f) {
                 break;
             }
@@ -1083,7 +1083,7 @@ impl HunyuanOcr {
                 }
             }
 
-            if finished.iter().all(|&f| f) {
+            if finished.iter().all(|&f| f) || step + 1 == max_new_tokens {
                 break;
             }
 

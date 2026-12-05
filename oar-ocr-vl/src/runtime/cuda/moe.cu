@@ -136,7 +136,7 @@ extern "C" __global__ void moe_topk_softmax_f32(const float* logits, unsigned* i
   // Match Candle's FP32 softmax reduction tree and multiply by the reciprocal.
   for (int step = 16; step; step /= 2)
     sum += __shfl_xor_sync(moe::mask, sum, step);
-  const float inv_sum = 1.0 / sum;
+  const float inv_sum = 1.0f / sum;
   for (unsigned i = lane; i < experts; i += 32) probabilities[i] *= inv_sum;
   __syncwarp();
   for (unsigned s = 0; s < k; ++s) {

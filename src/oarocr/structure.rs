@@ -303,9 +303,9 @@ impl OARStructureBuilder {
     /// recognition (the structure pipeline OCRs many small region crops, where
     /// the tiny recognizer's throughput wins and the larger layout and table
     /// models already dominate memory), PP-LCNet table classification,
-    /// SLANeXt wired and SLANet+ wireless table structure recognition, the
-    /// RT-DETR-L wired cell detector, and the Chinese table structure
-    /// dictionary. With the `auto-download` feature the names resolve through
+    /// SLANeXt wired and SLANet+ wireless table structure recognition, and
+    /// the Chinese table structure dictionary. With the `auto-download` feature
+    /// the names resolve through
     /// the model registry; without it they resolve as local paths like any
     /// other model source. The returned builder is ordinary, so every setter
     /// can still override anything.
@@ -332,7 +332,6 @@ impl OARStructureBuilder {
             .with_table_classification("pp-lcnet_x1_0_table_cls.onnx")
             .with_wired_table_structure("slanext_wired.onnx")
             .with_wireless_table_structure("slanet_plus.onnx")
-            .with_wired_table_cell_detection("rt-detr-l_wired_table_cell_det.onnx")
             .table_structure_dict_path("table_structure_dict_ch.txt")
     }
 
@@ -1276,14 +1275,8 @@ impl OARStructure {
         image_path: impl Into<PathBuf>,
     ) -> Result<StructureDetailedResult, OCRError> {
         let image_path = image_path.into();
-        let image = image::open(&image_path).map_err(|e| OCRError::InvalidInput {
-            message: format!(
-                "failed to load image from '{}': {}",
-                image_path.display(),
-                e
-            ),
-        })?;
-        let mut result = self.predict_image_detailed(image.to_rgb8())?;
+        let image = crate::utils::load_image(&image_path)?;
+        let mut result = self.predict_image_detailed(image)?;
         result.structure.input_path = std::sync::Arc::from(image_path.to_string_lossy().as_ref());
         Ok(result)
     }
@@ -2523,13 +2516,7 @@ mod tests {
                 .and_then(|m| m.as_path()),
             Some(std::path::Path::new("slanet_plus.onnx"))
         );
-        assert_eq!(
-            builder
-                .wired_table_cell_model
-                .as_ref()
-                .and_then(|m| m.as_path()),
-            Some(std::path::Path::new("rt-detr-l_wired_table_cell_det.onnx"))
-        );
+        assert!(builder.wired_table_cell_model.is_none());
         assert_eq!(
             builder.table_structure_dict_path.as_deref(),
             Some(std::path::Path::new("table_structure_dict_ch.txt"))

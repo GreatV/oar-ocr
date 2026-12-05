@@ -103,7 +103,7 @@ pub(super) fn limit_candidates<T>(
 #[derive(Debug)]
 struct V3OrderHead {
     norm: LayerNorm,
-    order_heads: Vec<Linear>,
+    order_head: Linear,
     pointer: GlobalPointer,
     /// Projects decoder queries onto the mask prototypes. With
     /// `mask_enhanced`, the resulting masks set the decoder's initial boxes.
@@ -113,17 +113,22 @@ struct V3OrderHead {
 
 impl V3OrderHead {
     fn load(cfg: &PpDocLayoutConfig, vb: VarBuilder) -> Result<Self, Error> {
-        let order_vb = vb.pp("decoder_order_head");
-        let mut order_heads = Vec::with_capacity(cfg.decoder_layers);
-        for i in 0..cfg.decoder_layers {
-            order_heads.push(
-                linear(cfg.d_model, cfg.d_model, order_vb.pp(i)).infer("load v3 order head")?,
-            );
-        }
+        let last = cfg
+            .decoder_layers
+            .checked_sub(1)
+            .ok_or_else(|| Error::Config {
+                message: format!("{MODEL_NAME}: PP-DocLayoutV3 has no decoder layers"),
+            })?;
+        let order_head = linear(
+            cfg.d_model,
+            cfg.d_model,
+            vb.pp("decoder_order_head").pp(last),
+        )
+        .infer("load v3 order head")?;
         Ok(Self {
             norm: layer_norm(cfg.d_model, cfg.layer_norm_eps, vb.pp("decoder_norm"))
                 .infer("load v3 decoder norm")?,
-            order_heads,
+            order_head,
             pointer: GlobalPointer::load(
                 cfg.d_model,
                 cfg.global_pointer_head_size,
@@ -844,10 +849,10 @@ impl PpDocLayout {
 
     fn v3_order_logits(&self, order: &V3OrderHead, hidden: &Tensor) -> Result<Tensor, Error> {
         let normed = order.norm.forward(hidden).infer("v3 decoder norm")?;
-        let last = order.order_heads.last().ok_or_else(|| Error::Config {
-            message: format!("{MODEL_NAME}: PP-DocLayoutV3 has no order heads"),
-        })?;
-        let projected = last.forward(&normed).infer("v3 order projection")?;
+        let projected = order
+            .order_head
+            .forward(&normed)
+            .infer("v3 order projection")?;
 
         order.pointer.forward(&projected)
     }
