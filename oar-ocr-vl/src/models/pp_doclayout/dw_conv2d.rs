@@ -370,7 +370,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_fast_convolutions_match_candle() -> Result<()> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             eprintln!("skipping: no CUDA device");
             return Ok(());
         };

@@ -1409,7 +1409,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn repetition_penalty_cuda_matches_cpu() {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return;
         };
         assert_repetition_penalty_tokens(&device);

@@ -2078,8 +2078,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn tiled_gdn_matches_general_across_state_updates() -> Result<(), Error> {
-        let _gpu = crate::runtime::decoder_graph::GPU_TEST_LOCK.lock();
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         let mut cfg = tiny_graph_config();
@@ -2299,7 +2298,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cached_depthwise_step_matches_cuda_low_precision_convolution() -> candle_core::Result<()> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         for dtype in [DType::BF16, DType::F16] {
@@ -2532,10 +2531,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn decode_graph_captures_and_replays() -> Result<(), Error> {
-        // Serialize with the other GPU self-tests: concurrent CUDA-graph
-        // captures on one device are not safe.
-        let _gpu = crate::runtime::decoder_graph::GPU_TEST_LOCK.lock();
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         let cfg = tiny_graph_config();
@@ -2642,9 +2638,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn clear_cache_reuses_graph_and_resets_page_state() -> Result<(), Error> {
-        // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-        let _gpu = crate::runtime::decoder_graph::GPU_TEST_LOCK.lock();
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         let mut cfg = tiny_graph_config();

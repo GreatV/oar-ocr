@@ -1141,7 +1141,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn device_greedy_matches_existing_processors() -> Result<(), Error> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         assert_greedy_matches_processors(&device)
@@ -1150,7 +1150,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn batched_device_repetition_history_resets_and_matches_rowwise() -> Result<(), Error> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         let vocab = 1030;

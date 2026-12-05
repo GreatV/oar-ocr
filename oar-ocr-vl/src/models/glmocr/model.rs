@@ -927,7 +927,7 @@ mod tests {
     use super::*;
     #[test]
     fn mtp_bitmap_matches_rowwise_penalty_and_candle_ties() -> Result<(), Error> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         let vocab = 4099;

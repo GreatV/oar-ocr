@@ -914,8 +914,7 @@ mod tests {
     #[test]
     fn causal_graph_matches_eager_tokens_after_slot_reuse() -> Result<(), Error> {
         use crate::runtime::cuda::ArgmaxFirstBf16;
-        let _gpu = crate::runtime::decoder_graph::GPU_TEST_LOCK.lock();
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         let cfg: SdarConfig = serde_json::from_value(serde_json::json!({

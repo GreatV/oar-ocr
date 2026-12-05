@@ -1131,8 +1131,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_decode_graph_recaptures_and_matches_eager_for_both_tunings() {
-        let _gpu = crate::runtime::decoder_graph::GPU_TEST_LOCK.lock();
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return;
         };
         for tuning in [MINERU_TUNING, TELEOCR_TUNING] {
@@ -1179,8 +1178,7 @@ mod tests {
     #[test]
     fn ragged_graph_matches_independent_eager_rows() -> Result<(), crate::error::Error> {
         use crate::runtime::cuda::ArgmaxFirstBf16;
-        let _gpu = crate::runtime::decoder_graph::GPU_TEST_LOCK.lock();
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         let cfg = Qwen2VlTextConfig {

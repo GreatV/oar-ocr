@@ -600,7 +600,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_supported_dtypes_match_cpu_reference_when_available() -> Result<()> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         for (dtype, core_tolerance, state_tolerance) in [

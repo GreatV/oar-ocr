@@ -1019,7 +1019,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn batched_cuda_argmax_keeps_first_tie_for_every_sequence_row() {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return;
         };
         let logits = Tensor::from_vec(

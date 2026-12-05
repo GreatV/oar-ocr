@@ -1851,8 +1851,7 @@ mod tests {
         #[test]
         fn cuda_decode_and_verification_graphs_match_eager() {
             use crate::backbones::deepseek_v2::DeepSeekV2TextModel;
-            let _gpu = crate::runtime::decoder_graph::GPU_TEST_LOCK.lock();
-            let Ok(device) = Device::new_cuda(0) else {
+            let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
                 return;
             };
             let cfg = tiny_config();

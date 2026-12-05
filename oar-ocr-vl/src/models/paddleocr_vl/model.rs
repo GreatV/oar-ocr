@@ -651,7 +651,8 @@ mod tests {
     fn continuous_decode_matches_individual_crops() -> Result<(), Error> {
         let checkpoint =
             std::env::var_os("PADDLEOCRVL_MODEL_DIR").expect("set PADDLEOCRVL_MODEL_DIR");
-        let model = PaddleOcrVl::from_dir(checkpoint, Device::new_cuda(0)?)?;
+        let device = crate::runtime::cuda::CudaTestDevice::new()?;
+        let model = PaddleOcrVl::from_dir(checkpoint, device.clone())?;
         assert!(model.llm.supports_batch_graph());
         let source = image::load_from_memory(include_bytes!(
             "../../../tests/fixtures/table_figure_160.png"

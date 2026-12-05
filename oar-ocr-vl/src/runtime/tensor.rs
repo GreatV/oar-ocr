@@ -306,11 +306,13 @@ mod tests {
         let empty = Tensor::zeros((0, 4), DType::BF16, &Device::Cpu)?;
         assert_eq!(gelu_tanh(&empty)?.dims(), &[0, 4]);
         #[cfg(feature = "cuda")]
-        let device = Device::new_cuda(0).unwrap_or(Device::Cpu);
+        let cuda = crate::runtime::cuda::CudaTestDevice::new().ok();
+        #[cfg(feature = "cuda")]
+        let device = cuda.as_deref().unwrap_or(&Device::Cpu);
         #[cfg(not(feature = "cuda"))]
-        let device = Device::Cpu;
+        let device = &Device::Cpu;
         let values: Vec<f32> = (0..12).map(|i| i as f32 - 6.0).collect();
-        let strided = Tensor::from_vec(values, (3, 4), &device)?
+        let strided = Tensor::from_vec(values, (3, 4), device)?
             .to_dtype(DType::BF16)?
             .t()?;
         assert!(!strided.is_contiguous());

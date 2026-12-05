@@ -322,7 +322,7 @@ mod tests {
     #[test]
     #[ignore = "requires a CUDA device"]
     fn small_aspect_ratios_preprocess_on_cuda() -> Result<(), Box<dyn std::error::Error>> {
-        let device = Device::new_cuda(0)?;
+        let device = crate::runtime::cuda::CudaTestDevice::new()?;
         for dtype in [DType::F32, DType::F16, DType::BF16] {
             check_small_image_shapes(&device, dtype)?;
         }

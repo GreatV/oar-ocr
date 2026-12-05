@@ -1511,14 +1511,14 @@ impl InplaceOp3 for DynamicPagedKvAppend {
 mod tests {
     use super::*;
     use crate::runtime::cuda::ArgmaxFirstBf16;
-    use candle_core::{DType, Device, Tensor};
+    use candle_core::{DType, Tensor};
 
     #[test]
     fn split_decode_matches_f32_gqa_for_ragged_prefixes() -> Result<()> {
         use crate::runtime::attention::{
             dynamic_batch_decode_attention, scaled_dot_product_attention_gqa,
         };
-        let device = Device::new_cuda(0)?;
+        let device = crate::runtime::cuda::CudaTestDevice::new()?;
         let capacity = 2048;
         let lengths = [0u32, 1, 7, 65, 513, 2048];
         for dtype in [DType::BF16, DType::F16] {
@@ -1586,7 +1586,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn residual_norm_matches_separate_ops_for_qwen_widths() -> Result<()> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         for width in [128usize, 1024, 1536, 2560] {
@@ -1632,7 +1632,7 @@ mod tests {
 
     #[test]
     fn deterministic_bf16_argmax_keeps_first_index() -> Result<()> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         let mut values = vec![0.0f32; 2 * 1030];
@@ -1650,7 +1650,7 @@ mod tests {
 
     #[test]
     fn fused_silu_mul_supports_strided_projection_halves() -> Result<()> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         let gate_up = Tensor::from_vec(
