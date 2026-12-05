@@ -4,8 +4,10 @@ mod dflash2;
 mod parser;
 mod position;
 mod processing;
+mod tokenizer;
 mod vision;
 
+use self::tokenizer::NemotronTokenizer;
 use crate::{
     AnyPageParserOptions, Error, PageDocument, PageParser,
     runtime::{
@@ -18,7 +20,6 @@ use candle_nn::VarBuilder;
 use image::RgbImage;
 use serde::Deserialize;
 use std::path::Path;
-use tokenizers::{Decoder as _, Model as _, Tokenizer};
 
 #[cfg(feature = "auto-download")]
 pub(crate) const INFERENCE_FILES: &[&str] = &[
@@ -52,28 +53,8 @@ struct Generation {
     eos_token_id: u32,
 }
 
-fn decode(tokenizer: &Tokenizer, ids: &[u32]) -> Result<String, Error> {
-    // The checkpoint decodes added tokens using their original spelling (e.g. Thai sara am).
-    // Normalization of those tokens applies when matching the input prompt.
-    let added = tokenizer.get_added_vocabulary().get_added_tokens_decoder();
-    let tokens = ids
-        .iter()
-        .filter_map(|id| {
-            added
-                .get(id)
-                .map(|t| t.content.clone())
-                .or_else(|| tokenizer.get_model().id_to_token(*id))
-        })
-        .collect();
-    tokenizer
-        .get_decoder()
-        .ok_or_else(|| Error::config("Nemotron Parse tokenizer has no decoder"))?
-        .decode(tokens)
-        .map_err(|e| Error::config(e.to_string()))
-}
-
 fn parse_generation(
-    tokenizer: &Tokenizer,
+    tokenizer: &NemotronTokenizer,
     ids: &[u32],
     prompt_len: usize,
     generation: &Generation,
@@ -85,8 +66,8 @@ fn parse_generation(
         .filter(|&id| id != generation.bos_token_id && id != generation.eos_token_id)
         .collect();
     Ok(parser::parse(
-        decode(tokenizer, ids)?,
-        &decode(tokenizer, &completion)?,
+        tokenizer.decode(ids)?,
+        &tokenizer.decode(&completion)?,
         openthai,
     ))
 }
@@ -116,7 +97,7 @@ pub struct NemotronParse {
     processor: processing::ProcessorConfig,
     encoder: vision::Encoder,
     decoder: decoder::Decoder,
-    tokenizer: Tokenizer,
+    tokenizer: NemotronTokenizer,
     prompt: Vec<u32>,
     generation: Generation,
     output: NemotronParseOutput,
@@ -160,13 +141,9 @@ impl NemotronParse {
         let paths = collect_safetensors(dir, "Nemotron Parse")?;
         // SAFETY: The checkpoint files must remain unchanged while the parser is alive.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&paths, dtype, &device)? };
-        let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
+        let tokenizer = NemotronTokenizer::from_bytes(&std::fs::read(dir.join("tokenizer.json"))?)
             .map_err(|e| Error::config(e.to_string()))?;
-        let prompt = tokenizer
-            .encode(PROMPT, false)
-            .map_err(|e| Error::config(e.to_string()))?
-            .get_ids()
-            .to_vec();
+        let prompt = tokenizer.encode(PROMPT)?;
         let generation = load_json_config(
             dir.join("generation_config.json"),
             "Nemotron Parse",
