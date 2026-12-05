@@ -28,9 +28,9 @@ where
     F: FnOnce(SessionBuilder) -> Result<SessionBuilder, ort::Error>,
 {
     let source = model_source.into();
-    let environment = initialize_ort_environment()?;
-    let builder = Session::builder(&environment)?;
-    let mut builder = configure_builder(builder)?;
+    let environment = initialize_ort_environment().map_err(OCRError::session)?;
+    let builder = Session::builder(&environment).map_err(OCRError::session)?;
+    let mut builder = configure_builder(builder).map_err(OCRError::session)?;
     let session = match &source {
         ModelSource::Path(path) => builder.commit_from_file(path).map_err(|e| {
             OCRError::model_load_error(path, SESSION_CREATION_FAILURE, suggestion, Some(e))

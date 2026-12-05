@@ -24,7 +24,7 @@ pub(crate) fn rgb_to_gray(image: &RgbImage) -> GrayImage {
     GrayImage::from_raw(w, h, data).expect("buffer matches dimensions")
 }
 
-pub(crate) use oar_ocr_core::processors::raster::{Interp, resize, rotation_matrix};
+pub(crate) use crate::processors::raster::{Interp, resize, rotation_matrix};
 fn sat_u8(v: f32) -> u8 {
     v.round_ties_even().clamp(0.0, 255.0) as u8
 }

@@ -6,10 +6,20 @@ use ort::ep::ExecutionProviderDispatch;
 use ort::logging::LogLevel;
 use ort::session::builder::{GraphOptimizationLevel as GOL, SessionBuilder};
 
+/// Verifies that `provider` can register with ONNX Runtime instead of silently
+/// falling back to CPU.
+pub fn verify_execution_provider(provider: &OrtExecutionProvider) -> Result<(), OCRError> {
+    OrtInfer::probe_execution_provider(provider).map_err(OCRError::session)
+}
+
 impl OrtInfer {
-    pub(crate) fn probe_execution_provider(provider: &OrtExecutionProvider) -> ort::Result<()> {
+    pub(crate) fn probe_execution_provider_with_coreml(
+        provider: &OrtExecutionProvider,
+        coreml_config: Option<&OrtCoreMLConfig>,
+    ) -> ort::Result<()> {
         let environment = initialize_ort_environment()?;
-        let providers = Self::build_execution_providers(std::slice::from_ref(provider), None)?;
+        let providers =
+            Self::build_execution_providers(std::slice::from_ref(provider), coreml_config)?;
         let providers: Vec<_> = providers
             .into_iter()
             .map(ExecutionProviderDispatch::error_on_failure)
@@ -21,6 +31,10 @@ impl OrtInfer {
             .with_memory_pattern(false)?;
         builder.with_execution_providers(providers)?;
         Ok(())
+    }
+
+    pub(crate) fn probe_execution_provider(provider: &OrtExecutionProvider) -> ort::Result<()> {
+        Self::probe_execution_provider_with_coreml(provider, None)
     }
 
     pub(super) fn apply_ort_config(

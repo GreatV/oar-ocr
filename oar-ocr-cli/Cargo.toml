@@ -20,20 +20,18 @@ default = ["auto-download", "download-binaries", "simd"]
 auto-download = ["oar-ocr/auto-download", "oar-ocr-vl/auto-download"]
 download-binaries = ["oar-ocr/download-binaries"]
 simd = ["oar-ocr/simd"]
-cuda = ["oar-ocr/cuda", "oar-ocr-vl/cuda", "dep:ort", "ort/cuda"]
-metal = ["oar-ocr/coreml", "oar-ocr-vl/metal", "dep:ort", "ort/coreml"]
+cuda = ["oar-ocr/cuda", "oar-ocr-vl/cuda"]
+metal = ["oar-ocr/coreml", "oar-ocr-vl/metal"]
 directml = ["oar-ocr/directml"]
-coreml = ["oar-ocr/coreml", "dep:ort", "ort/coreml"]
+coreml = ["oar-ocr/coreml"]
 
 [dependencies]
 anyhow = "1"
 clap.workspace = true
 hayro.workspace = true
 image.workspace = true
-oar-ocr = { version = "0.11.2", path = "..", default-features = false }
-oar-ocr-vl = { version = "0.11.2", path = "../oar-ocr-vl", default-features = false }
-# Only explicit accelerator registration needs the ORT SDK directly.
-ort = { workspace = true, optional = true }
+oar-ocr = { workspace = true, features = ["indra"] }
+oar-ocr-vl.workspace = true
 rayon.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

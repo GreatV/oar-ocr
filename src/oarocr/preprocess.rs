@@ -11,8 +11,8 @@
 //!     - Output image is always in RGB format.
 //!     - Corrected images are rotated to upright (0°) orientation.
 
-use oar_ocr_core::core::OCRError;
-use oar_ocr_core::predictors::{DocumentOrientationPredictor, DocumentRectificationPredictor};
+use crate::core::OCRError;
+use crate::predictors::{DocumentOrientationPredictor, DocumentRectificationPredictor};
 use std::sync::Arc;
 
 /// Orientation correction metadata for a single image.

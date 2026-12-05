@@ -12,7 +12,7 @@
 //! with their backoff weights (`hk<n>`, `hb<n>`). A key packs tokens
 //! `bits` bits each (0 = line start, `t + 1` = token `t`).
 
-use oar_ocr_core::core::OCRError;
+use crate::core::OCRError;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;

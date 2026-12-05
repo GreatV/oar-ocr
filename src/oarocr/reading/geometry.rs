@@ -1,6 +1,6 @@
 //! Raster operations for the OpenThai detector and line recognizers.
+use crate::processors::{Vector2, raster};
 use image::{Rgb, RgbImage};
-use oar_ocr_core::processors::{Vector2, raster};
 use std::ops::{Add, Mul, Sub};
 use std::sync::LazyLock;
 
@@ -24,7 +24,7 @@ pub(super) fn median(mut xs: Vec<f32>) -> f32 {
     if xs.is_empty() {
         0.
     } else {
-        crate::indra::median_f32(&mut xs)
+        crate::utils::math::median_f32(&mut xs)
     }
 }
 
@@ -57,7 +57,7 @@ pub(super) fn skew(boxes: &[Quad]) -> f64 {
     if angles.is_empty() {
         0.
     } else {
-        crate::indra::median_f64(&mut angles)
+        crate::utils::math::median_f64(&mut angles)
     }
 }
 

@@ -1,13 +1,13 @@
 //! Structure analysis from text: OCR lines grouped into layout blocks and tables by LayoutNet.
 use super::OAROCR;
 use super::reading::FAINT_LABEL;
-use oar_ocr_core::core::OCRError;
-use oar_ocr_core::domain::structure::{
+use crate::core::OCRError;
+use crate::domain::structure::{
     LayoutElement, LayoutElementType, StructureResult, TableCell, TableResult, TableType,
 };
-use oar_ocr_core::models::layout_net::{BLOCK_CLASSES, LayoutNetModel, LayoutUnit};
-use oar_ocr_core::processors::BoundingBox;
-use oar_ocr_core::processors::layout_sorting::{SortableElement, sort_layout_enhanced};
+use crate::models::layout_net::{BLOCK_CLASSES, LayoutNetModel, LayoutUnit};
+use crate::processors::BoundingBox;
+use crate::processors::layout_sorting::{SortableElement, sort_layout_enhanced};
 use std::sync::Arc;
 
 /// OCR followed by a layout model that reads the recognized lines.

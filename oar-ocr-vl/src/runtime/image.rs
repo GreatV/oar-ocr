@@ -1076,16 +1076,12 @@ pub(crate) fn resize_padded(
 /// and mislabelled files load. `image::open` would pick the decoder from the
 /// path suffix and reject both.
 pub fn load_image(path: impl AsRef<std::path::Path>) -> Result<RgbImage, crate::Error> {
-    let file = std::io::BufReader::new(std::fs::File::open(path.as_ref())?);
-    let decoded = image::ImageReader::new(file)
-        .with_guessed_format()?
-        .decode()?;
-    Ok(decoded.to_rgb8())
+    oar_ocr_core::utils::load_image(path).map_err(crate::Error::from)
 }
 
 /// Decodes an image from memory and converts it to RGB.
 pub fn load_image_from_memory(bytes: &[u8]) -> Result<RgbImage, crate::Error> {
-    Ok(image::load_from_memory(bytes)?.to_rgb8())
+    oar_ocr_core::utils::load_image_from_memory(bytes).map_err(crate::Error::from)
 }
 
 #[cfg(test)]

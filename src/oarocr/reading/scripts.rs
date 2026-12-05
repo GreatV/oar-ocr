@@ -5,11 +5,11 @@ use super::{OAROCR, PageRead, Reading, geometry::Quad, pool::quad};
 use crate::oarocr::processors::scripts::{
     GROUPS, clean_latin, is_short_token, latin_letters, majority, script_chars, visual_to_logical,
 };
-use image::{RgbImage, imageops};
-use oar_ocr_core::{
+use crate::{
     core::OCRError, models::classification::LineRouterModel, predictors::TextRecognitionPredictor,
     processors::BoundingBox,
 };
+use image::{RgbImage, imageops};
 use std::sync::Arc;
 
 /// Router and recognizers for the script groups beyond the pipeline's primary Latin recognizer.

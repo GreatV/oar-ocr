@@ -1,4 +1,4 @@
-use oar_ocr_core::core::inference::{initialize_ort_environment, set_ort_environment};
+use oar_ocr::core::inference::{initialize_ort_environment, set_ort_environment};
 use ort::logging::LogLevel;
 use std::sync::{
     Arc,

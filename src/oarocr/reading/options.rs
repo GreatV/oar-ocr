@@ -1,4 +1,4 @@
-pub use oar_ocr_core::models::{
+pub use crate::models::{
     detection::db::{DbGeometry, DetectionPreprocessing},
     recognition::crnn::{CtcDecoding, RecognitionPreprocessing},
 };

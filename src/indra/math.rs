@@ -5,10 +5,10 @@
 
 use super::recognize::{Crop, batch_inputs, crop_line, is_dark_line, line_batches, width_batches};
 use super::{argmax, input_error, model, outputs, reload_model, run};
+use crate::core::OCRError;
+use crate::core::config::ModelInferenceConfig;
+use crate::core::inference::OrtInfer;
 use image::GrayImage;
-use oar_ocr_core::core::OCRError;
-use oar_ocr_core::core::config::ModelInferenceConfig;
-use oar_ocr_core::core::inference::OrtInfer;
 use ort::value::{Tensor, TensorRef};
 use rayon::prelude::*;
 use std::path::Path;

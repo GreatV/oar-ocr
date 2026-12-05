@@ -4,8 +4,8 @@
 use super::cv::{Interp, resize};
 use super::rtl::{flip, has_rtl};
 use super::{Inputs, input_error};
+use crate::core::OCRError;
 use image::GrayImage;
-use oar_ocr_core::core::OCRError;
 use ort::value::Tensor;
 use rayon::prelude::*;
 use regex::Regex;

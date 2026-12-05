@@ -285,6 +285,22 @@ impl OrtSessionConfig {
         self.resolve_auto_with_probe(crate::core::inference::OrtInfer::probe_execution_provider)
     }
 
+    /// Verifies that every configured non-CPU execution provider can register
+    /// with ONNX Runtime instead of silently falling back to CPU.
+    pub fn verify_execution_providers(&self) -> Result<(), crate::core::errors::OCRError> {
+        let coreml_config = self.coreml_config();
+        for provider in self.get_execution_providers() {
+            if !matches!(provider, OrtExecutionProvider::CPU) {
+                crate::core::inference::OrtInfer::probe_execution_provider_with_coreml(
+                    &provider,
+                    coreml_config,
+                )
+                .map_err(crate::core::errors::OCRError::session)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn resolve_auto_with_probe(
         mut self,
         probe: impl FnMut(&OrtExecutionProvider) -> ort::Result<()>,

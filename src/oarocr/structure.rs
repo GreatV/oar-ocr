@@ -8,12 +8,11 @@ use super::builder_utils::{
     apply_gpu_memory_budget, default_cpu_region_batch_size, resolve_device_batch_sizes,
     resolve_model_path, resolve_model_source,
 };
-use crate::processors::BoundingBox;
-use oar_ocr_core::core::config::OrtSessionConfig;
-use oar_ocr_core::core::{ModelSource, OCRError};
-use oar_ocr_core::domain::structure::{StructureResult, TableResult, TableType};
-pub use oar_ocr_core::predictors::PageDeformation;
-use oar_ocr_core::predictors::{
+use crate::core::config::OrtSessionConfig;
+use crate::core::{ModelSource, OCRError};
+use crate::domain::structure::{StructureResult, TableResult, TableType};
+pub use crate::predictors::PageDeformation;
+use crate::predictors::{
     DocumentOrientationPredictor, DocumentRectificationPredictor, FormulaModelKind,
     FormulaRecognitionConfig, FormulaRecognitionPredictor, LayoutDetectionConfig,
     LayoutDetectionElement, LayoutDetectionPredictor, LayoutModelConfig, MergeBboxMode,
@@ -23,6 +22,7 @@ use oar_ocr_core::predictors::{
     TextDetectionConfig, TextDetectionPredictor, TextLineOrientationPredictor,
     TextRecognitionConfig, TextRecognitionPredictor,
 };
+use crate::processors::BoundingBox;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -208,7 +208,7 @@ fn layout_model_config_for(name: &str) -> LayoutModelConfig {
 /// Turns CUDA arena shrinkage on for a CUDA session config unless the caller
 /// already chose a value; CPU-only configs are left untouched.
 fn default_arena_shrinkage(config: &mut OrtSessionConfig) {
-    use oar_ocr_core::core::config::OrtExecutionProvider;
+    use crate::core::config::OrtExecutionProvider;
     let uses_cuda = config
         .execution_providers
         .iter()
@@ -713,7 +713,7 @@ impl OARStructureBuilder {
             if let Some(config) = &self.ort_session_config {
                 ocr = ocr.ort_session(config.clone());
             }
-            let layout_net = oar_ocr_core::models::layout_net::LayoutNetModel::new(
+            let layout_net = crate::models::layout_net::LayoutNetModel::new(
                 resolve_model_source(&self.layout_detection_model)?,
                 self.ort_session_config
                     .clone()
@@ -779,7 +779,7 @@ impl OARStructureBuilder {
                 Some(Ok(FormulaModelKind::UniMERNet))
             );
         if uses_pp_formulanet {
-            use oar_ocr_core::core::config::OrtExecutionProvider;
+            use crate::core::config::OrtExecutionProvider;
             let uses_cuda = self
                 .formula_ort_session_config
                 .as_ref()
@@ -795,7 +795,7 @@ impl OARStructureBuilder {
                     })
                 });
             if uses_cuda {
-                oar_ocr_core::core::inference::ensure_cuda_launch_blocking();
+                crate::core::inference::ensure_cuda_launch_blocking();
             }
         }
 
@@ -1400,7 +1400,7 @@ impl DetectionStructure {
     fn layout_elements_from_detection(
         elements: &[LayoutDetectionElement],
     ) -> Vec<crate::domain::structure::LayoutElement> {
-        use oar_ocr_core::domain::structure::LayoutElementType;
+        use crate::domain::structure::LayoutElementType;
 
         elements
             .iter()
@@ -1433,9 +1433,9 @@ impl DetectionStructure {
         text_recognition_adapter: &TextRecognitionPredictor,
         region_batch_size: usize,
     ) -> Result<(), OCRError> {
-        use oar_ocr_core::domain::structure::LayoutElementType;
-        use oar_ocr_core::processors::BoundingBox;
-        use oar_ocr_core::utils::BBoxCrop;
+        use crate::domain::structure::LayoutElementType;
+        use crate::processors::BoundingBox;
+        use crate::utils::BBoxCrop;
 
         if text_regions.is_empty() || layout_elements.is_empty() {
             return Ok(());
@@ -1598,7 +1598,7 @@ impl DetectionStructure {
         text_recognition_adapter: &TextRecognitionPredictor,
         batch_size: usize,
     ) -> Result<(), OCRError> {
-        use oar_ocr_core::processors::BoundingBox;
+        use crate::processors::BoundingBox;
 
         let cells: Vec<_> = tables
             .iter()
@@ -1723,8 +1723,8 @@ impl DetectionStructure {
         page_image: &image::RgbImage,
         layout_elements: &mut Vec<crate::domain::structure::LayoutElement>,
     ) -> Result<(), OCRError> {
-        use oar_ocr_core::domain::structure::{LayoutElement, LayoutElementType};
-        use oar_ocr_core::utils::BBoxCrop;
+        use crate::domain::structure::{LayoutElement, LayoutElementType};
+        use crate::utils::BBoxCrop;
 
         let Some(ref seal_adapter) = self.pipeline.seal_text_detection_adapter else {
             return Ok(());
@@ -2150,7 +2150,7 @@ impl DetectionStructure {
                     }
                     detection_boxes = split;
                 }
-                detection_boxes = oar_ocr_core::processors::sort_quad_boxes(&detection_boxes);
+                detection_boxes = crate::processors::sort_quad_boxes(&detection_boxes);
             }
 
             if !detection_boxes.is_empty() {
@@ -2284,8 +2284,8 @@ impl DetectionStructure {
         images: Vec<image::RgbImage>,
         batched: bool,
     ) -> Vec<Result<StructureDetailedResult, OCRError>> {
-        use oar_ocr_core::domain::structure::FormulaResult;
-        use oar_ocr_core::utils::BBoxCrop;
+        use crate::domain::structure::FormulaResult;
+        use crate::utils::BBoxCrop;
 
         let image_batch_size = self
             .pipeline
@@ -2354,7 +2354,7 @@ impl DetectionStructure {
 
         if let Some(ref formula_adapter) = self.pipeline.formula_recognition_adapter {
             let mut all_crops: Vec<image::RgbImage> = Vec::new();
-            let mut crop_meta: Vec<(usize, oar_ocr_core::processors::BoundingBox)> = Vec::new();
+            let mut crop_meta: Vec<(usize, crate::processors::BoundingBox)> = Vec::new();
 
             for (page_idx, prepared) in prepared_pages.iter().enumerate() {
                 let prepared = match prepared {
@@ -2575,7 +2575,7 @@ mod tests {
 
     #[test]
     fn arena_shrinkage_defaults_on_for_cuda_only() {
-        use oar_ocr_core::core::config::OrtExecutionProvider;
+        use crate::core::config::OrtExecutionProvider;
         let cuda = || OrtExecutionProvider::CUDA {
             device_id: None,
             gpu_mem_limit: None,

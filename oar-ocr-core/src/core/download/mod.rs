@@ -36,8 +36,10 @@ use std::time::Duration;
 use crate::core::errors::OCRError;
 
 pub mod registry;
+pub mod snapshot;
 
 pub use registry::{DEFAULT_REVISION, MODELSCOPE_REPO, REGISTRY};
+pub use snapshot::{DownloadSource, download_snapshot, download_snapshot_from};
 
 /// A registered file mirrored to ModelScope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,16 +307,16 @@ fn unique_tmp_path(target: &Path, entry: &Entry) -> PathBuf {
 /// RAII guard that deletes a temp file on drop unless explicitly disarmed.
 /// Keeps `$OAR_HOME` from accumulating stale `.part` files when a download
 /// fails mid-stream (read error, write error, hash mismatch, …).
-struct TempFileGuard {
+pub(super) struct TempFileGuard {
     path: Option<PathBuf>,
 }
 
 impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(super) fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         // Only `disarm` clears `path`, and it consumes `self`, so anywhere
         // we still hold the guard the path is present.
         self.path.as_deref().expect("guard already disarmed")
@@ -322,7 +324,7 @@ impl TempFileGuard {
 
     /// Hand off ownership of the temp file to a successful rename; nothing
     /// gets deleted on drop after this point.
-    fn disarm(mut self) {
+    pub(super) fn disarm(mut self) {
         self.path = None;
     }
 }
@@ -464,7 +466,7 @@ fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(encode_hex(&sha2::Digest::finalize(hasher)))
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+pub(super) fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {

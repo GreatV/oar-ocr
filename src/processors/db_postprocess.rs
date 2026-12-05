@@ -13,7 +13,7 @@ mod db_mask;
 #[path = "db_score.rs"]
 mod db_score;
 
-use crate::processors::geometry::BoundingBox;
+use crate::processors::BoundingBox;
 use crate::processors::types::{BoxType, ImageScaleInfo, ScoreMode};
 use ndarray::Axis;
 use rayon::prelude::*;

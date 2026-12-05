@@ -15,12 +15,12 @@ struct Element<'a> {
     children: Vec<usize>,
     body: Range<usize>,
 }
-pub(crate) struct Document<'a> {
+pub struct Document<'a> {
     nodes: Vec<Element<'a>>,
     pub error: Option<String>,
 }
 #[derive(Clone, Copy)]
-pub(crate) struct Node<'a, 's> {
+pub struct Node<'a, 's> {
     doc: &'a Document<'s>,
     id: usize,
 }

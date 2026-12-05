@@ -12,8 +12,8 @@ path = "src/main.rs"
 
 [features]
 default = []
-cuda = ["oar-ocr/cuda", "oar-ocr-vl/cuda", "ort/cuda"]
-metal = ["oar-ocr/coreml", "oar-ocr-vl/metal", "ort/coreml"]
+cuda = ["oar-ocr/cuda", "oar-ocr-vl/cuda"]
+metal = ["oar-ocr/coreml", "oar-ocr-vl/metal"]
 nvml = ["dep:nvml-wrapper"]
 
 [dependencies]
@@ -24,9 +24,6 @@ image.workspace = true
 nvml-wrapper = { version = "0.13", optional = true }
 oar-ocr = { path = "..", features = ["auto-download"] }
 oar-ocr-vl = { path = "../oar-ocr-vl" }
-# Same exact pin as oar-ocr-core; used directly to verify that an explicitly
-# requested execution provider registers.
-ort.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

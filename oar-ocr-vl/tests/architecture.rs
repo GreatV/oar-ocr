@@ -59,7 +59,7 @@ fn guarded_layers_and_models_respect_module_boundaries() {
             .filter_map(|component| component.as_os_str().to_str())
             .collect();
         let owner = components.first().copied().unwrap_or_default();
-        let guarded_layer = matches!(owner, "backbones" | "pipeline" | "runtime");
+        let guarded_layer = matches!(owner, "backbones" | "document" | "pipeline" | "runtime");
         let model_owner = if owner == "models" {
             components
                 .get(1)

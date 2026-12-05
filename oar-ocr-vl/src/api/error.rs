@@ -131,3 +131,21 @@ impl From<candle_core::Error> for Error {
         }
     }
 }
+
+impl From<oar_ocr_core::core::OCRError> for Error {
+    fn from(error: oar_ocr_core::core::OCRError) -> Self {
+        match error {
+            oar_ocr_core::core::OCRError::ConfigError { message } => Self::Config { message },
+            oar_ocr_core::core::OCRError::InvalidInput { message } => {
+                Self::InvalidInput { message }
+            }
+            oar_ocr_core::core::OCRError::Io(err) => Self::Io(err),
+            oar_ocr_core::core::OCRError::ImageLoad(err) => Self::ImageLoad(err),
+            other => Self::Processing {
+                kind: ProcessingStage::ImageProcessing,
+                context: other.to_string(),
+                source: Box::new(other),
+            },
+        }
+    }
+}

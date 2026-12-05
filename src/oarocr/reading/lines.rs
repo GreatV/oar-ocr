@@ -2,8 +2,8 @@
 //!
 //! Adapted from LiteParse's ocria-nano runtime (Apache-2.0). See the NOTICE beside this file.
 use super::geometry::{Point, Quad};
+use crate::processors::raster::scalar;
 use image::{GrayImage, Luma, RgbImage, imageops};
-use oar_ocr_core::processors::raster::scalar;
 use std::collections::HashSet;
 
 fn points(q: &Quad) -> [[f32; 2]; 4] {

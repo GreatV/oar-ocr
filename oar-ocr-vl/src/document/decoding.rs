@@ -215,3 +215,47 @@ pub(crate) fn normalize_python_literals(text: &str) -> String {
     }
     output
 }
+
+/// Prompt prefix emitted before Nemotron-Parse / OpenThai Markdown completions.
+pub(crate) const NEMOTRON_PROMPT: &str =
+    "</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>";
+
+static NEMOTRON_ELEMENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?s)<x_([0-9]+(?:\.[0-9]+)?)><y_([0-9]+(?:\.[0-9]+)?)>(.*?)<x_([0-9]+(?:\.[0-9]+)?)><y_([0-9]+(?:\.[0-9]+)?)><class_([^>]+)>").unwrap()
+});
+static NEMOTRON_PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?m)^[ \t]*<x_[0-9]+(?:\.[0-9]+)?><y_[0-9]+(?:\.[0-9]+)?><class_[A-Za-z][A-Za-z_-]*>\s*(<x_[0-9]+(?:\.[0-9]+)?><y_[0-9]+(?:\.[0-9]+)?>)").unwrap()
+});
+
+pub(crate) fn prepare_nemotron_completion(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains("```") || text.contains("<class_Code>") || text.contains("<class_Formula>") {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        NEMOTRON_PREFIX.replace_all(text, "$1")
+    }
+}
+
+pub(crate) fn nemotron_elements(completion: &str) -> impl Iterator<Item = ([f64; 4], &str, &str)> {
+    let mut seen = std::collections::HashSet::new();
+    NEMOTRON_ELEMENT
+        .captures_iter(completion)
+        .filter_map(move |fields| {
+            let coords =
+                [1, 2, 4, 5].map(|i| fields[i].parse::<f64>().expect("numeric coordinate token"));
+            let body = fields.get(3).unwrap().as_str();
+            let class = fields.get(6).unwrap().as_str();
+            seen.insert((coords.map(f64::to_bits), body, class))
+                .then_some((coords, body, class))
+        })
+}
+
+/// Recover full-precision decimal coordinates from a raw Nemotron-style stream
+/// for pixel export. The public block stores normalized f32 values while the
+/// raw stream preserves every decimal digit.
+pub(crate) fn nemotron_source_boxes(raw: &str) -> Option<impl Iterator<Item = (String, [f64; 4])>> {
+    let completion = prepare_nemotron_completion(raw.strip_prefix(NEMOTRON_PROMPT)?);
+    let boxes: Vec<_> = nemotron_elements(&completion)
+        .map(|(coords, _, class)| (class.to_owned(), coords))
+        .collect();
+    Some(boxes.into_iter())
+}

@@ -199,6 +199,9 @@ macro_rules! model_specs {
     ($($model:ident => $repo:expr $(, $field:ident = $value:expr)*;)*) => {
         const MODELS: &[AnyPageParserModel] = &[$(AnyPageParserModel::$model),*];
         impl AnyPageParserModel {
+            /// Every supported page parser model in canonical listing order.
+            pub const ALL: &'static [Self] = MODELS;
+
             fn spec(self) -> ModelSpec {
                 match self {
                     $(Self::$model => ModelSpec {
@@ -672,7 +675,7 @@ impl AnyPageParser {
         };
         let revision = match source {
             DownloadSource::HuggingFace => options.revision.as_deref().or(release),
-            DownloadSource::ModelScope => options.revision.as_deref(),
+            _ => options.revision.as_deref(),
         };
         let model_dir = match pinned {
             Some((_, files)) if revision == release && source == DownloadSource::HuggingFace => {

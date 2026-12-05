@@ -6,53 +6,32 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Core types and predictors for oar-ocr"
+description = "Shared pure-Rust core types, document models, geometry, and model download utilities for oar-ocr and oar-ocr-vl"
 readme = "README.md"
 keywords = [
     "ocr",
-    "onnx",
+    "document",
     "computer-vision",
     "text-recognition",
-    "machine-learning",
 ]
 categories = ["computer-vision", "science"]
 
 [features]
-default = ["download-binaries", "simd"]
-# ONNX Runtime execution provider features
-cuda = ["ort/cuda"]
-tensorrt = ["ort/tensorrt"]
-directml = ["ort/directml"]
-coreml = ["ort/coreml"]
-webgpu = ["ort/webgpu"]
-openvino = ["ort/openvino"]
-# Auto-download ONNX Runtime binaries during build (enabled by default).
-download-binaries = ["ort/download-binaries", "ort/tls-native"]
-# Auto-download registered OCR model files at runtime from ModelScope into the
-# on-disk cache (`$OAR_HOME` or `~/.oar`), verifying each file's SHA-256.
+default = []
+# Auto-download registered OCR model files and checkpoint repository snapshots
+# into `$OAR_HOME` (default `~/.oar`), verifying file integrity.
 auto-download = ["dep:ureq", "dep:sha2"]
-# SIMD-accelerate the hot CPU kernels (image normalization, CTC argmax decode)
-# via `wide` + `multiversion`. Bit-identical to the scalar fallback.
-simd = ["dep:wide", "dep:multiversion"]
 
 [dependencies]
-clipper2-rust = "1.0.3"
 image.workspace = true
-multiversion = { version = "0.9", optional = true }
-ndarray = "0.17"
-# Pinned exactly because `ort` is pre-release and later release candidates may
-# make source-incompatible API changes on a fresh resolve.
-ort = { workspace = true, features = ["ndarray", "tracing", "copy-dylibs"] }
 rayon.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { version = "0.11", optional = true }
-thiserror = "2.0"
-tokenizers.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 ureq = { version = "3.0", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
-wide = { version = "1.6", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -14,8 +14,8 @@ pub(crate) fn model_dir(local: Option<&Path>) -> Result<PathBuf> {
     #[cfg(feature = "auto-download")]
     {
         use anyhow::Context;
-        oar_ocr_vl::download_snapshot(
-            oar_ocr_vl::DownloadSource::HuggingFace,
+        oar_ocr::download::download_snapshot(
+            oar_ocr::download::DownloadSource::HuggingFace,
             "iapp/OpenThai2.2-OCR-Text-20261127",
             Some(MODEL_REVISION),
         )

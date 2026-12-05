@@ -1,6 +1,6 @@
 # Cargo Features
 
-The root `oar-ocr` crate exposes optional Cargo features. Each feature is forwarded to `oar-ocr-core` under the same name.
+The root `oar-ocr` crate exposes optional Cargo features for ONNX Runtime execution providers, CPU SIMD kernels, model auto-downloads (forwarded to `oar-ocr-core`), and the optional Indra OCR pipeline.
 
 The Cargo feature named `default` is not an additional capability. It is a feature set that enables `download-binaries` and `simd`.
 
@@ -16,7 +16,8 @@ The Cargo feature named `default` is not an additional capability. It is a featu
 | `webgpu` | No | Execution provider | Enables the WebGPU provider on supported ONNX Runtime targets |
 | `openvino` | No | Execution provider | Enables the Intel OpenVINO provider |
 | `download-binaries` | Yes | Build setup | Downloads a compatible ONNX Runtime distribution during the build |
-| `auto-download` | No | Model management | Downloads registered OCR model files from ModelScope when first used |
+| `auto-download` | No | Model management | Downloads registered OCR model files and checkpoint snapshots when first used |
+| `indra` | No | Optional pipeline | Enables `oar_ocr::indra` (Datalab Indra OCR ONNX page reader and `.npz` n-gram language models) |
 
 ## Default Configuration
 
@@ -40,7 +41,7 @@ With default features disabled, CPU preprocessing uses scalar fallbacks. An ONNX
 
 ### `simd`
 
-`simd` accelerates two hot CPU paths in `oar-ocr-core`:
+`simd` accelerates two hot CPU paths in `oar-ocr`:
 
 - Per-pixel CHW image normalization
 - Per-timestep CTC argmax decoding
@@ -173,7 +174,7 @@ Existing files and explicit paths remain under caller control. In-memory ONNX so
 
 ## `oar-ocr-vl` needs none of this
 
-`oar-ocr-vl` is a separate, self-contained crate. It runs every model on Candle — including layout detection, through `oar_ocr_vl::PpDocLayout`, a native port of PP-DocLayoutV2/V3 — so it depends on neither `oar-ocr-core` nor ONNX Runtime, and none of the features above apply to it. All model implementations are always available; only its accelerator features are optional and both are off by default.
+`oar-ocr-vl` is a separate Candle-based crate. It runs every model on Candle — including layout detection, through `oar_ocr_vl::PpDocLayout`, a native port of PP-DocLayoutV2/V3/V4 — so it depends on zero ONNX Runtime code (sharing only pure-Rust document, geometry, and download types from `oar-ocr-core`), and none of the ONNX Runtime features above apply to it. All model implementations are always available; only its accelerator and `auto-download` features are optional and off by default.
 
 | Feature | Purpose |
 |---|---|

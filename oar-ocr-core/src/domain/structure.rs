@@ -1508,7 +1508,7 @@ layout_labels! {
     /// Abstract section
     Abstract => "text", "abstract";
     /// Image or figure
-    Image => "visual", "image" | "figure";
+    Image => "visual", "image" | "figure" | "picture";
     /// Table
     Table => "table", "table";
     /// Chart or graph
@@ -1524,17 +1524,17 @@ layout_labels! {
     /// Combined figure/table/chart title (PP-DocLayout)
     FigureTableChartTitle => "caption", "figure_table_chart_title" | "caption";
     /// Page header
-    Header => "header", "header";
+    Header => "header", "header" | "page-header";
     /// Header image
     HeaderImage => "header", "header_image";
     /// Page footer
-    Footer => "footer", "footer";
+    Footer => "footer", "footer" | "page-footer";
     /// Footer image
     FooterImage => "footer", "footer_image";
     /// Footnote
     Footnote => "footer", "footnote" | "vision_footnote";
     /// Stamp or official seal
-    Seal => "special", "seal";
+    Seal => "special", "seal" | "stamp";
     /// Page number
     Number => "special", "number";
     /// Reference section

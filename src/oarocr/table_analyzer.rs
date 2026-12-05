@@ -13,16 +13,16 @@
 //!       cells happens downstream in `stitch_layout_elements`. Detected cell boxes
 //!       are carried on the result (in page coordinates) for that later matching.
 
-use oar_ocr_core::core::OCRError;
-use oar_ocr_core::domain::structure::{
+use crate::core::OCRError;
+use crate::domain::structure::{
     LayoutElement, LayoutElementType, TableCell, TableResult, TableType,
 };
-use oar_ocr_core::predictors::{
+use crate::predictors::{
     DocumentOrientationPredictor, TableCellDetectionPredictor, TableClassificationPredictor,
     TableStructureRecognitionPredictor,
 };
-use oar_ocr_core::processors::BoundingBox;
-use oar_ocr_core::utils::BBoxCrop;
+use crate::processors::BoundingBox;
+use crate::utils::BBoxCrop;
 use std::collections::HashMap;
 
 /// HTML structure tokens paired with the row-major cell ordering implied by those tokens.

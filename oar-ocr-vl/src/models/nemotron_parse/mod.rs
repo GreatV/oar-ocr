@@ -6,8 +6,6 @@ mod position;
 mod processing;
 mod vision;
 
-pub(crate) use parser::source_boxes;
-
 use crate::{
     AnyPageParserOptions, Error, PageDocument, PageParser,
     runtime::{
@@ -38,7 +36,7 @@ pub(crate) const INFERENCE_FILES: &[&str] = &[
     "TOKENIZER_ATTRIBUTION.md",
 ];
 
-const PROMPT: &str = "</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>";
+use crate::document::decoding::NEMOTRON_PROMPT as PROMPT;
 
 #[derive(Deserialize)]
 struct ModelConfig {

@@ -10,7 +10,7 @@ use std::sync::Arc;
 /// bytes (e.g. from `include_bytes!` or decrypted at runtime):
 ///
 /// ```
-/// use oar_ocr_core::core::ModelSource;
+/// use oar_ocr::core::ModelSource;
 ///
 /// let from_path: ModelSource = "det.onnx".into();
 /// let from_bytes: ModelSource = vec![0u8; 4].into();

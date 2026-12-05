@@ -66,8 +66,8 @@ pub(crate) fn model_dir(local: Option<&Path>, math: bool) -> Result<PathBuf> {
     resolve_dir(local, math, || {
         #[cfg(feature = "auto-download")]
         {
-            oar_ocr_vl::download_snapshot(
-                oar_ocr_vl::DownloadSource::HuggingFace,
+            oar_ocr::download::download_snapshot(
+                oar_ocr::download::DownloadSource::HuggingFace,
                 "datalab-to/indra-ocr",
                 Some(MODEL_REVISION),
             )

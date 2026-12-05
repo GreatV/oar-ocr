@@ -5,11 +5,11 @@ use super::{
     order, recognition,
 };
 use crate::oarocr::{EdgeProcessor, TextCroppingProcessor};
-use image::RgbImage;
-use oar_ocr_core::{
+use crate::{
     core::OCRError,
     processors::{BoundingBox, quad_box_order},
 };
+use image::RgbImage;
 use std::{ops::Range, sync::Arc};
 
 pub(super) fn quad(b: &BoundingBox) -> Quad {
