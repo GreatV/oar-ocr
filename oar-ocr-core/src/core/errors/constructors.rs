@@ -216,6 +216,16 @@ impl OCRError {
         }
     }
 
+    /// Wraps an inference session error.
+    pub fn session(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Session(Box::new(error))
+    }
+
+    /// Wraps a tensor shape or layout error.
+    pub fn tensor(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Tensor(Box::new(error))
+    }
+
     /// Creates an OCRError for tensor operations with detailed shape information.
     ///
     /// # Arguments

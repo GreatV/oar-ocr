@@ -9,16 +9,16 @@ use super::builder_utils::{
     resolve_model_path, resolve_model_source,
 };
 use super::reading;
-use oar_ocr_core::core::ModelSource;
-use oar_ocr_core::core::config::OrtSessionConfig;
-use oar_ocr_core::core::errors::OCRError;
-use oar_ocr_core::models::classification::{LineRouterModel, ThaiNineModel};
-use oar_ocr_core::predictors::{
+use crate::core::ModelSource;
+use crate::core::config::OrtSessionConfig;
+use crate::core::errors::OCRError;
+use crate::models::classification::{LineRouterModel, ThaiNineModel};
+use crate::predictors::{
     DocumentOrientationPredictor, DocumentRectificationPredictor, TextDetectionConfig,
     TextDetectionPredictor, TextLineOrientationPredictor, TextRecognitionConfig,
     TextRecognitionPredictor,
 };
-use oar_ocr_core::processors::BoundingBox;
+use crate::processors::BoundingBox;
 use reading::options::PageStages;
 pub use reading::options::{
     CropStrategy, CtcDecoding, DbGeometry, DetectionPreprocessing, PageOrientation, ReadingOrder,

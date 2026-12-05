@@ -1,6 +1,6 @@
 use crate::processors::contours::{Contour, find_contours};
-use crate::processors::geometry::{BoundingBox, MinAreaRect, Point};
 use crate::processors::types::ScoreMode;
+use crate::processors::{BoundingBox, MinAreaRect, Point};
 use clipper2_rust::{
     clipper::inflate_paths_d,
     core::{PathD, PathsD, PointD, area},

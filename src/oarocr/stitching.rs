@@ -11,11 +11,11 @@
 //! 3. **Reading order**: Elements are assigned `order_index` based on spatial sorting
 //! 4. **Orphan handling**: Unmatched OCR regions create new text elements
 
-use crate::oarocr::TextRegion;
-use oar_ocr_core::domain::structure::{
+use crate::domain::structure::{
     FormulaResult, LayoutElement, LayoutElementType, StructureResult, TableCell, TableResult,
 };
-use oar_ocr_core::processors::{BoundingBox, create_expanded_ocr_for_table, parse_cell_grid_info};
+use crate::oarocr::TextRegion;
+use crate::processors::{BoundingBox, create_expanded_ocr_for_table, parse_cell_grid_info};
 use std::cmp::Ordering;
 
 /// Source of an OCR region reference, distinguishing between regions that were
@@ -1148,7 +1148,7 @@ impl ResultStitcher {
         _text_regions: &mut Vec<TextRegion>,
         _cfg: &StitchConfig,
     ) {
-        use oar_ocr_core::domain::structure::LayoutElementType;
+        use crate::domain::structure::LayoutElementType;
 
         let mut inline_formula_indices: Vec<usize> = Vec::new();
 
@@ -1504,7 +1504,7 @@ impl ResultStitcher {
         page_width: f32,
         page_height: f32,
     ) {
-        use oar_ocr_core::processors::layout_sorting::{SortableElement, sort_layout_enhanced};
+        use crate::processors::layout_sorting::{SortableElement, sort_layout_enhanced};
 
         if elements.is_empty() {
             return;
@@ -1551,7 +1551,7 @@ fn is_non_break_line_end_punctuation(c: char) -> bool {
 mod tests {
     use super::*;
     use crate::oarocr::TextRegion;
-    use oar_ocr_core::processors::BoundingBox;
+    use crate::processors::BoundingBox;
 
     fn make_region(bbox: BoundingBox, text: &str) -> TextRegion {
         TextRegion {

@@ -1,5 +1,5 @@
-use oar_ocr_core::core::config::{ModelInferenceConfig, OrtSessionConfig};
-use oar_ocr_core::core::inference::{OrtInfer, initialize_ort_environment, set_ort_environment};
+use oar_ocr::core::config::{ModelInferenceConfig, OrtSessionConfig};
+use oar_ocr::core::inference::{OrtInfer, initialize_ort_environment, set_ort_environment};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},

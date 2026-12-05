@@ -14,13 +14,11 @@ use imageproc::drawing::{
     draw_text_mut,
 };
 use imageproc::rect::Rect;
+use oar_ocr::core::OcrResult;
+use oar_ocr::core::errors::OCRError;
+use oar_ocr::domain::structure::{LayoutElement, LayoutElementType, StructureResult, TableResult};
 use oar_ocr::oarocr::{OAROCRResult, TextRegion};
-use oar_ocr_core::core::OcrResult;
-use oar_ocr_core::core::errors::OCRError;
-use oar_ocr_core::domain::structure::{
-    LayoutElement, LayoutElementType, StructureResult, TableResult,
-};
-use oar_ocr_core::processors::BoundingBox;
+use oar_ocr::processors::BoundingBox;
 use std::path::Path;
 use tracing::{debug, info, warn};
 

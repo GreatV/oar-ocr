@@ -87,7 +87,7 @@ impl TensorOutput {
                     });
                 }
 
-                Array2::from_shape_vec((dim0, dim1), data).map_err(OCRError::Tensor)
+                Array2::from_shape_vec((dim0, dim1), data).map_err(OCRError::tensor)
             }
             TensorOutput::I64 { .. } => Err(OCRError::InvalidInput {
                 message: "Expected f32 tensor, got i64".to_string(),
@@ -124,7 +124,7 @@ impl TensorOutput {
                     });
                 }
 
-                Array3::from_shape_vec((dim0, dim1, dim2), data).map_err(OCRError::Tensor)
+                Array3::from_shape_vec((dim0, dim1, dim2), data).map_err(OCRError::tensor)
             }
             TensorOutput::I64 { .. } => Err(OCRError::InvalidInput {
                 message: "Expected f32 tensor, got i64".to_string(),
@@ -162,7 +162,7 @@ impl TensorOutput {
                     });
                 }
 
-                Array4::from_shape_vec((dim0, dim1, dim2, dim3), data).map_err(OCRError::Tensor)
+                Array4::from_shape_vec((dim0, dim1, dim2, dim3), data).map_err(OCRError::tensor)
             }
             TensorOutput::I64 { .. } => Err(OCRError::InvalidInput {
                 message: "Expected f32 tensor, got i64".to_string(),
@@ -187,7 +187,7 @@ impl TensorOutput {
                     });
                 }
 
-                ArrayD::from_shape_vec(dims, data).map_err(OCRError::Tensor)
+                ArrayD::from_shape_vec(dims, data).map_err(OCRError::tensor)
             }
             TensorOutput::I64 { .. } => Err(OCRError::InvalidInput {
                 message: "Expected f32 tensor, got i64".to_string(),
@@ -223,7 +223,7 @@ impl TensorOutput {
                     });
                 }
 
-                Array2::from_shape_vec((dim0, dim1), data).map_err(OCRError::Tensor)
+                Array2::from_shape_vec((dim0, dim1), data).map_err(OCRError::tensor)
             }
             TensorOutput::F32 { .. } => Err(OCRError::InvalidInput {
                 message: "Expected i64 tensor, got f32".to_string(),
@@ -260,7 +260,7 @@ impl TensorOutput {
                     });
                 }
 
-                Array3::from_shape_vec((dim0, dim1, dim2), data).map_err(OCRError::Tensor)
+                Array3::from_shape_vec((dim0, dim1, dim2), data).map_err(OCRError::tensor)
             }
             TensorOutput::F32 { .. } => Err(OCRError::InvalidInput {
                 message: "Expected i64 tensor, got f32".to_string(),

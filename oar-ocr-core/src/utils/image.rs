@@ -46,6 +46,12 @@ pub fn load_image<P: AsRef<Path>>(path: P) -> Result<RgbImage, OCRError> {
     Ok(dynamic_to_rgb(img))
 }
 
+/// Decodes an image from in-memory bytes and converts it to `RgbImage`.
+pub fn load_image_from_memory(bytes: &[u8]) -> Result<RgbImage, OCRError> {
+    let img = image::load_from_memory(bytes).map_err(OCRError::ImageLoad)?;
+    Ok(dynamic_to_rgb(img))
+}
+
 /// Loads multiple images from file paths and converts them to `RgbImage`.
 pub fn load_images<P: AsRef<Path> + Send + Sync>(paths: &[P]) -> Result<Vec<RgbImage>, OCRError> {
     const PARALLEL_THRESHOLD: usize = 4;
@@ -57,7 +63,9 @@ pub fn load_images<P: AsRef<Path> + Send + Sync>(paths: &[P]) -> Result<Vec<RgbI
     }
 }
 
-fn open_image_any_format(path: &Path) -> Result<DynamicImage, ImageError> {
+/// Opens and decodes an image from disk by sniffing its content format rather
+/// than relying on the filename extension.
+pub fn open_image_any_format(path: &Path) -> Result<DynamicImage, ImageError> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let reader = ImageReader::new(reader).with_guessed_format()?;

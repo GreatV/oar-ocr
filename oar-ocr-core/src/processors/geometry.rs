@@ -36,7 +36,7 @@ impl Point {
 }
 
 /// A bounding box represented by a collection of points.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoundingBox {
     /// The points that define the bounding box.
     pub points: Vec<Point>,
@@ -171,6 +171,18 @@ impl BoundingBox {
             }
         }
         m
+    }
+
+    /// Returns the width of the axis-aligned bounding box (`x_max - x_min`).
+    #[inline]
+    pub fn width(&self) -> f32 {
+        self.x_max() - self.x_min()
+    }
+
+    /// Returns the height of the axis-aligned bounding box (`y_max - y_min`).
+    #[inline]
+    pub fn height(&self) -> f32 {
+        self.y_max() - self.y_min()
     }
 
     /// Computes the convex hull of the bounding box using Andrew's monotone chain algorithm.
@@ -983,123 +995,6 @@ impl MinAreaRect {
     /// The length of the shorter side.
     pub fn min_side(&self) -> f32 {
         self.width.min(self.height)
-    }
-}
-
-/// A buffer for processing scanlines in polygon rasterization.
-pub(crate) struct ScanlineBuffer {
-    /// Intersections of the scanline with polygon edges.
-    pub(crate) intersections: Vec<f32>,
-}
-
-impl ScanlineBuffer {
-    /// Creates a new scanline buffer with the specified capacity.
-    ///
-    /// # Arguments
-    ///
-    /// * `max_polygon_points` - The maximum number of polygon points, used to pre-allocate memory.
-    ///
-    /// # Returns
-    ///
-    /// A new `ScanlineBuffer` instance.
-    pub(crate) fn new(max_polygon_points: usize) -> Self {
-        Self {
-            intersections: Vec::with_capacity(max_polygon_points),
-        }
-    }
-
-    /// Processes a scanline by finding intersections with polygon edges and accumulating scores.
-    ///
-    /// # Arguments
-    ///
-    /// * `y` - The y-coordinate of the scanline.
-    /// * `bbox` - The bounding box representing the polygon.
-    /// * `start_x` - The starting x-coordinate for processing.
-    /// * `end_x` - The ending x-coordinate for processing.
-    /// * `pred` - A 2D array of prediction scores.
-    ///
-    /// # Returns
-    ///
-    /// A tuple containing:
-    /// * The accumulated line score
-    /// * The number of pixels processed
-    pub(crate) fn process_scanline(
-        &mut self,
-        y: f32,
-        bbox: &BoundingBox,
-        start_x: usize,
-        end_x: usize,
-        pred: &ndarray::ArrayView2<f32>,
-    ) -> (f32, usize) {
-        // Clear previous intersections
-        self.intersections.clear();
-
-        // Find intersections of the scanline with polygon edges
-        let n = bbox.points.len();
-        for i in 0..n {
-            let j = (i + 1) % n;
-            let p1 = &bbox.points[i];
-            let p2 = &bbox.points[j];
-
-            // Check if the edge crosses the scanline
-            if ((p1.y <= y && y < p2.y) || (p2.y <= y && y < p1.y))
-                && (p2.y - p1.y).abs() > f32::EPSILON
-            {
-                let x = p1.x + (y - p1.y) * (p2.x - p1.x) / (p2.y - p1.y);
-                self.intersections.push(x);
-            }
-        }
-
-        // Sort intersections by x-coordinate
-        self.intersections
-            .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-        let mut line_score = 0.0;
-        let mut line_pixels = 0;
-
-        // The scanline row `y` is fixed across all segments, so fetch it once and
-        // sum each in-bounds segment over a contiguous slice rather than indexing
-        // `pred[[y, x]]` per pixel (a strided 2-D lookup with a bounds check each
-        // time). Accumulation remains a sequential left-to-right `+=` into
-        // `line_score`, in the same order as before, so the result is
-        // bit-identical — which matters because the score is compared against
-        // `box_thresh`. (Note: an explicit SIMD reduction would reassociate the
-        // additions and could perturb scores near the threshold, so it is
-        // deliberately avoided here.)
-        let yi = y as usize;
-        let height = pred.shape()[0];
-        let width = pred.shape()[1];
-        if yi < height {
-            let row = pred.row(yi);
-            let row_slice = row.as_slice();
-            for chunk in self.intersections.chunks(2) {
-                if chunk.len() == 2 {
-                    let x1 = chunk[0].max(start_x as f32) as usize;
-                    let x2 = chunk[1].min(end_x as f32) as usize;
-
-                    if x1 < x2 && x1 >= start_x && x2 <= end_x {
-                        let x_end = x2.min(width);
-                        if x1 < x_end {
-                            match row_slice {
-                                Some(s) => {
-                                    for &v in &s[x1..x_end] {
-                                        line_score += v;
-                                    }
-                                }
-                                None => {
-                                    for x in x1..x_end {
-                                        line_score += row[x];
-                                    }
-                                }
-                            }
-                            line_pixels += x_end - x1;
-                        }
-                    }
-                }
-            }
-        }
-
-        (line_score, line_pixels)
     }
 }
 

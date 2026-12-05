@@ -51,13 +51,10 @@ mod order;
 mod recognize;
 mod rtl;
 
-pub(crate) use layout::median_f64;
-pub(crate) use order::{is_digit, median_f32};
-
+use crate::core::OCRError;
+use crate::core::config::{ModelInferenceConfig, OrtSessionConfig};
+use crate::core::inference::OrtInfer;
 use image::{GrayImage, RgbImage};
-use oar_ocr_core::core::OCRError;
-use oar_ocr_core::core::config::{ModelInferenceConfig, OrtSessionConfig};
-use oar_ocr_core::core::inference::OrtInfer;
 use ort::session::{SessionInputValue, SessionOutputs};
 use ort::value::Tensor;
 use rayon::prelude::*;
@@ -470,10 +467,10 @@ impl IndraPage {
     pub fn to_doclang(&self) -> String {
         let mut xml = String::from("<doclang>");
         let mut push = |label: &str, bbox, text: &str| {
-            oar_ocr_core::domain::doclang::push_block(
+            crate::domain::doclang::push_block(
                 &mut xml,
                 label,
-                oar_ocr_core::domain::doclang::normalize(bbox, self.width, self.height),
+                crate::domain::doclang::normalize(bbox, self.width, self.height),
                 text,
             )
         };
@@ -1505,7 +1502,7 @@ mod tests {
 
     #[test]
     fn parallel_pages_match_sequential() {
-        use oar_ocr_core::core::config::OrtExecutionProvider;
+        use crate::core::config::OrtExecutionProvider;
 
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("models/datalab-to/indra-ocr-v1.1.0");
         if !dir.join("meta.json").is_file() {

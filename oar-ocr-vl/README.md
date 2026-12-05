@@ -1,6 +1,6 @@
 # oar-ocr-vl
 
-Parse document images in Rust with [Candle](https://github.com/huggingface/candle). Choose a model that reads whole pages or combine a layout detector with a crop recognizer. The crate runs independently of ONNX Runtime and `oar-ocr-core`.
+Parse document images in Rust with [Candle](https://github.com/huggingface/candle). Choose a model that reads whole pages or combine a layout detector with a crop recognizer. The crate runs independently of ONNX Runtime and shares pure-Rust document, geometry, and download utilities from `oar-ocr-core`.
 
 ## Supported Models
 

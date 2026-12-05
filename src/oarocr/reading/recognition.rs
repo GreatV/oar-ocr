@@ -5,12 +5,12 @@ use super::{
     text,
 };
 use super::{CtcDecoding, RecognitionPreprocessing};
-use image::{RgbImage, imageops};
-use oar_ocr_core::{
+use crate::{
     core::OCRError,
     predictors::TextRecognitionPredictor,
     processors::{BoundingBox, raster},
 };
+use image::{RgbImage, imageops};
 use std::sync::Arc;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 impl OAROCR {
@@ -80,7 +80,7 @@ impl OAROCR {
             CropStrategy::PerspectiveCubic => Ok(geometry::crop(img, q)),
             CropStrategy::UprightCubic => Ok(super::lines::crop(img, q)),
             CropStrategy::Standard => {
-                oar_ocr_core::utils::get_rotate_crop_image(img, &super::as_bbox(q).points)
+                crate::utils::get_rotate_crop_image(img, &super::as_bbox(q).points)
             }
         }
     }
@@ -263,7 +263,7 @@ pub(super) fn words(read: &Reading, q: &Quad, back: &Transform, thai: bool) -> V
         (tokens.last().unwrap().last().unwrap().right - tokens[0][0].left)
             / tokens.iter().map(Vec::len).sum::<usize>() as f64
     } else {
-        crate::indra::median_f64(&mut steps)
+        crate::utils::math::median_f64(&mut steps)
     };
     let mut words = Vec::new();
     for (i, t) in tokens.iter().enumerate() {

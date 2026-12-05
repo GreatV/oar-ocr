@@ -2,10 +2,7 @@ use crate::manifest::{Case, Kind, model_source};
 use anyhow::{Context, Result, bail, ensure};
 use image::RgbImage;
 use oar_ocr::{
-    core::{
-        config::{OrtExecutionProvider, OrtSessionConfig},
-        inference::initialize_ort_environment,
-    },
+    core::config::{OrtExecutionProvider, OrtSessionConfig},
     oarocr::{OAROCR, OAROCRBuilder, OARStructure, OARStructureBuilder},
 };
 use oar_ocr_vl::{
@@ -232,7 +229,6 @@ impl Pipeline {
 }
 
 fn ort_config(case: &Case) -> Result<OrtSessionConfig> {
-    let _environment = initialize_ort_environment()?;
     if case.device == "auto" {
         return Ok(OrtSessionConfig::auto()
             .with_intra_threads(case.options.cpu_threads())
@@ -244,11 +240,11 @@ fn ort_config(case: &Case) -> Result<OrtSessionConfig> {
     }
     #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
     {
-        let (config, strict) = match case.device.as_str() {
+        let config = match case.device.as_str() {
             #[cfg(feature = "cuda")]
             value if value.starts_with("cuda:") => {
                 let ordinal = value[5..].parse::<i32>()?;
-                let config = config.with_execution_providers(vec![
+                config.with_execution_providers(vec![
                     OrtExecutionProvider::CUDA {
                         device_id: Some(ordinal),
                         gpu_mem_limit: None,
@@ -257,38 +253,20 @@ fn ort_config(case: &Case) -> Result<OrtSessionConfig> {
                         cudnn_conv_use_max_workspace: None,
                     },
                     OrtExecutionProvider::CPU,
-                ]);
-                (
-                    config,
-                    ort::ep::CUDA::default()
-                        .with_device_id(ordinal)
-                        .build()
-                        .error_on_failure(),
-                )
+                ])
             }
             #[cfg(all(feature = "metal", target_os = "macos"))]
-            "metal" => {
-                let config = config.with_execution_providers(vec![
-                    OrtExecutionProvider::CoreML {
-                        ane_only: None,
-                        subgraphs: None,
-                    },
-                    OrtExecutionProvider::CPU,
-                ]);
-                (
-                    config,
-                    ort::ep::CoreML::default().build().error_on_failure(),
-                )
-            }
+            "metal" => config.with_execution_providers(vec![
+                OrtExecutionProvider::CoreML {
+                    ane_only: None,
+                    subgraphs: None,
+                },
+                OrtExecutionProvider::CPU,
+            ]),
             value => bail!("device {value} requires its matching accelerator feature and platform"),
         };
         // A benchmark must not silently label a CPU fallback as an accelerator run.
-        let builder = ort::session::Session::builder(&_environment)?
-            .with_intra_threads(1)
-            .map_err(ort::Error::<()>::from)?;
-        builder
-            .with_execution_providers([strict])
-            .map_err(ort::Error::<()>::from)?;
+        config.verify_execution_providers()?;
         Ok(config)
     }
     #[cfg(not(any(feature = "cuda", all(feature = "metal", target_os = "macos"))))]

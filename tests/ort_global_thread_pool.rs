@@ -1,4 +1,4 @@
-use oar_ocr_core::core::inference::{OrtGlobalThreadPoolOptions, load_session};
+use oar_ocr::core::inference::{OrtGlobalThreadPoolOptions, load_session};
 
 // This integration binary starts with a fresh process-wide ORT environment.
 #[test]

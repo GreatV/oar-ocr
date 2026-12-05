@@ -42,7 +42,7 @@ impl Topk {
     ///
     /// ```rust,no_run
     /// use std::collections::HashMap;
-    /// use oar_ocr_core::utils::topk::Topk;
+    /// use oar_ocr::utils::topk::Topk;
     ///
     /// let mut class_map = HashMap::new();
     /// class_map.insert(0, "cat".to_string());
@@ -59,7 +59,7 @@ impl Topk {
     /// # Examples
     ///
     /// ```rust,no_run
-    /// use oar_ocr_core::utils::topk::Topk;
+    /// use oar_ocr::utils::topk::Topk;
     ///
     /// let topk = Topk::without_class_names();
     /// ```
@@ -78,7 +78,7 @@ impl Topk {
     /// # Examples
     ///
     /// ```rust,no_run
-    /// use oar_ocr_core::utils::topk::Topk;
+    /// use oar_ocr::utils::topk::Topk;
     ///
     /// let class_names = vec!["cat".to_string(), "dog".to_string(), "bird".to_string()];
     /// let topk = Topk::from_class_names(class_names);
@@ -104,9 +104,9 @@ impl Topk {
     /// # Examples
     ///
     /// ```rust,no_run
-    /// use oar_ocr_core::utils::topk::Topk;
+    /// use oar_ocr::utils::topk::Topk;
     ///
-    /// # fn main() -> Result<(), oar_ocr_core::core::OCRError> {
+    /// # fn main() -> Result<(), oar_ocr::core::OCRError> {
     /// let topk = Topk::without_class_names();
     /// let predictions = vec![
     ///     vec![0.1, 0.8, 0.1],  // Prediction 1: class 1 has highest score

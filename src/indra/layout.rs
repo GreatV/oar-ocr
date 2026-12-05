@@ -98,15 +98,7 @@ fn rows(boxes: &[[f32; 4]]) -> Vec<Vec<usize>> {
     rows
 }
 
-pub(crate) fn median_f64(values: &mut [f64]) -> f64 {
-    values.sort_by(f64::total_cmp);
-    let n = values.len();
-    if n % 2 == 1 {
-        values[n / 2]
-    } else {
-        (values[n / 2 - 1] + values[n / 2]) / 2.0
-    }
-}
+pub(super) use crate::utils::math::median_f64;
 
 /// Joins the line rows of wrapped cells into one table row: a gap under half
 /// the median row gap and 0.6 line heights, with fewer lines than the row

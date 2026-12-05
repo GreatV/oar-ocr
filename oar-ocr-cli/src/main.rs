@@ -30,45 +30,6 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const PARSERS: &[AnyPageParserModel] = &[
-    AnyPageParserModel::GraniteDoclingV2_2B,
-    AnyPageParserModel::HpdParsing,
-    AnyPageParserModel::HunyuanOcr,
-    AnyPageParserModel::JinaOcr,
-    AnyPageParserModel::MinerU2509,
-    AnyPageParserModel::MinerUPro,
-    AnyPageParserModel::MinerUDiffusion,
-    AnyPageParserModel::MiniCpmOcr,
-    AnyPageParserModel::MonkeyOcrV2S,
-    AnyPageParserModel::MonkeyOcrV2B,
-    AnyPageParserModel::Nemotron35Parse,
-    AnyPageParserModel::OpenThaiMarkdown,
-    AnyPageParserModel::OpenThai22Markdown,
-    AnyPageParserModel::Ocria,
-    AnyPageParserModel::OvisOcr2,
-    AnyPageParserModel::OvisOcr3,
-    AnyPageParserModel::Oxr,
-    AnyPageParserModel::WeVisDoc2B,
-    AnyPageParserModel::WeVisDoc4B,
-    AnyPageParserModel::XiaomiOcr,
-    AnyPageParserModel::PaddleOcrVl,
-    AnyPageParserModel::PaddleOcrVl1_5,
-    AnyPageParserModel::PaddleOcrVl1_6,
-    AnyPageParserModel::PaddleOcrVl1_8,
-    AnyPageParserModel::GlmOcr,
-    AnyPageParserModel::TeleOcr,
-    AnyPageParserModel::UnlimitedOcr2,
-    AnyPageParserModel::YoutuParsingOmni,
-    AnyPageParserModel::VenusOcr,
-    AnyPageParserModel::LightOnOcr3_0_8B,
-    AnyPageParserModel::LightOnOcr3_1B,
-    AnyPageParserModel::LightOnOcr3_4B,
-    AnyPageParserModel::InfinityParser2Flash,
-    AnyPageParserModel::TyphoonOcr2_0_8B,
-    AnyPageParserModel::TyphoonOcr2_2B,
-    AnyPageParserModel::ChandraOcr2,
-];
-
 // Match the largest default image batch while bounding rendered page memory.
 const PAGE_BATCH_SIZE: usize = 8;
 
@@ -81,11 +42,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     // Candle reads this on every CPU matmul and otherwise re-reads /proc/cpuinfo.
     if std::env::var_os("RAYON_NUM_THREADS").is_none() {
-        let threads = if matches!(&cli.command, Command::Parse(_)) {
-            default_cpu_threads()
-        } else {
-            4
-        };
+        let threads = default_cpu_threads();
         // SAFETY: The process is still single-threaded.
         unsafe { std::env::set_var("RAYON_NUM_THREADS", threads.to_string()) };
     }
@@ -109,7 +66,7 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<()> {
     if matches!(&cli.command, Command::Parse(args) if args.list_models) {
-        for model in PARSERS {
+        for model in AnyPageParserModel::ALL {
             println!("{model}");
         }
         return Ok(());
@@ -546,9 +503,9 @@ fn ort_device(device: &str, verbose: bool) -> Result<OrtSessionConfig> {
         }
         _ => bail!("unsupported device; use auto, cpu, cuda:N, or metal"),
     };
-    #[cfg(any(feature = "cuda", feature = "metal", feature = "coreml"))]
     if device != "auto" && device != "cpu" {
-        probe_classic_device(device)
+        config
+            .verify_execution_providers()
             .context("could not initialize the requested accelerator; verify its driver/runtime installation or use --device cpu")?;
     }
     Ok(if verbose {
@@ -556,28 +513,6 @@ fn ort_device(device: &str, verbose: bool) -> Result<OrtSessionConfig> {
     } else {
         config
     })
-}
-
-#[cfg(any(feature = "cuda", feature = "metal", feature = "coreml"))]
-fn probe_classic_device(device: &str) -> Result<()> {
-    let environment = oar_ocr::core::inference::initialize_ort_environment()?;
-    let provider = match device {
-        #[cfg(feature = "cuda")]
-        cuda if cuda.starts_with("cuda:") => ort::ep::CUDA::default()
-            .with_device_id(cuda[5..].parse()?)
-            .build()
-            .error_on_failure(),
-        #[cfg(any(feature = "metal", feature = "coreml"))]
-        "metal" => ort::ep::CoreML::default().build().error_on_failure(),
-        _ => bail!("device requires its corresponding accelerator feature"),
-    };
-    let builder = ort::session::Session::builder(&environment)?
-        .with_intra_threads(1)
-        .map_err(ort::Error::<()>::from)?;
-    builder
-        .with_execution_providers([provider])
-        .map_err(ort::Error::<()>::from)?;
-    Ok(())
 }
 
 fn load_parser(

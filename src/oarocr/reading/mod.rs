@@ -11,14 +11,14 @@ use super::{
     CropStrategy, CtcDecoding, DbGeometry, OAROCR, PageOrientation, ReadingOrder,
     RecognitionPreprocessing, SecondaryRouting, TextPostprocessing,
 };
+use crate::models::classification::ThaiNineModel;
 use crate::oarocr::{TextRegion, processors::scripts::is_junk, processors::thai as text};
-use geometry::{Quad, Transform};
-use image::{RgbImage, imageops};
-use oar_ocr_core::models::classification::ThaiNineModel;
-use oar_ocr_core::{
+use crate::{
     core::OCRError,
     processors::{BoundingBox, CtcFrame, Point as BoxPoint},
 };
+use geometry::{Quad, Transform};
+use image::{RgbImage, imageops};
 use std::{collections::HashMap, sync::Arc};
 
 pub(super) const IDENTITY: Transform = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
@@ -104,7 +104,7 @@ impl OAROCR {
             .filter(|r| r.text.chars().count() >= 2)
             .map(|r| r.confidence)
             .collect();
-        if scores.len() < 3 || crate::indra::median_f64(&mut scores) >= 0.8 {
+        if scores.len() < 3 || crate::utils::math::median_f64(&mut scores) >= 0.8 {
             return Ok(false);
         }
         let mut ids: Vec<_> = (0..page.boxes.len())
@@ -237,7 +237,7 @@ impl OAROCR {
             rotation = 180;
             page = self.read_page(&img, self.detect_text_boxes(&img)?)?;
         }
-        let back = oar_ocr_core::processors::raster::scalar::invert_homography(&forward)
+        let back = crate::processors::raster::scalar::invert_homography(&forward)
             .expect("page rotations are invertible");
         let (regions, rows) = self.finish_page(&img, page, &back)?;
         Ok((regions, rows, rotation))

@@ -152,9 +152,9 @@ pub enum OCRError {
         actual: usize,
     },
 
-    /// Error from the ONNX Runtime session.
+    /// Error from the inference runtime session.
     #[error(transparent)]
-    Session(#[from] ort::Error),
+    Session(Box<dyn std::error::Error + Send + Sync>),
 
     /// Error from tensor operations with detailed context.
     #[error(
@@ -174,9 +174,9 @@ pub enum OCRError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
-    /// Error from basic tensor operations (fallback for ndarray errors).
+    /// Error from basic tensor operations.
     #[error("tensor operation: {0}")]
-    Tensor(#[from] ndarray::ShapeError),
+    Tensor(#[source] Box<dyn std::error::Error + Send + Sync>),
 
     /// IO error.
     #[error("io: {0}")]

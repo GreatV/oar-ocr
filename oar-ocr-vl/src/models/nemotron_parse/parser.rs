@@ -1,51 +1,13 @@
 //! Coordinate pairs enclose literal element bodies; the class follows the closing pair.
 use crate::{
     DocumentBlock, PageDocument, ParseDiagnostic,
+    document::decoding::{nemotron_elements, prepare_nemotron_completion},
     render::{markdown::native_chart, table::latex, text::normalize_printed_text},
 };
 use regex::{Captures, Regex};
-use std::{borrow::Cow, collections::HashSet, sync::LazyLock};
+use std::{borrow::Cow, sync::LazyLock};
 
-static ELEMENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)<x_([0-9]+(?:\.[0-9]+)?)><y_([0-9]+(?:\.[0-9]+)?)>(.*?)<x_([0-9]+(?:\.[0-9]+)?)><y_([0-9]+(?:\.[0-9]+)?)><class_([^>]+)>").unwrap()
-});
-static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*<x_[0-9]+(?:\.[0-9]+)?><y_[0-9]+(?:\.[0-9]+)?><class_[A-Za-z][A-Za-z_-]*>\s*(<x_[0-9]+(?:\.[0-9]+)?><y_[0-9]+(?:\.[0-9]+)?>)").unwrap()
-});
 static MARKERS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<(?:x|y|class)_[^>]+>").unwrap());
-
-fn coordinates(fields: &Captures<'_>) -> [f64; 4] {
-    [1, 2, 4, 5].map(|i| fields[i].parse::<f64>().expect("numeric coordinate token"))
-}
-
-fn prepare_completion(text: &str) -> Cow<'_, str> {
-    if text.contains("```") || text.contains("<class_Code>") || text.contains("<class_Formula>") {
-        Cow::Borrowed(text)
-    } else {
-        PREFIX.replace_all(text, "$1")
-    }
-}
-
-fn elements(completion: &str) -> impl Iterator<Item = ([f64; 4], &str, &str)> {
-    let mut seen = HashSet::new();
-    ELEMENT.captures_iter(completion).filter_map(move |fields| {
-        let coords = coordinates(&fields);
-        let body = fields.get(3).unwrap().as_str();
-        let class = fields.get(6).unwrap().as_str();
-        seen.insert((coords.map(f64::to_bits), body, class))
-            .then_some((coords, body, class))
-    })
-}
-
-/// Recover the checkpoint's decimal coordinates for pixel export. The public
-/// block stores normalized f32 values while the raw stream preserves every digit.
-pub(crate) fn source_boxes(raw: &str) -> Option<impl Iterator<Item = (String, [f64; 4])>> {
-    let completion = prepare_completion(raw.strip_prefix(super::PROMPT)?);
-    let boxes: Vec<_> = elements(&completion)
-        .map(|(coords, _, class)| (class.to_owned(), coords))
-        .collect();
-    Some(boxes.into_iter())
-}
 
 /// Sara am composed (U+0E4D U+0E32 to U+0E33) and unit row and column spans dropped from table cell tags.
 pub(super) fn standard_text(text: &str) -> String {
@@ -94,8 +56,8 @@ fn display_formula(text: &str) -> Option<String> {
 /// left out of the Markdown (they stay in the blocks), Formula blocks render as display formulas, and the Markdown
 /// and block contents get [`standard_text`].
 pub(super) fn parse(raw: String, completion: &str, openthai: bool) -> PageDocument {
-    let completion = prepare_completion(completion);
-    let found: Vec<_> = elements(&completion).collect();
+    let completion = prepare_nemotron_completion(completion);
+    let found: Vec<_> = nemotron_elements(&completion).collect();
     let mut page = PageDocument::default();
     for &(coords, body, class) in &found {
         // The block export strips unknown-token markers before typography cleanup.
@@ -308,6 +270,11 @@ mod tests {
         assert_eq!(page.blocks[0].bbox, [0.1, 0.2, 0.9, 0.4]);
         assert_eq!(page.markdown.as_deref(), Some("# Hello"));
         assert_eq!(page.raw_output.as_deref(), Some(raw.as_str()));
-        assert_eq!(source_boxes(&raw).unwrap().count(), 1);
+        assert_eq!(
+            crate::document::decoding::nemotron_source_boxes(&raw)
+                .unwrap()
+                .count(),
+            1
+        );
     }
 }

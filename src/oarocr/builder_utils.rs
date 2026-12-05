@@ -1,7 +1,7 @@
 //! Shared utilities for builder patterns in oarocr module.
 
-use oar_ocr_core::core::config::{OrtExecutionProvider, OrtSessionConfig};
-use oar_ocr_core::core::{ModelSource, OCRError};
+use crate::core::config::{OrtExecutionProvider, OrtSessionConfig};
+use crate::core::{ModelSource, OCRError};
 use std::path::{Path, PathBuf};
 
 /// Resolves a model path through the auto-download cache when the
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 /// Behaviour:
 ///
 /// - With `auto-download` on, delegates to
-///   [`oar_ocr_core::core::download::resolve_path`]. Bare file names that
+///   [`crate::core::download::resolve_path`]. Bare file names that
 ///   match the registry are fetched from ModelScope and verified against
 ///   the expected SHA-256; on-disk paths are returned unchanged.
 /// - Without the feature, returns the input verbatim. The caller's normal
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 pub fn resolve_model_path(path: &Path) -> Result<PathBuf, OCRError> {
     #[cfg(feature = "auto-download")]
     {
-        oar_ocr_core::core::download::resolve_path(path)
+        crate::core::download::resolve_path(path)
     }
     #[cfg(not(feature = "auto-download"))]
     {
@@ -133,7 +133,7 @@ pub(crate) fn default_cpu_region_batch_size(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oar_ocr_core::core::config::OrtExecutionProvider;
+    use crate::core::config::OrtExecutionProvider;
 
     #[test]
     fn cpu_batch_defaults_are_applied_without_overriding_user_values() {

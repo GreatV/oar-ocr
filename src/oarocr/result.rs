@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 
 // Re-export TextRegion from core for backward compatibility
-pub use oar_ocr_core::domain::TextRegion;
+pub use crate::domain::TextRegion;
 
 /// Result of the OAROCR pipeline execution.
 ///
@@ -80,9 +80,9 @@ impl OAROCRResult {
     }
 
     /// Join recognized regions using a space within each row and a newline between distinct row IDs.
-    pub fn text_by_rows(&self, rows: &[usize]) -> Result<String, oar_ocr_core::core::OCRError> {
+    pub fn text_by_rows(&self, rows: &[usize]) -> Result<String, crate::core::OCRError> {
         if rows.len() != self.text_regions.len() {
-            return Err(oar_ocr_core::core::OCRError::invalid_input(
+            return Err(crate::core::OCRError::invalid_input(
                 "one row ID is required per text region",
             ));
         }

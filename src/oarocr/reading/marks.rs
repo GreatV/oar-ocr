@@ -4,9 +4,9 @@ use super::{
     geometry::{Quad, line_height},
     text,
 };
+use crate::core::OCRError;
+use crate::processors::Vector2;
 use image::RgbImage;
-use oar_ocr_core::core::OCRError;
-use oar_ocr_core::processors::Vector2;
 
 #[derive(Clone, Copy)]
 struct Frame {
@@ -158,7 +158,7 @@ impl OAROCR {
                 continue;
             }
             floating = true;
-            let typical = crate::indra::median_f64(&mut ratios);
+            let typical = crate::utils::math::median_f64(&mut ratios);
             for &(i, f) in &frames {
                 if reach[i][side] > 0. {
                     continue;
@@ -206,7 +206,7 @@ impl OAROCR {
             let old = text::canonical(&reads[i].text);
             let number = |s: &str| {
                 s.chars()
-                    .filter(|c| crate::indra::is_digit(*c))
+                    .filter(|c| crate::utils::math::is_digit(*c))
                     .collect::<String>()
             };
             if text::drop_reason(&new, r.confidence, self.rec_score_threshold, None, latin)

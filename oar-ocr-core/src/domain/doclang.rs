@@ -2,12 +2,14 @@
 use std::fmt::Write;
 
 mod table;
+pub mod xml;
 
 fn xml_char(c: char) -> bool {
     matches!(c,'\t'|'\n'|'\r'|' '..='\u{d7ff}'|'\u{e000}'..='\u{fffd}'|'\u{10000}'..='\u{10ffff}')
 }
 
-pub(crate) fn escape(text: &str) -> String {
+/// Escapes text for XML character data and attribute values.
+pub fn escape(text: &str) -> String {
     let mut xml = String::new();
     for c in text.chars() {
         match c {
@@ -120,4 +122,243 @@ pub fn push_block(xml: &mut String, label: &str, bbox: [f32; 4], text: &str) {
 pub fn normalize([x0, y0, x1, y1]: [f32; 4], width: u32, height: u32) -> [f32; 4] {
     let (w, h) = (width.max(1) as f32, height.max(1) as f32);
     [x0 / w, y0 / h, x1 / w, y1 / h]
+}
+
+/// Join complete pages, preserving an individual native page verbatim.
+pub fn join_pages(pages: impl IntoIterator<Item = String>) -> String {
+    let mut pages = pages.into_iter();
+    let Some(first) = pages.next() else {
+        return "<doclang></doclang>".into();
+    };
+    let mut pages = pages.peekable();
+    if pages.peek().is_none() {
+        return first;
+    }
+    let mut xml = format!("<doclang>{}", page_fragment(&first).unwrap_or_default());
+    for page in pages {
+        xml.push_str("<page_break/>");
+        xml.push_str(&page_fragment(&page).unwrap_or_default());
+    }
+    xml.push_str("</doclang>");
+    xml
+}
+
+/// Borrow the original XML inside a well-formed DocLang page.
+pub fn page_body(page: &str) -> Option<&str> {
+    let doc = xml::Document::parse(page);
+    let root = doc.root()?;
+    (doc.error.is_none() && root.name() == "doclang").then(|| &page[root.body()])
+}
+
+/// Extract a fragment for multi-page output, keeping root namespace declarations in scope.
+pub fn page_fragment(page: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let doc = xml::Document::parse(page);
+    let root = doc.root()?;
+    if doc.error.is_some() || root.name() != "doclang" {
+        return None;
+    }
+    let body = &page[root.body()];
+    let mut namespaces = root.namespaces().peekable();
+    if namespaces.peek().is_none() {
+        return Some(body.into());
+    }
+    let mut xml = String::from("<group");
+    for (name, value) in namespaces {
+        write!(xml, " {name}=\"{}\"", escape(value)).unwrap();
+    }
+    write!(xml, ">{body}</group>").unwrap();
+    Some(xml.into())
+}
+
+/// DocLang uses the Linguist spelling of code labels.
+fn language_label(language: &str) -> &str {
+    const NAMES: &[&str] = &[
+        "Ada",
+        "Awk",
+        "Bash",
+        "C",
+        "C#",
+        "C++",
+        "CMake",
+        "COBOL",
+        "CSS",
+        "Clojure",
+        "Crystal",
+        "CUDA",
+        "Cython",
+        "D",
+        "Dart",
+        "Dockerfile",
+        "Elixir",
+        "Erlang",
+        "Fortran",
+        "Go",
+        "Haskell",
+        "HTML",
+        "Java",
+        "JavaScript",
+        "JSON",
+        "Julia",
+        "Kotlin",
+        "LaTeX",
+        "Lisp",
+        "Lua",
+        "Makefile",
+        "MATLAB",
+        "Objective-C",
+        "OCaml",
+        "Pascal",
+        "Perl",
+        "PHP",
+        "Python",
+        "R",
+        "Racket",
+        "Ruby",
+        "Rust",
+        "Scala",
+        "Scheme",
+        "Shell",
+        "SQL",
+        "Swift",
+        "TypeScript",
+        "XML",
+        "YAML",
+    ];
+    match language {
+        "js" => "JavaScript",
+        "ts" => "TypeScript",
+        "py" => "Python",
+        "sh" => "Shell",
+        "cpp" => "C++",
+        "cs" => "C#",
+        other => NAMES
+            .iter()
+            .copied()
+            .find(|name| name.eq_ignore_ascii_case(other))
+            .unwrap_or(other),
+    }
+}
+
+fn heading(s: &str) -> Option<(usize, &str)> {
+    let s = s.trim_start();
+    let n = s.bytes().take_while(|&b| b == b'#').count();
+    (1..=6)
+        .contains(&n)
+        .then(|| {
+            s[n..]
+                .strip_prefix(char::is_whitespace)
+                .map(|title| (n, title.trim()))
+        })
+        .flatten()
+}
+
+fn fence(s: &str) -> Option<(char, usize, &str)> {
+    let s = s.trim_start();
+    let c = s.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let n = s.bytes().take_while(|b| *b == c as u8).count();
+    (n >= 3).then(|| (c, n, s[n..].trim()))
+}
+
+fn html_table(s: &str) -> bool {
+    s.trim_start()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("<table"))
+}
+
+/// Render block-level Markdown to DocLang when the parser only supplied Markdown.
+pub fn from_markdown(markdown: &str) -> String {
+    let lines: Vec<_> = markdown.lines().collect();
+    let mut xml = String::from("<doclang>");
+    let mut i = 0;
+    while i < lines.len() {
+        let start = i;
+        let s = lines[i].trim();
+        i += 1;
+        if s.is_empty() {
+            continue;
+        }
+        if let Some((ch, n, lang)) = fence(s) {
+            let mut j = i;
+            while j < lines.len()
+                && !fence(lines[j])
+                    .is_some_and(|(c, count, info)| c == ch && count >= n && info.is_empty())
+            {
+                j += 1;
+            }
+            xml.push_str("<code>");
+            if let Some(language) = lang.split_whitespace().next() {
+                write!(
+                    xml,
+                    "<label value=\"{}\"/>",
+                    escape(language_label(language))
+                )
+                .unwrap();
+            }
+            xml.push_str(&escape(&lines[i..j].join("\n")));
+            xml.push_str("</code>");
+            i = (j + 1).min(lines.len());
+        } else if let Some(body) = s.strip_prefix("$$") {
+            let mut formula = body.to_owned();
+            while !formula.trim_end().ends_with("$$") && i < lines.len() {
+                formula.push('\n');
+                formula.push_str(lines[i]);
+                i += 1;
+            }
+            push_block(
+                &mut xml,
+                "formula",
+                [0.; 4],
+                formula.trim_end().trim_end_matches("$$").trim(),
+            );
+        } else if let Some((level, title)) = heading(s) {
+            if level == 1 {
+                push_block(&mut xml, "doc_title", [0.; 4], title);
+            } else {
+                write!(
+                    xml,
+                    "<heading level=\"{level}\">{}</heading>",
+                    escape(title)
+                )
+                .unwrap();
+            }
+        } else if html_table(s) {
+            while !lines[i - 1].to_ascii_lowercase().contains("</table>") && i < lines.len() {
+                i += 1;
+            }
+            push_block(&mut xml, "table", [0.; 4], &lines[start..i].join("\n"));
+        } else if lines.get(i).is_some_and(|l| table::divider(l)) && s.contains('|') {
+            i += 1;
+            while i < lines.len() && lines[i].contains('|') {
+                i += 1;
+            }
+            push_block(&mut xml, "table", [0.; 4], &lines[start..i].join("\n"));
+        } else if let Some((marker, _)) = list_item(s) {
+            let ordered = marker.starts_with(|c: char| c.is_ascii_digit());
+            while i < lines.len()
+                && list_item(lines[i])
+                    .is_some_and(|(m, _)| m.starts_with(|c: char| c.is_ascii_digit()) == ordered)
+            {
+                i += 1;
+            }
+            push_block(&mut xml, "list", [0.; 4], &lines[start..i].join("\n"));
+        } else {
+            while i < lines.len() {
+                let next = lines[i].trim();
+                if next.is_empty()
+                    || heading(next).is_some()
+                    || fence(next).is_some()
+                    || next.starts_with("$$")
+                    || list_item(next).is_some()
+                    || html_table(next)
+                    || lines.get(i + 1).is_some_and(|l| table::divider(l))
+                {
+                    break;
+                }
+                i += 1;
+            }
+            push_block(&mut xml, "text", [0.; 4], &lines[start..i].join("\n"));
+        }
+    }
+    xml.push_str("</doclang>");
+    xml
 }

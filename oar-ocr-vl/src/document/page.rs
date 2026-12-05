@@ -165,7 +165,7 @@ impl PageDocument {
         let mut source_boxes = self
             .raw_output
             .as_deref()
-            .and_then(crate::nemotron_parse::source_boxes);
+            .and_then(super::decoding::nemotron_source_boxes);
         let blocks = self
             .blocks
             .iter()

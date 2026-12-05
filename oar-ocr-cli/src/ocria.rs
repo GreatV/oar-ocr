@@ -19,8 +19,8 @@ pub(crate) fn model_dir(local: Option<&Path>) -> Result<PathBuf> {
         tracing::warn!(
             "OCRia-nano-1 is downloaded from llamaindex/OCRia-nano-1 under the OCRia-nano-1 Model License, which restricts commercial use: https://huggingface.co/llamaindex/OCRia-nano-1/blob/main/LICENSE"
         );
-        oar_ocr_vl::download_snapshot(
-            oar_ocr_vl::DownloadSource::HuggingFace,
+        oar_ocr::download::download_snapshot(
+            oar_ocr::download::DownloadSource::HuggingFace,
             "llamaindex/OCRia-nano-1",
             Some(MODEL_REVISION),
         )

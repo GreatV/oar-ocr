@@ -8,7 +8,6 @@
 //! - Complete OCR pipeline from image to text
 //! - High-level builder APIs for easy pipeline configuration
 //! - Models load from file paths or in-memory bytes (`include_bytes!`)
-//! - Model adapter system for easy model swapping
 //! - Batch processing support
 //! - ONNX Runtime integration for fast inference
 //!
@@ -100,17 +99,14 @@
 //! # }
 //! ```
 
-// Re-export core modules from oar-ocr-core
-pub mod core {
-    pub use oar_ocr_core::core::*;
-}
+pub mod core;
 
-/// Auto-download of model files from ModelScope.
+/// Auto-download of registered model files and repository snapshots.
 ///
 /// Available only when the `auto-download` feature is enabled. See
 /// [`oar_ocr_core::core::download`] for details. When the feature is on,
 /// the high-level OCR builders accept either a filesystem path or a bare
-/// registered file name (e.g. `"pp-ocrv5_mobile_det.onnx"`) for any model
+/// registered file name (e.g. `"pp-ocrv6_tiny_det.onnx"`) for any model
 /// path argument.
 #[cfg(feature = "auto-download")]
 pub mod download {
@@ -121,25 +117,16 @@ pub mod domain {
     pub use oar_ocr_core::domain::*;
 }
 
-pub mod models {
-    pub use oar_ocr_core::models::*;
-}
-
-pub mod processors {
-    pub use oar_ocr_core::processors::*;
-}
-
-pub mod predictors {
-    pub use oar_ocr_core::predictors::*;
-}
-
-// Utils module with re-exports from core and OCR-specific visualization
+pub mod models;
+pub mod predictors;
+pub mod processors;
 pub mod utils;
 
-// High-level OCR API (remains in main crate)
+// High-level OCR API
 pub mod oarocr;
 
-// Indra OCR, Datalab's ONNX page reader (its own pipeline)
+// Indra OCR, Datalab's ONNX page reader (optional `indra` feature)
+#[cfg(feature = "indra")]
 pub mod indra;
 
 /// Prelude module for convenient imports.
@@ -166,11 +153,11 @@ pub mod prelude {
     };
 
     // Error Handling
-    pub use oar_ocr_core::core::{OCRError, OcrResult};
+    pub use crate::core::{OCRError, OcrResult};
 
     // Image Utilities
-    pub use oar_ocr_core::utils::{load_image, load_images};
+    pub use crate::utils::{load_image, load_image_from_memory, load_images};
 
     // Predictors (high-level API)
-    pub use oar_ocr_core::predictors::*;
+    pub use crate::predictors::*;
 }

@@ -11,7 +11,9 @@ authors = ["Wang Xin <xinwang614@gmail.com>"]
 repository = "https://github.com/greatv/oar-ocr"
 
 [workspace.dependencies]
+oar-ocr = { version = "0.11.2", path = ".", default-features = false }
 oar-ocr-core = { version = "0.11.2", path = "oar-ocr-core", default-features = false }
+oar-ocr-vl = { version = "0.11.2", path = "oar-ocr-vl", default-features = false }
 
 # Shared third-party dependencies (kept in sync via workspace inheritance).
 clap = { version = "4.5.42", features = ["derive"] }
@@ -23,6 +25,7 @@ regex = "1.11.1"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 tempfile = "3.19"
+thiserror = "2.0"
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
@@ -48,40 +51,53 @@ categories = ["computer-vision", "science"]
 
 [features]
 default = ["download-binaries", "simd"]
-# SIMD-accelerate hot CPU pre/post-processing kernels (see oar-ocr-core).
-simd = ["oar-ocr-core/simd"]
+# SIMD-accelerate hot CPU pre/post-processing kernels (image normalization, CTC argmax decode)
+# via `wide` + `multiversion`. Bit-identical to the scalar fallback.
+simd = ["dep:wide", "dep:multiversion"]
 # ONNX Runtime execution provider features
-cuda = ["oar-ocr-core/cuda"]
-tensorrt = ["oar-ocr-core/tensorrt"]
-directml = ["oar-ocr-core/directml"]
-coreml = ["oar-ocr-core/coreml"]
-webgpu = ["oar-ocr-core/webgpu"]
-openvino = ["oar-ocr-core/openvino"]
+cuda = ["ort/cuda"]
+tensorrt = ["ort/tensorrt"]
+directml = ["ort/directml"]
+coreml = ["ort/coreml"]
+webgpu = ["ort/webgpu"]
+openvino = ["ort/openvino"]
 # Auto-download ONNX Runtime binaries during build (enabled by default).
 # Set ORT_LIB_LOCATION to use a custom installation (skips download).
 # Use --no-default-features for offline/enterprise environments.
-download-binaries = ["oar-ocr-core/download-binaries"]
-# Auto-download OCR model files at runtime from ModelScope into `$OAR_HOME`
+download-binaries = ["ort/download-binaries", "ort/tls-native"]
+# Auto-download OCR model files and checkpoint snapshots into `$OAR_HOME`
 # (default `~/.oar`). When enabled, builder methods that take a model path
 # accept either a filesystem path or a bare registered file name.
 auto-download = ["oar-ocr-core/auto-download"]
+# Optional Indra OCR ONNX page reader pipeline (adds `.npz` n-gram LM zip support).
+indra = ["dep:zip"]
+
+[[example]]
+name = "indra"
+required-features = ["indra"]
 
 [dependencies]
+clipper2-rust = "1.0.3"
 image.workspace = true
+multiversion = { version = "0.9", optional = true }
+ndarray = "0.17"
 oar-ocr-core.workspace = true
-# Indra OCR feeds integer and boolean tensors directly; same pin as oar-ocr-core.
-ort.workspace = true
+# Pinned exactly because `ort` is pre-release and later release candidates may
+# make source-incompatible API changes on a fresh resolve.
+ort = { workspace = true, features = ["ndarray", "tracing", "copy-dylibs"] }
 rayon.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
+tokenizers.workspace = true
 tracing.workspace = true
-# Indra OCR: Hangul jamo composition, right-to-left lines, and its n-gram
-# language models (.npz archives).
 unicode-bidi = "0.3.18"
 unicode-normalization = "0.1.25"
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
-zip = { version = "9.5", default-features = false, features = ["deflate-flate2"] }
+wide = { version = "1.6", optional = true }
+# Indra OCR n-gram language models (.npz archives), enabled via feature `indra`.
+zip = { version = "9.5", default-features = false, features = ["deflate-flate2"], optional = true }
 
 [dev-dependencies]
 ab_glyph = "0.2"

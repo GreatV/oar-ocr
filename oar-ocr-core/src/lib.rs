@@ -1,11 +1,11 @@
 //! # OAR OCR Core
 //!
-//! Core types, models, processors, and concrete predictors for the OAR OCR library.
+//! Shared pure-Rust foundation for `oar-ocr` and `oar-ocr-vl`: error types,
+//! document structure and DocLang models, geometric primitives, image loading,
+//! and optional model/snapshot downloads.
 
 pub mod core;
 pub mod domain;
-pub mod models;
-pub mod predictors;
 pub mod processors;
 pub mod utils;
 
@@ -25,8 +25,5 @@ pub mod prelude {
     pub use crate::processors::{BoundingBox, MinAreaRect, Point};
 
     // Image Utilities
-    pub use crate::utils::{BBoxCrop, load_image, load_images};
-
-    // Predictors (high-level API)
-    pub use crate::predictors::*;
+    pub use crate::utils::{load_image, load_image_from_memory, load_images};
 }

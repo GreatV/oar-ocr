@@ -1,9 +1,9 @@
 //! Text-region cropping for the OCR and structure pipelines.
 
+use crate::core::OCRError;
+use crate::processors::BoundingBox;
+use crate::utils::{BBoxCrop, get_rotate_crop_image};
 use image::RgbImage;
-use oar_ocr_core::core::OCRError;
-use oar_ocr_core::processors::BoundingBox;
-use oar_ocr_core::utils::{BBoxCrop, get_rotate_crop_image};
 use rayon::prelude::*;
 use std::fmt::Debug;
 use std::sync::Arc;
