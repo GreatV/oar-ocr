@@ -245,7 +245,10 @@ impl MinerUDiffusion {
         instruction: &str,
         gen_cfg: &DiffusionGenerationConfig,
     ) -> Result<Vec<u32>, Error> {
-        if gen_cfg.block_length == 0 || !gen_cfg.gen_length.is_multiple_of(gen_cfg.block_length) {
+        if gen_cfg.block_length == 0
+            || gen_cfg.gen_length == 0
+            || !gen_cfg.gen_length.is_multiple_of(gen_cfg.block_length)
+        {
             return Err(Error::InvalidInput {
                 message: format!(
                     "MinerU-Diffusion: gen_length ({}) must be a positive multiple of block_length ({})",

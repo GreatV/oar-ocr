@@ -18,6 +18,13 @@ pub fn image_to_chw(
     const G: usize = 1;
     const B: usize = 2;
 
+    assert!(
+        mean.len() >= RGB_CHANNELS && std.len() >= RGB_CHANNELS,
+        "image_to_chw requires at least 3 mean and std values, got mean={} std={}",
+        mean.len(),
+        std.len()
+    );
+
     let width = image.width() as usize;
     let height = image.height() as usize;
     let num_pixels = width * height;
@@ -156,6 +163,13 @@ pub(crate) fn image_to_merge_grouped_patches(
     merge_size: usize,
     temporal_patch: usize,
 ) -> Vec<f32> {
+    assert!(
+        mean.len() >= 3 && std.len() >= 3,
+        "image_to_merge_grouped_patches requires at least 3 mean and std values, got mean={} std={}",
+        mean.len(),
+        std.len()
+    );
+
     let width = image.width() as usize;
     let height = image.height() as usize;
     let grid_h = height / patch_size;
@@ -723,6 +737,11 @@ fn pil_resize(
         });
     }
     let (in_w, in_h) = image.dimensions();
+    if in_w == 0 || in_h == 0 {
+        return Err(Error::InvalidInput {
+            message: format!("pil_resize: invalid source {in_w}x{in_h}"),
+        });
+    }
     if width == in_w && height == in_h {
         return Ok(image.clone());
     }
@@ -844,6 +863,11 @@ pub fn smart_resize(
     min_pixels: u32,
     max_pixels: u32,
 ) -> Result<(u32, u32), Error> {
+    if height == 0 || width == 0 {
+        return Err(Error::InvalidInput {
+            message: format!("smart_resize: dimensions must be > 0, got {height}x{width}"),
+        });
+    }
     if factor == 0 {
         return Err(Error::InvalidInput {
             message: "smart_resize: factor must be > 0".to_string(),
@@ -922,6 +946,13 @@ pub fn clamp_to_max_image_size(
     factor: u32,
     max_image_size: usize,
 ) -> Result<(u32, u32), Error> {
+    if height == 0 || width == 0 {
+        return Err(Error::InvalidInput {
+            message: format!(
+                "clamp_to_max_image_size: dimensions must be > 0, got {height}x{width}"
+            ),
+        });
+    }
     if factor == 0 {
         return Err(Error::InvalidInput {
             message: "clamp_to_max_image_size: factor must be > 0".to_string(),

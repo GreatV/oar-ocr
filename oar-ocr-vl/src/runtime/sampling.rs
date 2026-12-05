@@ -1,6 +1,6 @@
 //! Greedy and weighted token selection, repetition penalties, and sampling filters.
 use crate::error::Error;
-use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
+use crate::runtime::errors::candle_to_ocr_inference;
 #[cfg(feature = "cuda")]
 use candle_core::IndexOp;
 use candle_core::{D, DType, Device, Tensor};
@@ -304,18 +304,25 @@ pub(crate) fn select_greedy_token_masked(
             .map_err(|e| candle_to_ocr_inference(model, "copy selected token", e));
     }
 
-    if banned.is_empty() {
-        return logits
+    if logits.device().is_metal()
+        && banned.is_empty()
+        && matches!(logits.dtype(), DType::F16 | DType::BF16 | DType::F32)
+    {
+        let flat = logits
             .flatten_all()
-            .and_then(|x| x.argmax(D::Minus1))
+            .map_err(|e| candle_to_ocr_inference(model, "flatten greedy logits", e))?;
+        let not_nan = flat
+            .eq(&flat)
+            .map_err(|e| candle_to_ocr_inference(model, "Metal NaN mask", e))?;
+        let neg_inf = Tensor::new(f32::NEG_INFINITY, flat.device())
+            .and_then(|value| value.to_dtype(flat.dtype()))
+            .and_then(|value| value.broadcast_as(flat.dims()))
+            .map_err(|e| candle_to_ocr_inference(model, "Metal NaN replacement", e))?;
+        return not_nan
+            .where_cond(&flat, &neg_inf)
+            .and_then(|values| values.argmax(D::Minus1))
             .and_then(|token| token.to_scalar::<u32>())
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    format!("{model}: greedy argmax"),
-                    e,
-                )
-            });
+            .map_err(|e| candle_to_ocr_inference(model, "Metal greedy argmax", e));
     }
 
     let mut scores = logits
@@ -432,7 +439,7 @@ pub(crate) fn select_next_token(
         && logits.device().is_cuda()
         && params.is_greedy()
         && params.repetition_penalty <= 1.0
-        && matches!(logits.dtype(), DType::BF16 | DType::F32)
+        && matches!(logits.dtype(), DType::BF16 | DType::F16 | DType::F32)
     {
         return select_greedy_token_cuda(model, logits, history, params.no_repeat_ngram_size);
     }
@@ -507,27 +514,40 @@ pub(crate) fn apply_sampling_processors(
     apply_top_p(logits, params.top_p);
 }
 
+/// Descending total order over logits that places `NaN` values last so finite
+/// scores always rank ahead of `NaN` and sort comparators satisfy strict weak
+/// ordering.
+fn cmp_logit_desc(a: f32, b: f32) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => b.total_cmp(&a),
+    }
+}
+
 pub(crate) fn apply_top_k(logits: &mut [f32], top_k: usize) {
     if top_k == 0 || top_k >= logits.len() {
         return;
     }
     let mut order: Vec<usize> = (0..logits.len()).collect();
-    order.select_nth_unstable_by(top_k, |&a, &b| {
-        logits[b].partial_cmp(&logits[a]).unwrap_or(Ordering::Less)
-    });
+    order.select_nth_unstable_by(top_k, |&a, &b| cmp_logit_desc(logits[a], logits[b]));
     for &idx in order.iter().skip(top_k) {
         logits[idx] = f32::NEG_INFINITY;
     }
 }
 
 pub(crate) fn apply_top_p(logits: &mut [f32], top_p: f32) {
-    if !(0.0..1.0).contains(&top_p) {
+    if logits.is_empty() || !(0.0..1.0).contains(&top_p) {
         return;
     }
     let mut indices: Vec<usize> = (0..logits.len()).collect();
-    indices.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(Ordering::Less));
+    indices.sort_by(|&a, &b| cmp_logit_desc(logits[a], logits[b]));
 
     let max = logits[indices[0]];
+    if !max.is_finite() {
+        return;
+    }
     let mut exp_vals = Vec::with_capacity(indices.len());
     let mut exp_sum = 0.0f32;
     for &idx in &indices {
@@ -547,8 +567,9 @@ pub(crate) fn apply_top_p(logits: &mut [f32], top_p: f32) {
     let mut cumulative = 0.0f32;
     for (rank, _) in indices.iter().enumerate() {
         cumulative += exp_vals[rank] / exp_sum;
-        if cumulative > top_p && rank > 0 {
-            for &drop in indices.iter().skip(rank) {
+        if cumulative >= top_p {
+            // Keep the boundary token that reaches `top_p` (nucleus sampling).
+            for &drop in indices.iter().skip(rank + 1) {
                 logits[drop] = f32::NEG_INFINITY;
             }
             break;
@@ -755,5 +776,34 @@ mod tests {
         }
         assert_eq!((counts[0], counts[2]), (0, 0));
         assert!(counts[1] > 0 && counts[3] > counts[1]);
+    }
+
+    #[test]
+    fn top_k_and_top_p_handle_nans_empty_and_boundary_token() {
+        apply_top_p(&mut [], 0.9);
+        apply_top_k(&mut [], 2);
+
+        // Probabilities [0.55, 0.40, 0.05] with top_p=0.9 must keep both 0.55
+        // and the boundary token 0.40 that crosses 0.9, masking only 0.05.
+        let mut nucleus = [0.55f32.ln(), 0.40f32.ln(), 0.05f32.ln()];
+        apply_top_p(&mut nucleus, 0.9);
+        assert!(nucleus[0].is_finite() && nucleus[1].is_finite());
+        assert_eq!(nucleus[2], f32::NEG_INFINITY);
+
+        // Multiple NaNs must not violate sort strict weak ordering or displace finite logits.
+        let mut with_nans = [f32::NAN, 1.0, f32::NAN, 3.0, 2.0];
+        apply_top_k(&mut with_nans, 2);
+        assert_eq!(with_nans[3], 3.0);
+        assert_eq!(with_nans[4], 2.0);
+        assert_eq!(with_nans[0], f32::NEG_INFINITY);
+        assert_eq!(with_nans[1], f32::NEG_INFINITY);
+        assert_eq!(with_nans[2], f32::NEG_INFINITY);
+
+        let mut p_nans = [f32::NAN, 0.0, f32::NAN, 10.0];
+        apply_top_p(&mut p_nans, 0.9);
+        assert_eq!(p_nans[3], 10.0);
+        assert_eq!(p_nans[0], f32::NEG_INFINITY);
+        assert_eq!(p_nans[1], f32::NEG_INFINITY);
+        assert_eq!(p_nans[2], f32::NEG_INFINITY);
     }
 }

@@ -37,23 +37,24 @@ static TITLE_NUMBERING_PATTERN: LazyLock<Result<Regex, regex::Error>> = LazyLock
 
 pub(crate) fn format_title(text: &str) -> String {
     let mut title = text.to_string();
+    let mut numbering_dots = None;
     if let Ok(re) = TITLE_NUMBERING_PATTERN.as_ref()
         && let Some(caps) = re.captures(&title)
     {
         let numbering = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
         let content = caps.get(3).map(|m| m.as_str()).unwrap_or("").trim_start();
         if !numbering.is_empty() {
+            numbering_dots = Some(numbering.chars().filter(|&c| c == '.').count());
             title = format!("{numbering} {content}");
         }
     }
 
     title = title.trim_end_matches('.').to_string();
-    let level = if title.contains('.') {
-        title.chars().filter(|&c| c == '.').count() + 1
-    } else {
-        1
+    let level = match numbering_dots {
+        Some(dots) => (dots + 2).clamp(2, 6),
+        None => 2,
     };
-    format!("{} {}", "#".repeat(level + 1), title)
+    format!("{} {}", "#".repeat(level), title)
         .replace("-\n", "")
         .replace('\n', " ")
 }

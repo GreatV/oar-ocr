@@ -120,6 +120,10 @@ pub struct JinaOcr {
     view_separator: Tensor,
     image_token_id: u32,
     eos_token_ids: Vec<u32>,
+    // Must stay the last field: drops after `text`, `mtp`, and `lm_head` so
+    // any CUDA error stashed while freeing graph-referenced buffers is drained.
+    #[cfg(feature = "cuda")]
+    _drain_guard: crate::runtime::decoder_graph::CudaGraphDrainGuard,
 }
 
 impl JinaOcr {
@@ -202,6 +206,8 @@ impl JinaOcr {
             None
         };
 
+        #[cfg(feature = "cuda")]
+        let _drain_guard = crate::runtime::decoder_graph::CudaGraphDrainGuard::new(&device);
         Ok(Self {
             device,
             dtype,
@@ -216,6 +222,8 @@ impl JinaOcr {
             view_separator,
             image_token_id,
             eos_token_ids,
+            #[cfg(feature = "cuda")]
+            _drain_guard,
         })
     }
 

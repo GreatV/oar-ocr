@@ -36,10 +36,12 @@ pub(super) struct PplcnetClassifier {
     model: PPLCNetModel,
     labels: Vec<String>,
     topk: usize,
+    score_threshold: f32,
     task_name: &'static str,
 }
 
 impl PplcnetClassifier {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build(
         model_source: ModelSource,
         ort_config: Option<OrtSessionConfig>,
@@ -47,6 +49,7 @@ impl PplcnetClassifier {
         direct_resize: bool,
         labels: Vec<String>,
         topk: usize,
+        score_threshold: f32,
         task_name: &'static str,
     ) -> OcrResult<Self> {
         let model_source = super::resolve_model_source(model_source)?;
@@ -66,6 +69,7 @@ impl PplcnetClassifier {
             model,
             labels,
             topk,
+            score_threshold,
             task_name,
         })
     }
@@ -111,6 +115,7 @@ impl PplcnetClassifier {
                     .into_iter()
                     .zip(scores)
                     .zip(labels)
+                    .filter(|((_, score), _)| *score >= self.score_threshold)
                     .map(|((class_id, score), label)| Classification::new(class_id, label, score))
                     .collect()
             })

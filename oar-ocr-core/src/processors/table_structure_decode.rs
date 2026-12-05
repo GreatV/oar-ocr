@@ -106,20 +106,14 @@ fn render_table_html(tokens: &[String], cell_texts: Option<&[Option<String>]>) -
             let parsed = parse_td_tag(tokens, idx);
             result.push(format!("<td{}>", parsed.attrs));
 
-            // Check for bold tag immediately following td
-            // Some structure models might output <td><b>...
+            let mut next_idx = parsed.next_index;
             let mut is_bold = false;
-            let next_idx = parsed.next_index;
-
-            // Peek ahead for <b> inside the cell (before the next tag/end)
-            // Note: This simple logic assumes <b> is a distinct token if present
             if next_idx < tokens.len() && tokens[next_idx] == "<b>" {
                 is_bold = true;
-                // Consume <b>
-                // next_idx += 1;
-                // actually we don't consume it here, we let the loop handle it?
-                // No, we are inside the "fill content" logic.
-                // If structure has <b>, we should wrap our content in <b>.
+                next_idx += 1;
+                if next_idx < tokens.len() && tokens[next_idx] == "</b>" {
+                    next_idx += 1;
+                }
             }
 
             if let Some(texts) = cell_texts
@@ -137,15 +131,7 @@ fn render_table_html(tokens: &[String], cell_texts: Option<&[Option<String>]>) -
             result.push("</td>".to_string());
             td_index += 1;
 
-            // If we detected <b> structure, we effectively "handled" it by wrapping content.
-            // However, to avoid duplicating tags if they are in the token stream,
-            // we should ideally consume them. But robustly parsing nested structure
-            // like <td><b></b></td> is complex.
-            //
-            // Standard PP-StructureV3 primarily uses <thead> vs <tbody> for styling
-            // and <td></td> tokens. Boldness usually comes from being in <thead>.
-            // We'll stick to the parsed index.
-            idx = parsed.next_index;
+            idx = next_idx;
             continue;
         }
 

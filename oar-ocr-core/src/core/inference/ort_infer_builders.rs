@@ -174,7 +174,8 @@ impl OrtInfer {
         let wants_cuda = common
             .ort_session
             .as_ref()
-            .and_then(|c| c.execution_providers.as_ref())
+            .map(|c| c.clone().resolve_auto())
+            .and_then(|c| c.execution_providers)
             .is_some_and(|eps| {
                 eps.iter().any(|ep| {
                     matches!(

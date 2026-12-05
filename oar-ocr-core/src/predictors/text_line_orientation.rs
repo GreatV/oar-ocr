@@ -127,6 +127,7 @@ impl TextLineOrientationPredictorBuilder {
             true,
             labels,
             self.config.topk,
+            self.config.score_threshold,
             "text line orientation classification",
         )?;
         Ok(TextLineOrientationPredictor { classifier })

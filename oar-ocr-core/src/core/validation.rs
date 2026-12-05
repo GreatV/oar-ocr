@@ -24,7 +24,7 @@ pub fn validate_range<T: PartialOrd + std::fmt::Display>(
     max: T,
     param_name: &str,
 ) -> Result<(), OCRError> {
-    if value < min || value > max {
+    if !(&min..=&max).contains(&&value) {
         return Err(OCRError::InvalidInput {
             message: format!(
                 "Parameter '{}' must be in range [{}, {}], got: {}",
@@ -41,7 +41,7 @@ pub fn validate_positive<T: PartialOrd + std::fmt::Display + Default>(
     value: T,
     param_name: &str,
 ) -> Result<(), OCRError> {
-    if value <= T::default() {
+    if value.partial_cmp(&T::default()) != Some(std::cmp::Ordering::Greater) {
         return Err(OCRError::InvalidInput {
             message: format!(
                 "Parameter '{}' must be positive, got: {}",
@@ -58,7 +58,10 @@ pub fn validate_non_negative<T: PartialOrd + std::fmt::Display + Default>(
     value: T,
     param_name: &str,
 ) -> Result<(), OCRError> {
-    if value < T::default() {
+    if !matches!(
+        value.partial_cmp(&T::default()),
+        Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+    ) {
         return Err(OCRError::InvalidInput {
             message: format!(
                 "Parameter '{}' must be non-negative, got: {}",
@@ -361,5 +364,15 @@ mod tests {
             validate_normalization_params(&[0.485, 0.456, 0.406], &[-0.229, 0.224, 0.225], 3)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn numeric_validators_reject_nan_and_io_error_preserves_message() {
+        assert!(validate_range(f32::NAN, 0.0, 1.0, "x").is_err());
+        assert!(validate_positive(f32::NAN, "x").is_err());
+        assert!(validate_non_negative(f32::NAN, "x").is_err());
+
+        let err = OCRError::Io(std::io::Error::other("disk full"));
+        assert!(err.to_string().contains("disk full"), "got: {err}");
     }
 }

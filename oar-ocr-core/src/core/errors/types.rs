@@ -82,7 +82,7 @@ impl std::fmt::Display for ProcessingStage {
 #[derive(Error, Debug)]
 pub enum OCRError {
     /// Error occurred while loading an image.
-    #[error("image load")]
+    #[error("image load: {0}")]
     ImageLoad(#[source] image::ImageError),
 
     /// Error occurred during processing.
@@ -111,7 +111,7 @@ pub enum OCRError {
 
     /// Error occurred during model inference with detailed context.
     #[error(
-        "model '{model_name}' inference failed: {operation} on batch[{batch_index}] with input shape {input_shape:?}"
+        "model '{model_name}' inference failed: {operation} on batch[{batch_index}] with input shape {input_shape:?}: {context}"
     )]
     ModelInference {
         /// The name of the model where inference failed.
@@ -175,11 +175,11 @@ pub enum OCRError {
     },
 
     /// Error from basic tensor operations (fallback for ndarray errors).
-    #[error("tensor operation")]
+    #[error("tensor operation: {0}")]
     Tensor(#[from] ndarray::ShapeError),
 
     /// IO error.
-    #[error("io")]
+    #[error("io: {0}")]
     Io(#[from] std::io::Error),
 
     /// Error loading a model file, with context and suggestions.

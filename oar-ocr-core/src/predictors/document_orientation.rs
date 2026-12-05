@@ -132,6 +132,7 @@ impl DocumentOrientationPredictorBuilder {
             false,
             labels,
             self.config.topk,
+            self.config.score_threshold,
             "document orientation classification",
         )?;
         Ok(DocumentOrientationPredictor { classifier })

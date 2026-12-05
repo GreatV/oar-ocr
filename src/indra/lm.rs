@@ -216,7 +216,9 @@ impl Npy {
         }
         let descr = header.split("'descr':").nth(1)?.split('\'').nth(1)?;
         let shape = header.split("'shape':").nth(1)?;
-        let shape = &shape[shape.find('(')? + 1..shape.find(')')?];
+        let open = shape.find('(')?;
+        let close = shape[open + 1..].find(')')?;
+        let shape = &shape[open + 1..open + 1 + close];
         let dims: Vec<usize> = shape
             .split(',')
             .map(str::trim)

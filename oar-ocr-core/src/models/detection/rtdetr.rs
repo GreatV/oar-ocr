@@ -77,6 +77,7 @@ pub struct RTDetrModelOutput {
 #[derive(Debug)]
 pub struct RTDetrModel {
     primary_output: usize,
+    bbox_num_output: Option<usize>,
     inference: OrtInfer,
     resizer: DetResizeForTest,
     normalizer: NormalizeImage,
@@ -113,14 +114,22 @@ impl RTDetrModel {
             crate::processors::types::ColorOrder::BGR,
         )?;
 
-        let primary_output = inference
-            .get_session()?
-            .outputs()
-            .iter()
-            .position(|output| output.name() == "fetch_name_0")
-            .unwrap_or(0);
+        let (primary_output, bbox_num_output) = {
+            let session = inference.get_session()?;
+            let outputs = session.outputs();
+            let primary = outputs
+                .iter()
+                .position(|output| output.name() == "fetch_name_0")
+                .unwrap_or(0);
+            let bbox_num = outputs
+                .iter()
+                .position(|output| output.name() == "fetch_name_1" || output.name() == "bbox_num")
+                .filter(|&idx| idx != primary);
+            (primary, bbox_num)
+        };
         Ok(Self {
             primary_output,
+            bbox_num_output,
             inference,
             resizer,
             normalizer,
@@ -173,6 +182,8 @@ impl RTDetrModel {
         ];
 
         let index = self.primary_output;
+        let bbox_num_index = self.bbox_num_output;
+        let batch_size = batch_tensor.shape()[0];
         self.inference.infer_with_outputs(&inputs, |outputs| {
             let value = outputs.get(index).ok_or_else(|| OCRError::InvalidInput {
                 message: "RT-DETR: no output returned".into(),
@@ -180,17 +191,48 @@ impl RTDetrModel {
             let (shape, data) = value
                 .try_extract_tensor::<f32>()
                 .map_err(|e| OCRError::tensor_operation("RT-DETR output", e))?;
-            let dims = match shape.as_ref() {
-                &[n, d] => [1, n, 1, d],
-                &[b, n, h, d] => [b, n, h, d],
-                other => {
-                    return Err(OCRError::InvalidInput {
-                        message: format!("RT-DETR: expected 2D or 4D output, got {other:?}"),
-                    });
+            match shape.as_ref() {
+                &[n, d] => {
+                    let num_boxes = usize::try_from(n).map_err(|_| OCRError::InvalidInput {
+                        message: format!("RT-DETR: invalid box count {n}"),
+                    })?;
+                    let feature_dim = usize::try_from(d).map_err(|_| OCRError::InvalidInput {
+                        message: format!("RT-DETR: invalid feature dim {d}"),
+                    })?;
+                    let bbox_nums = if batch_size > 1 {
+                        bbox_num_index
+                            .and_then(|idx| outputs.get(idx))
+                            .and_then(extract_bbox_num_counts)
+                    } else {
+                        None
+                    };
+                    pack_rtdetr_2d_output(
+                        data,
+                        num_boxes,
+                        feature_dim,
+                        batch_size,
+                        bbox_nums.as_deref(),
+                    )
                 }
-            };
-            ndarray::Array4::from_shape_vec(dims.map(|d| d as usize), data.to_vec())
-                .map_err(|e| OCRError::tensor_operation("RT-DETR output shape", e))
+                &[b, n, h, d] => {
+                    let dims = [b, n, h, d]
+                        .into_iter()
+                        .map(|dim| {
+                            usize::try_from(dim).map_err(|_| OCRError::InvalidInput {
+                                message: format!("RT-DETR: negative output dimension {dim}"),
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    ndarray::Array4::from_shape_vec(
+                        [dims[0], dims[1], dims[2], dims[3]],
+                        data.to_vec(),
+                    )
+                    .map_err(|e| OCRError::tensor_operation("RT-DETR output shape", e))
+                }
+                other => Err(OCRError::InvalidInput {
+                    message: format!("RT-DETR: expected 2D or 4D output, got {other:?}"),
+                }),
+            }
         })
     }
 
@@ -284,5 +326,128 @@ impl RTDetrModelBuilder {
     pub fn build(self, inference: OrtInfer) -> Result<RTDetrModel, OCRError> {
         let preprocess_config = self.preprocess_config.unwrap_or_default();
         RTDetrModel::new(inference, preprocess_config)
+    }
+}
+
+fn extract_bbox_num_counts(value: &ort::value::DynValue) -> Option<Vec<usize>> {
+    if let Ok((_, data)) = value.try_extract_tensor::<i32>() {
+        return data
+            .iter()
+            .map(|&n| usize::try_from(n).ok())
+            .collect::<Option<Vec<_>>>();
+    }
+    if let Ok((_, data)) = value.try_extract_tensor::<i64>() {
+        return data
+            .iter()
+            .map(|&n| usize::try_from(n).ok())
+            .collect::<Option<Vec<_>>>();
+    }
+    None
+}
+
+fn pack_rtdetr_2d_output(
+    data: &[f32],
+    num_boxes: usize,
+    feature_dim: usize,
+    batch_size: usize,
+    bbox_nums: Option<&[usize]>,
+) -> Result<ndarray::Array4<f32>, OCRError> {
+    if batch_size == 0 {
+        return Err(OCRError::InvalidInput {
+            message: "RT-DETR: batch size must be positive".into(),
+        });
+    }
+    let expected_len =
+        num_boxes
+            .checked_mul(feature_dim)
+            .ok_or_else(|| OCRError::InvalidInput {
+                message: format!("RT-DETR: output size overflow ({num_boxes}x{feature_dim})"),
+            })?;
+    if data.len() != expected_len {
+        return Err(OCRError::InvalidInput {
+            message: format!(
+                "RT-DETR: output length {} does not match shape [{num_boxes}, {feature_dim}]",
+                data.len()
+            ),
+        });
+    }
+    if batch_size == 1 {
+        return ndarray::Array4::from_shape_vec([1, num_boxes, 1, feature_dim], data.to_vec())
+            .map_err(|e| OCRError::tensor_operation("RT-DETR output shape", e));
+    }
+
+    if let Some(counts) = bbox_nums {
+        if counts.len() != batch_size {
+            return Err(OCRError::InvalidInput {
+                message: format!(
+                    "RT-DETR: bbox_num length {} does not match batch size {batch_size}",
+                    counts.len()
+                ),
+            });
+        }
+        let total: usize = counts.iter().copied().sum();
+        if total != num_boxes {
+            return Err(OCRError::InvalidInput {
+                message: format!(
+                    "RT-DETR: bbox_num sum {total} does not match total box count {num_boxes}"
+                ),
+            });
+        }
+        let max_boxes = counts.iter().copied().max().unwrap_or(0);
+        // Fill unused padded slots with -inf so both class and score filters ignore them.
+        let mut packed = vec![f32::NEG_INFINITY; batch_size * max_boxes * feature_dim];
+        let mut src_box = 0usize;
+        for (batch_idx, &count) in counts.iter().enumerate() {
+            let copy_elems = count * feature_dim;
+            let src_start = src_box * feature_dim;
+            let dst_start = batch_idx * max_boxes * feature_dim;
+            packed[dst_start..dst_start + copy_elems]
+                .copy_from_slice(&data[src_start..src_start + copy_elems]);
+            src_box += count;
+        }
+        return ndarray::Array4::from_shape_vec([batch_size, max_boxes, 1, feature_dim], packed)
+            .map_err(|e| OCRError::tensor_operation("RT-DETR ragged batch shape", e));
+    }
+
+    if num_boxes.is_multiple_of(batch_size) {
+        let per_image = num_boxes / batch_size;
+        return ndarray::Array4::from_shape_vec(
+            [batch_size, per_image, 1, feature_dim],
+            data.to_vec(),
+        )
+        .map_err(|e| OCRError::tensor_operation("RT-DETR batched output shape", e));
+    }
+
+    Err(OCRError::InvalidInput {
+        message: format!(
+            "RT-DETR: 2D output [{num_boxes}, {feature_dim}] for batch size {batch_size} cannot be split without bbox_num"
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_2d_splits_ragged_and_fixed_batches() {
+        let data = vec![
+            0.0, 0.9, 1.0, 2.0, 3.0, 4.0, // img 0 box 0
+            0.0, 0.8, 5.0, 6.0, 7.0, 8.0, // img 0 box 1
+            1.0, 0.7, 9.0, 10.0, 11.0, 12.0, // img 2 box 0
+        ];
+        let packed = pack_rtdetr_2d_output(&data, 3, 6, 3, Some(&[2, 0, 1])).unwrap();
+        assert_eq!(packed.shape(), &[3, 2, 1, 6]);
+        assert_eq!(packed[[0, 0, 0, 1]], 0.9);
+        assert_eq!(packed[[0, 1, 0, 1]], 0.8);
+        assert_eq!(packed[[1, 0, 0, 1]], f32::NEG_INFINITY);
+        assert_eq!(packed[[2, 0, 0, 1]], 0.7);
+        assert_eq!(packed[[2, 1, 0, 1]], f32::NEG_INFINITY);
+
+        // Fixed equal count without bbox_num splits evenly; uneven counts without bbox_num error.
+        let fixed = pack_rtdetr_2d_output(&data[..12], 2, 6, 2, None).unwrap();
+        assert_eq!(fixed.shape(), &[2, 1, 1, 6]);
+        assert_eq!(fixed[[1, 0, 0, 1]], 0.8);
+        assert!(pack_rtdetr_2d_output(&data, 3, 6, 2, None).is_err());
     }
 }

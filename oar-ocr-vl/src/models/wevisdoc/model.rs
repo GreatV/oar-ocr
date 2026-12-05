@@ -52,6 +52,10 @@ pub struct WeVisDoc {
     lm_head: Linear,
     stop_token_ids: Vec<u32>,
     image_token_id: u32,
+    // Must stay the last field: drops after `text`, `vision`, and `lm_head` so
+    // any CUDA error stashed while freeing graph-referenced buffers is drained.
+    #[cfg(feature = "cuda")]
+    _drain_guard: crate::runtime::decoder_graph::CudaGraphDrainGuard,
 }
 
 struct TextCacheGuard<'a>(&'a Qwen3VlTextModel);
@@ -134,6 +138,8 @@ impl WeVisDoc {
         stop_token_ids.dedup();
 
         let image_token_id = cfg.image_token_id;
+        #[cfg(feature = "cuda")]
+        let _drain_guard = crate::runtime::decoder_graph::CudaGraphDrainGuard::new(&device);
         Ok(Self {
             device,
             dtype,
@@ -145,6 +151,8 @@ impl WeVisDoc {
             lm_head,
             stop_token_ids,
             image_token_id,
+            #[cfg(feature = "cuda")]
+            _drain_guard,
         })
     }
 

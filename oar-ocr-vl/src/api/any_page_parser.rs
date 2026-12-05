@@ -776,7 +776,12 @@ fn mineru_options(options: &AnyPageParserOptions) -> MinerUParseOptions {
 fn mineru_diffusion_options(options: &AnyPageParserOptions) -> MinerUDiffusionParseOptions {
     let mut model_options = MinerUDiffusionParseOptions::default();
     if let Some(max_new_tokens) = options.max_new_tokens {
-        model_options.generation.gen_length = max_new_tokens;
+        let block = model_options.generation.block_length.max(1);
+        model_options.generation.gen_length = if max_new_tokens == 0 {
+            0
+        } else {
+            max_new_tokens.div_ceil(block).saturating_mul(block)
+        };
     }
     model_options
 }
@@ -899,7 +904,7 @@ mod tests {
         assert_eq!(ocria_options(&custom).max_new_tokens, 777);
         let mineru = mineru_options(&custom);
         assert_eq!((mineru.max_tokens, mineru.region_batch_size), (777, 5));
-        assert_eq!(mineru_diffusion_options(&custom).generation.gen_length, 777);
+        assert_eq!(mineru_diffusion_options(&custom).generation.gen_length, 800);
         assert_eq!(
             unlimited_ocr_options(&custom).generation.max_new_tokens,
             Some(777)
