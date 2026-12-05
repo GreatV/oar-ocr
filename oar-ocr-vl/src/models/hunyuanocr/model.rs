@@ -10,10 +10,11 @@ use crate::attention::{
 };
 use crate::error::Error;
 #[cfg(feature = "cuda")]
-use crate::runtime::cuda::ArgmaxFirstF32;
-#[cfg(feature = "cuda")]
-use crate::runtime::cuda::dynamic_kv::{
-    DFlashRepetitionArgmaxBf16, MarkRepetitionHistoryU8, RepetitionArgmaxBf16, RepetitionPenaltyF32,
+use crate::runtime::sampling::DeviceRepetitionHistory;
+#[cfg(test)]
+use crate::runtime::sampling::batched_argmax_with_unique_repetition_parts;
+use crate::runtime::sampling::{
+    RepetitionHistory, argmax_with_unique_repetition_penalty, dflash_argmax_with_host_proposals,
 };
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
 use candle_core::{D, DType, Device, IndexOp, Tensor};
@@ -70,304 +71,9 @@ fn load_generation_eos_ids(model_dir: &Path) -> Result<Option<Vec<u32>>, Error> 
     Ok(ids)
 }
 
-/// Apply HuggingFace's `RepetitionPenaltyLogitsProcessor` rule to a 1D logits
-/// tensor and return the argmax id. For each token id that appears in
-/// `seen`, the rule pushes its logit toward zero **once**:
-/// `logit /= penalty` when positive, `logit *= penalty` when non-positive
-/// (see `transformers.generation.logits_process.RepetitionPenaltyLogitsProcessor`).
-/// HF computes this with `scatter(input_ids, …)`, which collapses duplicate
-/// positions in `input_ids` down to a single penalty per unique vocab id —
-/// applying the penalty per *occurrence* would compound to `penalty^k` for a
-/// token repeated `k` times and quickly suppresses legitimate high-frequency
-/// tokens like `<td>` in a structured HTML page. We dedup before applying.
-fn argmax_with_repetition_penalty_cpu(
-    logits: &Tensor,
-    seen: &[u32],
-    penalty: f32,
-) -> Result<u32, Error> {
-    let mut vec = logits
-        .to_dtype(DType::F32)
-        .and_then(|t| t.to_vec1::<f32>())
-        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "rep penalty to_vec1", e))?;
-    let vocab = vec.len();
-    let mut unique: Vec<u32> = seen.to_vec();
-    unique.sort_unstable();
-    unique.dedup();
-    for &id in &unique {
-        let idx = id as usize;
-        if idx >= vocab {
-            continue;
-        }
-        let v = vec[idx];
-        vec[idx] = if v > 0.0 { v / penalty } else { v * penalty };
-    }
-    let mut best_idx = 0usize;
-    let mut best_val = f32::NEG_INFINITY;
-    for (i, &v) in vec.iter().enumerate() {
-        if v > best_val {
-            best_val = v;
-            best_idx = i;
-        }
-    }
-    Ok(best_idx as u32)
-}
-
-/// Incrementally maintained unique generated-token history. Repetition
-/// penalty is presence-based, so keeping another full ordered copy and
-/// sorting/deduplicating it for every decode step is unnecessary.
-struct RepetitionHistory {
-    present: Vec<bool>,
-    unique: Vec<u32>,
-}
-
-impl RepetitionHistory {
-    fn new(vocab_size: usize) -> Self {
-        Self {
-            present: vec![false; vocab_size],
-            unique: Vec::new(),
-        }
-    }
-
-    fn from_tokens(vocab_size: usize, tokens: &[u32]) -> Self {
-        let mut history = Self::new(vocab_size);
-        for &token in tokens {
-            history.insert(token);
-        }
-        history
-    }
-
-    fn insert(&mut self, token: u32) {
-        let index = token as usize;
-        if index < self.present.len() && !self.present[index] {
-            self.present[index] = true;
-            self.unique.push(token);
-        }
-    }
-
-    fn contains(&self, token: u32) -> bool {
-        self.present.get(token as usize).copied().unwrap_or(false)
-    }
-
-    fn ids(&self) -> &[u32] {
-        &self.unique
-    }
-
-    fn is_empty(&self) -> bool {
-        self.unique.is_empty()
-    }
-}
-
-/// Apply a common unique history to every row plus a small unique per-row
-/// suffix. DFlash uses the generated history as the common set and only the
-/// preceding proposal tokens as row suffixes, avoiding 16 copies of the full
-/// history on every verification round.
-fn batched_argmax_with_unique_repetition_parts(
-    logits: &Tensor,
-    common: &[u32],
-    row_extras: &[&[u32]],
-    penalty: f32,
-) -> Result<Vec<u32>, Error> {
-    let vocab_size = logits
-        .dim(D::Minus1)
-        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "repetition penalty vocab", e))?;
-    let rows = logits.elem_count() / vocab_size;
-    if row_extras.len() != rows {
-        return Err(Error::Config {
-            message: format!(
-                "HunyuanOCR: repetition penalty got {} suffix rows for {rows} logits rows",
-                row_extras.len()
-            ),
-        });
-    }
-    let logits = logits
-        .reshape((rows, vocab_size))
-        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "reshape penalty logits", e))?;
-
-    #[cfg(feature = "cuda")]
-    if logits.device().is_cuda() {
-        // `to_dtype(F32)` aliases when logits are already F32; copy before
-        // applying the in-place penalty kernel so the caller's tensor stays intact.
-        let adjusted = if logits.dtype() == DType::F32 {
-            logits.copy()
-        } else {
-            logits.to_dtype(DType::F32)
-        }
-        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "cast repetition logits", e))?;
-        let common: Vec<u32> = common
-            .iter()
-            .copied()
-            .filter(|&token| (token as usize) < vocab_size)
-            .collect();
-        if !common.is_empty() {
-            let common_len = common.len();
-            let token_ids =
-                Tensor::from_vec(common, (1, common_len), logits.device()).map_err(|e| {
-                    candle_to_ocr_inference("HunyuanOCR", "upload common repetition ids", e)
-                })?;
-            adjusted
-                .inplace_op2(&token_ids, &RepetitionPenaltyF32 { penalty })
-                .map_err(|e| {
-                    candle_to_ocr_inference("HunyuanOCR", "GPU common repetition penalty", e)
-                })?;
-        }
-
-        let token_stride = row_extras
-            .iter()
-            .map(|extra| extra.len())
-            .max()
-            .unwrap_or(0);
-        if token_stride > 0 {
-            let mut token_ids = vec![u32::MAX; rows * token_stride];
-            for (row, extra) in row_extras.iter().enumerate() {
-                let start = row * token_stride;
-                let mut write = start;
-                for &token in *extra {
-                    if (token as usize) < vocab_size {
-                        token_ids[write] = token;
-                        write += 1;
-                    }
-                }
-            }
-            let token_ids = Tensor::from_vec(token_ids, (rows, token_stride), logits.device())
-                .map_err(|e| {
-                    candle_to_ocr_inference("HunyuanOCR", "upload row repetition ids", e)
-                })?;
-            adjusted
-                .inplace_op2(&token_ids, &RepetitionPenaltyF32 { penalty })
-                .map_err(|e| {
-                    candle_to_ocr_inference("HunyuanOCR", "GPU row repetition penalty", e)
-                })?;
-        }
-        return adjusted
-            .apply_op1_no_bwd(&ArgmaxFirstF32)
-            .and_then(|tokens| tokens.to_vec1::<u32>())
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "GPU penalized argmax", e));
-    }
-
-    let mut tokens = Vec::with_capacity(rows);
-    for (row, extra) in row_extras.iter().enumerate() {
-        let row_logits = logits
-            .i((row, ..))
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "penalty logits row", e))?;
-        let mut seen = Vec::with_capacity(common.len() + extra.len());
-        seen.extend_from_slice(common);
-        seen.extend_from_slice(extra);
-        tokens.push(argmax_with_repetition_penalty_cpu(
-            &row_logits,
-            &seen,
-            penalty,
-        )?);
-    }
-    Ok(tokens)
-}
-
-fn dflash_argmax_with_host_proposals(
-    logits: &Tensor,
-    repetition_history: &RepetitionHistory,
-    proposals: &[u32],
-    penalty: f32,
-) -> Result<Vec<u32>, Error> {
-    let mut row_extras = Vec::with_capacity(proposals.len() + 1);
-    let mut proposal_prefix = Vec::with_capacity(proposals.len());
-    for prefix_len in 0..=proposals.len() {
-        row_extras.push(proposal_prefix.clone());
-        if let Some(&proposal) = proposals.get(prefix_len)
-            && !repetition_history.contains(proposal)
-            && !proposal_prefix.contains(&proposal)
-        {
-            proposal_prefix.push(proposal);
-        }
-    }
-    let extra_refs: Vec<&[u32]> = row_extras.iter().map(Vec::as_slice).collect();
-    batched_argmax_with_unique_repetition_parts(
-        logits,
-        repetition_history.ids(),
-        &extra_refs,
-        penalty,
-    )
-}
-
-#[cfg(feature = "cuda")]
-fn dflash_argmax_with_repetition_penalty(
-    logits: &Tensor,
-    history: &Tensor,
-    proposals: &Tensor,
-    penalty: f32,
-) -> Result<Vec<u32>, Error> {
-    let vocab_size = logits
-        .dim(D::Minus1)
-        .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "penalty vocab", e))?;
-    let rows = logits.elem_count() / vocab_size;
-    let proposal_count = proposals
-        .dims1()
-        .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "proposal count", e))?;
-    if rows != proposal_count + 1 {
-        return Err(Error::Config {
-            message: format!(
-                "HunyuanOCR DFlash: {rows} target rows do not match {proposal_count} proposals"
-            ),
-        });
-    }
-    logits
-        .reshape((rows, vocab_size))
-        .and_then(|logits| {
-            logits.apply_op3_no_bwd(
-                history,
-                proposals,
-                &DFlashRepetitionArgmaxBf16 {
-                    penalty,
-                    candle_ties: false,
-                },
-            )
-        })
-        .and_then(|tokens| tokens.to_vec1::<u32>())
-        .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "penalized argmax", e))
-}
-
-#[cfg(feature = "cuda")]
-fn mark_repetition_history(history: &Tensor, token_ids: &[u32]) -> Result<(), Error> {
-    if token_ids.is_empty() {
-        return Ok(());
-    }
-    let token_ids = Tensor::new(token_ids, history.device())
-        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "upload repetition history ids", e))?;
-    history
-        .inplace_op2(&token_ids, &MarkRepetitionHistoryU8)
-        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "mark repetition history", e))
-}
-
-#[cfg(feature = "cuda")]
-fn argmax_with_device_repetition_history(
-    logits: &Tensor,
-    history: &Tensor,
-    penalty: f32,
-) -> Result<u32, Error> {
-    let vocab_size = logits
-        .dim(D::Minus1)
-        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "device penalty vocab", e))?;
-    let history = history
-        .reshape((1, vocab_size))
-        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "reshape repetition history", e))?;
-    logits
-        .reshape((1, vocab_size))
-        .and_then(|logits| {
-            logits.apply_op2_no_bwd(
-                &history,
-                &RepetitionArgmaxBf16 {
-                    penalty,
-                    candle_ties: false,
-                },
-            )
-        })
-        .and_then(|tokens| tokens.i(0))
-        .and_then(|tokens| tokens.to_scalar::<u32>())
-        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "device penalized argmax", e))
-}
-
 /// Apply repetition penalty to one or more rows and return one greedy token per
 /// row. CUDA keeps both the sparse penalty update and argmax on-device; only
-/// the resulting token ids cross back to the host. Other backends retain the
-/// reference CPU implementation above.
+/// the resulting token ids cross back to the host.
 #[cfg(test)]
 fn batched_argmax_with_repetition_penalty(
     logits: &Tensor,
@@ -398,16 +104,7 @@ fn batched_argmax_with_repetition_penalty(
         unique_rows.push(unique);
     }
     let unique_refs: Vec<&[u32]> = unique_rows.iter().map(Vec::as_slice).collect();
-    batched_argmax_with_unique_repetition_parts(logits, &[], &unique_refs, penalty)
-}
-
-fn argmax_with_unique_repetition_penalty(
-    logits: &Tensor,
-    seen: &[u32],
-    penalty: f32,
-) -> Result<u32, Error> {
-    batched_argmax_with_unique_repetition_parts(logits, seen, &[&[]], penalty)
-        .map(|tokens| tokens[0])
+    batched_argmax_with_unique_repetition_parts("HunyuanOCR", logits, &[], &unique_refs, penalty)
 }
 
 pub struct HunyuanOcr {
@@ -999,11 +696,14 @@ impl HunyuanOcr {
             && self.dtype == DType::BF16
             && self.repetition_penalty > 1.0
         {
-            let history = Tensor::zeros((1, self.cfg.vocab_size), DType::U8, &self.device)
-                .map_err(|e| {
-                    candle_to_ocr_inference("HunyuanOCR", "allocate AR repetition history", e)
-                })?;
-            mark_repetition_history(&history, &all_input_ids[0])?;
+            let history = DeviceRepetitionHistory::new(
+                "HunyuanOCR",
+                self.cfg.vocab_size,
+                &self.device,
+                self.repetition_penalty as f32,
+                false,
+            )?;
+            history.mark_slice("HunyuanOCR", &all_input_ids[0])?;
             Some(history)
         } else {
             None
@@ -1039,13 +739,10 @@ impl HunyuanOcr {
                             #[cfg(feature = "cuda")]
                             {
                                 if let Some(history) = repetition_history_device.as_ref() {
-                                    argmax_with_device_repetition_history(
-                                        logits,
-                                        history,
-                                        self.repetition_penalty as f32,
-                                    )?
+                                    history.select("HunyuanOCR", logits)?
                                 } else {
                                     argmax_with_unique_repetition_penalty(
+                                        "HunyuanOCR",
                                         logits,
                                         repetition_histories[i].ids(),
                                         self.repetition_penalty as f32,
@@ -1055,6 +752,7 @@ impl HunyuanOcr {
                             #[cfg(not(feature = "cuda"))]
                             {
                                 argmax_with_unique_repetition_penalty(
+                                    "HunyuanOCR",
                                     logits,
                                     repetition_histories[i].ids(),
                                     self.repetition_penalty as f32,
@@ -1076,7 +774,7 @@ impl HunyuanOcr {
                         if i == 0
                             && let Some(history) = repetition_history_device.as_ref()
                         {
-                            mark_repetition_history(history, &[tok])?;
+                            history.mark_slice("HunyuanOCR", &[tok])?;
                         }
                     }
                     next_tokens.push(tok);
@@ -1170,11 +868,14 @@ impl HunyuanOcr {
             && self.dtype == DType::BF16
             && self.repetition_penalty > 1.0
         {
-            let history =
-                Tensor::zeros((self.cfg.vocab_size,), DType::U8, &self.device).map_err(|e| {
-                    candle_to_ocr_inference("HunyuanOCR DFlash", "allocate repetition history", e)
-                })?;
-            mark_repetition_history(&history, prompt_tokens)?;
+            let history = DeviceRepetitionHistory::new(
+                "HunyuanOCR DFlash",
+                self.cfg.vocab_size,
+                &self.device,
+                self.repetition_penalty as f32,
+                false,
+            )?;
+            history.mark_slice("HunyuanOCR DFlash", prompt_tokens)?;
             Some(history)
         } else {
             None
@@ -1183,13 +884,10 @@ impl HunyuanOcr {
             #[cfg(feature = "cuda")]
             {
                 if let Some(history) = repetition_history_device.as_ref() {
-                    argmax_with_device_repetition_history(
-                        &initial_logits,
-                        history,
-                        self.repetition_penalty as f32,
-                    )?
+                    history.select("HunyuanOCR DFlash", &initial_logits)?
                 } else {
                     argmax_with_unique_repetition_penalty(
+                        "HunyuanOCR DFlash",
                         &initial_logits,
                         repetition_history.ids(),
                         self.repetition_penalty as f32,
@@ -1199,6 +897,7 @@ impl HunyuanOcr {
             #[cfg(not(feature = "cuda"))]
             {
                 argmax_with_unique_repetition_penalty(
+                    "HunyuanOCR DFlash",
                     &initial_logits,
                     repetition_history.ids(),
                     self.repetition_penalty as f32,
@@ -1235,7 +934,7 @@ impl HunyuanOcr {
         repetition_history.insert(first);
         #[cfg(feature = "cuda")]
         if let Some(history) = repetition_history_device.as_ref() {
-            mark_repetition_history(history, &[first])?;
+            history.mark_slice("HunyuanOCR DFlash", &[first])?;
         }
         let mut draft_rounds = 0usize;
         let mut accepted_draft_tokens = 0usize;
@@ -1335,19 +1034,20 @@ impl HunyuanOcr {
                 #[cfg(feature = "cuda")]
                 {
                     if self.device.is_cuda() && self.dtype == DType::BF16 {
-                        dflash_argmax_with_repetition_penalty(
-                            &target_logits,
-                            repetition_history_device
-                                .as_ref()
-                                .ok_or_else(|| Error::Config {
-                                    message: "HunyuanOCR DFlash: missing CUDA repetition history"
-                                        .to_string(),
-                                })?,
-                            &proposals,
-                            self.repetition_penalty as f32,
-                        )?
+                        repetition_history_device
+                            .as_ref()
+                            .ok_or_else(|| Error::Config {
+                                message: "HunyuanOCR DFlash: missing CUDA repetition history"
+                                    .to_string(),
+                            })?
+                            .verify_proposals("HunyuanOCR DFlash", &target_logits, &proposals)?
+                            .to_vec1::<u32>()
+                            .map_err(|e| {
+                                candle_to_ocr_inference("HunyuanOCR DFlash", "penalized argmax", e)
+                            })?
                     } else {
                         dflash_argmax_with_host_proposals(
+                            "HunyuanOCR DFlash",
                             &target_logits,
                             &repetition_history,
                             proposals_host
@@ -1360,6 +1060,7 @@ impl HunyuanOcr {
                 #[cfg(not(feature = "cuda"))]
                 {
                     dflash_argmax_with_host_proposals(
+                        "HunyuanOCR DFlash",
                         &target_logits,
                         &repetition_history,
                         proposals_host
@@ -1441,7 +1142,7 @@ impl HunyuanOcr {
             }
             #[cfg(feature = "cuda")]
             if let Some(history) = repetition_history_device.as_ref() {
-                mark_repetition_history(history, &new_history_tokens)?;
+                history.mark_slice("HunyuanOCR DFlash", &new_history_tokens)?;
             }
 
             debug_assert_eq!(self.llm.kv_cache_len(), dflash.context_len());
@@ -1699,7 +1400,9 @@ mod tests {
         assert_eq!(history.ids(), &[0]);
 
         let logits = Tensor::new(&[10.0f32, 9.0, 0.0, 0.0], &Device::Cpu).unwrap();
-        let token = argmax_with_unique_repetition_penalty(&logits, history.ids(), 2.0).unwrap();
+        let token =
+            argmax_with_unique_repetition_penalty("HunyuanOCR", &logits, history.ids(), 2.0)
+                .unwrap();
         assert_eq!(token, 1);
     }
 
@@ -1729,9 +1432,10 @@ mod tests {
             .unwrap()
             .to_dtype(DType::BF16)
             .unwrap();
-        let history = Tensor::zeros((1, 1030), DType::U8, &device).unwrap();
-        mark_repetition_history(&history, &[2]).unwrap();
-        let token = argmax_with_device_repetition_history(&logits, &history, 1.08).unwrap();
+        let history =
+            DeviceRepetitionHistory::new("HunyuanOCR", 1030, &device, 1.08, false).unwrap();
+        history.mark_slice("HunyuanOCR", &[2]).unwrap();
+        let token = history.select("HunyuanOCR", &logits).unwrap();
         assert_eq!(token, 1);
 
         let logits = Tensor::from_vec(
@@ -1742,9 +1446,14 @@ mod tests {
         .unwrap();
         let empty: &[u32] = &[];
         let before = logits.to_vec2::<f32>().unwrap();
-        let tokens =
-            batched_argmax_with_unique_repetition_parts(&logits, &[0], &[empty, empty], 2.0)
-                .unwrap();
+        let tokens = batched_argmax_with_unique_repetition_parts(
+            "HunyuanOCR",
+            &logits,
+            &[0],
+            &[empty, empty],
+            2.0,
+        )
+        .unwrap();
         assert_eq!(tokens, vec![1, 1]);
         assert_eq!(logits.to_vec2::<f32>().unwrap(), before);
 
@@ -1764,15 +1473,22 @@ mod tests {
         .to_dtype(DType::BF16)
         .unwrap();
         let proposals = Tensor::new(&[1u32, 1, 0], &device).unwrap();
-        let history = Tensor::zeros((4,), DType::U8, &device).unwrap();
-        mark_repetition_history(&history, &[0, 0, 99]).unwrap();
-        // DFlash passes its 1D [vocab_size] history to the initial-token argmax.
+        let history =
+            DeviceRepetitionHistory::new("HunyuanOCR DFlash", 4, &device, 2.0, false).unwrap();
+        history
+            .mark_slice("HunyuanOCR DFlash", &[0, 0, 99])
+            .unwrap();
         assert_eq!(
-            argmax_with_device_repetition_history(&logits.i(0).unwrap(), &history, 2.0).unwrap(),
+            history
+                .select("HunyuanOCR DFlash", &logits.i(0).unwrap())
+                .unwrap(),
             1
         );
-        let tokens =
-            dflash_argmax_with_repetition_penalty(&logits, &history, &proposals, 2.0).unwrap();
+        let tokens = history
+            .verify_proposals("HunyuanOCR DFlash", &logits, &proposals)
+            .unwrap()
+            .to_vec1::<u32>()
+            .unwrap();
         assert_eq!(tokens, vec![1, 2, 1, 1]);
     }
 

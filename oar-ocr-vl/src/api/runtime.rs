@@ -33,6 +33,11 @@ impl RuntimeConfig {
         self
     }
 
+    pub fn with_dtype_policy(mut self, policy: DTypePolicy) -> Self {
+        self.dtype = policy;
+        self
+    }
+
     #[allow(dead_code)]
     pub(crate) fn resolve(self) -> (Device, DType) {
         let dtype = match self.dtype {

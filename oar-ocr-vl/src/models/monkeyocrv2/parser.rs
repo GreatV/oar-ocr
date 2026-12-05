@@ -18,6 +18,7 @@ use image::RgbImage;
 
 /// MonkeyOCRv2 complete-page parsing options.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MonkeyOcrV2ParseOptions {
     /// Page task. `EndToEnd` uses the model's selected page pipeline; disable
     /// two-stage parsing on the model to request the one-pass protocol here.
@@ -25,6 +26,18 @@ pub struct MonkeyOcrV2ParseOptions {
     /// Per-request cap, further bounded by layout=4096 and recognition=5000
     /// when the native two-stage pipeline is selected.
     pub max_new_tokens: usize,
+}
+
+impl MonkeyOcrV2ParseOptions {
+    pub fn with_task(mut self, task: MonkeyOcrV2Task) -> Self {
+        self.task = task;
+        self
+    }
+
+    pub fn with_max_new_tokens(mut self, max_new_tokens: usize) -> Self {
+        self.max_new_tokens = max_new_tokens;
+        self
+    }
 }
 
 impl Default for MonkeyOcrV2ParseOptions {

@@ -12,6 +12,7 @@ use image::RgbImage;
 
 /// Options for MinerU-Diffusion's native two-stage page parser.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MinerUDiffusionParseOptions {
     /// Decode controls; `gen_length` caps each task (default cap: 2048).
     /// Native task budgets are layout/table 2048 and text/formula 1024.
@@ -20,13 +21,27 @@ pub struct MinerUDiffusionParseOptions {
     pub max_image_edge_ratio: f32,
 }
 
+impl MinerUDiffusionParseOptions {
+    pub fn with_generation(mut self, generation: DiffusionGenerationConfig) -> Self {
+        self.generation = generation;
+        self
+    }
+
+    pub fn with_min_image_edge(mut self, min_image_edge: u32) -> Self {
+        self.min_image_edge = min_image_edge;
+        self
+    }
+
+    pub fn with_max_image_edge_ratio(mut self, max_image_edge_ratio: f32) -> Self {
+        self.max_image_edge_ratio = max_image_edge_ratio;
+        self
+    }
+}
+
 impl Default for MinerUDiffusionParseOptions {
     fn default() -> Self {
         Self {
-            generation: DiffusionGenerationConfig {
-                gen_length: 2048,
-                ..DiffusionGenerationConfig::default()
-            },
+            generation: DiffusionGenerationConfig::default().with_gen_length(2048),
             min_image_edge: 28,
             max_image_edge_ratio: 50.0,
         }

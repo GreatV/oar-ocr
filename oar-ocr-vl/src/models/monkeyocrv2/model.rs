@@ -53,7 +53,7 @@ impl MonkeyOcrV2Task {
 /// Candle-native MonkeyOCRv2-S/B-Parsing model (Monkey ViT-S/B + Qwen3-0.6B).
 pub struct MonkeyOcrV2 {
     #[cfg(feature = "cuda")]
-    ar_graph: Option<std::sync::Mutex<ArGraph>>,
+    ar_graph: Option<std::sync::Mutex<crate::runtime::decoder_graph::slots::SyncSlotGraph>>,
     device: Device,
     dtype: DType,
     cfg: MonkeyOcrV2Config,
@@ -68,25 +68,6 @@ pub struct MonkeyOcrV2 {
     dewarp_dir: std::path::PathBuf,
     #[cfg(feature = "cuda")]
     _drain_guard: crate::runtime::decoder_graph::CudaGraphDrainGuard,
-}
-
-#[cfg(feature = "cuda")]
-#[derive(Default)]
-struct ArGraph(Option<crate::runtime::decoder_graph::slots::SlotGraph>);
-
-// SAFETY: CUDA graph handles may move across threads when externally serialized.
-// MonkeyOcrV2 holds the mutex for capture, all slot writes and all replays of a
-// request. Cudarc launches on the owning stream and binds its device context.
-#[cfg(feature = "cuda")]
-unsafe impl Send for ArGraph {}
-
-#[cfg(feature = "cuda")]
-impl Drop for ArGraph {
-    fn drop(&mut self) {
-        if let Some(graph) = self.0.take() {
-            graph.dispose();
-        }
-    }
 }
 
 impl MonkeyOcrV2 {
@@ -143,9 +124,11 @@ impl MonkeyOcrV2 {
         } else {
             None
         };
+        #[cfg(feature = "cuda")]
+        let ar_graph = device.is_cuda().then(Default::default);
         Ok(Self {
             #[cfg(feature = "cuda")]
-            ar_graph: Some(Default::default()),
+            ar_graph,
             #[cfg(feature = "cuda")]
             _drain_guard: crate::runtime::decoder_graph::CudaGraphDrainGuard::new(&device),
             dewarp,
@@ -168,7 +151,7 @@ impl MonkeyOcrV2 {
         #[cfg(feature = "cuda")]
         {
             let mut model = self;
-            if enabled {
+            if enabled && model.device.is_cuda() {
                 model.ar_graph.get_or_insert_with(Default::default);
             } else {
                 model.ar_graph = None;

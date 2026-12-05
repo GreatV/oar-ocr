@@ -30,8 +30,8 @@ use std::cell::RefCell;
 use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
-    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, capture_decoder_graph,
-    decoder_cache_capacity,
+    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, DisposableGraph, GraphSlot,
+    capture_decoder_graph, decoder_cache_capacity,
 };
 #[cfg(feature = "cuda")]
 use candle_core::Device;
@@ -56,7 +56,7 @@ struct VerificationGraph {
 }
 
 #[cfg(feature = "cuda")]
-impl VerificationGraph {
+impl DisposableGraph for VerificationGraph {
     fn dispose(self) {
         self.graph.dispose();
     }
@@ -988,9 +988,9 @@ pub(crate) struct DeepSeekV2TextModel {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
-    decode_graph: RefCell<Option<DecoderCudaGraph<CudaGraphInputs>>>,
+    decode_graph: GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
     #[cfg(feature = "cuda")]
-    verification_graph: RefCell<Option<VerificationGraph>>,
+    verification_graph: GraphSlot<VerificationGraph>,
     embed_tokens: Embedding,
     layers: Vec<DecoderLayer>,
     norm: RmsNorm,
@@ -1035,9 +1035,9 @@ impl DeepSeekV2TextModel {
             #[cfg(feature = "cuda")]
             cuda_graphs: true,
             #[cfg(feature = "cuda")]
-            decode_graph: RefCell::new(None),
+            decode_graph: GraphSlot::default(),
             #[cfg(feature = "cuda")]
-            verification_graph: RefCell::new(None),
+            verification_graph: GraphSlot::default(),
             embed_tokens,
             layers,
             norm,
@@ -1372,11 +1372,11 @@ impl DeepSeekV2TextModel {
 
     #[cfg(feature = "cuda")]
     fn capture_cuda_graph(&self, cache_len: usize, lm_head: &Linear) -> Result<(), Error> {
-        if self.decode_graph.borrow().is_some() {
+        if self.decode_graph.is_some() {
             return Ok(());
         }
         if let Some(graph) = self.capture_graph(1, cache_len, lm_head, Self::decode_graph_body)? {
-            *self.decode_graph.borrow_mut() = Some(graph);
+            self.decode_graph.replace(graph);
         }
         Ok(())
     }
@@ -1408,7 +1408,8 @@ impl DeepSeekV2TextModel {
         if let Some(graph) =
             self.capture_graph(query_len, cache_len, lm_head, Self::verification_graph_body)?
         {
-            *self.verification_graph.borrow_mut() = Some(VerificationGraph { graph, query_len });
+            self.verification_graph
+                .replace(VerificationGraph { graph, query_len });
         }
         Ok(())
     }
@@ -1479,12 +1480,8 @@ impl DeepSeekV2TextModel {
 
     #[cfg(feature = "cuda")]
     fn invalidate_cuda_graph(&self) {
-        if let Some(graph) = self.decode_graph.borrow_mut().take() {
-            graph.dispose();
-        }
-        if let Some(graph) = self.verification_graph.borrow_mut().take() {
-            graph.dispose();
-        }
+        self.decode_graph.clear();
+        self.verification_graph.clear();
     }
 
     pub(crate) fn invalidate_ar_cuda_graph(&self) {
@@ -1498,8 +1495,8 @@ impl DeepSeekV2TextModel {
     #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn graphs_captured(&self) -> (bool, bool) {
         (
-            self.decode_graph.borrow().is_some(),
-            self.verification_graph.borrow().is_some(),
+            self.decode_graph.is_some(),
+            self.verification_graph.is_some(),
         )
     }
 
@@ -1543,15 +1540,6 @@ impl DeepSeekV2TextModel {
         for layer in &self.layers {
             layer.clear_cache();
         }
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl Drop for DeepSeekV2TextModel {
-    fn drop(&mut self) {
-        // A cached graph must go through dispose: plainly dropping it returns
-        // graph-bound buffers to the allocator and poisons it.
-        self.invalidate_cuda_graph();
     }
 }
 

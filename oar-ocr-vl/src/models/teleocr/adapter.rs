@@ -97,6 +97,10 @@ impl RecognitionBackend for TeleOcr {
         self.recognize_regions(images, tasks, &vec![""; tasks.len()], max_tokens)
     }
 
+    fn recommended_region_batch_size(&self) -> usize {
+        self.preferred_batch_size()
+    }
+
     fn recognition_task_for_label(
         &self,
         label: &str,

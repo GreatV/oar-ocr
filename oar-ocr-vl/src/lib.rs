@@ -9,6 +9,7 @@
 //! - `hunyuanocr` - HunyuanOCR 1.5 / 1.0 OCR expert VLM
 //! - `hpd_parsing` - HPD-Parsing hierarchical parallel document parser
 //! - `glmocr` - GLM-OCR OCR expert VLM
+//! - `granite_docling` - Granite Docling v2 document parser (DocLang)
 //! - `mineru` - MinerU2.5 and MinerU2.5-Pro document parsing VLMs (Qwen2-VL
 //!   backbone)
 //! - `mineru_diffusion` - MinerU-Diffusion-V1 block-diffusion document OCR
@@ -16,6 +17,7 @@
 //! - `minicpm_ocr` - MiniCPM-OCR 1.0 region recognition and PP-DocLayout
 //!   page parsing (SigLIP vision + Qwen3.5)
 //! - `monkeyocrv2` - MonkeyOCRv2-S/B-Parsing full-page and region parsing
+//! - `nemotron_parse` - Nemotron-3.5-Parse and OpenThai Markdown visual-prefix page parsers
 //! - `chandra_ocr` - Chandra OCR 2 page OCR to HTML layout blocks and Markdown (Qwen3.5; modified OpenRAIL-M
 //!   weights license)
 //! - `infinity_parser2` - Infinity-Parser2-Flash end-to-end layout JSON and Markdown page parsing (Qwen3.5)
@@ -171,6 +173,7 @@ pub use mineru_diffusion::{
 };
 pub use minicpm_ocr::{MiniCpmOcr, MiniCpmOcrGenerationOptions, MiniCpmOcrTask};
 pub use monkeyocrv2::{MonkeyOcrV2, MonkeyOcrV2ParseOptions, MonkeyOcrV2Task};
+pub use nemotron_parse::{NemotronParse, NemotronParseOutput};
 pub use ocria::{Ocria, OcriaParseOptions};
 pub use ovisocr2::{OvisOcr2, OvisOcr2ParseOptions};
 pub use ovisocr3::{OvisOcr3, OvisOcr3ParseMode, OvisOcr3ParseOptions};

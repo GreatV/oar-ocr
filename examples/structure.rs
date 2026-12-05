@@ -28,7 +28,7 @@
 //! * Formula recognition:
 //!   - `--formula-model` / `--formula-tokenizer` / `--formula-type` (pp_formulanet or unimernet)
 //! * OCR integration:
-//!   - `--text-det-model`, `--text-det-model-name` - Text detection model
+//!   - `--text-det-model` - Text detection model
 //!   - `--text-rec-model`, `--text-rec-model-name` - Text recognition model
 //!   - `--text-dict-path` - Character dictionary
 //! * `--device` - Device to use (`auto`, `cpu`, `cuda`, `cuda:0`, etc.) - Default: auto
@@ -128,7 +128,7 @@
 //! | Component | Model Name | Model Path Arg | Model Name Arg |
 //! |-----------|------------|----------------|----------------|
 //! | Layout Detection | PP-DocLayoutV4 | `--layout-model` | `--layout-model-name` |
-//! | Region Detection | PP-DocBlockLayout | `--region-model` | `--region-model-name` |
+//! | Region Detection | PP-DocBlockLayout | `--region-model` | — |
 //! | Document Orientation | PP-LCNet_x1_0_doc_ori | `--orientation-model` | - |
 //! | Document Rectification | UVDoc | `--rectification-model` | - |
 //! | Table Classification | PP-LCNet_x1_0_table_cls | `--table-cls-model` | - |
@@ -139,7 +139,7 @@
 //! | Table Structure Dict | table_structure_dict_ch.txt | `--table-structure-dict` | - |
 //! | Formula Recognition | PP-FormulaNet_plus-L | `--formula-model` | `--formula-type` |
 //! | Seal Detection | PP-OCRv4_server_seal_det | `--seal-model` | - |
-//! | Text Detection | PP-OCRv6_tiny_det | `--text-det-model` | `--text-det-model-name` |
+//! | Text Detection | PP-OCRv6_tiny_det | `--text-det-model` | — |
 //! | Text Recognition | PP-OCRv6_tiny_rec | `--text-rec-model` | `--text-rec-model-name` |
 //! | Character Dict | ppocrv6_tiny_dict.txt | `--text-dict-path` | - |
 
@@ -199,10 +199,6 @@ struct Args {
     /// Optional region detection model (PP-DocBlockLayout) for hierarchical ordering
     #[arg(long = "region-model")]
     region_model: Option<PathBuf>,
-
-    /// Region detection model name (default: PP-DocBlockLayout)
-    #[arg(long = "region-model-name", default_value = "PP-DocBlockLayout")]
-    region_model_name: String,
 
     /// Table classification model (wired vs wireless)
     #[arg(long = "table-cls-model")]
@@ -291,11 +287,6 @@ struct Args {
     /// Text detection model for OCR integration
     #[arg(long = "text-det-model")]
     text_det_model: Option<PathBuf>,
-
-    /// Text detection model name (default: PP-OCRv5_server_det)
-    /// Supported: PP-OCRv6_tiny_det, PP-OCRv6_small_det, PP-OCRv6_medium_det, PP-OCRv5_server_det, PP-OCRv5_mobile_det, PP-OCRv4_server_det, PP-OCRv4_mobile_det
-    #[arg(long = "text-det-model-name", default_value = "PP-OCRv6_tiny_det")]
-    text_det_model_name: String,
 
     /// Text recognition model for OCR integration
     #[arg(long = "text-rec-model")]
@@ -674,9 +665,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(path) = args.region_model {
-        builder = builder
-            .with_region_detection(path)
-            .region_model_name(&args.region_model_name);
+        builder = builder.with_region_detection(path);
     }
 
     // Table recognition: auto-switch based on classification when both wired/wireless models are provided
@@ -748,7 +737,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 text_rec_model.clone(),
                 text_dict_path.clone(),
             )
-            .text_detection_model_name(&args.text_det_model_name)
             .text_recognition_model_name(&args.text_rec_model_name)
             .text_detection_config(text_det_config)
             .text_recognition_config(text_rec_config);

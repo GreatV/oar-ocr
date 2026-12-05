@@ -1,11 +1,20 @@
-//! MinerU's greedy region scheduler. Sampling history follows the request
-//! through slot refills; stale rows outside each live KV end are invisible.
-use super::MinerU;
+//! Continuous-batching greedy region scheduler for Qwen2-VL-family VLMs.
+//!
+//! Sampling history follows each request through slot refills; stale rows
+//! outside each slot's live KV end are invisible. Supports both plain greedy
+//! decoding with optional no-repeat-ngram masking (MinerU2.5) and BF16 fused
+//! repetition-penalty argmax via [`DeviceRepetitionHistory`] (TeleOCR).
+
+use super::vlm::{Qwen2VlVisionEncoder, Qwen2VlVlm};
 use crate::error::Error;
 use crate::runtime::cuda::ArgmaxFirstBf16;
 use crate::runtime::decoder_graph::slots::SlotGraph;
-use crate::runtime::sampling::{mask_repeated_ngrams, select_greedy_token_cuda};
-use candle_core::Tensor;
+use crate::runtime::errors::candle_to_ocr_inference;
+use crate::runtime::sampling::{
+    DeviceRepetitionHistory, RepetitionHistory, mask_repeated_ngrams, select_greedy_token_cuda,
+    select_next_token,
+};
+use candle_core::{DType, Tensor};
 
 pub(super) struct RegionPrompt {
     pub(super) embeds: Tensor,
@@ -14,7 +23,7 @@ pub(super) struct RegionPrompt {
     pub(super) history: Vec<u32>,
 }
 
-impl MinerU {
+impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
     pub(super) fn generate_regions(
         &self,
         graph: &SlotGraph,
@@ -22,6 +31,24 @@ impl MinerU {
         budget: usize,
     ) -> Result<Vec<Vec<u32>>, Error> {
         let slots = graph.slots();
+        let rep_history = if self.has_active_repetition_penalty() {
+            let history = DeviceRepetitionHistory::new_batched(
+                self.model_name,
+                slots,
+                self.vocab_size,
+                &self.device,
+                self.repetition_penalty,
+                false,
+            )?;
+            let zero_row =
+                Tensor::zeros((1, self.vocab_size), DType::U8, &self.device).map_err(|e| {
+                    candle_to_ocr_inference(self.model_name, "allocate repetition zero row", e)
+                })?;
+            Some((history, zero_row))
+        } else {
+            None
+        };
+
         let mut results = vec![Vec::new(); prompts.len()];
         let mut requests = 0..prompts.len();
         let mut owners = vec![None; slots];
@@ -42,12 +69,17 @@ impl MinerU {
                             let p = &prompts[i];
                             let logits =
                                 graph.prefill(&self.text, slot, &p.embeds, &p.positions)?;
-                            next[slot] = select_greedy_token_cuda(
-                                "MinerU2.5",
-                                &logits,
-                                &p.history,
-                                self.no_repeat_ngram_size,
-                            )?;
+                            next[slot] = if let Some((history, zero_row)) = &rep_history {
+                                history.reset_row(self.model_name, slot, zero_row, &p.history)?;
+                                history.select_row(self.model_name, slot, &logits)?
+                            } else {
+                                select_greedy_token_cuda(
+                                    self.model_name,
+                                    &logits,
+                                    &p.history,
+                                    self.no_repeat_ngram_size,
+                                )?
+                            };
                             *owner = Some(i);
                             i
                         }
@@ -61,6 +93,9 @@ impl MinerU {
                     }
                     generated.push(token);
                     p.history.push(token);
+                    if let Some((history, _)) = &rep_history {
+                        history.mark_row_slice(self.model_name, slot, &[token])?;
+                    }
                     if generated.len() == budget {
                         *owner = None;
                         continue;
@@ -85,17 +120,21 @@ impl MinerU {
                 break;
             }
             let logits = graph.decode(&meta)?;
-            for (slot, owner) in owners.iter().enumerate() {
-                if let Some(request) = owner {
-                    mask_repeated_ngrams(
-                        "MinerU2.5",
-                        &logits.narrow(0, slot, 1)?,
-                        &prompts[*request].history,
-                        self.no_repeat_ngram_size,
-                    )?;
+            next = if let Some((history, _)) = &rep_history {
+                history.select_rows(self.model_name, &logits)?
+            } else {
+                for (slot, owner) in owners.iter().enumerate() {
+                    if let Some(request) = owner {
+                        mask_repeated_ngrams(
+                            self.model_name,
+                            &logits.narrow(0, slot, 1)?,
+                            &prompts[*request].history,
+                            self.no_repeat_ngram_size,
+                        )?;
+                    }
                 }
-            }
-            next = logits.apply_op1_no_bwd(&ArgmaxFirstBf16)?.to_vec1()?;
+                logits.apply_op1_no_bwd(&ArgmaxFirstBf16)?.to_vec1()?
+            };
         }
         Ok(results)
     }
@@ -106,6 +145,10 @@ impl MinerU {
         generated: &mut Vec<u32>,
         budget: usize,
     ) -> Result<(), Error> {
+        let sampling_params = self.sampling_params();
+        let mut rep_history = self
+            .has_active_repetition_penalty()
+            .then(|| RepetitionHistory::from_tokens(self.vocab_size, &p.history));
         while generated.len() < budget {
             let token = *generated.last().expect("live region");
             let embedded = self.text.embed(&Tensor::new(&[[token]], &self.device)?)?;
@@ -113,16 +156,20 @@ impl MinerU {
             let logits =
                 self.text
                     .forward_decode_logits(&embedded, &position, None, &self.lm_head)?;
-            let token = select_greedy_token_cuda(
-                "MinerU2.5",
+            let token = select_next_token(
+                self.model_name,
                 &logits,
                 &p.history,
-                self.no_repeat_ngram_size,
+                rep_history.as_ref().map(RepetitionHistory::ids),
+                &sampling_params,
             )?;
             if self.eos_token_ids.contains(&token) {
                 break;
             }
             p.history.push(token);
+            if let Some(history) = &mut rep_history {
+                history.insert(token);
+            }
             generated.push(token);
             p.next_position += 1;
         }

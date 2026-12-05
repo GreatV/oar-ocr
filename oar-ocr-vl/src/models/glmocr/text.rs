@@ -8,7 +8,7 @@ use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
 use crate::runtime::decoder_graph::decoder_cache_capacity;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
-    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, capture_decoder_graph,
+    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, GraphSlot, capture_decoder_graph,
 };
 use crate::runtime::layers::{ParallelLinear, SwiGluMlp, residual_rms_norm};
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
@@ -927,9 +927,9 @@ pub struct GlmOcrTextModel {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
-    decode_graph: RefCell<Option<DecoderCudaGraph<CudaGraphInputs>>>,
+    decode_graph: GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
     #[cfg(feature = "cuda")]
-    verification_graph: RefCell<Option<DecoderCudaGraph<CudaGraphInputs>>>,
+    verification_graph: GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
     embed_tokens: Embedding,
     layers: Vec<GlmOcrTextDecoderLayer>,
     norm: RmsNorm,
@@ -972,9 +972,9 @@ impl GlmOcrTextModel {
             #[cfg(feature = "cuda")]
             cuda_graphs: true,
             #[cfg(feature = "cuda")]
-            decode_graph: RefCell::new(None),
+            decode_graph: GraphSlot::default(),
             #[cfg(feature = "cuda")]
-            verification_graph: RefCell::new(None),
+            verification_graph: GraphSlot::default(),
             embed_tokens,
             layers,
             norm,
@@ -1202,7 +1202,7 @@ impl GlmOcrTextModel {
     #[cfg(feature = "cuda")]
     fn capture_graph(
         &self,
-        slot: &RefCell<Option<DecoderCudaGraph<CudaGraphInputs>>>,
+        slot: &GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
         query_len: usize,
         cache_len: usize,
         lm_head: &Linear,
@@ -1233,13 +1233,13 @@ impl GlmOcrTextModel {
         )?;
         let graph = capture_decoder_graph(device, "GLM-OCR", self, inputs, body, cache_len)?;
         self.clear_kv_cache();
-        *slot.borrow_mut() = Some(graph);
+        slot.replace(graph);
         Ok(())
     }
 
     #[cfg(feature = "cuda")]
     fn capture_cuda_graph(&self, cache_len: usize, lm_head: &Linear) -> Result<(), Error> {
-        if self.decode_graph.borrow().is_some() {
+        if self.decode_graph.is_some() {
             return Ok(());
         }
         self.capture_graph(
@@ -1300,7 +1300,7 @@ impl GlmOcrTextModel {
     #[cfg(feature = "cuda")]
     fn replay_graph(
         &self,
-        slot: &RefCell<Option<DecoderCudaGraph<CudaGraphInputs>>>,
+        slot: &GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
         inputs_embeds: &Tensor,
         position_ids: &Tensor,
         kv_len: usize,
@@ -1354,12 +1354,8 @@ impl GlmOcrTextModel {
 
     #[cfg(feature = "cuda")]
     fn invalidate_cuda_graph(&self) {
-        if let Some(graph) = self.decode_graph.borrow_mut().take() {
-            graph.dispose();
-        }
-        if let Some(graph) = self.verification_graph.borrow_mut().take() {
-            graph.dispose();
-        }
+        self.decode_graph.clear();
+        self.verification_graph.clear();
     }
 
     #[cfg(feature = "cuda")]
@@ -1381,15 +1377,6 @@ impl GlmOcrTextModel {
             layer.trim_kv_cache(len)?;
         }
         Ok(())
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl Drop for GlmOcrTextModel {
-    fn drop(&mut self) {
-        // A cached graph must go through dispose: plainly dropping it returns
-        // graph-bound buffers to the allocator and poisons it.
-        self.invalidate_cuda_graph();
     }
 }
 

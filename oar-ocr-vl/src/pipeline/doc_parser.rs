@@ -45,6 +45,7 @@ pub(crate) struct ParsedPage {
 
 /// Configuration for the unified document parser.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DocParserConfig {
     /// Adds extra padding around each detected region before cropping.
     pub crop_pad_ratio: f32,
@@ -59,6 +60,44 @@ pub struct DocParserConfig {
     /// Centre captions and tables with inline HTML in markdown output, as the
     /// PaddleOCR-VL reference does.
     pub markdown_pretty: bool,
+}
+
+impl DocParserConfig {
+    /// Set extra padding ratio added around each detected region before cropping.
+    pub fn with_crop_pad_ratio(mut self, ratio: f32) -> Self {
+        self.crop_pad_ratio = ratio;
+        self
+    }
+
+    /// Set the maximum generated tokens per region.
+    pub fn with_max_tokens(mut self, max_tokens: usize) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
+
+    /// Set whether to skip auxiliary regions (headers, footers, asides, numbers).
+    pub fn with_skip_auxiliary_regions(mut self, skip: bool) -> Self {
+        self.skip_auxiliary_regions = skip;
+        self
+    }
+
+    /// Set whether to drop PP-DocBlockLayout region blocks.
+    pub fn with_skip_region_blocks(mut self, skip: bool) -> Self {
+        self.skip_region_blocks = skip;
+        self
+    }
+
+    /// Set labels to ignore when rendering markdown.
+    pub fn with_markdown_ignore_labels(mut self, labels: Vec<String>) -> Self {
+        self.markdown_ignore_labels = labels;
+        self
+    }
+
+    /// Set whether to use inline HTML alignment in markdown output.
+    pub fn with_markdown_pretty(mut self, pretty: bool) -> Self {
+        self.markdown_pretty = pretty;
+        self
+    }
 }
 
 impl Default for DocParserConfig {

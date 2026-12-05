@@ -39,6 +39,7 @@ pub const DEFAULT_PROMPT: &str = "\nText Recognition:";
 /// sampling reproducible. Set `temperature <= 0.0` for deterministic greedy
 /// (argmax) decoding, which ignores `seed`/`top_k`/`top_p`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DiffusionGenerationConfig {
     pub gen_length: usize,
     pub block_length: usize,
@@ -55,6 +56,48 @@ pub struct DiffusionGenerationConfig {
     /// Seed for the multinomial sampler, so a given config decodes
     /// reproducibly even though the reference (torch) RNG stream differs.
     pub seed: u64,
+}
+
+impl DiffusionGenerationConfig {
+    pub fn with_gen_length(mut self, gen_length: usize) -> Self {
+        self.gen_length = gen_length;
+        self
+    }
+
+    pub fn with_block_length(mut self, block_length: usize) -> Self {
+        self.block_length = block_length;
+        self
+    }
+
+    pub fn with_denoising_steps(mut self, denoising_steps: usize) -> Self {
+        self.denoising_steps = denoising_steps;
+        self
+    }
+
+    pub fn with_dynamic_threshold(mut self, dynamic_threshold: f32) -> Self {
+        self.dynamic_threshold = dynamic_threshold;
+        self
+    }
+
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = temperature;
+        self
+    }
+
+    pub fn with_top_k(mut self, top_k: usize) -> Self {
+        self.top_k = top_k;
+        self
+    }
+
+    pub fn with_top_p(mut self, top_p: f32) -> Self {
+        self.top_p = top_p;
+        self
+    }
+
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
 }
 
 impl Default for DiffusionGenerationConfig {

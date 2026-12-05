@@ -17,7 +17,8 @@ use crate::runtime::cache::TrimmableKvCache;
 use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
-    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, capture_decoder_graph,
+    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, GraphMap, GraphSlot,
+    capture_decoder_graph,
 };
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{decoder_cache_capacity, slots::SlotGraph};
@@ -422,9 +423,9 @@ pub struct Qwen2VlTextModel {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
-    decode_graph: RefCell<Option<DecoderCudaGraph<CudaGraphInputs>>>,
+    decode_graph: GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
     #[cfg(feature = "cuda")]
-    batch_graphs: RefCell<std::collections::BTreeMap<usize, SlotGraph>>,
+    batch_graphs: GraphMap<usize, SlotGraph>,
     embed_tokens: Embedding,
     layers: Vec<Qwen2VlDecoderLayer>,
     norm: candle_nn::RmsNorm,
@@ -478,9 +479,9 @@ impl Qwen2VlTextModel {
             #[cfg(feature = "cuda")]
             cuda_graphs: true,
             #[cfg(feature = "cuda")]
-            decode_graph: RefCell::new(None),
+            decode_graph: GraphSlot::default(),
             #[cfg(feature = "cuda")]
-            batch_graphs: RefCell::default(),
+            batch_graphs: GraphMap::default(),
             embed_tokens,
             layers,
             norm,
@@ -623,9 +624,7 @@ impl Qwen2VlTextModel {
 
     #[cfg(feature = "cuda")]
     fn clear_batch_graphs(&self) {
-        for (_, graph) in std::mem::take(&mut *self.batch_graphs.borrow_mut()) {
-            graph.dispose();
-        }
+        self.batch_graphs.clear();
     }
 
     #[cfg(feature = "cuda")]
@@ -657,18 +656,17 @@ impl Qwen2VlTextModel {
         let Some(capacity) = decoder_cache_capacity(prompt, budget, limit) else {
             return Ok(None);
         };
-        let mut graphs = self.batch_graphs.borrow_mut();
-        if graphs.get(&slots).is_none_or(|g| g.cache_len < capacity) {
-            if let Some(old) = graphs.remove(&slots) {
-                old.dispose();
-            }
-            graphs.insert(slots, SlotGraph::capture(self, slots, capacity, head)?);
+        if self
+            .batch_graphs
+            .borrow()
+            .get(&slots)
+            .is_none_or(|g| g.cache_len < capacity)
+        {
+            self.batch_graphs.remove(&slots);
+            let captured = SlotGraph::capture(self, slots, capacity, head)?;
+            self.batch_graphs.insert(slots, captured);
         }
-        drop(graphs);
-        Ok(Some(std::cell::Ref::map(
-            self.batch_graphs.borrow(),
-            |graphs| &graphs[&slots],
-        )))
+        Ok(self.batch_graphs.get_ref(&slots))
     }
 
     #[cfg(feature = "cuda")]
@@ -731,7 +729,7 @@ impl Qwen2VlTextModel {
 
     #[cfg(feature = "cuda")]
     fn capture_cuda_graph(&self, cache_len: usize, lm_head: &Linear) -> Result<(), Error> {
-        if self.decode_graph.borrow().is_some() {
+        if self.decode_graph.is_some() {
             return Ok(());
         }
         let device = self.embed_tokens.embeddings().device();
@@ -769,7 +767,7 @@ impl Qwen2VlTextModel {
             cache_len,
         )?;
         self.clear_kv_cache();
-        *self.decode_graph.borrow_mut() = Some(graph);
+        self.decode_graph.replace(graph);
         Ok(())
     }
 
@@ -818,9 +816,7 @@ impl Qwen2VlTextModel {
 
     #[cfg(feature = "cuda")]
     fn invalidate_cuda_graph(&self) {
-        if let Some(graph) = self.decode_graph.borrow_mut().take() {
-            graph.dispose();
-        }
+        self.decode_graph.clear();
     }
 
     pub(crate) fn invalidate_ar_cuda_graph(&self) {
@@ -849,17 +845,7 @@ impl Qwen2VlTextModel {
     /// self-checks.
     #[cfg(all(test, feature = "cuda"))]
     fn decode_graph_captured(&self) -> bool {
-        self.decode_graph.borrow().is_some()
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl Drop for Qwen2VlTextModel {
-    fn drop(&mut self) {
-        // A cached graph must go through dispose: plainly dropping it returns
-        // graph-bound buffers to the allocator and poisons it.
-        self.clear_batch_graphs();
-        self.invalidate_cuda_graph();
+        self.decode_graph.is_some()
     }
 }
 

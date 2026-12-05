@@ -13,7 +13,7 @@ use crate::runtime::cuda::ArgmaxFirstBf16;
 use crate::runtime::cuda::dynamic_kv::{DynamicPagedKvAppend, FusedRmsNormRopeBf16, FusedRopeBf16};
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
-    CudaGraphDrainGuard, CudaGraphKvLengths, DecoderCudaGraph, DecoderGraphInputs,
+    CudaGraphDrainGuard, CudaGraphKvLengths, DecoderCudaGraph, DecoderGraphInputs, GraphSlot,
     capture_decoder_graph, cuda_graph_error, drop_and_drain,
 };
 use crate::runtime::layers::{SwiGluMlp, residual_rms_norm};
@@ -795,7 +795,7 @@ pub(crate) struct DFlashModel {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
-    decode_graph: RefCell<Option<DecoderCudaGraph<DFlashGraphInputs>>>,
+    decode_graph: GraphSlot<DecoderCudaGraph<DFlashGraphInputs>>,
     cfg: DFlashConfig,
     fc: Linear,
     hidden_norm: RmsNorm,
@@ -894,7 +894,7 @@ impl DFlashModel {
             #[cfg(feature = "cuda")]
             cuda_graphs: true,
             #[cfg(feature = "cuda")]
-            decode_graph: RefCell::new(None),
+            decode_graph: GraphSlot::default(),
             cfg,
             fc,
             hidden_norm,
@@ -927,10 +927,7 @@ impl DFlashModel {
             }
             // `DynamicPagedKvAppend` accepts BF16 only. Other dtype
             // overrides retain the eager path instead of failing model load.
-            if self.device.is_cuda()
-                && self.dtype == DType::BF16
-                && self.decode_graph.borrow().is_none()
-            {
+            if self.device.is_cuda() && self.dtype == DType::BF16 && self.decode_graph.is_none() {
                 let mut caches = self.caches.borrow_mut();
                 if caches.iter().any(|cache| cache.len != 0) {
                     return Ok(());
@@ -955,9 +952,7 @@ impl DFlashModel {
         // A captured graph owns raw pointers into the fixed-size cache. Once
         // that cache must grow, the graph cannot safely be reused, including
         // after a later page-level reset.
-        if let Some(graph) = self.decode_graph.borrow_mut().take() {
-            graph.dispose();
-        }
+        self.decode_graph.clear();
     }
 
     fn rope(&self, start: usize, len: usize) -> Result<(Tensor, Tensor), Error> {
@@ -1120,7 +1115,7 @@ impl DFlashModel {
 
     #[cfg(feature = "cuda")]
     fn capture_cuda_graph(&self) -> Result<(), Error> {
-        if self.decode_graph.borrow().is_some() {
+        if self.decode_graph.is_some() {
             return Ok(());
         }
         let device = &self.device;
@@ -1176,7 +1171,7 @@ impl DFlashModel {
             CONTEXT_KV_INITIAL_CAPACITY,
         )?;
         self.clear_context();
-        *self.decode_graph.borrow_mut() = Some(graph);
+        self.decode_graph.replace(graph);
         Ok(())
     }
 
@@ -1291,15 +1286,6 @@ impl DFlashModel {
         for cache in self.caches.borrow_mut().iter_mut() {
             cache.reset();
         }
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl Drop for DFlashModel {
-    fn drop(&mut self) {
-        // A cached graph must go through dispose: plainly dropping it returns
-        // graph-bound buffers to the allocator and poisons it.
-        self.invalidate_cuda_graph();
     }
 }
 

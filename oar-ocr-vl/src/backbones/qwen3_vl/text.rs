@@ -23,8 +23,9 @@ use crate::runtime::cuda::dynamic_kv::{DynamicBatchKvAppend, DynamicKvAppend};
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
     BatchDecodeRows, CudaGraphDrainGuard, CudaGraphInputs, CudaGraphPerRowU32, DecoderCudaGraph,
-    DecoderGraphInputs, capture_decoder_graph, cuda_graph_error, decoder_cache_capacity,
-    drain_cuda_context_errors, drop_and_drain, next_decode_bucket, prompt_decode_bucket,
+    DecoderGraphInputs, DisposableGraph, GraphSlot, capture_decoder_graph, cuda_graph_error,
+    decoder_cache_capacity, drain_cuda_context_errors, drop_and_drain, next_decode_bucket,
+    prompt_decode_bucket,
 };
 use crate::runtime::errors::candle_to_ocr_inference;
 use crate::runtime::layers::{ParallelLinear, SwiGluMlp, residual_rms_norm};
@@ -1170,7 +1171,7 @@ struct SingleRowDecodeGraph {
 }
 
 #[cfg(feature = "cuda")]
-impl SingleRowDecodeGraph {
+impl DisposableGraph for SingleRowDecodeGraph {
     fn dispose(self) {
         self.graph.dispose();
     }
@@ -1185,7 +1186,7 @@ struct BatchedDecodeGraph {
 }
 
 #[cfg(feature = "cuda")]
-impl BatchedDecodeGraph {
+impl DisposableGraph for BatchedDecodeGraph {
     fn dispose(self) {
         self.graph.dispose();
     }
@@ -1195,9 +1196,9 @@ pub(crate) struct Qwen3VlTextModel {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
-    decode_graph: RefCell<Option<SingleRowDecodeGraph>>,
+    decode_graph: GraphSlot<SingleRowDecodeGraph>,
     #[cfg(feature = "cuda")]
-    batch_decode_graph: RefCell<Option<BatchedDecodeGraph>>,
+    batch_decode_graph: GraphSlot<BatchedDecodeGraph>,
     embed_tokens: Embedding,
     layers: Vec<DecoderLayer>,
     norm: RmsNorm,
@@ -1353,9 +1354,9 @@ impl Qwen3VlTextModel {
             #[cfg(feature = "cuda")]
             cuda_graphs: true,
             #[cfg(feature = "cuda")]
-            decode_graph: RefCell::new(None),
+            decode_graph: GraphSlot::default(),
             #[cfg(feature = "cuda")]
-            batch_decode_graph: RefCell::new(None),
+            batch_decode_graph: GraphSlot::default(),
             embed_tokens,
             layers,
             norm,
@@ -1557,7 +1558,7 @@ impl Qwen3VlTextModel {
         lm_head: &Linear,
         append_slot: usize,
     ) -> Result<(), Error> {
-        if self.batch_decode_graph.borrow().is_some() {
+        if self.batch_decode_graph.is_some() {
             return Ok(());
         }
         if pad_lens.len() != batch {
@@ -1650,7 +1651,7 @@ impl Qwen3VlTextModel {
             cache_len,
         )?;
         self.clear_cache();
-        *self.batch_decode_graph.borrow_mut() = Some(BatchedDecodeGraph {
+        self.batch_decode_graph.replace(BatchedDecodeGraph {
             graph,
             batch,
             ceiling,
@@ -1686,7 +1687,7 @@ impl Qwen3VlTextModel {
         max_kv_len: usize,
         lm_head: &Linear,
     ) -> Result<Option<Tensor>, Error> {
-        if self.batch_decode_graph.borrow().is_none() {
+        if self.batch_decode_graph.is_none() {
             return Ok(None);
         }
         let overflow = {
@@ -1828,9 +1829,7 @@ impl Qwen3VlTextModel {
 
     #[cfg(feature = "cuda")]
     fn invalidate_batch_cuda_graph(&self) {
-        if let Some(graph) = self.batch_decode_graph.borrow_mut().take() {
-            graph.dispose();
-        }
+        self.batch_decode_graph.clear();
     }
 
     fn project_logits(&self, hidden_states: &Tensor, lm_head: &Linear) -> Result<Tensor, Error> {
@@ -1946,7 +1945,7 @@ impl Qwen3VlTextModel {
         lm_head: &Linear,
         append_slot: usize,
     ) -> Result<(), Error> {
-        if self.decode_graph.borrow().is_some() {
+        if self.decode_graph.is_some() {
             return Ok(());
         }
         let Device::Cuda(_) = self.embed_tokens.embeddings().device() else {
@@ -1995,7 +1994,8 @@ impl Qwen3VlTextModel {
             cache_len,
         )?;
         self.clear_cache();
-        *self.decode_graph.borrow_mut() = Some(SingleRowDecodeGraph { graph, ceiling });
+        self.decode_graph
+            .replace(SingleRowDecodeGraph { graph, ceiling });
         Ok(())
     }
 
@@ -2022,7 +2022,7 @@ impl Qwen3VlTextModel {
         kv_len: usize,
         lm_head: &Linear,
     ) -> Result<Option<Tensor>, Error> {
-        if self.decode_graph.borrow().is_none() {
+        if self.decode_graph.is_none() {
             return Ok(None);
         }
         let overflow = {
@@ -2103,9 +2103,7 @@ impl Qwen3VlTextModel {
 
     #[cfg(feature = "cuda")]
     fn invalidate_cuda_graph(&self) {
-        if let Some(graph) = self.decode_graph.borrow_mut().take() {
-            graph.dispose();
-        }
+        self.decode_graph.clear();
     }
 
     /// Whether the decode graph is currently captured — lets the GPU
@@ -2113,7 +2111,7 @@ impl Qwen3VlTextModel {
     #[cfg(feature = "cuda")]
     #[allow(dead_code)]
     pub(crate) fn decode_graph_captured(&self) -> bool {
-        self.decode_graph.borrow().is_some()
+        self.decode_graph.is_some()
     }
 
     #[cfg(feature = "cuda")]
@@ -2127,17 +2125,6 @@ impl Qwen3VlTextModel {
         for layer in &self.layers {
             layer.clear_cache();
         }
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl Drop for Qwen3VlTextModel {
-    fn drop(&mut self) {
-        // A cached graph must go through dispose: plainly dropping it returns
-        // graph-bound buffers to the allocator and poisons it. Both the
-        // single-row and the batched graph may be alive at the end.
-        self.invalidate_cuda_graph();
-        self.invalidate_batch_cuda_graph();
     }
 }
 

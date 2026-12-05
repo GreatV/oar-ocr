@@ -12,8 +12,8 @@ use tokenizers::Tokenizer;
 use crate::core::config::OrtSessionConfig;
 use crate::core::{ModelSource, OCRError, OcrResult};
 use crate::models::recognition::{
-    PPFormulaNetModel, PPFormulaNetModelBuilder, UniMERNetModel, UniMERNetModelBuilder,
-    pp_formulanet::PPFormulaNetPostprocessConfig, unimernet::UniMERNetPostprocessConfig,
+    PPFormulaNetModelBuilder, UniMERNetModelBuilder,
+    formula::{FormulaModelCore, FormulaPostprocessConfig},
 };
 use crate::processors::normalize_latex;
 
@@ -116,55 +116,6 @@ pub struct FormulaRecognitionResult {
     pub scores: Vec<Option<f32>>,
 }
 
-#[derive(Debug)]
-enum FormulaModel {
-    PPFormulaNet(PPFormulaNetModel),
-    UniMERNet(UniMERNetModel),
-}
-
-impl FormulaModel {
-    fn preprocess(&self, images: Vec<RgbImage>) -> OcrResult<ndarray::Array4<f32>> {
-        match self {
-            Self::PPFormulaNet(m) => m.preprocess(images),
-            Self::UniMERNet(m) => m.preprocess(images),
-        }
-    }
-
-    fn infer(&self, batch: &ndarray::Array4<f32>) -> OcrResult<ndarray::Array2<i64>> {
-        match self {
-            Self::PPFormulaNet(m) => m.infer(batch),
-            Self::UniMERNet(m) => m.infer(batch),
-        }
-    }
-
-    fn filter_tokens(
-        &self,
-        token_ids: &ndarray::Array2<i64>,
-        sos_token_id: i64,
-        eos_token_id: i64,
-        vocab_size: i64,
-    ) -> Vec<Vec<u32>> {
-        match self {
-            Self::PPFormulaNet(_) => PPFormulaNetModel::filter_tokens(
-                token_ids,
-                &PPFormulaNetPostprocessConfig {
-                    sos_token_id,
-                    eos_token_id,
-                    vocab_size,
-                },
-            ),
-            Self::UniMERNet(_) => UniMERNetModel::filter_tokens(
-                token_ids,
-                &UniMERNetPostprocessConfig {
-                    sos_token_id,
-                    eos_token_id,
-                    vocab_size,
-                },
-            ),
-        }
-    }
-}
-
 fn extract_special_token_ids(tokenizer: &Tokenizer) -> (i64, i64) {
     let sos = ["<s>", "[BOS]", "<bos>", "[CLS]"]
         .iter()
@@ -188,7 +139,7 @@ fn extract_special_token_ids(tokenizer: &Tokenizer) -> (i64, i64) {
 /// Formula recognition predictor backed by PP-FormulaNet or UniMERNet.
 #[derive(Debug)]
 pub struct FormulaRecognitionPredictor {
-    model: FormulaModel,
+    model: FormulaModelCore,
     tokenizer: Tokenizer,
     sos_token_id: i64,
     eos_token_id: i64,
@@ -238,11 +189,13 @@ impl FormulaRecognitionPredictor {
 
         let t_decode = Instant::now();
         let vocab_size = self.tokenizer.get_vocab_size(true);
-        let filtered_tokens = self.model.filter_tokens(
+        let filtered_tokens = FormulaModelCore::filter_tokens(
             &token_ids,
-            self.sos_token_id,
-            self.eos_token_id,
-            vocab_size as i64,
+            &FormulaPostprocessConfig {
+                sos_token_id: self.sos_token_id,
+                eos_token_id: self.eos_token_id,
+                vocab_size: vocab_size as i64,
+            },
         );
 
         let mut formulas = Vec::with_capacity(filtered_tokens.len());
@@ -394,7 +347,7 @@ impl FormulaRecognitionPredictorBuilder {
                 if let Some(ort_cfg) = self.ort_config {
                     builder = builder.with_ort_config(ort_cfg);
                 }
-                FormulaModel::PPFormulaNet(builder.build(model_source)?)
+                builder.build(model_source)?.into_core()
             }
             FormulaModelKind::UniMERNet => {
                 let mut builder = UniMERNetModelBuilder::new();
@@ -404,7 +357,7 @@ impl FormulaRecognitionPredictorBuilder {
                 if let Some(ort_cfg) = self.ort_config {
                     builder = builder.with_ort_config(ort_cfg);
                 }
-                FormulaModel::UniMERNet(builder.build(model_source)?)
+                builder.build(model_source)?.into_core()
             }
         };
 

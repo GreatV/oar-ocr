@@ -315,6 +315,148 @@ impl<I> std::fmt::Debug for DecoderCudaGraph<I> {
     }
 }
 
+/// Graph handle whose teardown must go through explicit drain-per-drop disposal
+/// rather than a plain `Drop`.
+#[cfg(feature = "cuda")]
+pub(crate) trait DisposableGraph {
+    fn dispose(self);
+}
+
+#[cfg(feature = "cuda")]
+impl<I: DecoderGraphInputs> DisposableGraph for DecoderCudaGraph<I> {
+    fn dispose(self) {
+        DecoderCudaGraph::dispose(self);
+    }
+}
+
+/// Owning `RefCell<Option<G>>` slot that disposes its captured CUDA graph on
+/// replacement, clear, and drop.
+///
+/// Declare graph slots before the model's weights/KV-cache fields so field
+/// drops dispose graphs before graph-referenced buffers are freed, and keep
+/// [`CudaGraphDrainGuard`] last.
+#[cfg(feature = "cuda")]
+pub(crate) struct GraphSlot<G: DisposableGraph>(RefCell<Option<G>>);
+
+#[cfg(feature = "cuda")]
+impl<G: DisposableGraph> Default for GraphSlot<G> {
+    fn default() -> Self {
+        Self(RefCell::new(None))
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl<G: DisposableGraph> std::fmt::Debug for GraphSlot<G> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("GraphSlot");
+        match self.0.try_borrow() {
+            Ok(guard) => s.field("captured", &guard.is_some()),
+            Err(_) => s.field("captured", &"<borrowed>"),
+        };
+        s.finish()
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl<G: DisposableGraph> Drop for GraphSlot<G> {
+    fn drop(&mut self) {
+        if let Some(graph) = self.0.get_mut().take() {
+            graph.dispose();
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl<G: DisposableGraph> GraphSlot<G> {
+    pub(crate) fn clear(&self) {
+        if let Some(graph) = self.0.borrow_mut().take() {
+            graph.dispose();
+        }
+    }
+
+    pub(crate) fn replace(&self, graph: G) {
+        if let Some(old) = self.0.borrow_mut().replace(graph) {
+            old.dispose();
+        }
+    }
+
+    pub(crate) fn is_some(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+
+    pub(crate) fn is_none(&self) -> bool {
+        self.0.borrow().is_none()
+    }
+
+    pub(crate) fn borrow(&self) -> std::cell::Ref<'_, Option<G>> {
+        self.0.borrow()
+    }
+}
+
+/// Owning `RefCell<BTreeMap<K, G>>` map that disposes cached CUDA graphs on
+/// replacement, removal, clear, and drop.
+///
+/// Declare before weights/KV-cache fields and keep [`CudaGraphDrainGuard`] last.
+#[cfg(feature = "cuda")]
+pub(crate) struct GraphMap<K: Ord, G: DisposableGraph>(RefCell<std::collections::BTreeMap<K, G>>);
+
+#[cfg(feature = "cuda")]
+impl<K: Ord, G: DisposableGraph> Default for GraphMap<K, G> {
+    fn default() -> Self {
+        Self(RefCell::new(std::collections::BTreeMap::new()))
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl<K: Ord, G: DisposableGraph> std::fmt::Debug for GraphMap<K, G> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("GraphMap");
+        match self.0.try_borrow() {
+            Ok(guard) => s.field("len", &guard.len()),
+            Err(_) => s.field("len", &"<borrowed>"),
+        };
+        s.finish()
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl<K: Ord, G: DisposableGraph> Drop for GraphMap<K, G> {
+    fn drop(&mut self) {
+        for (_, graph) in std::mem::take(self.0.get_mut()) {
+            graph.dispose();
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl<K: Ord, G: DisposableGraph> GraphMap<K, G> {
+    pub(crate) fn clear(&self) {
+        for (_, graph) in std::mem::take(&mut *self.0.borrow_mut()) {
+            graph.dispose();
+        }
+    }
+
+    pub(crate) fn insert(&self, key: K, graph: G) {
+        if let Some(old) = self.0.borrow_mut().insert(key, graph) {
+            old.dispose();
+        }
+    }
+
+    pub(crate) fn remove(&self, key: &K) {
+        if let Some(old) = self.0.borrow_mut().remove(key) {
+            old.dispose();
+        }
+    }
+
+    pub(crate) fn borrow(&self) -> std::cell::Ref<'_, std::collections::BTreeMap<K, G>> {
+        self.0.borrow()
+    }
+
+    pub(crate) fn get_ref(&self, key: &K) -> Option<std::cell::Ref<'_, G>> {
+        std::cell::Ref::filter_map(self.0.borrow(), |m| m.get(key)).ok()
+    }
+}
+
 /// Per-batch row geometry for a batched decode step: the device write
 /// offsets for this step and the left-padding lengths that bound each
 /// row's live span. Both are rewritten on the device before every graph

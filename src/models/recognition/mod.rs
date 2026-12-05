@@ -5,6 +5,7 @@
 pub mod crnn;
 #[cfg(feature = "cuda")]
 mod ctc_cuda;
+pub(crate) mod formula;
 pub mod pp_formulanet;
 pub mod slanet;
 pub mod unimernet;

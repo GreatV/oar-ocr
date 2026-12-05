@@ -10,6 +10,9 @@ use crate::backbones::qwen_vl_processing::text_position_ids;
 use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::CudaGraphDrainGuard;
+#[cfg(feature = "cuda")]
+use crate::runtime::sampling::DeviceRepetitionHistory;
+use crate::runtime::sampling::penalize_logits_tensor;
 pub use crate::runtime::trace::GenerationTrace;
 use crate::runtime::trace::top3;
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
@@ -405,7 +408,13 @@ impl GlmOcr {
 
         #[cfg(feature = "cuda")]
         let bitmap = if step_top.is_none() {
-            RepetitionHistory::new(&logits, prompt_ids, self.repetition_penalty)?
+            DeviceRepetitionHistory::for_bf16_cuda(
+                "GLM-OCR",
+                &logits,
+                prompt_ids,
+                self.repetition_penalty,
+                true,
+            )?
         } else {
             None
         };
@@ -430,7 +439,7 @@ impl GlmOcr {
             let token = token_tensor(tok, &self.device)?;
             #[cfg(feature = "cuda")]
             if let Some(bitmap) = &bitmap {
-                bitmap.mark(&token.flatten_all()?)?;
+                bitmap.mark_tensor("GLM-OCR", &token.flatten_all()?)?;
             }
             let embed = self.text.embed(&token)?;
             let p = pos + rope_delta;
@@ -462,9 +471,15 @@ impl GlmOcr {
             )
         })?;
         let logits = self.logits_from_hidden(&last)?;
-        let bitmap = RepetitionHistory::new(&logits, prompt_ids, self.repetition_penalty)?;
+        let bitmap = DeviceRepetitionHistory::for_bf16_cuda(
+            "GLM-OCR",
+            &logits,
+            prompt_ids,
+            self.repetition_penalty,
+            true,
+        )?;
         let mut current_token = match &bitmap {
-            Some(bitmap) => bitmap.select(&logits)?,
+            Some(bitmap) => bitmap.select("GLM-OCR", &logits)?,
             None => logits.argmax(D::Minus1)?.to_scalar()?,
         };
         if max_new_tokens == 0 || self.eos_token_ids.contains(&current_token) {
@@ -517,8 +532,9 @@ impl GlmOcr {
             let query_tokens = query.flatten_all()?;
             let target_tokens = match &bitmap {
                 Some(bitmap) => {
-                    bitmap.mark(&query_tokens.narrow(0, 0, 1)?)?;
-                    bitmap.verify(
+                    bitmap.mark_tensor("GLM-OCR", &query_tokens.narrow(0, 0, 1)?)?;
+                    bitmap.verify_proposals(
+                        "GLM-OCR",
                         &target_logits,
                         &query_tokens.narrow(0, 1, GLM_MTP_DRAFT_TOKENS)?,
                     )?
@@ -553,7 +569,7 @@ impl GlmOcr {
             if let Some(bitmap) = &bitmap
                 && accepted > 0
             {
-                bitmap.mark(&query_tokens.narrow(0, 1, accepted)?)?;
+                bitmap.mark_tensor("GLM-OCR", &query_tokens.narrow(0, 1, accepted)?)?;
             }
             let keep = accepted + 1;
 
@@ -833,130 +849,22 @@ impl GlmOcr {
     }
 }
 
-#[cfg(feature = "cuda")]
-struct RepetitionHistory {
-    seen: Tensor,
-    penalty: f32,
-}
-
-#[cfg(feature = "cuda")]
-impl RepetitionHistory {
-    fn new(logits: &Tensor, prompt: &[u32], penalty: f32) -> Result<Option<Self>, Error> {
-        if penalty == 1. || !logits.device().is_cuda() || logits.dtype() != DType::BF16 {
-            return Ok(None);
-        }
-        validate_penalty(penalty)?;
-        let seen = Tensor::zeros(logits.elem_count(), DType::U8, logits.device())?;
-        let history = Self { seen, penalty };
-        history.mark(&Tensor::new(prompt, logits.device())?)?;
-        Ok(Some(history))
-    }
-
-    fn mark(&self, ids: &Tensor) -> candle_core::Result<()> {
-        self.seen.inplace_op2(
-            ids,
-            &crate::runtime::cuda::dynamic_kv::MarkRepetitionHistoryU8,
-        )
-    }
-
-    fn select(&self, logits: &Tensor) -> candle_core::Result<u32> {
-        let tokens = logits
-            .reshape((1, self.seen.elem_count()))?
-            .apply_op2_no_bwd(
-                &self.seen.unsqueeze(0)?,
-                &crate::runtime::cuda::dynamic_kv::RepetitionArgmaxBf16 {
-                    penalty: self.penalty,
-                    candle_ties: true,
-                },
-            )?;
-        tokens.get(0)?.to_scalar()
-    }
-
-    fn verify(&self, logits: &Tensor, proposals: &Tensor) -> candle_core::Result<Tensor> {
-        logits.apply_op3_no_bwd(
-            &self.seen,
-            proposals,
-            &crate::runtime::cuda::dynamic_kv::DFlashRepetitionArgmaxBf16 {
-                penalty: self.penalty,
-                candle_ties: true,
-            },
-        )
-    }
-}
-
 fn select_ar_token(
     logits: &Tensor,
     history: &[u32],
     penalty: f32,
     trace: Option<&mut Vec<[(u32, f32); 3]>>,
-    #[cfg(feature = "cuda")] bitmap: Option<&RepetitionHistory>,
+    #[cfg(feature = "cuda")] bitmap: Option<&DeviceRepetitionHistory>,
 ) -> Result<u32, Error> {
     #[cfg(feature = "cuda")]
     if let Some(bitmap) = bitmap {
-        return Ok(bitmap.select(logits)?);
+        return bitmap.select("GLM-OCR", logits);
     }
-    let adjusted = penalize_logits(logits, history, penalty)?;
+    let adjusted = penalize_logits_tensor("GLM-OCR", logits, history, penalty)?;
     if let Some(trace) = trace {
         trace.push(top3(&adjusted)?);
     }
     Ok(adjusted.argmax(D::Minus1)?.to_scalar()?)
-}
-
-fn validate_penalty(penalty: f32) -> Result<(), Error> {
-    if !penalty.is_finite() || penalty <= 0. {
-        return Err(Error::invalid_input(
-            "GLM-OCR repetition penalty must be finite and positive",
-        ));
-    }
-    Ok(())
-}
-
-fn penalize_logits(logits: &Tensor, history: &[u32], penalty: f32) -> Result<Tensor, Error> {
-    validate_penalty(penalty)?;
-    if penalty == 1. {
-        return Ok(logits.clone());
-    }
-    let mut unique = history.to_vec();
-    unique.sort_unstable();
-    unique.dedup();
-    let adjusted = logits
-        .to_dtype(DType::F32)
-        .and_then(|t| t.copy())
-        .map_err(|e| candle_to_ocr_inference("GLM-OCR", "copy penalty logits", e))?;
-    #[cfg(feature = "cuda")]
-    if adjusted.device().is_cuda() {
-        use crate::runtime::cuda::dynamic_kv::RepetitionPenaltyF32;
-        let size = adjusted.elem_count();
-        let adjusted = adjusted
-            .reshape((1, size))
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "reshape penalty logits", e))?;
-        if !unique.is_empty() {
-            let count = unique.len();
-            let ids = Tensor::from_vec(unique, (1, count), logits.device())
-                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "penalty history IDs", e))?;
-            adjusted
-                .inplace_op2(&ids, &RepetitionPenaltyF32 { penalty })
-                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "GPU repetition penalty", e))?;
-        }
-        return adjusted
-            .flatten_all()
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "flatten penalty logits", e));
-    }
-    let mut values = adjusted
-        .to_vec1::<f32>()
-        .map_err(|e| candle_to_ocr_inference("GLM-OCR", "read penalty logits", e))?;
-    for id in unique {
-        if let Some(value) = values.get_mut(id as usize) {
-            *value = if *value < 0. {
-                *value * penalty
-            } else {
-                *value / penalty
-            };
-        }
-    }
-    let size = values.len();
-    Tensor::from_vec(values, size, logits.device())
-        .map_err(|e| candle_to_ocr_inference("GLM-OCR", "penalized logits", e))
 }
 
 fn token_tensor(token: u32, device: &Device) -> Result<Tensor, Error> {
@@ -1001,12 +909,12 @@ mod repetition_tests {
     #[test]
     fn sdk_penalty_is_presence_based_for_prompt_and_proposal_prefixes() {
         let logits = Tensor::new(&[2f32, -2., 1.9, -1.9], &Device::Cpu).unwrap();
-        let prompt = penalize_logits(&logits, &[0, 0, 1], 1.1)
+        let prompt = penalize_logits_tensor("GLM-OCR", &logits, &[0, 0, 1], 1.1)
             .unwrap()
             .to_vec1::<f32>()
             .unwrap();
         assert_eq!(prompt, vec![2. / 1.1, -2. * 1.1, 1.9, -1.9]);
-        let proposal = penalize_logits(&logits, &[0, 1, 2], 1.1)
+        let proposal = penalize_logits_tensor("GLM-OCR", &logits, &[0, 1, 2], 1.1)
             .unwrap()
             .to_vec1::<f32>()
             .unwrap();
@@ -1052,18 +960,27 @@ mod tests {
         let proposals = Tensor::new(&drafts, &device)?;
         for penalty in [1.25, 0.75] {
             let mut history = vec![3u32, 3, 7];
-            let bitmap = RepetitionHistory::new(&logits.get(0)?, &history, penalty)?.unwrap();
-            let tokens = bitmap.verify(&logits, &proposals)?.to_vec1::<u32>()?;
+            let bitmap = DeviceRepetitionHistory::for_bf16_cuda(
+                "GLM-OCR",
+                &logits.get(0)?,
+                &history,
+                penalty,
+                true,
+            )?
+            .unwrap();
+            let tokens = bitmap
+                .verify_proposals("GLM-OCR", &logits, &proposals)?
+                .to_vec1::<u32>()?;
             for (row, &token) in tokens.iter().enumerate() {
                 let scores = logits.get(row)?;
-                let expected = penalize_logits(&scores, &history, penalty)?
+                let expected = penalize_logits_tensor("GLM-OCR", &scores, &history, penalty)?
                     .argmax(D::Minus1)?
                     .to_scalar::<u32>()?;
                 assert_eq!(token, expected, "MTP row {row}");
-                assert_eq!(bitmap.select(&scores)?, expected, "AR row {row}");
+                assert_eq!(bitmap.select("GLM-OCR", &scores)?, expected, "AR row {row}");
                 if let Some(&next) = drafts.get(row) {
                     history.push(next);
-                    bitmap.mark(&proposals.narrow(0, row, 1)?)?;
+                    bitmap.mark_tensor("GLM-OCR", &proposals.narrow(0, row, 1)?)?;
                 }
             }
         }
