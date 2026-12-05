@@ -208,6 +208,21 @@ fn cell_on_page(
 }
 
 impl TableAnalyzer {
+    /// Returns true if at least one table structure model or cells-to-HTML
+    /// cell detector is configured.
+    pub(crate) fn is_configured(&self) -> bool {
+        let has_structure = self.table_structure_recognition_adapter.is_some()
+            || self.wired_table_structure_adapter.is_some()
+            || self.wireless_table_structure_adapter.is_some();
+        let has_cells_to_html = (self.use_wired_table_cells_trans_to_html
+            && (self.wired_table_cell_adapter.is_some()
+                || self.table_cell_detection_adapter.is_some()))
+            || (self.use_wireless_table_cells_trans_to_html
+                && (self.wireless_table_cell_adapter.is_some()
+                    || self.table_cell_detection_adapter.is_some()));
+        has_structure || has_cells_to_html
+    }
+
     fn use_e2e(&self, kind: TableType) -> bool {
         if kind == TableType::Wired {
             self.use_e2e_wired_table_rec
@@ -571,6 +586,7 @@ mod tests {
     #[test]
     fn test_stub_analyzer_returns_none_when_no_tables() -> Result<(), OCRError> {
         let analyzer = create_stub_analyzer();
+        assert!(!analyzer.is_configured());
         let page_image = create_test_image(800, 600);
 
         // No table elements in layout

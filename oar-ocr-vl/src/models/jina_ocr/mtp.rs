@@ -19,7 +19,9 @@ use crate::backbones::deepseek_v2::{DeepSeekV2MtpBlock, DeepSeekV2TextConfig};
 use crate::error::Error;
 use crate::runtime::attention::RotaryEmbedding;
 #[cfg(feature = "cuda")]
-use crate::runtime::decoder_graph::{DecoderCudaGraph, MtpGraphInputs, capture_decoder_graph};
+use crate::runtime::decoder_graph::{
+    CudaGraphDrainGuard, DecoderCudaGraph, MtpGraphInputs, capture_decoder_graph,
+};
 use crate::runtime::errors::candle_to_ocr_inference;
 #[cfg(feature = "cuda")]
 use candle_core::DType;
@@ -42,6 +44,10 @@ pub(crate) struct JinaOcrMtp {
     shared_norm: RmsNorm,
     shared_head: Linear,
     rotary: RotaryEmbedding,
+    // Must stay the last field: drops after `block` and `shared_head` so any
+    // CUDA error stashed while freeing graph-referenced buffers is drained.
+    #[cfg(feature = "cuda")]
+    _drain_guard: CudaGraphDrainGuard,
 }
 
 impl JinaOcrMtp {
@@ -83,6 +89,8 @@ impl JinaOcrMtp {
         let block = DeepSeekV2MtpBlock::load(text_cfg, vb.pp("mtp_block"))?;
         let rotary =
             RotaryEmbedding::new_dynamic(text_cfg.head_dim()?, text_cfg.rope_theta, vb.device())?;
+        #[cfg(feature = "cuda")]
+        let _drain_guard = CudaGraphDrainGuard::new(vb.device());
         Ok(Self {
             #[cfg(feature = "cuda")]
             cuda_graphs: true,
@@ -96,6 +104,8 @@ impl JinaOcrMtp {
             shared_norm,
             shared_head,
             rotary,
+            #[cfg(feature = "cuda")]
+            _drain_guard,
         })
     }
 

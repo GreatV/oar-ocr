@@ -373,10 +373,18 @@ fn download_attempt(
         if n == 0 {
             break;
         }
+        written = written.saturating_add(n as u64);
+        if written > entry.size {
+            return Err(OCRError::ConfigError {
+                message: format!(
+                    "downloaded `{}` exceeds expected {} bytes",
+                    entry.name, entry.size
+                ),
+            });
+        }
         sha2::Digest::update(&mut hasher, &buf[..n]);
         file.write_all(&buf[..n])
             .map_err(|e| io_with_context(e, format!("write `{}`", guard.path().display())))?;
-        written += n as u64;
     }
     file.sync_all()
         .map_err(|e| io_with_context(e, format!("sync `{}`", guard.path().display())))?;
@@ -401,16 +409,31 @@ fn download_attempt(
         });
     }
 
-    fs::rename(guard.path(), target).map_err(|e| {
-        io_with_context(
-            e,
-            format!(
-                "move `{}` -> `{}`",
-                guard.path().display(),
-                target.display()
-            ),
-        )
-    })?;
+    if let Err(err) = fs::rename(guard.path(), target) {
+        // On Windows, `fs::rename` fails when `target` already exists (for
+        // example, when replacing a corrupted cache entry). Remove and retry.
+        if target.exists() && fs::remove_file(target).is_ok() {
+            fs::rename(guard.path(), target).map_err(|e| {
+                io_with_context(
+                    e,
+                    format!(
+                        "move `{}` -> `{}`",
+                        guard.path().display(),
+                        target.display()
+                    ),
+                )
+            })?;
+        } else {
+            return Err(io_with_context(
+                err,
+                format!(
+                    "move `{}` -> `{}`",
+                    guard.path().display(),
+                    target.display()
+                ),
+            ));
+        }
+    }
     // The temp path no longer exists (renamed onto `target`); disarm so
     // Drop doesn't try to remove a now-missing file.
     guard.disarm();

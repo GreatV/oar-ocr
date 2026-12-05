@@ -44,7 +44,7 @@ fn median(v: &mut [f64]) -> f64 {
     if v.is_empty() {
         return f64::NAN;
     }
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v.sort_by(f64::total_cmp);
     let n = v.len();
     if n % 2 == 1 {
         v[n / 2]
@@ -215,7 +215,7 @@ fn span_link(p: &[f64], n: usize) -> Vec<Vec<usize>> {
 /// bottom, left to right within a line.
 pub fn reading_order(boxes: &[[f64; 4]]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..boxes.len()).collect();
-    order.sort_by(|&a, &b| boxes[a][1].partial_cmp(&boxes[b][1]).unwrap());
+    order.sort_by(|&a, &b| boxes[a][1].total_cmp(&boxes[b][1]));
     let mut lines: Vec<(f64, f64, Vec<usize>)> = Vec::new();
     for k in order {
         let b = boxes[k];
@@ -234,11 +234,11 @@ pub fn reading_order(boxes: &[[f64; 4]]) -> Vec<usize> {
             lines.push((b[1], b[3], vec![k]));
         }
     }
-    lines.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out = Vec::new();
     for ln in lines {
         let mut ks = ln.2;
-        ks.sort_by(|&a, &b| boxes[a][0].partial_cmp(&boxes[b][0]).unwrap());
+        ks.sort_by(|&a, &b| boxes[a][0].total_cmp(&boxes[b][0]));
         out.extend(ks);
     }
     out

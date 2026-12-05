@@ -134,15 +134,15 @@ pub fn sort_by_xycut(boxes: &[BoundingBox], direction: SortDirection, min_gap: i
         return Vec::new();
     }
 
-    // Convert boxes to integer coordinates for projection
+    // Convert boxes to non-negative integer coordinates for projection.
     let int_boxes: Vec<[i32; 4]> = boxes
         .iter()
         .map(|b| {
             [
-                b.x_min() as i32,
-                b.y_min() as i32,
-                b.x_max() as i32,
-                b.y_max() as i32,
+                b.x_min().max(0.0) as i32,
+                b.y_min().max(0.0) as i32,
+                b.x_max().max(0.0) as i32,
+                b.y_max().max(0.0) as i32,
             ]
         })
         .collect();
@@ -186,7 +186,9 @@ pub(crate) fn projection_by_bboxes(boxes: &[[i32; 4]], axis: usize) -> Vec<i32> 
         .max()
         .unwrap_or(0);
 
-    if max_length == 0 {
+    // Cap projection histogram length so corrupt huge coordinates cannot OOM.
+    const MAX_PROJECTION_LEN: usize = 1_000_000;
+    if max_length == 0 || max_length > MAX_PROJECTION_LEN {
         return Vec::new();
     }
 
@@ -292,21 +294,23 @@ fn recursive_yx_cut(boxes: &[[i32; 4]], indices: &[usize], result: &mut Vec<usiz
     let y_intervals = split_projection_profile(&y_projection, 0, 1);
 
     let Some((y_starts, y_ends)) = y_intervals else {
+        result.extend(y_sorted_indices);
         return;
     };
+
+    let mut assigned = vec![false; y_sorted_boxes.len()];
 
     // Process each segment defined by Y-axis projection
     for (y_start, y_end) in y_starts.iter().zip(y_ends.iter()) {
         // Select boxes within the current y interval
-        let y_chunk: Vec<(usize, [i32; 4])> = y_sorted_boxes
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| {
-                let y_min = b[1] as usize;
-                y_min >= *y_start && y_min < *y_end
-            })
-            .map(|(i, b)| (y_sorted_indices[i], *b))
-            .collect();
+        let mut y_chunk: Vec<(usize, [i32; 4])> = Vec::new();
+        for (i, b) in y_sorted_boxes.iter().enumerate() {
+            let y_min = b[1].unsigned_abs() as usize;
+            if y_min >= *y_start && y_min < *y_end {
+                assigned[i] = true;
+                y_chunk.push((y_sorted_indices[i], *b));
+            }
+        }
 
         if y_chunk.is_empty() {
             continue;
@@ -324,6 +328,7 @@ fn recursive_yx_cut(boxes: &[[i32; 4]], indices: &[usize], result: &mut Vec<usiz
         let x_intervals = split_projection_profile(&x_projection, 0, min_gap);
 
         let Some((x_starts, x_ends)) = x_intervals else {
+            result.extend(x_sorted_indices);
             continue;
         };
 
@@ -333,29 +338,34 @@ fn recursive_yx_cut(boxes: &[[i32; 4]], indices: &[usize], result: &mut Vec<usiz
             continue;
         }
 
+        let mut x_assigned = vec![false; x_sorted_boxes.len()];
+
         // Recursively process each segment defined by X-axis projection
         for (x_start, x_end) in x_starts.iter().zip(x_ends.iter()) {
-            let x_chunk_boxes: Vec<[i32; 4]> = x_sorted_boxes
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| {
-                    let x_min = b[0].unsigned_abs() as usize;
-                    x_min >= *x_start && x_min < *x_end
-                })
-                .map(|(_, b)| *b)
-                .collect();
-
-            let x_chunk_indices: Vec<usize> = x_sorted_boxes
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| {
-                    let x_min = b[0].unsigned_abs() as usize;
-                    x_min >= *x_start && x_min < *x_end
-                })
-                .map(|(i, _)| x_sorted_indices[i])
-                .collect();
+            let mut x_chunk_boxes = Vec::new();
+            let mut x_chunk_indices = Vec::new();
+            for (i, b) in x_sorted_boxes.iter().enumerate() {
+                let x_min = b[0].unsigned_abs() as usize;
+                if x_min >= *x_start && x_min < *x_end {
+                    x_assigned[i] = true;
+                    x_chunk_boxes.push(*b);
+                    x_chunk_indices.push(x_sorted_indices[i]);
+                }
+            }
 
             recursive_yx_cut(&x_chunk_boxes, &x_chunk_indices, result, min_gap);
+        }
+
+        for (i, was_assigned) in x_assigned.into_iter().enumerate() {
+            if !was_assigned {
+                result.push(x_sorted_indices[i]);
+            }
+        }
+    }
+
+    for (i, was_assigned) in assigned.into_iter().enumerate() {
+        if !was_assigned {
+            result.push(y_sorted_indices[i]);
         }
     }
 }
@@ -384,21 +394,23 @@ fn recursive_xy_cut(boxes: &[[i32; 4]], indices: &[usize], result: &mut Vec<usiz
     let x_intervals = split_projection_profile(&x_projection, 0, 1);
 
     let Some((x_starts, x_ends)) = x_intervals else {
+        result.extend(x_sorted_indices);
         return;
     };
+
+    let mut assigned = vec![false; x_sorted_boxes.len()];
 
     // Process each segment defined by X-axis projection
     for (x_start, x_end) in x_starts.iter().zip(x_ends.iter()) {
         // Select boxes within the current x interval
-        let x_chunk: Vec<(usize, [i32; 4])> = x_sorted_boxes
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| {
-                let x_min = b[0].unsigned_abs() as usize;
-                x_min >= *x_start && x_min < *x_end
-            })
-            .map(|(i, b)| (x_sorted_indices[i], *b))
-            .collect();
+        let mut x_chunk: Vec<(usize, [i32; 4])> = Vec::new();
+        for (i, b) in x_sorted_boxes.iter().enumerate() {
+            let x_min = b[0].unsigned_abs() as usize;
+            if x_min >= *x_start && x_min < *x_end {
+                assigned[i] = true;
+                x_chunk.push((x_sorted_indices[i], *b));
+            }
+        }
 
         if x_chunk.is_empty() {
             continue;
@@ -416,6 +428,7 @@ fn recursive_xy_cut(boxes: &[[i32; 4]], indices: &[usize], result: &mut Vec<usiz
         let y_intervals = split_projection_profile(&y_projection, 0, min_gap);
 
         let Some((y_starts, y_ends)) = y_intervals else {
+            result.extend(y_sorted_indices);
             continue;
         };
 
@@ -425,29 +438,34 @@ fn recursive_xy_cut(boxes: &[[i32; 4]], indices: &[usize], result: &mut Vec<usiz
             continue;
         }
 
+        let mut y_assigned = vec![false; y_sorted_boxes.len()];
+
         // Recursively process each segment defined by Y-axis projection
         for (y_start, y_end) in y_starts.iter().zip(y_ends.iter()) {
-            let y_chunk_boxes: Vec<[i32; 4]> = y_sorted_boxes
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| {
-                    let y_min = b[1] as usize;
-                    y_min >= *y_start && y_min < *y_end
-                })
-                .map(|(_, b)| *b)
-                .collect();
-
-            let y_chunk_indices: Vec<usize> = y_sorted_boxes
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| {
-                    let y_min = b[1] as usize;
-                    y_min >= *y_start && y_min < *y_end
-                })
-                .map(|(i, _)| y_sorted_indices[i])
-                .collect();
+            let mut y_chunk_boxes = Vec::new();
+            let mut y_chunk_indices = Vec::new();
+            for (i, b) in y_sorted_boxes.iter().enumerate() {
+                let y_min = b[1].unsigned_abs() as usize;
+                if y_min >= *y_start && y_min < *y_end {
+                    y_assigned[i] = true;
+                    y_chunk_boxes.push(*b);
+                    y_chunk_indices.push(y_sorted_indices[i]);
+                }
+            }
 
             recursive_xy_cut(&y_chunk_boxes, &y_chunk_indices, result, min_gap);
+        }
+
+        for (i, was_assigned) in y_assigned.into_iter().enumerate() {
+            if !was_assigned {
+                result.push(y_sorted_indices[i]);
+            }
+        }
+    }
+
+    for (i, was_assigned) in assigned.into_iter().enumerate() {
+        if !was_assigned {
+            result.push(x_sorted_indices[i]);
         }
     }
 }
@@ -641,5 +659,28 @@ mod tests {
         };
         assert_eq!(starts.len(), 2);
         assert_eq!(ends.len(), 2);
+    }
+
+    #[test]
+    fn xycut_preserves_negative_degenerate_and_huge_boxes() {
+        let boxes = vec![
+            BoundingBox::from_coords(-5.0, -3.0, 40.0, 20.0),
+            BoundingBox::from_coords(10.0, 50.0, 10.0, 50.0), // degenerate 0x0
+            BoundingBox::from_coords(10.0, 80.0, 60.0, 100.0),
+        ];
+        for dir in [SortDirection::Vertical, SortDirection::Horizontal] {
+            let mut order = sort_by_xycut(&boxes, dir, 1);
+            order.sort_unstable();
+            assert_eq!(order, vec![0, 1, 2]);
+        }
+
+        // Huge coordinate must not OOM; returns all box indices.
+        let huge = vec![
+            BoundingBox::from_coords(0.0, 0.0, 2_000_000.0, 10.0),
+            BoundingBox::from_coords(0.0, 20.0, 100.0, 40.0),
+        ];
+        let mut order = sort_by_xycut(&huge, SortDirection::Vertical, 1);
+        order.sort_unstable();
+        assert_eq!(order, vec![0, 1]);
     }
 }

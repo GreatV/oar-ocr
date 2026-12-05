@@ -133,7 +133,7 @@ impl LayoutPostProcess {
             } else {
                 continue;
             };
-            if score < self.score_threshold {
+            if score.is_nan() || score < self.score_threshold {
                 continue;
             }
             if let Some(bbox) = Self::scaled_box(x1, y1, x2, y2, img_shape) {
@@ -171,7 +171,11 @@ impl LayoutPostProcess {
             let row: ndarray::ArrayView1<'_, f32> = predictions.slice(ndarray::s![i, 0, ..]);
             let class = row[0] as i32;
             let score = row[1];
-            if score < self.score_threshold || class < 0 || class as usize >= self.num_classes {
+            if score.is_nan()
+                || score < self.score_threshold
+                || class < 0
+                || class as usize >= self.num_classes
+            {
                 continue;
             }
             if let Some(bbox) = Self::scaled_box(row[2], row[3], row[4], row[5], img_shape) {

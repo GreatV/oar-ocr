@@ -762,13 +762,24 @@ impl OARStructureBuilder {
             Self::validate_batch_size("region_batch_size", size)?;
         }
 
+        self.ort_session_config = self.ort_session_config.map(OrtSessionConfig::resolve_auto);
+        self.formula_ort_session_config = self
+            .formula_ort_session_config
+            .map(OrtSessionConfig::resolve_auto);
+
         // PP-FormulaNet's CUDA autoregressive Loop races on EP arena buffers when
         // its `session.run()`s interleave with other models' (onnxruntime#4829),
         // garbling later formulas. The fix is `CUDA_LAUNCH_BLOCKING=1`, but it
         // only takes effect if set before the first CUDA session is created — and
-        // here the formula adapter is built after ~10 other CUDA models. So set it
-        // up front whenever a formula model will run on CUDA.
-        if self.formula_recognition_model.is_some() {
+        // here the formula adapter is built after ~10 other CUDA models. Resolve
+        // `auto` first so CPU-only machines built with `--features cuda` (and
+        // UniMERNet runs) do not enable global CUDA launch blocking.
+        let uses_pp_formulanet = self.formula_recognition_model.is_some()
+            && !matches!(
+                self.formula_recognition_type,
+                Some(Ok(FormulaModelKind::UniMERNet))
+            );
+        if uses_pp_formulanet {
             use oar_ocr_core::core::config::OrtExecutionProvider;
             let uses_cuda = self
                 .formula_ort_session_config
@@ -788,11 +799,6 @@ impl OARStructureBuilder {
                 oar_ocr_core::core::inference::ensure_cuda_launch_blocking();
             }
         }
-
-        self.ort_session_config = self.ort_session_config.map(OrtSessionConfig::resolve_auto);
-        self.formula_ort_session_config = self
-            .formula_ort_session_config
-            .map(OrtSessionConfig::resolve_auto);
 
         // The structure pipeline keeps a dozen CUDA sessions resident, each with
         // its own memory arena sized to the largest crop it has seen; together
@@ -1363,6 +1369,7 @@ struct DetectionStructure {
 /// Intermediate result from preprocessing and layout detection for a single page.
 /// Produced by `DetectionStructure::preprocess_page` and consumed by `complete_page`.
 struct PreparedPage {
+    original_image: std::sync::Arc<image::RgbImage>,
     current_image: std::sync::Arc<image::RgbImage>,
     orientation_angle: Option<f32>,
     rectified_img: Option<std::sync::Arc<image::RgbImage>>,
@@ -1838,13 +1845,15 @@ impl DetectionStructure {
             self.pipeline.document_orientation_adapter.as_ref(),
             self.pipeline.rectification_adapter.as_ref(),
         );
-        let preprocess = preprocessor.preprocess(Arc::new(image))?;
+        let original_image = Arc::new(image);
+        let preprocess = preprocessor.preprocess(Arc::clone(&original_image))?;
         let current_image = preprocess.image;
         let orientation_angle = preprocess.orientation_angle;
         let rectified_img = preprocess.rectified_img;
         let rotation = preprocess.rotation;
 
         Ok(PreparedPage {
+            original_image,
             current_image,
             orientation_angle,
             rectified_img,
@@ -1894,6 +1903,7 @@ impl DetectionStructure {
         use std::sync::Arc;
 
         let PreparedPage {
+            original_image,
             current_image,
             orientation_angle,
             rectified_img,
@@ -1905,10 +1915,13 @@ impl DetectionStructure {
         } = prepared;
 
         let t_tables = Instant::now();
-        let mut tables = self
-            .pipeline
-            .tables
-            .analyze_tables(&current_image, &layout_elements)?;
+        let mut tables = if self.pipeline.tables.is_configured() {
+            self.pipeline
+                .tables
+                .analyze_tables(&current_image, &layout_elements)?
+        } else {
+            Vec::new()
+        };
         tracing::debug!(
             "structure stage: table analysis {:.1} ms, tables={}",
             t_tables.elapsed().as_secs_f64() * 1000.0,
@@ -1944,6 +1957,9 @@ impl DetectionStructure {
                 rotate(&mut table.bbox);
                 for cell in &mut table.cells {
                     rotate(&mut cell.bbox);
+                }
+                for bbox in table.detected_cell_bboxes.iter_mut().flatten() {
+                    rotate(bbox);
                 }
             }
             for formula in &mut formulas {
@@ -1982,10 +1998,13 @@ impl DetectionStructure {
             }
         }
 
-        // Construct and return result
-        // Ensure rectified_img is always set for markdown image extraction
-        // If no rectification was applied, use current_image
-        let final_image = rectified_img.unwrap_or(current_image);
+        // Construct and return result.
+        // Keep `rectified_img` in the exact same coordinate frame as the result
+        // boxes: when UVDoc ran, boxes stay in rectified coordinates; otherwise
+        // any orientation rotation has already been inverted back onto
+        // `original_image`, so store `original_image` rather than the rotated
+        // `current_image`.
+        let final_image = rectified_img.unwrap_or(original_image);
         let mut result = StructureResult {
             input_path: Arc::from("memory"),
             index: 0,
@@ -2168,23 +2187,31 @@ impl DetectionStructure {
         if !crops.is_empty() {
             if let Some(ref tlo_adapter) = self.pipeline.text_line_orientation_adapter {
                 let t_tlo = Instant::now();
-                let crop_refs: Vec<_> = crops.iter().map(AsRef::as_ref).collect();
-                match tlo_adapter.predict_refs(&crop_refs) {
-                    Ok(tlo_result) => {
-                        for (crop, classifications) in crops.iter_mut().zip(tlo_result.orientations)
-                        {
-                            if let Some(top_cls) = classifications.first()
-                                && top_cls.class_id == 1
+                let tlo_batch_size = self
+                    .pipeline
+                    .region_batch_size
+                    .unwrap_or_else(|| tlo_adapter.recommended_batch_size())
+                    .max(1);
+                for crop_chunk in crops.chunks_mut(tlo_batch_size) {
+                    let crop_refs: Vec<_> = crop_chunk.iter().map(AsRef::as_ref).collect();
+                    match tlo_adapter.predict_refs(&crop_refs) {
+                        Ok(tlo_result) => {
+                            for (crop, classifications) in
+                                crop_chunk.iter_mut().zip(tlo_result.orientations)
                             {
-                                *crop = Arc::new(image::imageops::rotate180(crop.as_ref()));
+                                if let Some(top_cls) = classifications.first()
+                                    && top_cls.class_id == 1
+                                {
+                                    *crop = Arc::new(image::imageops::rotate180(crop.as_ref()));
+                                }
                             }
                         }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            "Text-line orientation failed; proceeding without rotation: {}",
-                            err
-                        );
+                        Err(err) => {
+                            tracing::warn!(
+                                "Text-line orientation batch failed; proceeding without rotation: {}",
+                                err
+                            );
+                        }
                     }
                 }
                 tlo_ms = t_tlo.elapsed().as_secs_f64() * 1000.0;

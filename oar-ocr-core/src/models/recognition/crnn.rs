@@ -208,9 +208,11 @@ impl CRNNModel {
         data.par_chunks_mut(image_len)
             .zip(images.par_iter())
             .for_each(|(tensor, img)| {
-                let (orig_w, orig_h) = (img.width() as f32, img.height() as f32);
+                let (orig_w, orig_h) = (img.width() as f32, img.height().max(1) as f32);
                 let ratio = orig_w / orig_h;
-                let resized_w = ((img_h as f32 * ratio).ceil() as usize).min(content_width);
+                let resized_w = ((img_h as f32 * ratio).ceil() as usize)
+                    .max(1)
+                    .min(content_width);
                 let resized = image::imageops::resize(
                     *img,
                     resized_w as u32,

@@ -184,11 +184,16 @@ impl TableStructureRecognitionPredictor {
                 );
             }
 
-            let bbox: Vec<Vec<f32>> = image_bboxes
-                .iter()
-                .take(trimmed_len)
-                .map(|coords| coords.to_vec())
-                .collect();
+            let bbox: Vec<Vec<f32>> = if trimmed_len < structure_tokens.len() {
+                let cell_count = crate::processors::parse_cell_grid_info(&trimmed_tokens).len();
+                image_bboxes
+                    .iter()
+                    .take(cell_count)
+                    .map(|coords| coords.to_vec())
+                    .collect()
+            } else {
+                image_bboxes.iter().map(|coords| coords.to_vec()).collect()
+            };
 
             structures.push(trimmed_tokens);
             bboxes.push(bbox);

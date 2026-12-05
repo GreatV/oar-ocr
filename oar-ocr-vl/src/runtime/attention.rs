@@ -781,18 +781,17 @@ pub fn create_padding_mask(
     let batch_size = seq_lens.len();
 
     on_compute_device(device, |compute_device| {
-        // (B, 1, 1, 1)
+        // (B, 1, 1, 1) — compare in U32 before casting to `dtype` so BF16/F16
+        // integer rounding above 256 cannot shift padding boundaries.
         let lens_tensor = Tensor::from_vec(
             seq_lens.iter().map(|&x| x as u32).collect::<Vec<_>>(),
             (batch_size, 1, 1, 1),
             compute_device,
-        )?
-        .to_dtype(dtype)?;
+        )?;
 
         // (1, 1, 1, max_len)
-        let pos_tensor = Tensor::arange(0u32, max_len as u32, compute_device)?
-            .reshape((1, 1, 1, max_len))?
-            .to_dtype(dtype)?;
+        let pos_tensor =
+            Tensor::arange(0u32, max_len as u32, compute_device)?.reshape((1, 1, 1, max_len))?;
 
         // Mask: pos < len -> 0, else -inf
         let mask_cond = pos_tensor.broadcast_lt(&lens_tensor)?;
@@ -1067,6 +1066,11 @@ impl RotaryEmbedding {
         num_dims: usize,
         device: &Device,
     ) -> std::result::Result<Self, Error> {
+        if num_dims == 0 {
+            return Err(Error::Config {
+                message: "RotaryEmbedding: num_dims must be > 0".to_string(),
+            });
+        }
         if !head_dim.is_multiple_of(2) {
             return Err(Error::Config {
                 message: format!("RotaryEmbedding: head_dim must be even, got {head_dim}"),
@@ -1259,6 +1263,12 @@ pub fn select_rope_sections(
                 "rope_section sum ({}) * 2 != head_dim ({})",
                 section_sum, head_dim
             ),
+        });
+    }
+
+    if num_dims == 0 {
+        return Err(Error::InvalidInput {
+            message: "select_rope_sections: num_dims must be > 0".to_string(),
         });
     }
 
@@ -1722,6 +1732,7 @@ mod tests {
             (&[3, 2, 16, 128][..], &[3, 2, 16, 128][..], DType::F16)
         );
         assert!(RotaryEmbedding::new_multi_axis(63, 10000.0, 1, &device).is_err());
+        assert!(RotaryEmbedding::new_multi_axis(64, 10000.0, 0, &device).is_err());
         assert!(
             rope3
                 .forward_multi_axis(
@@ -1730,6 +1741,17 @@ mod tests {
                 )
                 .is_err()
         );
+        // BF16 rounds integers > 256 (259 -> 260), so padding masks must compare in integer space.
+        let mask = create_padding_mask(&[259], 264, DType::BF16, &device)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(mask[258], 0.0);
+        assert_eq!(mask[259], f32::NEG_INFINITY);
         Ok(())
     }
 }

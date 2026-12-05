@@ -56,7 +56,7 @@ pub(crate) fn gray_line(img: &RgbImage, min_w: u32, max_w: u32) -> GrayImage {
 }
 
 fn prepare(img: &RgbImage) -> GrayImage {
-    let w = (48 * img.width() as u64).div_ceil(img.height() as u64) as u32;
+    let w = (48 * img.width() as u64).div_ceil(img.height().max(1) as u64) as u32;
     let resized = raster::resize_rgb(img, w.max(1), 48);
     raster::flatten(&raster::grayscale(&resized))
 }

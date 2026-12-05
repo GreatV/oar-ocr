@@ -185,7 +185,7 @@ impl TableCellDetectionPredictor {
                 .into_iter()
                 .zip(img_classes.into_iter().zip(img_scores))
             {
-                if score < self.config.score_threshold {
+                if score.is_nan() || score < self.config.score_threshold {
                     continue;
                 }
                 let label = self

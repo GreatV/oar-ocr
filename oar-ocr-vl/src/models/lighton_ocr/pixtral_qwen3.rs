@@ -582,7 +582,7 @@ impl PixtralQwen3 {
             .get_ids()
             .to_vec();
         let len = ids.len();
-        if len + max_new_tokens > self.max_positions {
+        if len.saturating_add(max_new_tokens) > self.max_positions {
             return Err(Error::invalid_input(format!(
                 "{MODEL_NAME}: prompt ({len}) plus max_new_tokens ({max_new_tokens}) exceeds the context of {}",
                 self.max_positions

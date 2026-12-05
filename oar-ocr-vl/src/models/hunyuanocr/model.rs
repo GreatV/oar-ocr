@@ -185,9 +185,14 @@ fn batched_argmax_with_unique_repetition_parts(
 
     #[cfg(feature = "cuda")]
     if logits.device().is_cuda() {
-        let adjusted = logits
-            .to_dtype(DType::F32)
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "cast repetition logits", e))?;
+        // `to_dtype(F32)` aliases when logits are already F32; copy before
+        // applying the in-place penalty kernel so the caller's tensor stays intact.
+        let adjusted = if logits.dtype() == DType::F32 {
+            logits.copy()
+        } else {
+            logits.to_dtype(DType::F32)
+        }
+        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "cast repetition logits", e))?;
         let common: Vec<u32> = common
             .iter()
             .copied()
@@ -340,11 +345,14 @@ fn argmax_with_device_repetition_history(
     let vocab_size = logits
         .dim(D::Minus1)
         .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "device penalty vocab", e))?;
+    let history = history
+        .reshape((1, vocab_size))
+        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "reshape repetition history", e))?;
     logits
         .reshape((1, vocab_size))
         .and_then(|logits| {
             logits.apply_op2_no_bwd(
-                history,
+                &history,
                 &RepetitionArgmaxBf16 {
                     penalty,
                     candle_ties: false,
@@ -1733,10 +1741,12 @@ mod tests {
         )
         .unwrap();
         let empty: &[u32] = &[];
+        let before = logits.to_vec2::<f32>().unwrap();
         let tokens =
             batched_argmax_with_unique_repetition_parts(&logits, &[0], &[empty, empty], 2.0)
                 .unwrap();
         assert_eq!(tokens, vec![1, 1]);
+        assert_eq!(logits.to_vec2::<f32>().unwrap(), before);
 
         // Row r sees only proposal ids [0, r), with ids already present in
         // the common history and duplicate proposals penalized exactly once.
@@ -1756,6 +1766,11 @@ mod tests {
         let proposals = Tensor::new(&[1u32, 1, 0], &device).unwrap();
         let history = Tensor::zeros((4,), DType::U8, &device).unwrap();
         mark_repetition_history(&history, &[0, 0, 99]).unwrap();
+        // DFlash passes its 1D [vocab_size] history to the initial-token argmax.
+        assert_eq!(
+            argmax_with_device_repetition_history(&logits.i(0).unwrap(), &history, 2.0).unwrap(),
+            1
+        );
         let tokens =
             dflash_argmax_with_repetition_penalty(&logits, &history, &proposals, 2.0).unwrap();
         assert_eq!(tokens, vec![1, 2, 1, 1]);

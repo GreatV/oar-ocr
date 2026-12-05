@@ -312,15 +312,13 @@ impl PageContinuationFlags {
 ///
 /// The coordinate system of bounding boxes depends on which preprocessing was applied:
 ///
-/// - **No preprocessing**: Boxes are in the original input image's coordinate system.
+/// - **No preprocessing / Orientation correction only**: Boxes are in the original
+///   input image's coordinate system (`rectified_img`, when populated by `OARStructure`,
+///   holds that same original image so crops and visualizations align with the boxes).
 ///
-/// - **Orientation correction only** (`orientation_angle` set, `rectified_img` is None):
-///   Boxes are transformed back to the original input image's coordinate system.
-///
-/// - **Rectification applied** (`rectified_img` is Some):
-///   Boxes remain in the **rectified image's coordinate system**. Neural network-based
-///   rectification (UVDoc) warps cannot be precisely inverted, so use `rectified_img`
-///   for visualization instead of the original image.
+/// - **Rectification applied** (UVDoc): Boxes remain in the **rectified image's
+///   coordinate system** (`rectified_img`), since UVDoc warps cannot be precisely
+///   inverted. Use `rectified_img` for visualization instead of the original image.
 ///
 /// - **Both orientation and rectification**: Boxes are in the rectified coordinate system
 ///   (rectification takes precedence since it's applied after orientation correction).

@@ -327,6 +327,7 @@ impl PPFormulaNetModelBuilder {
         // Create ONNX inference engine
         let ort_config = self
             .ort_config
+            .map(crate::core::config::OrtSessionConfig::resolve_auto)
             .map(Self::configure_ppformulanet_ort_for_cuda);
         let inference = if ort_config.is_some() {
             use crate::core::config::ModelInferenceConfig;

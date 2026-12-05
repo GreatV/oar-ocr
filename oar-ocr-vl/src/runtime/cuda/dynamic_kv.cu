@@ -27,8 +27,14 @@ extern "C" __global__ void append_kv_f16(
   const uint32_t token = within_head / head_dim;
   const uint32_t lane = within_head - token * head_dim;
   const uint32_t end = cumulative_lengths[1];
+  if (end < query_len) {
+    return;
+  }
   const uint32_t start = end - query_len;
-  cache[(head * cache_len + start + token) * head_dim + lane] = source[index];
+  if (start >= cache_len || token >= cache_len - start) {
+    return;
+  }
+  cache[(size_t(head) * cache_len + start + token) * head_dim + lane] = source[index];
 }
 
 extern "C" __global__ void append_kv_bf16(
@@ -51,8 +57,14 @@ extern "C" __global__ void append_kv_bf16(
   const uint32_t token = within_head / head_dim;
   const uint32_t lane = within_head - token * head_dim;
   const uint32_t end = cumulative_lengths[1];
+  if (end < query_len) {
+    return;
+  }
   const uint32_t start = end - query_len;
-  cache[(head * cache_len + start + token) * head_dim + lane] = source[index];
+  if (start >= cache_len || token >= cache_len - start) {
+    return;
+  }
+  cache[(size_t(head) * cache_len + start + token) * head_dim + lane] = source[index];
 }
 
 // Write head-major [head, query, lane] data into the token-major physical
@@ -78,10 +90,13 @@ extern "C" __global__ void append_paged_kv_bf16(
   const uint32_t token = within_head / head_dim;
   const uint32_t lane = within_head - token * head_dim;
   const uint32_t end = cumulative_lengths[1];
+  if (end < query_len) {
+    return;
+  }
   const uint32_t start = end - query_len;
   const uint32_t destination_token = start + token;
-  if (destination_token < cache_len) {
-    cache[(destination_token * num_heads + head) * head_dim + lane] = source[index];
+  if (start < cache_len && token < cache_len - start) {
+    cache[(size_t(destination_token) * num_heads + head) * head_dim + lane] = source[index];
   }
 }
 
@@ -998,7 +1013,7 @@ extern "C" __global__ void append_kv_batch_bf16(
   const uint32_t lane = within_head - token * head_dim;
   const uint32_t start = row_starts[flat_head / num_heads];
   if (start >= cache_len || token >= cache_len - start) return;
-  cache[(flat_head * cache_len + start + token) * head_dim + lane] =
+  cache[(size_t(flat_head) * cache_len + start + token) * head_dim + lane] =
       source[index];
 }
 
@@ -1024,7 +1039,7 @@ extern "C" __global__ void append_kv_batch_f16(
   const uint32_t lane = within_head - token * head_dim;
   const uint32_t start = row_starts[flat_head / num_heads];
   if (start >= cache_len || token >= cache_len - start) return;
-  cache[(flat_head * cache_len + start + token) * head_dim + lane] =
+  cache[(size_t(flat_head) * cache_len + start + token) * head_dim + lane] =
       source[index];
 }
 

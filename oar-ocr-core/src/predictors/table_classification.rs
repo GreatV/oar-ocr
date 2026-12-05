@@ -131,6 +131,7 @@ impl TableClassificationPredictorBuilder {
             false,
             labels,
             self.config.topk,
+            self.config.score_threshold,
             "table classification",
         )?;
         Ok(TableClassificationPredictor { classifier })

@@ -34,6 +34,9 @@ impl DBPostProcess {
     pub fn box_score_fast(&self, pred: &ndarray::ArrayView2<f32>, bbox: &BoundingBox) -> f32 {
         let height = pred.shape()[0];
         let width = pred.shape()[1];
+        if height == 0 || width == 0 {
+            return 0.0;
+        }
 
         // Single-pass axis-aligned bounding box (returns (0,0,0,0) when empty).
         let (min_x, min_y, max_x, max_y) = bbox.aabb();

@@ -137,6 +137,9 @@ pub fn ocr_resize_and_pad(
     }
 
     let (original_w, original_h) = image.dimensions();
+    if original_w == 0 || original_h == 0 {
+        return Err(ImageProcessError::InvalidCropSize);
+    }
     let original_ratio = original_w as f32 / original_h as f32;
 
     // Calculate target width based on ratio or original aspect ratio
