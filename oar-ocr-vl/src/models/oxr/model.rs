@@ -5,8 +5,8 @@ use super::vision::ImageEncoder;
 use crate::backbones::sdar::{SdarKvCache, SdarModel};
 use crate::runtime::checkpoint::{collect_safetensors, load_json_config};
 use crate::runtime::sampling::{
-    RepetitionHistory, SamplingParams, select_greedy_token as select_greedy, select_next_token,
-    top3,
+    RepetitionHistory, SamplingParams, apply_unique_repetition_penalty, argmax_token,
+    select_greedy_token as select_greedy, select_next_token, top3,
 };
 use crate::{BatchResult, Error, RuntimeConfig};
 use candle_core::{DType, Device, IndexOp, Tensor};
@@ -110,7 +110,7 @@ pub struct GenerationTrace {
 /// This implementation does not execute checkpoint Python code.
 pub struct Oxr {
     #[cfg(feature = "cuda")]
-    ar_graph: Option<std::sync::Mutex<ArGraph>>,
+    ar_graph: Option<std::sync::Mutex<crate::runtime::decoder_graph::slots::SyncSlotGraph>>,
     config: Config,
     image_config: ImageConfig,
     tokenizer: Tokenizer,
@@ -125,24 +125,6 @@ pub struct Oxr {
     // while freeing graph-referenced buffers is drained.
     #[cfg(feature = "cuda")]
     _drain_guard: crate::runtime::decoder_graph::CudaGraphDrainGuard,
-}
-
-#[cfg(feature = "cuda")]
-#[derive(Default)]
-struct ArGraph(Option<crate::runtime::decoder_graph::slots::SlotGraph>);
-
-// SAFETY: CUDA graph handles may move across threads when externally serialized.
-// `Oxr` holds the mutex for capture, all slot writes, and all replays of a request.
-#[cfg(feature = "cuda")]
-unsafe impl Send for ArGraph {}
-
-#[cfg(feature = "cuda")]
-impl Drop for ArGraph {
-    fn drop(&mut self) {
-        if let Some(graph) = self.0.take() {
-            graph.dispose();
-        }
-    }
 }
 
 impl Oxr {
@@ -195,7 +177,7 @@ impl Oxr {
         #[cfg(feature = "cuda")]
         let ar_graph = device
             .is_cuda()
-            .then(|| std::sync::Mutex::new(ArGraph::default()));
+            .then(|| std::sync::Mutex::new(Default::default()));
         #[cfg(feature = "cuda")]
         let _drain_guard = crate::runtime::decoder_graph::CudaGraphDrainGuard::new(&device);
         Ok(Self {
@@ -221,7 +203,7 @@ impl Oxr {
         #[cfg(feature = "cuda")]
         {
             self.ar_graph = (enabled && self.device.is_cuda())
-                .then(|| std::sync::Mutex::new(ArGraph::default()));
+                .then(|| std::sync::Mutex::new(Default::default()));
         }
         #[cfg(not(feature = "cuda"))]
         let _ = (&mut self, enabled);
@@ -526,41 +508,21 @@ fn select_oxr_token(
         if repetition_penalty == 1.0 {
             return select_greedy_token(logits);
         }
-        if repetition_penalty > 1.0 {
-            return select_next_token(
-                "OXR",
-                logits,
-                history,
-                Some(unique_history),
-                sampling_params,
-            );
-        }
+        return select_next_token(
+            "OXR",
+            logits,
+            history,
+            Some(unique_history),
+            sampling_params,
+        );
     }
     let mut scores = logits
         .to_dtype(DType::F32)
         .and_then(|t| t.to_vec1::<f32>())
         .map_err(infer)?;
-    if traced {
-        step_top.push(top3(&scores));
-    }
-    if repetition_penalty != 1.0 {
-        for &used in unique_history {
-            if let Some(score) = scores.get_mut(used as usize) {
-                *score = if *score < 0.0 {
-                    *score * repetition_penalty
-                } else {
-                    *score / repetition_penalty
-                };
-            }
-        }
-    }
-    Ok(scores
-        .iter()
-        .enumerate()
-        .fold((0, f32::NEG_INFINITY), |best, (id, &value)| {
-            if value > best.1 { (id, value) } else { best }
-        })
-        .0 as u32)
+    step_top.push(top3(&scores));
+    apply_unique_repetition_penalty(&mut scores, unique_history, repetition_penalty);
+    Ok(argmax_token(&scores))
 }
 
 fn select_greedy_token(logits: &Tensor) -> Result<u32, Error> {

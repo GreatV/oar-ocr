@@ -21,6 +21,7 @@ pub const DEFAULT_SPECULATIVE_TOKENS: usize = 6;
 const IMAGE_CONTEXT_TOKEN: &str = "<IMG_CONTEXT>";
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct HpdGenerationConfig {
     pub max_new_tokens: usize,
     pub use_mtp: bool,
@@ -28,6 +29,28 @@ pub struct HpdGenerationConfig {
     /// Maximum number of parent/content requests advanced in one continuous
     /// decode batch. Newly forked children have admission priority.
     pub max_active_branches: usize,
+}
+
+impl HpdGenerationConfig {
+    pub fn with_max_new_tokens(mut self, max_new_tokens: usize) -> Self {
+        self.max_new_tokens = max_new_tokens;
+        self
+    }
+
+    pub fn with_use_mtp(mut self, use_mtp: bool) -> Self {
+        self.use_mtp = use_mtp;
+        self
+    }
+
+    pub fn with_num_speculative_tokens(mut self, num_speculative_tokens: usize) -> Self {
+        self.num_speculative_tokens = num_speculative_tokens;
+        self
+    }
+
+    pub fn with_max_active_branches(mut self, max_active_branches: usize) -> Self {
+        self.max_active_branches = max_active_branches;
+        self
+    }
 }
 
 impl Default for HpdGenerationConfig {

@@ -8,8 +8,16 @@ use image::RgbImage;
 
 /// jina-ocr-v1 complete-page parsing options.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct JinaOcrParseOptions {
     pub max_new_tokens: usize,
+}
+
+impl JinaOcrParseOptions {
+    pub fn with_max_new_tokens(mut self, max_new_tokens: usize) -> Self {
+        self.max_new_tokens = max_new_tokens;
+        self
+    }
 }
 
 impl Default for JinaOcrParseOptions {

@@ -91,10 +91,10 @@ impl PatchEmbed {
                         ),
                         "patch_embed.proj.weight",
                     )
-                    .map_err(|e| candle_to_ocr_inference("TeleOCR", "load patch_embed", e))?;
+                    .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "load patch_embed", e))?;
                 weight
                     .reshape((cfg.hidden_size, patch_dim))
-                    .map_err(|e| candle_to_ocr_inference("TeleOCR", "reshape patch_embed", e))?
+                    .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "reshape patch_embed", e))?
             }
         };
         Ok(Self { weight })
@@ -104,20 +104,20 @@ impl PatchEmbed {
         let weight_t = self.weight.transpose(0, 1).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "TeleOCR: patch_embed weight transpose failed",
+                "Qwen2.5-VL: patch_embed weight transpose failed",
                 e,
             )
         })?;
         let patches = patches.to_dtype(self.weight.dtype()).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "TeleOCR: patch_embed input cast failed",
+                "Qwen2.5-VL: patch_embed input cast failed",
                 e,
             )
         })?;
         patches
             .matmul(&weight_t)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "patch_embed matmul", e))
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "patch_embed matmul", e))
     }
 }
 
@@ -150,18 +150,18 @@ pub(crate) fn window_plan(
         .checked_mul(spatial_merge_size)
         .filter(|&unit| unit > 0)
         .ok_or_else(|| Error::Config {
-            message: "TeleOCR: spatial_merge_size must be >= 1".to_string(),
+            message: "Qwen2.5-VL: spatial_merge_size must be >= 1".to_string(),
         })?;
     let window_tokens = spatial_merge_size
         .checked_mul(patch_size)
         .filter(|&t| t > 0)
         .ok_or_else(|| Error::Config {
-            message: "TeleOCR: spatial_merge_size * patch_size overflow".to_string(),
+            message: "Qwen2.5-VL: spatial_merge_size * patch_size overflow".to_string(),
         })?;
     if window_size == 0 || !window_size.is_multiple_of(window_tokens) {
         return Err(Error::Config {
             message: format!(
-                "TeleOCR: window_size ({window_size}) must be a positive multiple of spatial_merge_size * patch_size ({window_tokens})"
+                "Qwen2.5-VL: window_size ({window_size}) must be a positive multiple of spatial_merge_size * patch_size ({window_tokens})"
             ),
         });
     }
@@ -230,13 +230,13 @@ pub(crate) fn window_plan(
 fn attend_segment(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor, Error> {
     let seq_len = q
         .dim(2)
-        .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision segment dim", e))?;
+        .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision segment dim", e))?;
     if seq_len > VISION_CHUNKED_ATTN_SEQ_THRESHOLD {
         chunked_vision_attention(q, k, v, scale, VISION_CHUNKED_ATTN_CHUNK_SIZE)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision chunked attention", e))
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision chunked attention", e))
     } else {
         scaled_dot_product_attention(q, k, v, None, scale, false)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision segment attention", e))
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision segment attention", e))
     }
 }
 
@@ -252,9 +252,9 @@ struct TeleOcrVisionAttention {
 impl TeleOcrVisionAttention {
     fn load(cfg: &TeleOcrVisionConfig, vb: VarBuilder) -> Result<Self, Error> {
         let qkv = linear(cfg.hidden_size, cfg.hidden_size * 3, vb.pp("attn.qkv"))
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "load vision qkv", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "load vision qkv", e))?;
         let proj = linear(cfg.hidden_size, cfg.hidden_size, vb.pp("attn.proj"))
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "load vision proj", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "load vision proj", e))?;
         let head_dim = cfg.head_dim()?;
         Ok(Self {
             qkv,
@@ -277,47 +277,47 @@ impl TeleOcrVisionAttention {
     ) -> Result<Tensor, Error> {
         let seq_len = hidden_states
             .dim(0)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision hidden_states dim", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision hidden_states dim", e))?;
         let qkv = self
             .qkv
             .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision qkv", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision qkv", e))?;
         let qkv = qkv
             .reshape((seq_len, 3, self.num_heads, self.head_dim))
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision qkv reshape", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision qkv reshape", e))?;
         let q = qkv
             .i((.., 0, .., ..))
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision q slice", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision q slice", e))?;
         let k = qkv
             .i((.., 1, .., ..))
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision k slice", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision k slice", e))?;
         let v = qkv
             .i((.., 2, .., ..))
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision v slice", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision v slice", e))?;
 
         let cos = cos
             .unsqueeze(1)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision cos layout", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision cos layout", e))?;
         let sin = sin
             .unsqueeze(1)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision sin layout", e))?;
-        let (q, k) = apply_rotary_f32(&q, &k, &cos, &sin, "TeleOCR")?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision sin layout", e))?;
+        let (q, k) = apply_rotary_f32(&q, &k, &cos, &sin, "Qwen2.5-VL")?;
 
         let q = q
             .transpose(0, 1)
             .and_then(|q| q.unsqueeze(0))
             .and_then(|q| q.contiguous())
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision q layout", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision q layout", e))?;
         let k = k
             .transpose(0, 1)
             .and_then(|k| k.unsqueeze(0))
             .and_then(|k| k.contiguous())
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision k layout", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision k layout", e))?;
         let v = v
             .transpose(0, 1)
             .and_then(|v| v.unsqueeze(0))
             .and_then(|v| v.contiguous())
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision v layout", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision v layout", e))?;
 
         let mut outputs = Vec::with_capacity(segments.len());
         for &(start, len) in segments {
@@ -326,13 +326,13 @@ impl TeleOcrVisionAttention {
             }
             let q_seg = q
                 .narrow(2, start, len)
-                .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision segment narrow", e))?;
+                .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision segment narrow", e))?;
             let k_seg = k
                 .narrow(2, start, len)
-                .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision segment narrow", e))?;
+                .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision segment narrow", e))?;
             let v_seg = v
                 .narrow(2, start, len)
-                .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision segment narrow", e))?;
+                .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision segment narrow", e))?;
             outputs.push(attend_segment(&q_seg, &k_seg, &v_seg, self.scale)?);
         }
         let attn = if outputs.len() == 1 {
@@ -340,17 +340,17 @@ impl TeleOcrVisionAttention {
         } else {
             let refs: Vec<&Tensor> = outputs.iter().collect();
             Tensor::cat(&refs, 2)
-                .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision segments cat", e))?
+                .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision segments cat", e))?
         };
 
         let attn = attn
             .transpose(1, 2)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision attn transpose", e))?
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision attn transpose", e))?
             .reshape((seq_len, self.num_heads * self.head_dim))
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision attn reshape", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision attn reshape", e))?;
         self.proj
             .forward(&attn)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision proj", e))
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision proj", e))
     }
 }
 
@@ -367,13 +367,13 @@ impl TeleOcrVisionBlock {
         // The reference hardcodes eps=1e-6 for the vision RMSNorms
         // (`Qwen2RMSNorm(config.hidden_size, eps=1e-6)`).
         let norm1 = rms_norm(cfg.hidden_size, 1e-6, vb.pp("norm1"))
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "load vision norm1", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "load vision norm1", e))?;
         let norm2 = rms_norm(cfg.hidden_size, 1e-6, vb.pp("norm2"))
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "load vision norm2", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "load vision norm2", e))?;
         let attn = TeleOcrVisionAttention::load(cfg, vb.clone())?;
         let mlp =
             SwiGluMlp::load_with_bias(cfg.hidden_size, cfg.intermediate_size, true, vb.pp("mlp"))
-                .map_err(|e| candle_to_ocr_inference("TeleOCR", "load vision mlp", e))?;
+                .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "load vision mlp", e))?;
         Ok(Self {
             norm1,
             norm2,
@@ -392,12 +392,12 @@ impl TeleOcrVisionBlock {
         let normed = self
             .norm1
             .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision norm1 forward", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision norm1 forward", e))?;
         let attn_out = self.attn.forward(&normed, cos, sin, segments)?;
         let hidden_states = (hidden_states + attn_out).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "TeleOCR: vision attn residual failed",
+                "Qwen2.5-VL: vision attn residual failed",
                 e,
             )
         })?;
@@ -405,12 +405,12 @@ impl TeleOcrVisionBlock {
         let normed = self
             .norm2
             .forward(&hidden_states)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision norm2 forward", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision norm2 forward", e))?;
         let mlp_out = self.mlp.forward(&normed)?;
         (hidden_states + mlp_out).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "TeleOCR: vision mlp residual failed",
+                "Qwen2.5-VL: vision mlp residual failed",
                 e,
             )
         })
@@ -429,12 +429,12 @@ struct TeleOcrPatchMerger {
 impl TeleOcrPatchMerger {
     fn load(cfg: &TeleOcrVisionConfig, vb: VarBuilder) -> Result<Self, Error> {
         let ln_q = rms_norm(cfg.hidden_size, 1e-6, vb.pp("merger.ln_q"))
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "load merger ln_q", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "load merger ln_q", e))?;
         let hidden_size = cfg.hidden_size * cfg.spatial_merge_size * cfg.spatial_merge_size;
         let mlp1 = linear(hidden_size, hidden_size, vb.pp("merger.mlp.0"))
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "load merger mlp1", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "load merger mlp1", e))?;
         let mlp2 = linear(hidden_size, cfg.out_hidden_size, vb.pp("merger.mlp.2"))
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "load merger mlp2", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "load merger mlp2", e))?;
         Ok(Self {
             ln_q,
             mlp1,
@@ -447,12 +447,12 @@ impl TeleOcrPatchMerger {
     fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
         let num_patches = x
             .dim(0)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "merger dim", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "merger dim", e))?;
         let group = self.merge_size * self.merge_size;
         if num_patches % group != 0 {
             return Err(Error::InvalidInput {
                 message: format!(
-                    "TeleOCR: merger expects num_patches divisible by {}, got {}",
+                    "Qwen2.5-VL: merger expects num_patches divisible by {}, got {}",
                     group, num_patches
                 ),
             });
@@ -460,24 +460,24 @@ impl TeleOcrPatchMerger {
         let x = self
             .ln_q
             .forward(x)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "merger ln_q", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "merger ln_q", e))?;
         let x = x
             .reshape((num_patches / group, self.hidden_size))
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "merger reshape", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "merger reshape", e))?;
         let x = self
             .mlp1
             .forward(&x)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "merger mlp1", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "merger mlp1", e))?;
         let x = x.gelu_erf().map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "TeleOCR: merger gelu failed",
+                "Qwen2.5-VL: merger gelu failed",
                 e,
             )
         })?;
         self.mlp2
             .forward(&x)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "merger mlp2", e))
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "merger mlp2", e))
     }
 }
 
@@ -505,14 +505,14 @@ impl TeleOcrVisionModel {
         if head_dim % 2 != 0 {
             return Err(Error::Config {
                 message: format!(
-                    "TeleOCR: vision head_dim {head_dim} must be even for rotary embeddings"
+                    "Qwen2.5-VL: vision head_dim {head_dim} must be even for rotary embeddings"
                 ),
             });
         }
         // Matches Qwen2_5_VisionRotaryEmbedding(head_dim // 2): 20
         // frequencies per axis for head_dim 80.
         let rotary_pos_emb =
-            VisionRotaryEmbedding::new(head_dim / 2, 10000.0, "TeleOCR", vb.device())?;
+            VisionRotaryEmbedding::new(head_dim / 2, 10000.0, "Qwen2.5-VL", vb.device())?;
         Ok(Self {
             patch_embed,
             blocks,
@@ -547,13 +547,13 @@ impl TeleOcrVisionModel {
             let num_patches = t * h * w;
             let patches = pixel_values
                 .narrow(0, offset, num_patches)
-                .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision narrow patches", e))?;
+                .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision narrow patches", e))?;
             offset += num_patches;
 
             let mut hidden = self.patch_embed.forward(&patches)?;
 
             let (hpos, wpos) =
-                merge_grouped_positions((t, h, w), self.spatial_merge_size, "TeleOCR")?;
+                merge_grouped_positions((t, h, w), self.spatial_merge_size, "Qwen2.5-VL")?;
             let plan = window_plan(
                 &[(t, h, w)],
                 self.spatial_merge_size,
@@ -568,7 +568,7 @@ impl TeleOcrVisionModel {
             if plan.window_index.len() != num_units {
                 return Err(Error::InvalidInput {
                     message: format!(
-                        "TeleOCR: window plan covers {} units, expected {num_units}",
+                        "Qwen2.5-VL: window plan covers {} units, expected {num_units}",
                         plan.window_index.len()
                     ),
                 });
@@ -582,8 +582,13 @@ impl TeleOcrVisionModel {
                     wpos_window.push(wpos[patch]);
                 }
             }
-            let (cos, sin) =
-                vision_rotary_cos_sin(&rotary_full, &hpos_window, &wpos_window, "TeleOCR", device)?;
+            let (cos, sin) = vision_rotary_cos_sin(
+                &rotary_full,
+                &hpos_window,
+                &wpos_window,
+                "Qwen2.5-VL",
+                device,
+            )?;
 
             let index = Tensor::from_vec(
                 plan.window_index.iter().map(|&u| u as i64).collect(),
@@ -593,17 +598,17 @@ impl TeleOcrVisionModel {
             .map_err(|e| {
                 candle_to_ocr_processing(
                     crate::error::ProcessingStage::TensorOperation,
-                    "TeleOCR: vision window index tensor failed",
+                    "Qwen2.5-VL: vision window index tensor failed",
                     e,
                 )
             })?;
             hidden = hidden
                 .reshape((num_units, merge_unit, ()))
-                .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision reshape units", e))?
+                .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision reshape units", e))?
                 .index_select(&index, 0)
-                .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision window permute", e))?
+                .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision window permute", e))?
                 .reshape((num_patches, ()))
-                .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision reshape patches", e))?;
+                .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision reshape patches", e))?;
 
             let window_segments: Vec<(usize, usize)> = plan
                 .cu_window_seqlens
@@ -633,19 +638,29 @@ impl TeleOcrVisionModel {
             .map_err(|e| {
                 candle_to_ocr_processing(
                     crate::error::ProcessingStage::TensorOperation,
-                    "TeleOCR: vision reverse index tensor failed",
+                    "Qwen2.5-VL: vision reverse index tensor failed",
                     e,
                 )
             })?;
             let restored = merged
                 .index_select(&reverse, 0)
-                .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision reverse permute", e))?;
+                .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision reverse permute", e))?;
             outputs.push(restored);
         }
 
         let refs: Vec<&Tensor> = outputs.iter().collect();
         Tensor::cat(&refs, 0)
-            .map_err(|e| candle_to_ocr_inference("TeleOCR", "vision outputs cat", e))
+            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision outputs cat", e))
+    }
+}
+
+impl crate::backbones::qwen2_vl::Qwen2VlVisionEncoder for TeleOcrVisionModel {
+    fn encode_images(
+        &self,
+        pixel_values: &Tensor,
+        image_grid_thw: &[(usize, usize, usize)],
+    ) -> Result<Tensor, Error> {
+        self.forward(pixel_values, image_grid_thw)
     }
 }
 

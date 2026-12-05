@@ -90,12 +90,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let model = HpdParsing::from_dir(&args.model_dir, device)?;
     info!("Model loaded in {:.2}s", started.elapsed().as_secs_f64());
-    let generation = HpdGenerationConfig {
-        max_new_tokens: args.max_tokens,
-        use_mtp: !args.no_mtp,
-        num_speculative_tokens: args.speculative_tokens,
-        max_active_branches: args.max_active_branches,
-    };
+    let generation = HpdGenerationConfig::default()
+        .with_max_new_tokens(args.max_tokens)
+        .with_use_mtp(!args.no_mtp)
+        .with_num_speculative_tokens(args.speculative_tokens)
+        .with_max_active_branches(args.max_active_branches);
 
     let started = Instant::now();
     let mut failed = false;

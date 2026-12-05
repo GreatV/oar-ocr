@@ -367,7 +367,7 @@ impl SdarAttention {
         {
             return Err(Error::Config {
                 message: format!(
-                    "MinerU-Diffusion: num_attention_heads ({}) must be divisible by num_key_value_heads ({})",
+                    "SDAR: num_attention_heads ({}) must be divisible by num_key_value_heads ({})",
                     cfg.num_attention_heads, cfg.num_key_value_heads
                 ),
             });
@@ -384,9 +384,9 @@ impl SdarAttention {
         let o_proj =
             candle_nn::linear_b(q_dim, cfg.hidden_size, cfg.attention_bias, vb.pp("o_proj"))?;
         let q_norm = rms_norm(head_dim, cfg.rms_norm_eps, vb.pp("q_norm"))
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load q_norm", e))?;
+            .map_err(|e| candle_to_ocr_inference("SDAR", "load q_norm", e))?;
         let k_norm = rms_norm(head_dim, cfg.rms_norm_eps, vb.pp("k_norm"))
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load k_norm", e))?;
+            .map_err(|e| candle_to_ocr_inference("SDAR", "load k_norm", e))?;
         Ok(Self {
             qkv,
             o_proj,
@@ -460,7 +460,7 @@ impl SdarAttention {
     ) -> Result<Tensor, Error> {
         let (b, s, _) = hidden
             .dims3()
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "attn dims", e))?;
+            .map_err(|e| candle_to_ocr_inference("SDAR", "attn dims", e))?;
 
         let (q, k, v) = self.project_qkv(hidden, rope)?;
 
@@ -480,7 +480,7 @@ impl SdarAttention {
                 self.scale,
                 mode.is_causal,
             )
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "flash attention", e))?
+            .map_err(|e| candle_to_ocr_inference("SDAR", "flash attention", e))?
         } else {
             None
         };
@@ -495,9 +495,7 @@ impl SdarAttention {
                 mode.is_causal,
                 n_rep,
             )
-            .map_err(|e| {
-                candle_to_ocr_inference("MinerU-Diffusion", "grouped-query attention", e)
-            })?,
+            .map_err(|e| candle_to_ocr_inference("SDAR", "grouped-query attention", e))?,
             None => {
                 let refs = segments.iter().map(|(k, v)| (k, v)).collect::<Vec<_>>();
                 segmented_scaled_dot_product_attention_gqa(
@@ -508,7 +506,7 @@ impl SdarAttention {
                     mode.is_causal,
                     n_rep,
                 )
-                .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "segmented GQA", e))?
+                .map_err(|e| candle_to_ocr_inference("SDAR", "segmented GQA", e))?
             }
         };
         self.project_attention_output(&attn, b, s)
@@ -522,7 +520,7 @@ impl SdarAttention {
             .map_err(|e| proc_err("SDAR attn out reshape", e))?;
         self.o_proj
             .forward(&attn)
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "o_proj", e))
+            .map_err(|e| candle_to_ocr_inference("SDAR", "o_proj", e))
     }
 
     fn forward_batch(
@@ -605,16 +603,16 @@ pub(crate) struct SdarLayer {
 impl SdarLayer {
     fn load(cfg: &SdarConfig, vb: VarBuilder) -> Result<Self, Error> {
         let input_layernorm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load input_layernorm", e))?;
+            .map_err(|e| candle_to_ocr_inference("SDAR", "load input_layernorm", e))?;
         let post_attention_layernorm = rms_norm(
             cfg.hidden_size,
             cfg.rms_norm_eps,
             vb.pp("post_attention_layernorm"),
         )
-        .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load post_attn_ln", e))?;
+        .map_err(|e| candle_to_ocr_inference("SDAR", "load post_attn_ln", e))?;
         let self_attn = SdarAttention::load(cfg, vb.pp("self_attn"))?;
         let mlp = SwiGluMlp::load(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp"))
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load mlp", e))?;
+            .map_err(|e| candle_to_ocr_inference("SDAR", "load mlp", e))?;
         Ok(Self {
             input_layernorm,
             self_attn,
@@ -651,18 +649,18 @@ impl SdarModel {
     pub fn load(cfg: &SdarConfig, vb: VarBuilder, dtype: DType) -> Result<Self, Error> {
         let model_vb = vb.pp("model");
         let embed_tokens = embedding(cfg.vocab_size, cfg.hidden_size, model_vb.pp("embed_tokens"))
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load embed_tokens", e))?;
+            .map_err(|e| candle_to_ocr_inference("SDAR", "load embed_tokens", e))?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
             layers.push(SdarLayer::load(cfg, model_vb.pp(format!("layers.{i}")))?);
         }
         let norm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, model_vb.pp("norm"))
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load norm", e))?;
+            .map_err(|e| candle_to_ocr_inference("SDAR", "load norm", e))?;
         let lm_head = if cfg.tie_word_embeddings {
             Linear::new(embed_tokens.embeddings().clone(), None)
         } else {
             linear_no_bias(cfg.hidden_size, cfg.vocab_size, vb.pp("lm_head"))
-                .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load lm_head", e))?
+                .map_err(|e| candle_to_ocr_inference("SDAR", "load lm_head", e))?
         };
         let head_dim = cfg.head_dim()?;
         let rotary = RotaryEmbedding::new_dynamic(head_dim, cfg.rope_theta, vb.device())?;
@@ -712,7 +710,7 @@ impl SdarModel {
     pub fn embed(&self, input_ids: &Tensor) -> Result<Tensor, Error> {
         self.embed_tokens
             .forward(input_ids)
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "embed", e))
+            .map_err(|e| candle_to_ocr_inference("SDAR", "embed", e))
     }
 
     fn rope_for(&self, positions: &[i64]) -> Result<(Tensor, Tensor), Error> {
@@ -858,7 +856,7 @@ impl SdarModel {
     pub fn lm_logits(&self, hidden: &Tensor) -> Result<Tensor, Error> {
         self.lm_head
             .forward(hidden)
-            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "lm_head", e))
+            .map_err(|e| candle_to_ocr_inference("SDAR", "lm_head", e))
     }
 }
 

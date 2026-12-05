@@ -10,7 +10,8 @@ use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
 use crate::runtime::decoder_graph::decoder_cache_capacity;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
-    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, capture_decoder_graph,
+    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, GraphMap, GraphSlot,
+    capture_decoder_graph,
 };
 use crate::runtime::layers::{ParallelLinear, SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::rope_native;
@@ -360,9 +361,9 @@ pub struct Ernie4_5Model {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
-    decode_graph: RefCell<Option<DecoderCudaGraph<CudaGraphInputs>>>,
+    decode_graph: GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
     #[cfg(feature = "cuda")]
-    batch_graphs: RefCell<std::collections::BTreeMap<usize, DecoderCudaGraph<batch::BatchInputs>>>,
+    batch_graphs: GraphMap<usize, DecoderCudaGraph<batch::BatchInputs>>,
     embed_tokens: candle_nn::Embedding,
     layers: Vec<Ernie4_5DecoderLayer>,
     norm: candle_nn::RmsNorm,
@@ -408,9 +409,9 @@ impl Ernie4_5Model {
             #[cfg(feature = "cuda")]
             cuda_graphs: true,
             #[cfg(feature = "cuda")]
-            decode_graph: RefCell::new(None),
+            decode_graph: GraphSlot::default(),
             #[cfg(feature = "cuda")]
-            batch_graphs: Default::default(),
+            batch_graphs: GraphMap::default(),
             embed_tokens,
             layers,
             norm,
@@ -572,7 +573,7 @@ impl Ernie4_5Model {
 
     #[cfg(feature = "cuda")]
     fn capture_cuda_graph(&self, cache_len: usize, lm_head: &Linear) -> Result<(), Error> {
-        if self.decode_graph.borrow().is_some() {
+        if self.decode_graph.is_some() {
             return Ok(());
         }
         let device = self.embed_tokens.embeddings().device();
@@ -610,7 +611,7 @@ impl Ernie4_5Model {
             cache_len,
         )?;
         self.clear_kv_cache();
-        *self.decode_graph.borrow_mut() = Some(graph);
+        self.decode_graph.replace(graph);
         Ok(())
     }
 
@@ -655,16 +656,12 @@ impl Ernie4_5Model {
 
     #[cfg(feature = "cuda")]
     fn invalidate_cuda_graph(&self) {
-        if let Some(graph) = self.decode_graph.borrow_mut().take() {
-            graph.dispose();
-        }
+        self.decode_graph.clear();
     }
 
     #[cfg(feature = "cuda")]
     fn clear_batch_graphs(&self) {
-        for graph in std::mem::take(&mut *self.batch_graphs.borrow_mut()).into_values() {
-            graph.dispose();
-        }
+        self.batch_graphs.clear();
     }
 
     pub(crate) fn invalidate_ar_cuda_graph(&self) {
@@ -683,15 +680,5 @@ impl Ernie4_5Model {
         for layer in &self.layers {
             layer.clear_kv_cache();
         }
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl Drop for Ernie4_5Model {
-    fn drop(&mut self) {
-        // A cached graph must go through dispose: plainly dropping it returns
-        // graph-bound buffers to the allocator and poisons it.
-        self.invalidate_cuda_graph();
-        self.clear_batch_graphs();
     }
 }

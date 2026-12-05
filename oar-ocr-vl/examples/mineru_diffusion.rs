@@ -66,23 +66,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = MinerUDiffusion::from_dir(&args.model_dir, device)?;
     info!("Model loaded in {:.2?}", load_start.elapsed());
 
-    let generation = DiffusionGenerationConfig {
-        gen_length: args
-            .gen_length
-            .unwrap_or(if args.single_pass { 1024 } else { 2048 }),
-        block_length: args.block_length,
-        denoising_steps: args.denoising_steps,
-        dynamic_threshold: args.dynamic_threshold,
-        temperature: args.temperature,
-        top_k: args.top_k,
-        top_p: args.top_p,
-        seed: args.seed,
-    };
-    let parse_options = MinerUDiffusionParseOptions {
-        generation: generation.clone(),
-        min_image_edge: args.min_image_edge,
-        max_image_edge_ratio: args.max_image_edge_ratio,
-    };
+    let generation = DiffusionGenerationConfig::default()
+        .with_gen_length(
+            args.gen_length
+                .unwrap_or(if args.single_pass { 1024 } else { 2048 }),
+        )
+        .with_block_length(args.block_length)
+        .with_denoising_steps(args.denoising_steps)
+        .with_dynamic_threshold(args.dynamic_threshold)
+        .with_temperature(args.temperature)
+        .with_top_k(args.top_k)
+        .with_top_p(args.top_p)
+        .with_seed(args.seed);
+    let parse_options = MinerUDiffusionParseOptions::default()
+        .with_generation(generation.clone())
+        .with_min_image_edge(args.min_image_edge)
+        .with_max_image_edge_ratio(args.max_image_edge_ratio);
 
     for image_path in &args.images {
         let image = match load_image(image_path) {

@@ -22,7 +22,7 @@ use crate::runtime::cache::TrimmableKvCache;
 use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
-    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, capture_decoder_graph,
+    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, GraphSlot, capture_decoder_graph,
     drain_cuda_context_errors, drop_and_drain, next_decode_bucket, prompt_decode_bucket,
 };
 use crate::runtime::errors::candle_to_ocr_inference;
@@ -1340,14 +1340,14 @@ impl DecoderLayer {
 pub(crate) struct Qwen35TextModel {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
+    #[cfg(feature = "cuda")]
+    decode_graph: GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
     embed_tokens: Embedding,
     layers: Vec<DecoderLayer>,
     norm: AdditiveRmsNorm,
     rotary_emb: InterleavedMropeEmbedding,
     /// Display name used in every error message and log line.
     model_name: &'static str,
-    #[cfg(feature = "cuda")]
-    decode_graph: RefCell<Option<DecoderCudaGraph<CudaGraphInputs>>>,
     /// Bucket a lazy capture will use at the first decode step, set by
     /// `prepare_decode_graph`. Capture waits until a second token is
     /// actually needed: a generation whose first token stops it never pays
@@ -1374,7 +1374,7 @@ impl Qwen35TextModel {
             self.cuda_graphs = enabled;
             if !enabled {
                 self.pending_capture_bucket.borrow_mut().take();
-                if self.decode_graph.borrow().is_some() && self.kv_cache_len() == 0 {
+                if self.decode_graph.is_some() && self.kv_cache_len() == 0 {
                     self.clear_cache();
                 }
             }
@@ -1430,7 +1430,7 @@ impl Qwen35TextModel {
             #[cfg(feature = "cuda")]
             cuda_graphs: true,
             #[cfg(feature = "cuda")]
-            decode_graph: RefCell::new(None),
+            decode_graph: GraphSlot::default(),
             #[cfg(feature = "cuda")]
             pending_capture_bucket: RefCell::new(None),
             #[cfg(feature = "cuda")]
@@ -1693,7 +1693,7 @@ impl Qwen35TextModel {
             return Err(error);
         }
         tracing::info!("{model_name} decoder graph captured: bucket={cache_len}");
-        *self.decode_graph.borrow_mut() = Some(graph);
+        self.decode_graph.replace(graph);
         Ok(true)
     }
 
@@ -1758,13 +1758,13 @@ impl Qwen35TextModel {
             return Ok(None);
         }
         // A caller can supply a different head even when the bucket fits.
-        if self.decode_graph.borrow().as_ref().is_some_and(|graph| {
-            graph.inputs.lm_head.weight().id() != lm_head.weight().id()
-                || graph.inputs.lm_head.bias().map(Tensor::id) != lm_head.bias().map(Tensor::id)
-        }) {
-            let old = self.decode_graph.borrow_mut().take().unwrap();
-            let capacity = old.cache_len;
-            old.dispose();
+        let head_changed_capacity = self.decode_graph.borrow().as_ref().and_then(|graph| {
+            let changed = graph.inputs.lm_head.weight().id() != lm_head.weight().id()
+                || graph.inputs.lm_head.bias().map(Tensor::id) != lm_head.bias().map(Tensor::id);
+            changed.then_some(graph.cache_len)
+        });
+        if let Some(capacity) = head_changed_capacity {
+            self.decode_graph.clear();
             let Some(required) = prompt_decode_bucket(self.kv_cache_len(), QWEN35_DECODE_CACHE_LEN)
             else {
                 self.release_dynamic_caches()?;
@@ -1772,7 +1772,7 @@ impl Qwen35TextModel {
             };
             *self.pending_capture_bucket.borrow_mut() = Some(capacity.max(required));
         }
-        if self.decode_graph.borrow().is_none() {
+        if self.decode_graph.is_none() {
             let Some(cache_len) = self.pending_capture_bucket.borrow_mut().take() else {
                 return Ok(None);
             };
@@ -1862,9 +1862,7 @@ impl Qwen35TextModel {
 
     #[cfg(feature = "cuda")]
     fn invalidate_decode_graph(&self) {
-        if let Some(graph) = self.decode_graph.borrow_mut().take() {
-            graph.dispose();
-        }
+        self.decode_graph.clear();
     }
 
     /// Shrink every full-attention layer's fixed KV bucket back to the
@@ -1980,7 +1978,7 @@ impl Qwen35TextModel {
     /// CUDA graph test.
     #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn decode_graph_captured(&self) -> bool {
-        self.decode_graph.borrow().is_some()
+        self.decode_graph.is_some()
     }
 }
 

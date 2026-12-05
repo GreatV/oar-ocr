@@ -10,7 +10,6 @@ mod config;
 mod image_analysis;
 mod model;
 mod parser;
-pub(crate) use crate::backbones::qwen_vl_processing as processing;
 pub(crate) use crate::backbones::qwen2_vl as vision;
 
 pub use config::{

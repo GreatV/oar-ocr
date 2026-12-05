@@ -8,10 +8,23 @@ use image::RgbImage;
 
 /// HunyuanOCR prompt-driven complete-page parsing options.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct HunyuanOcrParseOptions {
     /// Instruction override; empty selects the official prompt for the loaded version.
     pub prompt: String,
     pub max_new_tokens: usize,
+}
+
+impl HunyuanOcrParseOptions {
+    pub fn with_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.prompt = prompt.into();
+        self
+    }
+
+    pub fn with_max_new_tokens(mut self, max_new_tokens: usize) -> Self {
+        self.max_new_tokens = max_new_tokens;
+        self
+    }
 }
 
 impl Default for HunyuanOcrParseOptions {

@@ -15,11 +15,34 @@ use image::RgbImage;
 
 /// Generation and crop scheduling options for MinerU's native parser.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MinerUParseOptions {
     pub max_tokens: usize,
     pub region_batch_size: usize,
     pub min_image_edge: u32,
     pub max_image_edge_ratio: f32,
+}
+
+impl MinerUParseOptions {
+    pub fn with_max_tokens(mut self, max_tokens: usize) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
+
+    pub fn with_region_batch_size(mut self, region_batch_size: usize) -> Self {
+        self.region_batch_size = region_batch_size;
+        self
+    }
+
+    pub fn with_min_image_edge(mut self, min_image_edge: u32) -> Self {
+        self.min_image_edge = min_image_edge;
+        self
+    }
+
+    pub fn with_max_image_edge_ratio(mut self, max_image_edge_ratio: f32) -> Self {
+        self.max_image_edge_ratio = max_image_edge_ratio;
+        self
+    }
 }
 
 impl Default for MinerUParseOptions {

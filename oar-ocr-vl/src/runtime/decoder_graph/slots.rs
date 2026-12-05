@@ -65,6 +65,25 @@ impl DecoderGraphInputs for SlotInputs {
 
 pub(crate) type SlotGraph = DecoderCudaGraph<SlotInputs>;
 
+/// Externally synchronized holder for a [`SlotGraph`] that can move across
+/// threads behind a [`std::sync::Mutex`] and disposes its graph on drop.
+#[derive(Default)]
+pub(crate) struct SyncSlotGraph(pub(crate) Option<SlotGraph>);
+
+// SAFETY: CUDA graph handles may move across threads when externally
+// serialized. Callers hold a mutex across capture, all slot writes, and all
+// replays of a request; cudarc launches on the owning stream and binds its
+// device context.
+unsafe impl Send for SyncSlotGraph {}
+
+impl Drop for SyncSlotGraph {
+    fn drop(&mut self) {
+        if let Some(graph) = self.0.take() {
+            graph.dispose();
+        }
+    }
+}
+
 impl SlotGraph {
     pub(crate) fn capture<M: SlotDecoder>(
         model: &M,

@@ -157,12 +157,10 @@ pub struct OARStructureBuilder {
     character_dict_path: Option<PathBuf>,
 
     // Model name presets for loading correct pre/post processors
-    region_model_name: Option<String>,
     wired_table_structure_model_name: Option<String>,
     wireless_table_structure_model_name: Option<String>,
     wired_table_cell_model_name: Option<String>,
     wireless_table_cell_model_name: Option<String>,
-    text_detection_model_name: Option<String>,
     text_recognition_model_name: Option<String>,
 
     // Configuration
@@ -274,12 +272,10 @@ impl OARStructureBuilder {
             text_line_orientation_model: None,
             text_recognition_model: None,
             character_dict_path: None,
-            region_model_name: None,
             wired_table_structure_model_name: None,
             wireless_table_structure_model_name: None,
             wired_table_cell_model_name: None,
             wireless_table_cell_model_name: None,
-            text_detection_model_name: None,
             text_recognition_model_name: None,
             ort_session_config: None,
             layout_detection_config: None,
@@ -538,12 +534,6 @@ impl OARStructureBuilder {
         /// An unrecognized name logs a warning and falls back to the default preset.
         layout_model_name(name: impl Into<String>) => layout_model_name;
 
-        /// Sets the region detection model name preset.
-        ///
-        /// This is used to load the correct preprocessing/postprocessing for the region
-        /// detection model. Supported presets: `PP-DocBlockLayout`.
-        region_model_name(name: impl Into<String>) => region_model_name;
-
         /// Sets the reported model name for the wired table structure model
         /// (e.g. `SLANeXt_wired`).
         ///
@@ -564,11 +554,6 @@ impl OARStructureBuilder {
         /// Sets the reported model name for the wireless table cell detector
         /// (e.g. `RT-DETR-L_wireless_table_cell_det`). Identification metadata only.
         wireless_table_cell_model_name(name: impl Into<String>) => wireless_table_cell_model_name;
-
-        /// Sets the reported model name for the text detector
-        /// (e.g. `PP-OCRv5_server_det`). Identification metadata only: detection
-        /// behavior is driven by the config and the ONNX model.
-        text_detection_model_name(name: impl Into<String>) => text_detection_model_name;
 
         /// Sets the reported model name for the text recognizer
         /// (e.g. `PP-OCRv5_server_rec`). Identification metadata only: recognition

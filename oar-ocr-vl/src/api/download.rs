@@ -43,6 +43,8 @@ pub struct AnyPageParserPretrainedOptions {
     pub layout: Option<String>,
     /// Use a local PP-DocLayout directory instead of downloading one.
     pub layout_dir: Option<PathBuf>,
+    /// Compute dtype policy forwarded to model loading.
+    pub dtype: crate::DTypePolicy,
 }
 
 impl AnyPageParserPretrainedOptions {
@@ -89,6 +91,18 @@ impl AnyPageParserPretrainedOptions {
     /// Use a local layout directory instead of downloading one.
     pub fn with_layout_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.layout_dir = Some(dir.into());
+        self
+    }
+
+    /// Require an explicit compute dtype when loading the model.
+    pub fn with_dtype(mut self, dtype: candle_core::DType) -> Self {
+        self.dtype = crate::DTypePolicy::Fixed(dtype);
+        self
+    }
+
+    /// Set the compute dtype policy forwarded to model loading.
+    pub fn with_dtype_policy(mut self, policy: crate::DTypePolicy) -> Self {
+        self.dtype = policy;
         self
     }
 

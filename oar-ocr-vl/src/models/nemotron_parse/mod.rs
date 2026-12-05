@@ -126,9 +126,25 @@ pub struct NemotronParse {
 impl NemotronParse {
     /// Load the visual encoder, tied decoder and tokenizer from a local checkpoint directory.
     pub fn from_dir(dir: impl AsRef<Path>, device: Device) -> Result<Self, Error> {
+        Self::from_dir_with_runtime(dir, crate::RuntimeConfig::new(device))
+    }
+
+    /// Load the visual encoder, tied decoder and tokenizer using an explicit runtime configuration.
+    ///
+    /// [`crate::DTypePolicy::Auto`] selects `F32` because these checkpoints ship
+    /// in F32 and BF16 greedy decoding diverges from the reference on long pages;
+    /// [`crate::DTypePolicy::Fixed`] overrides that default explicitly.
+    pub fn from_dir_with_runtime(
+        dir: impl AsRef<Path>,
+        runtime: crate::RuntimeConfig,
+    ) -> Result<Self, Error> {
         let dir = dir.as_ref();
-        // The checkpoints are f32, and bf16 greedy decoding diverges from the reference on long pages.
-        let dtype = DType::F32;
+        let device = runtime.device;
+        let dtype = match runtime.dtype {
+            // The checkpoints are f32, and bf16 greedy decoding diverges from the reference on long pages.
+            crate::DTypePolicy::Auto => DType::F32,
+            crate::DTypePolicy::Fixed(dtype) => dtype,
+        };
         let model_config: ModelConfig =
             load_json_config(dir.join("config.json"), "Nemotron Parse", "config.json")?;
         if !model_config.legacy_causal_vision_prefix {

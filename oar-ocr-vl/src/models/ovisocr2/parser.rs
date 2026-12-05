@@ -8,9 +8,22 @@ use image::RgbImage;
 
 /// OvisOCR2 complete-page parsing options.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct OvisOcr2ParseOptions {
     pub max_new_tokens: usize,
     pub keep_image_tags: bool,
+}
+
+impl OvisOcr2ParseOptions {
+    pub fn with_max_new_tokens(mut self, max_new_tokens: usize) -> Self {
+        self.max_new_tokens = max_new_tokens;
+        self
+    }
+
+    pub fn with_keep_image_tags(mut self, keep_image_tags: bool) -> Self {
+        self.keep_image_tags = keep_image_tags;
+        self
+    }
 }
 
 impl Default for OvisOcr2ParseOptions {

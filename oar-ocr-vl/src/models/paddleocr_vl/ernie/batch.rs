@@ -53,13 +53,15 @@ impl Ernie4_5Model {
         capacity: usize,
         lm_head: &Linear,
     ) -> Result<(), Error> {
-        let mut graphs = self.batch_graphs.borrow_mut();
-        if graphs.get(&slots).is_some_and(|g| g.cache_len >= capacity) {
+        if self
+            .batch_graphs
+            .borrow()
+            .get(&slots)
+            .is_some_and(|g| g.cache_len >= capacity)
+        {
             return Ok(());
         }
-        if let Some(old) = graphs.remove(&slots) {
-            old.dispose();
-        }
+        self.batch_graphs.remove(&slots);
         let weights = self.embed_tokens.embeddings();
         let device = weights.device();
         let mut caches = Vec::with_capacity(self.layers.len());
@@ -84,7 +86,7 @@ impl Ernie4_5Model {
             Self::batch_graph_body,
             capacity,
         )?;
-        graphs.insert(slots, graph);
+        self.batch_graphs.insert(slots, graph);
         Ok(())
     }
 

@@ -10,7 +10,7 @@ use crate::runtime::cuda::dynamic_kv::{DynamicKvAppend, FusedXdRope, FusedXdRope
 use crate::runtime::decoder_graph::decoder_cache_capacity;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
-    CudaGraphDrainGuard, CudaGraphKvLengths, DecoderCudaGraph, DecoderGraphInputs,
+    CudaGraphDrainGuard, CudaGraphKvLengths, DecoderCudaGraph, DecoderGraphInputs, GraphSlot,
     capture_decoder_graph, cuda_graph_error, drop_and_drain,
 };
 use crate::runtime::layers::{SwiGluMlp, residual_rms_norm};
@@ -648,7 +648,7 @@ pub struct HunyuanLlm {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
-    decode_graph: RefCell<Option<DecoderCudaGraph<TargetGraphInputs>>>,
+    decode_graph: GraphSlot<DecoderCudaGraph<TargetGraphInputs>>,
     embed_tokens: candle_nn::Embedding,
     layers: Vec<HunyuanDecoderLayer>,
     norm: candle_nn::RmsNorm,
@@ -721,7 +721,7 @@ impl HunyuanLlm {
             #[cfg(feature = "cuda")]
             cuda_graphs: true,
             #[cfg(feature = "cuda")]
-            decode_graph: RefCell::new(None),
+            decode_graph: GraphSlot::default(),
             embed_tokens,
             layers,
             norm,
@@ -1147,7 +1147,7 @@ impl HunyuanLlm {
         sin_template: &Tensor,
         aux_layer_ids: &[usize],
     ) -> Result<(), Error> {
-        if self.decode_graph.borrow().is_some() {
+        if self.decode_graph.is_some() {
             return Ok(());
         }
         let device = self.decode_cos.device();
@@ -1189,7 +1189,7 @@ impl HunyuanLlm {
             cache_len,
         )?;
         self.clear_kv_cache();
-        *self.decode_graph.borrow_mut() = Some(graph);
+        self.decode_graph.replace(graph);
         Ok(())
     }
 
@@ -1219,9 +1219,7 @@ impl HunyuanLlm {
         // Eager cache growth reallocates the storage whose raw pointers were
         // captured by the graph. Dropping it before growth also prevents a
         // stale replay after the logical cache is reset for another document.
-        if let Some(graph) = self.decode_graph.borrow_mut().take() {
-            graph.dispose();
-        }
+        self.decode_graph.clear();
     }
 
     /// Drop any captured target-decoder CUDA graph.
@@ -1248,15 +1246,6 @@ impl HunyuanLlm {
         self.layers
             .first()
             .map_or(0, HunyuanDecoderLayer::kv_cache_len)
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl Drop for HunyuanLlm {
-    fn drop(&mut self) {
-        // A cached graph must go through dispose: plainly dropping it returns
-        // graph-bound buffers to the allocator and poisons it.
-        self.invalidate_cuda_graph();
     }
 }
 

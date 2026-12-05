@@ -142,8 +142,21 @@ pub(crate) fn argmax_token(logits: &[f32]) -> u32 {
     best_idx as u32
 }
 
+fn has_repetition_penalty(penalty: f32) -> bool {
+    penalty.is_finite() && penalty > 0.0 && penalty != 1.0
+}
+
+fn validate_repetition_penalty(model: &str, penalty: f32) -> Result<(), Error> {
+    if !penalty.is_finite() || penalty <= 0.0 {
+        return Err(Error::invalid_input(format!(
+            "{model} repetition penalty must be finite and positive"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_repetition_penalty(logits: &mut [f32], history: &[u32], penalty: f32) {
-    if penalty <= 1.0 {
+    if !has_repetition_penalty(penalty) {
         return;
     }
     let mut seen = HashSet::new();
@@ -170,11 +183,15 @@ pub(crate) struct RepetitionHistory {
 }
 
 impl RepetitionHistory {
-    pub(crate) fn from_tokens(vocab_size: usize, tokens: &[u32]) -> Self {
-        let mut history = Self {
+    pub(crate) fn new(vocab_size: usize) -> Self {
+        Self {
             present: vec![false; vocab_size],
             unique: Vec::new(),
-        };
+        }
+    }
+
+    pub(crate) fn from_tokens(vocab_size: usize, tokens: &[u32]) -> Self {
+        let mut history = Self::new(vocab_size);
         for &token in tokens {
             history.insert(token);
         }
@@ -189,10 +206,22 @@ impl RepetitionHistory {
             self.unique.push(token);
         }
     }
+
+    pub(crate) fn contains(&self, token: u32) -> bool {
+        self.present.get(token as usize).copied().unwrap_or(false)
+    }
+
+    pub(crate) fn ids(&self) -> &[u32] {
+        &self.unique
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.unique.is_empty()
+    }
 }
 
 pub(crate) fn apply_unique_repetition_penalty(logits: &mut [f32], unique: &[u32], penalty: f32) {
-    if penalty <= 1.0 {
+    if !has_repetition_penalty(penalty) {
         return;
     }
     for &token in unique {
@@ -203,6 +232,402 @@ pub(crate) fn apply_unique_repetition_penalty(logits: &mut [f32], unique: &[u32]
                 *value / penalty
             };
         }
+    }
+}
+
+/// Apply presence-based repetition penalty to a 1D logits tensor and return a
+/// fresh penalized F32 tensor (or a cheap clone when `penalty == 1.0`).
+pub(crate) fn penalize_logits_tensor(
+    model: &str,
+    logits: &Tensor,
+    history: &[u32],
+    penalty: f32,
+) -> Result<Tensor, Error> {
+    validate_repetition_penalty(model, penalty)?;
+    if penalty == 1.0 {
+        return Ok(logits.clone());
+    }
+    let mut unique = history.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    let adjusted = if logits.dtype() == DType::F32 {
+        logits.copy()
+    } else {
+        logits.to_dtype(DType::F32)
+    }
+    .and_then(|t| t.contiguous())
+    .map_err(|e| candle_to_ocr_inference(model, "copy penalty logits", e))?;
+    #[cfg(feature = "cuda")]
+    if adjusted.device().is_cuda() {
+        use crate::runtime::cuda::dynamic_kv::RepetitionPenaltyF32;
+        let size = adjusted.elem_count();
+        let adjusted = adjusted
+            .reshape((1, size))
+            .map_err(|e| candle_to_ocr_inference(model, "reshape penalty logits", e))?;
+        if !unique.is_empty() {
+            let count = unique.len();
+            let ids = Tensor::from_vec(unique, (1, count), logits.device())
+                .map_err(|e| candle_to_ocr_inference(model, "penalty history IDs", e))?;
+            adjusted
+                .inplace_op2(&ids, &RepetitionPenaltyF32 { penalty })
+                .map_err(|e| candle_to_ocr_inference(model, "GPU repetition penalty", e))?;
+        }
+        return adjusted
+            .flatten_all()
+            .map_err(|e| candle_to_ocr_inference(model, "flatten penalty logits", e));
+    }
+    let mut values = adjusted
+        .to_vec1::<f32>()
+        .map_err(|e| candle_to_ocr_inference(model, "read penalty logits", e))?;
+    apply_unique_repetition_penalty(&mut values, &unique, penalty);
+    let size = values.len();
+    Tensor::from_vec(values, size, logits.device())
+        .map_err(|e| candle_to_ocr_inference(model, "penalized logits", e))
+}
+
+/// Apply a common unique history to every row plus a small unique per-row
+/// suffix and return one greedy token per row.
+pub(crate) fn batched_argmax_with_unique_repetition_parts(
+    model: &str,
+    logits: &Tensor,
+    common: &[u32],
+    row_extras: &[&[u32]],
+    penalty: f32,
+) -> Result<Vec<u32>, Error> {
+    let vocab_size = logits
+        .dim(D::Minus1)
+        .map_err(|e| candle_to_ocr_inference(model, "repetition penalty vocab", e))?;
+    let rows = logits.elem_count() / vocab_size;
+    if row_extras.len() != rows {
+        return Err(Error::Config {
+            message: format!(
+                "{model}: repetition penalty got {} suffix rows for {rows} logits rows",
+                row_extras.len()
+            ),
+        });
+    }
+    let logits = logits
+        .reshape((rows, vocab_size))
+        .map_err(|e| candle_to_ocr_inference(model, "reshape penalty logits", e))?;
+
+    #[cfg(feature = "cuda")]
+    if logits.device().is_cuda() {
+        use crate::runtime::cuda::{ArgmaxFirstF32, dynamic_kv::RepetitionPenaltyF32};
+        // `to_dtype(F32)` aliases when logits are already F32; copy before
+        // applying the in-place penalty kernel so the caller's tensor stays intact.
+        let adjusted = if logits.dtype() == DType::F32 {
+            logits.copy()
+        } else {
+            logits.to_dtype(DType::F32)
+        }
+        .and_then(|t| t.contiguous())
+        .map_err(|e| candle_to_ocr_inference(model, "cast repetition logits", e))?;
+        let common: Vec<u32> = common
+            .iter()
+            .copied()
+            .filter(|&token| (token as usize) < vocab_size)
+            .collect();
+        if !common.is_empty() {
+            let common_len = common.len();
+            let token_ids = Tensor::from_vec(common, (1, common_len), logits.device())
+                .map_err(|e| candle_to_ocr_inference(model, "upload common repetition ids", e))?;
+            adjusted
+                .inplace_op2(&token_ids, &RepetitionPenaltyF32 { penalty })
+                .map_err(|e| candle_to_ocr_inference(model, "GPU common repetition penalty", e))?;
+        }
+
+        let token_stride = row_extras
+            .iter()
+            .map(|extra| extra.len())
+            .max()
+            .unwrap_or(0);
+        if token_stride > 0 {
+            let mut token_ids = vec![u32::MAX; rows * token_stride];
+            for (row, extra) in row_extras.iter().enumerate() {
+                let start = row * token_stride;
+                let mut write = start;
+                for &token in *extra {
+                    if (token as usize) < vocab_size {
+                        token_ids[write] = token;
+                        write += 1;
+                    }
+                }
+            }
+            let token_ids = Tensor::from_vec(token_ids, (rows, token_stride), logits.device())
+                .map_err(|e| candle_to_ocr_inference(model, "upload row repetition ids", e))?;
+            adjusted
+                .inplace_op2(&token_ids, &RepetitionPenaltyF32 { penalty })
+                .map_err(|e| candle_to_ocr_inference(model, "GPU row repetition penalty", e))?;
+        }
+        return adjusted
+            .apply_op1_no_bwd(&ArgmaxFirstF32)
+            .and_then(|tokens| tokens.to_vec1::<u32>())
+            .map_err(|e| candle_to_ocr_inference(model, "GPU penalized argmax", e));
+    }
+
+    let host_rows = logits
+        .to_dtype(DType::F32)
+        .and_then(|t| t.to_device(&Device::Cpu))
+        .and_then(|t| t.to_vec2::<f32>())
+        .map_err(|e| candle_to_ocr_inference(model, "rep penalty to_vec2", e))?;
+    let mut tokens = Vec::with_capacity(rows);
+    for (mut row_logits, extra) in host_rows.into_iter().zip(row_extras.iter()) {
+        apply_unique_repetition_penalty(&mut row_logits, common, penalty);
+        apply_unique_repetition_penalty(&mut row_logits, extra, penalty);
+        tokens.push(argmax_token(&row_logits));
+    }
+    Ok(tokens)
+}
+
+/// Apply presence-based repetition penalty to a single logits row using a
+/// deduplicated token history and return its greedy argmax token.
+pub(crate) fn argmax_with_unique_repetition_penalty(
+    model: &str,
+    logits: &Tensor,
+    seen: &[u32],
+    penalty: f32,
+) -> Result<u32, Error> {
+    batched_argmax_with_unique_repetition_parts(model, logits, seen, &[&[]], penalty)
+        .map(|tokens| tokens[0])
+}
+
+/// Host-proposal fallback for speculative verification with presence-based
+/// repetition penalty: row `r` sees the common history plus unique proposals `[0..r)`.
+pub(crate) fn dflash_argmax_with_host_proposals(
+    model: &str,
+    logits: &Tensor,
+    repetition_history: &RepetitionHistory,
+    proposals: &[u32],
+    penalty: f32,
+) -> Result<Vec<u32>, Error> {
+    let mut row_extras = Vec::with_capacity(proposals.len() + 1);
+    let mut proposal_prefix = Vec::with_capacity(proposals.len());
+    for prefix_len in 0..=proposals.len() {
+        row_extras.push(proposal_prefix.clone());
+        if let Some(&proposal) = proposals.get(prefix_len)
+            && !repetition_history.contains(proposal)
+            && !proposal_prefix.contains(&proposal)
+        {
+            proposal_prefix.push(proposal);
+        }
+    }
+    let extra_refs: Vec<&[u32]> = row_extras.iter().map(Vec::as_slice).collect();
+    batched_argmax_with_unique_repetition_parts(
+        model,
+        logits,
+        repetition_history.ids(),
+        &extra_refs,
+        penalty,
+    )
+}
+
+/// Device-resident U8 bitmap for fused BF16 repetition-penalty argmax on CUDA.
+///
+/// Supports both single-request decoding (`rows = 1`, including speculative
+/// verification against draft proposals) and multi-slot batched decoding.
+#[cfg(feature = "cuda")]
+pub(crate) struct DeviceRepetitionHistory {
+    seen: Tensor,
+    penalty: f32,
+    candle_ties: bool,
+}
+
+#[cfg(feature = "cuda")]
+impl DeviceRepetitionHistory {
+    pub(crate) fn new(
+        model: &str,
+        vocab_size: usize,
+        device: &Device,
+        penalty: f32,
+        candle_ties: bool,
+    ) -> Result<Self, Error> {
+        Self::new_batched(model, 1, vocab_size, device, penalty, candle_ties)
+    }
+
+    pub(crate) fn new_batched(
+        model: &str,
+        rows: usize,
+        vocab_size: usize,
+        device: &Device,
+        penalty: f32,
+        candle_ties: bool,
+    ) -> Result<Self, Error> {
+        validate_repetition_penalty(model, penalty)?;
+        let seen = Tensor::zeros((rows, vocab_size), DType::U8, device)
+            .map_err(|e| candle_to_ocr_inference(model, "allocate repetition history", e))?;
+        Ok(Self {
+            seen,
+            penalty,
+            candle_ties,
+        })
+    }
+
+    /// Construct and seed a single-row bitmap when CUDA BF16 fused argmax applies.
+    pub(crate) fn for_bf16_cuda(
+        model: &str,
+        logits: &Tensor,
+        prompt: &[u32],
+        penalty: f32,
+        candle_ties: bool,
+    ) -> Result<Option<Self>, Error> {
+        if penalty == 1.0 || !logits.device().is_cuda() || logits.dtype() != DType::BF16 {
+            return Ok(None);
+        }
+        let history = Self::new(
+            model,
+            logits.elem_count(),
+            logits.device(),
+            penalty,
+            candle_ties,
+        )?;
+        history.mark_slice(model, prompt)?;
+        Ok(Some(history))
+    }
+
+    pub(crate) fn mark_slice(&self, model: &str, token_ids: &[u32]) -> Result<(), Error> {
+        if token_ids.is_empty() {
+            return Ok(());
+        }
+        let ids = Tensor::new(token_ids, self.seen.device())
+            .map_err(|e| candle_to_ocr_inference(model, "upload repetition history ids", e))?;
+        self.mark_tensor(model, &ids)
+    }
+
+    pub(crate) fn mark_tensor(&self, model: &str, token_ids: &Tensor) -> Result<(), Error> {
+        use crate::runtime::cuda::dynamic_kv::MarkRepetitionHistoryU8;
+        self.seen
+            .inplace_op2(token_ids, &MarkRepetitionHistoryU8)
+            .map_err(|e| candle_to_ocr_inference(model, "mark repetition history", e))
+    }
+
+    pub(crate) fn reset_row(
+        &self,
+        model: &str,
+        row: usize,
+        zero_row: &Tensor,
+        token_ids: &[u32],
+    ) -> Result<(), Error> {
+        let row_view = self
+            .seen
+            .narrow(0, row, 1)
+            .map_err(|e| candle_to_ocr_inference(model, "slice repetition history row", e))?;
+        row_view
+            .slice_set(zero_row, 0, 0)
+            .map_err(|e| candle_to_ocr_inference(model, "clear repetition history row", e))?;
+        self.mark_row_slice(model, row, token_ids)
+    }
+
+    pub(crate) fn mark_row_slice(
+        &self,
+        model: &str,
+        row: usize,
+        token_ids: &[u32],
+    ) -> Result<(), Error> {
+        use crate::runtime::cuda::dynamic_kv::MarkRepetitionHistoryU8;
+        if token_ids.is_empty() {
+            return Ok(());
+        }
+        let row_view = self
+            .seen
+            .narrow(0, row, 1)
+            .map_err(|e| candle_to_ocr_inference(model, "slice repetition history row", e))?;
+        let ids = Tensor::new(token_ids, self.seen.device())
+            .map_err(|e| candle_to_ocr_inference(model, "upload repetition history ids", e))?;
+        row_view
+            .inplace_op2(&ids, &MarkRepetitionHistoryU8)
+            .map_err(|e| candle_to_ocr_inference(model, "mark repetition history row", e))
+    }
+
+    pub(crate) fn select(&self, model: &str, logits: &Tensor) -> Result<u32, Error> {
+        self.select_row(model, 0, logits)
+    }
+
+    pub(crate) fn select_row(
+        &self,
+        model: &str,
+        row: usize,
+        logits: &Tensor,
+    ) -> Result<u32, Error> {
+        use crate::runtime::cuda::dynamic_kv::RepetitionArgmaxBf16;
+        let vocab_size = logits
+            .dim(D::Minus1)
+            .map_err(|e| candle_to_ocr_inference(model, "device penalty vocab", e))?;
+        let row_seen = self
+            .seen
+            .narrow(0, row, 1)
+            .map_err(|e| candle_to_ocr_inference(model, "slice repetition history row", e))?;
+        logits
+            .reshape((1, vocab_size))
+            .and_then(|l| l.contiguous())
+            .and_then(|l| {
+                l.apply_op2_no_bwd(
+                    &row_seen,
+                    &RepetitionArgmaxBf16 {
+                        penalty: self.penalty,
+                        candle_ties: self.candle_ties,
+                    },
+                )
+            })
+            .and_then(|tokens| tokens.i(0))
+            .and_then(|token| token.to_scalar::<u32>())
+            .map_err(|e| candle_to_ocr_inference(model, "device penalized argmax", e))
+    }
+
+    pub(crate) fn select_rows(&self, model: &str, logits: &Tensor) -> Result<Vec<u32>, Error> {
+        use crate::runtime::cuda::dynamic_kv::RepetitionArgmaxBf16;
+        logits
+            .contiguous()
+            .and_then(|l| {
+                l.apply_op2_no_bwd(
+                    &self.seen,
+                    &RepetitionArgmaxBf16 {
+                        penalty: self.penalty,
+                        candle_ties: self.candle_ties,
+                    },
+                )
+            })
+            .and_then(|tokens| tokens.to_vec1::<u32>())
+            .map_err(|e| candle_to_ocr_inference(model, "batched device penalized argmax", e))
+    }
+
+    pub(crate) fn verify_proposals(
+        &self,
+        model: &str,
+        logits: &Tensor,
+        proposals: &Tensor,
+    ) -> Result<Tensor, Error> {
+        use crate::runtime::cuda::dynamic_kv::DFlashRepetitionArgmaxBf16;
+        let vocab_size = logits
+            .dim(D::Minus1)
+            .map_err(|e| candle_to_ocr_inference(model, "penalty vocab", e))?;
+        let rows = logits.elem_count() / vocab_size;
+        let proposal_count = proposals
+            .dims1()
+            .map_err(|e| candle_to_ocr_inference(model, "proposal count", e))?;
+        if rows != proposal_count + 1 {
+            return Err(Error::Config {
+                message: format!(
+                    "{model}: {rows} target rows do not match {proposal_count} proposals"
+                ),
+            });
+        }
+        let history = self
+            .seen
+            .squeeze(0)
+            .map_err(|e| candle_to_ocr_inference(model, "squeeze repetition history", e))?;
+        logits
+            .reshape((rows, vocab_size))
+            .and_then(|l| {
+                l.apply_op3_no_bwd(
+                    &history,
+                    proposals,
+                    &DFlashRepetitionArgmaxBf16 {
+                        penalty: self.penalty,
+                        candle_ties: self.candle_ties,
+                    },
+                )
+            })
+            .map_err(|e| candle_to_ocr_inference(model, "penalized proposal verification", e))
     }
 }
 
@@ -420,8 +845,7 @@ pub(crate) fn select_next_token(
     if params.gpu_greedy_sampling
         && logits.device().is_cuda()
         && params.is_greedy()
-        && params.repetition_penalty > 1.0
-        && params.repetition_penalty.is_finite()
+        && has_repetition_penalty(params.repetition_penalty)
         && params.no_repeat_ngram_size == 0
         && matches!(logits.dtype(), DType::BF16 | DType::F32)
         && let Some(unique) = unique_history
@@ -438,7 +862,7 @@ pub(crate) fn select_next_token(
     if params.gpu_greedy_sampling
         && logits.device().is_cuda()
         && params.is_greedy()
-        && params.repetition_penalty <= 1.0
+        && !has_repetition_penalty(params.repetition_penalty)
         && matches!(logits.dtype(), DType::BF16 | DType::F16 | DType::F32)
     {
         return select_greedy_token_cuda(model, logits, history, params.no_repeat_ngram_size);
@@ -446,7 +870,7 @@ pub(crate) fn select_next_token(
 
     if logits.device().is_metal()
         && params.is_greedy()
-        && params.repetition_penalty <= 1.0
+        && !has_repetition_penalty(params.repetition_penalty)
         && matches!(logits.dtype(), DType::F16 | DType::BF16 | DType::F32)
         && no_repeat_ngram_banned_tokens(history, params.no_repeat_ngram_size).is_empty()
     {
@@ -663,43 +1087,45 @@ mod tests {
                 let cpu = Tensor::new(values.as_slice(), &Device::Cpu)?.to_dtype(dtype)?;
                 let original = cpu.to_dtype(DType::F32)?.to_vec1::<f32>()?;
                 let logits = cpu.to_device(device)?;
-                for no_repeat_ngram_size in [0, 2] {
-                    let params = SamplingParams {
-                        repetition_penalty: 1.05,
-                        no_repeat_ngram_size,
-                        do_sample: true,
-                        temperature: 0.7,
-                        top_p: 0.8,
-                        top_k: 1,
-                        #[cfg(feature = "cuda")]
-                        gpu_greedy_sampling: true,
-                    };
-                    let mut ordered = vec![0, 0, 2, 2, 99];
-                    let mut history = RepetitionHistory::from_tokens(values.len(), &ordered);
-                    for token in [1, 1, 3, 0] {
-                        let mut expected = original.clone();
-                        apply_sampling_processors(&mut expected, &ordered, &params);
-                        assert_eq!(
-                            select_next_token(
-                                "test",
-                                &logits,
-                                &ordered,
-                                Some(&history.unique),
-                                &params
-                            )?,
-                            argmax_token(&expected),
-                            "dtype={dtype:?}, ngram={no_repeat_ngram_size}, history={ordered:?}"
-                        );
-                        let unchanged = logits
-                            .to_device(&Device::Cpu)?
-                            .to_dtype(DType::F32)?
-                            .to_vec1::<f32>()?;
-                        assert_eq!(
-                            unchanged.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                            original.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-                        );
-                        ordered.push(token);
-                        history.insert(token);
+                for repetition_penalty in [1.05, 0.75] {
+                    for no_repeat_ngram_size in [0, 2] {
+                        let params = SamplingParams {
+                            repetition_penalty,
+                            no_repeat_ngram_size,
+                            do_sample: true,
+                            temperature: 0.7,
+                            top_p: 0.8,
+                            top_k: 1,
+                            #[cfg(feature = "cuda")]
+                            gpu_greedy_sampling: true,
+                        };
+                        let mut ordered = vec![0, 0, 2, 2, 99];
+                        let mut history = RepetitionHistory::from_tokens(values.len(), &ordered);
+                        for token in [1, 1, 3, 0] {
+                            let mut expected = original.clone();
+                            apply_sampling_processors(&mut expected, &ordered, &params);
+                            assert_eq!(
+                                select_next_token(
+                                    "test",
+                                    &logits,
+                                    &ordered,
+                                    Some(&history.unique),
+                                    &params
+                                )?,
+                                argmax_token(&expected),
+                                "dtype={dtype:?}, penalty={repetition_penalty}, ngram={no_repeat_ngram_size}, history={ordered:?}"
+                            );
+                            let unchanged = logits
+                                .to_device(&Device::Cpu)?
+                                .to_dtype(DType::F32)?
+                                .to_vec1::<f32>()?;
+                            assert_eq!(
+                                unchanged.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                original.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                            );
+                            ordered.push(token);
+                            history.insert(token);
+                        }
                     }
                 }
             }
@@ -719,6 +1145,40 @@ mod tests {
             return Ok(());
         };
         assert_greedy_matches_processors(&device)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn batched_device_repetition_history_resets_and_matches_rowwise() -> Result<(), Error> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let vocab = 1030;
+        let mut scores = vec![-2.0f32; 2 * vocab];
+        // Row 0: token 1 leads at 10.0, token 2 follows at 9.75; penalizing 1 drops it below 2.
+        scores[1] = 10.0;
+        scores[2] = 9.75;
+        scores[1024] = 9.75; // tied with 2; candle_ties=false must pick lowest id 2.
+        // Row 1: token 3 leads at 8.0, token 4 follows at 7.75; penalizing 3 (8.0/1.05 ≈ 7.62) drops it below 4.
+        scores[vocab + 3] = 8.0;
+        scores[vocab + 4] = 7.75;
+
+        let logits = Tensor::from_vec(scores, (2, vocab), &device)?.to_dtype(DType::BF16)?;
+        let history = DeviceRepetitionHistory::new_batched("test", 2, vocab, &device, 1.05, false)?;
+        let zero_row = Tensor::zeros((1, vocab), DType::U8, &device)?;
+
+        history.reset_row("test", 0, &zero_row, &[1, 1, 5])?;
+        history.reset_row("test", 1, &zero_row, &[4])?;
+        assert_eq!(history.select_row("test", 0, &logits.i(0)?)?, 2);
+        assert_eq!(history.select_row("test", 1, &logits.i(1)?)?, 3);
+        assert_eq!(history.select_rows("test", &logits)?, vec![2, 3]);
+
+        // Mark token 2 in row 0 (now 1 and 2 are both penalized, 1024 wins) and
+        // reset row 1 to penalize token 3 (clearing token 4 so 4 wins).
+        history.mark_row_slice("test", 0, &[2])?;
+        history.reset_row("test", 1, &zero_row, &[3])?;
+        assert_eq!(history.select_rows("test", &logits)?, vec![1024, 4]);
+        Ok(())
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]

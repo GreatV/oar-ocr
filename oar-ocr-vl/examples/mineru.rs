@@ -52,12 +52,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let load_start = Instant::now();
     let model = MinerU::from_dir(&args.model_dir, device)?;
     info!("Model loaded in {:.2?}", load_start.elapsed());
-    let options = MinerUParseOptions {
-        max_tokens: args.max_tokens,
-        region_batch_size: args.region_batch_size,
-        min_image_edge: args.min_image_edge,
-        max_image_edge_ratio: args.max_image_edge_ratio,
-    };
+    let options = MinerUParseOptions::default()
+        .with_max_tokens(args.max_tokens)
+        .with_region_batch_size(args.region_batch_size)
+        .with_min_image_edge(args.min_image_edge)
+        .with_max_image_edge_ratio(args.max_image_edge_ratio);
 
     for image_path in &args.images {
         let image = match load_image(image_path) {

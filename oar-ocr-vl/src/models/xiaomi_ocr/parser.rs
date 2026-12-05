@@ -8,8 +8,16 @@ use image::RgbImage;
 
 /// Xiaomi-OCR-0 complete-page parsing options.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct XiaomiOcrParseOptions {
     pub max_new_tokens: usize,
+}
+
+impl XiaomiOcrParseOptions {
+    pub fn with_max_new_tokens(mut self, max_new_tokens: usize) -> Self {
+        self.max_new_tokens = max_new_tokens;
+        self
+    }
 }
 
 impl Default for XiaomiOcrParseOptions {

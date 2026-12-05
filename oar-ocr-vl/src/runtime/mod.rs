@@ -14,6 +14,7 @@ pub(crate) mod trace;
 pub(crate) mod cuda;
 
 pub(crate) mod layers;
+pub(crate) mod mtp;
 
 pub(crate) mod resampling;
 

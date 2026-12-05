@@ -339,6 +339,8 @@ pub struct AnyPageParserLoadOptions {
     pub glm: crate::GlmOcrLoadOptions,
     /// Jina OCR load options.
     pub jina: crate::jina_ocr::JinaOcrLoadOptions,
+    /// Compute dtype policy forwarded to model loading.
+    pub dtype: crate::DTypePolicy,
 }
 
 impl AnyPageParserLoadOptions {
@@ -366,6 +368,18 @@ impl AnyPageParserLoadOptions {
     /// Set the PP-DocLayout directory used by the layout-composed models.
     pub fn with_layout_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.layout_dir = Some(dir.into());
+        self
+    }
+
+    /// Require an explicit compute dtype when loading the model.
+    pub fn with_dtype(mut self, dtype: candle_core::DType) -> Self {
+        self.dtype = crate::DTypePolicy::Fixed(dtype);
+        self
+    }
+
+    /// Set the compute dtype policy forwarded to model loading.
+    pub fn with_dtype_policy(mut self, policy: crate::DTypePolicy) -> Self {
+        self.dtype = policy;
         self
     }
 }
@@ -461,8 +475,27 @@ macro_rules! parser_dispatch {
         $(impl<L: LayoutSource + Into<PpDocLayoutSource>> From<LayoutPageParser<L, $backend>> for AnyPageParser {
             fn from(model: LayoutPageParser<L, $backend>) -> Self { Self::$backend(Box::new(model.into_layout())) }
         })*
-        impl AnyPageParser {
-            fn dispatch_page(&self, image: &RgbImage, options: &AnyPageParserOptions) -> Result<PageDocument, Error> {
+        impl PageParser for AnyPageParser {
+            type Options = AnyPageParserOptions;
+
+            fn parse_document(
+                &self,
+                images: &[RgbImage],
+                options: &Self::Options,
+            ) -> Result<crate::DocumentOutput, Error> {
+                match self {
+                    Self::UnlimitedOcr(model) => {
+                        model.parse_document(images, &unlimited_ocr_options(options))
+                    }
+                    _ => images
+                        .iter()
+                        .map(|image| self.parse_page(image, options))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(crate::DocumentOutput::from_pages),
+                }
+            }
+
+            fn parse_page(&self, image: &RgbImage, options: &Self::Options) -> Result<PageDocument, Error> {
                 match self {
                     $(Self::$native(model) => parser_dispatch!(@page model, image, options, $options),)*
                     $(Self::$backend(model) => model.parse_page(image, &layout_options(options)),)*
@@ -548,6 +581,7 @@ impl AnyPageParser {
         options: &AnyPageParserLoadOptions,
     ) -> Result<Self, Error> {
         let model_dir = model_dir.as_ref();
+        let runtime = crate::RuntimeConfig::new(device.clone()).with_dtype_policy(options.dtype);
         let load_layout =
             || PpDocLayoutSource::from_dir(required_layout_dir(options, model)?, device.clone());
         // Sibling variants of one family share its loader; the loaders tell
@@ -555,76 +589,94 @@ impl AnyPageParser {
         // ID has already vouched for.
         use AnyPageParserModel as Id;
         Ok(match model {
-            Id::HpdParsing => HpdParsing::from_dir(model_dir, device)?.into(),
-            Id::HunyuanOcr => HunyuanOcr::from_dir(model_dir, device)?.into(),
-            Id::JinaOcr => JinaOcr::from_dir_with_options(
-                model_dir,
-                crate::RuntimeConfig::new(device),
-                options.jina.clone(),
-            )?
+            Id::HpdParsing => HpdParsing::from_dir_with_runtime(model_dir, runtime)?.into(),
+            Id::HunyuanOcr => HunyuanOcr::from_dir_with_runtime(model_dir, runtime)?.into(),
+            Id::JinaOcr => {
+                JinaOcr::from_dir_with_options(model_dir, runtime, options.jina.clone())?.into()
+            }
+            Id::MinerU2509 | Id::MinerUPro => {
+                MinerU::from_dir_with_runtime(model_dir, runtime)?.into()
+            }
+            Id::MinerUDiffusion => {
+                MinerUDiffusion::from_dir_with_runtime(model_dir, runtime)?.into()
+            }
+            Id::MiniCpmOcr => LayoutPageParser::new(
+                load_layout()?,
+                MiniCpmOcr::from_dir_with_runtime(model_dir, runtime)?,
+            )
             .into(),
-            Id::MinerU2509 | Id::MinerUPro => MinerU::from_dir(model_dir, device)?.into(),
-            Id::MinerUDiffusion => MinerUDiffusion::from_dir(model_dir, device)?.into(),
-            Id::MiniCpmOcr => {
-                LayoutPageParser::new(load_layout()?, MiniCpmOcr::from_dir(model_dir, device)?)
-                    .into()
+            Id::MonkeyOcrV2S | Id::MonkeyOcrV2B => {
+                MonkeyOcrV2::from_dir_with_runtime(model_dir, runtime)?.into()
             }
-            Id::MonkeyOcrV2S | Id::MonkeyOcrV2B => MonkeyOcrV2::from_dir(model_dir, device)?.into(),
             Id::Nemotron35Parse | Id::OpenThaiMarkdown => {
-                NemotronParse::from_dir(model_dir, device)?.into()
+                NemotronParse::from_dir_with_runtime(model_dir, runtime)?.into()
             }
-            Id::OpenThai22Markdown => NemotronParse::from_dir(model_dir, device)?
+            Id::OpenThai22Markdown => NemotronParse::from_dir_with_runtime(model_dir, runtime)?
                 .with_output(crate::nemotron_parse::NemotronParseOutput::OpenThai)
                 .into(),
-            Id::Ocria => Ocria::from_dir(model_dir, device)?.into(),
-            Id::OvisOcr2 => OvisOcr2::from_dir(model_dir, device)?.into(),
-            Id::OvisOcr3 => OvisOcr3::from_dir(model_dir, device)?.into(),
-            Id::Oxr => {
-                LayoutPageParser::new(load_layout()?, Oxr::from_dir(model_dir, device)?).into()
-            }
-            Id::UnlimitedOcr2 => UnlimitedOcr::from_dir(model_dir, device)?.into(),
+            Id::Ocria => Ocria::from_dir_with_runtime(model_dir, runtime)?.into(),
+            Id::OvisOcr2 => OvisOcr2::from_dir_with_runtime(model_dir, runtime)?.into(),
+            Id::OvisOcr3 => OvisOcr3::from_dir_with_runtime(model_dir, runtime)?.into(),
+            Id::Oxr => LayoutPageParser::new(
+                load_layout()?,
+                Oxr::from_dir_with_runtime(model_dir, runtime)?,
+            )
+            .into(),
+            Id::UnlimitedOcr2 => UnlimitedOcr::from_dir_with_runtime(model_dir, runtime)?.into(),
             Id::GraniteDoclingV2_2B => GraniteDocling::from_dir_with_options(
                 model_dir,
-                crate::RuntimeConfig::new(device),
+                runtime,
                 options.granite_docling.clone(),
             )?
             .into(),
-            Id::WeVisDoc2B | Id::WeVisDoc4B => WeVisDoc::from_dir(model_dir, device)?.into(),
-            Id::XiaomiOcr => XiaomiOcr::from_dir(model_dir, device)?.into(),
-            Id::YoutuParsingOmni => YoutuParsingOmni::from_dir(model_dir, device)?.into(),
+            Id::WeVisDoc2B | Id::WeVisDoc4B => {
+                WeVisDoc::from_dir_with_runtime(model_dir, runtime)?.into()
+            }
+            Id::XiaomiOcr => XiaomiOcr::from_dir_with_runtime(model_dir, runtime)?.into(),
+            Id::YoutuParsingOmni => {
+                YoutuParsingOmni::from_dir_with_runtime(model_dir, runtime)?.into()
+            }
             Id::PaddleOcrVl | Id::PaddleOcrVl1_5 | Id::PaddleOcrVl1_6 | Id::PaddleOcrVl1_8 => {
-                LayoutPageParser::new(load_layout()?, PaddleOcrVl::from_dir(model_dir, device)?)
-                    .into()
+                LayoutPageParser::new(
+                    load_layout()?,
+                    PaddleOcrVl::from_dir_with_runtime(model_dir, runtime)?,
+                )
+                .into()
             }
             Id::GlmOcr => LayoutPageParser::new(
                 load_layout()?,
-                GlmOcr::from_dir_with_options(
-                    model_dir,
-                    crate::RuntimeConfig::new(device),
-                    options.glm.clone(),
-                )?,
+                GlmOcr::from_dir_with_options(model_dir, runtime, options.glm.clone())?,
             )
             .into(),
-            Id::TeleOcr => {
-                LayoutPageParser::new(load_layout()?, TeleOcr::from_dir(model_dir, device)?).into()
-            }
-            Id::VenusOcr => {
-                LayoutPageParser::new(load_layout()?, VenusOcr::from_dir(model_dir, device)?).into()
-            }
+            Id::TeleOcr => LayoutPageParser::new(
+                load_layout()?,
+                TeleOcr::from_dir_with_runtime(model_dir, runtime)?,
+            )
+            .into(),
+            Id::VenusOcr => LayoutPageParser::new(
+                load_layout()?,
+                VenusOcr::from_dir_with_runtime(model_dir, runtime)?,
+            )
+            .into(),
             Id::LightOnOcr3_0_8B => {
-                LightOnOcr3::from_dir(model_dir, LightOnOcr3Variant::V0_8B, device)?.into()
+                LightOnOcr3::from_dir_with_runtime(model_dir, LightOnOcr3Variant::V0_8B, runtime)?
+                    .into()
             }
             Id::LightOnOcr3_1B => {
-                LightOnOcr3::from_dir(model_dir, LightOnOcr3Variant::V1B, device)?.into()
+                LightOnOcr3::from_dir_with_runtime(model_dir, LightOnOcr3Variant::V1B, runtime)?
+                    .into()
             }
             Id::LightOnOcr3_4B => {
-                LightOnOcr3::from_dir(model_dir, LightOnOcr3Variant::V4B, device)?.into()
+                LightOnOcr3::from_dir_with_runtime(model_dir, LightOnOcr3Variant::V4B, runtime)?
+                    .into()
             }
-            Id::InfinityParser2Flash => InfinityParser2::from_dir(model_dir, device)?.into(),
+            Id::InfinityParser2Flash => {
+                InfinityParser2::from_dir_with_runtime(model_dir, runtime)?.into()
+            }
             Id::TyphoonOcr2_0_8B | Id::TyphoonOcr2_2B => {
-                TyphoonOcr2::from_dir(model_dir, device)?.into()
+                TyphoonOcr2::from_dir_with_runtime(model_dir, runtime)?.into()
             }
-            Id::ChandraOcr2 => ChandraOcr2::from_dir(model_dir, device)?.into(),
+            Id::ChandraOcr2 => ChandraOcr2::from_dir_with_runtime(model_dir, runtime)?.into(),
         })
     }
 }
@@ -686,7 +738,8 @@ impl AnyPageParser {
         let mut load_options = AnyPageParserLoadOptions::default()
             .with_glm_options(options.glm.clone())
             .with_jina_options(options.jina.clone())
-            .with_granite_docling_options(options.granite_docling.clone());
+            .with_granite_docling_options(options.granite_docling.clone())
+            .with_dtype_policy(options.dtype);
         if model.spec().download.layout {
             // The layout checkpoint always uses its source's default
             // revision; a pinned model revision never applies to it.
@@ -712,29 +765,6 @@ fn required_layout_dir(
              with AnyPageParserLoadOptions::with_layout_dir"
         ))
     })
-}
-
-impl PageParser for AnyPageParser {
-    type Options = AnyPageParserOptions;
-
-    fn parse_document(
-        &self,
-        images: &[RgbImage],
-        options: &Self::Options,
-    ) -> Result<crate::DocumentOutput, Error> {
-        if let Self::UnlimitedOcr(model) = self {
-            return model.parse_document(images, &unlimited_ocr_options(options));
-        }
-        images
-            .iter()
-            .map(|image| self.parse_page(image, options))
-            .collect::<Result<Vec<_>, _>>()
-            .map(crate::DocumentOutput::from_pages)
-    }
-
-    fn parse_page(&self, image: &RgbImage, options: &Self::Options) -> Result<PageDocument, Error> {
-        self.dispatch_page(image, options)
-    }
 }
 
 macro_rules! token_limit_options {
@@ -995,5 +1025,20 @@ mod tests {
         assert_eq!(parser.backend().max_new_tokens.get(), 1234);
         parser.parse_page(&image, &custom).unwrap();
         assert_eq!(parser.backend().max_new_tokens.get(), 555);
+    }
+
+    #[test]
+    fn load_options_carry_dtype_policy() {
+        let default = AnyPageParserLoadOptions::default();
+        assert_eq!(default.dtype, crate::DTypePolicy::Auto);
+        let fixed = default.with_dtype(candle_core::DType::F32);
+        assert_eq!(
+            fixed.dtype,
+            crate::DTypePolicy::Fixed(candle_core::DType::F32)
+        );
+        assert_eq!(
+            fixed.with_dtype_policy(crate::DTypePolicy::Auto).dtype,
+            crate::DTypePolicy::Auto
+        );
     }
 }

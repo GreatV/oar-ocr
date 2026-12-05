@@ -208,9 +208,10 @@ impl<C: CheckpointConfig> Qwen35Vlm<C> {
         mut step_top: Option<&mut Vec<[(u32, f32); 3]>>,
     ) -> Result<Vec<u32>, Error> {
         if images.is_empty() {
-            return Err(Error::invalid_input(
-                "OvisOCR needs at least one image per request",
-            ));
+            return Err(Error::invalid_input(format!(
+                "{} needs at least one image per request",
+                self.model_name
+            )));
         }
         self.text.clear_cache();
         let _cache_guard = TextCacheGuard(&self.text);

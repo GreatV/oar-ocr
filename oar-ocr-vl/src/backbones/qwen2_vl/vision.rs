@@ -52,21 +52,21 @@ fn quick_gelu(xs: &Tensor) -> Result<Tensor, Error> {
     let scaled = (xs * 1.702).map_err(|e| {
         candle_to_ocr_processing(
             crate::error::ProcessingStage::TensorOperation,
-            "MinerU2.5: quick_gelu scale failed",
+            "Qwen2-VL: quick_gelu scale failed",
             e,
         )
     })?;
     let sig = candle_nn::ops::sigmoid(&scaled).map_err(|e| {
         candle_to_ocr_processing(
             crate::error::ProcessingStage::TensorOperation,
-            "MinerU2.5: quick_gelu sigmoid failed",
+            "Qwen2-VL: quick_gelu sigmoid failed",
             e,
         )
     })?;
     (xs * sig).map_err(|e| {
         candle_to_ocr_processing(
             crate::error::ProcessingStage::TensorOperation,
-            "MinerU2.5: quick_gelu multiply failed",
+            "Qwen2-VL: quick_gelu multiply failed",
             e,
         )
     })
@@ -86,7 +86,7 @@ impl VisionAct {
             "gelu" | "gelu_new" | "gelu_pytorch_tanh" => Ok(Self::Gelu),
             "silu" => Ok(Self::Silu),
             _ => Err(Error::Config {
-                message: format!("MinerU2.5: unsupported vision hidden_act '{name}'"),
+                message: format!("Qwen2-VL: unsupported vision hidden_act '{name}'"),
             }),
         }
     }
@@ -97,14 +97,14 @@ impl VisionAct {
             Self::Gelu => xs.gelu_erf().map_err(|e| {
                 candle_to_ocr_processing(
                     crate::error::ProcessingStage::TensorOperation,
-                    "MinerU2.5: vision gelu failed",
+                    "Qwen2-VL: vision gelu failed",
                     e,
                 )
             }),
             Self::Silu => candle_nn::ops::silu(xs).map_err(|e| {
                 candle_to_ocr_processing(
                     crate::error::ProcessingStage::TensorOperation,
-                    "MinerU2.5: vision silu failed",
+                    "Qwen2-VL: vision silu failed",
                     e,
                 )
             }),
@@ -135,10 +135,10 @@ impl PatchEmbed {
                         ),
                         "patch_embed.proj.weight",
                     )
-                    .map_err(|e| candle_to_ocr_inference("MinerU2.5", "load patch_embed", e))?;
+                    .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "load patch_embed", e))?;
                 weight
                     .reshape((cfg.embed_dim, patch_dim))
-                    .map_err(|e| candle_to_ocr_inference("MinerU2.5", "reshape patch_embed", e))?
+                    .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "reshape patch_embed", e))?
             }
         };
         Ok(Self { weight })
@@ -148,20 +148,20 @@ impl PatchEmbed {
         let weight_t = self.weight.transpose(0, 1).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "MinerU2.5: patch_embed weight transpose failed",
+                "Qwen2-VL: patch_embed weight transpose failed",
                 e,
             )
         })?;
         let patches = patches.to_dtype(self.weight.dtype()).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "MinerU2.5: patch_embed input cast failed",
+                "Qwen2-VL: patch_embed input cast failed",
                 e,
             )
         })?;
         patches
             .matmul(&weight_t)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "patch_embed matmul", e))
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "patch_embed matmul", e))
     }
 }
 
@@ -177,14 +177,14 @@ struct VisionAttention {
 impl VisionAttention {
     fn load(cfg: &Qwen2VlVisionConfig, vb: VarBuilder) -> Result<Self, Error> {
         let qkv = linear(cfg.embed_dim, cfg.embed_dim * 3, vb.pp("attn.qkv"))
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "load vision qkv", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "load vision qkv", e))?;
         let proj = linear(cfg.embed_dim, cfg.embed_dim, vb.pp("attn.proj"))
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "load vision proj", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "load vision proj", e))?;
 
         if !cfg.embed_dim.is_multiple_of(cfg.num_heads) {
             return Err(Error::Config {
                 message: format!(
-                    "MinerU2.5: vision embed_dim {} not divisible by num_heads {}",
+                    "Qwen2-VL: vision embed_dim {} not divisible by num_heads {}",
                     cfg.embed_dim, cfg.num_heads
                 ),
             });
@@ -203,72 +203,72 @@ impl VisionAttention {
     fn forward(&self, hidden_states: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, Error> {
         let seq_len = hidden_states
             .dim(0)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision hidden_states dim", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision hidden_states dim", e))?;
         let qkv = self
             .qkv
             .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision qkv", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision qkv", e))?;
         let qkv = qkv
             .reshape((seq_len, 3, self.num_heads, self.head_dim))
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision qkv reshape", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision qkv reshape", e))?;
         let q = qkv
             .i((.., 0, .., ..))
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision q slice", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision q slice", e))?;
         let k = qkv
             .i((.., 1, .., ..))
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision k slice", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision k slice", e))?;
         let v = qkv
             .i((.., 2, .., ..))
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision v slice", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision v slice", e))?;
 
         let cos = cos
             .unsqueeze(1)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision cos layout", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision cos layout", e))?;
         let sin = sin
             .unsqueeze(1)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision sin layout", e))?;
-        let (q, k) = apply_rotary_f32(&q, &k, &cos, &sin, "MinerU2.5")?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision sin layout", e))?;
+        let (q, k) = apply_rotary_f32(&q, &k, &cos, &sin, "Qwen2-VL")?;
 
         let q = q
             .transpose(0, 1)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision q transpose", e))?
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision q transpose", e))?
             .unsqueeze(0)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision q unsqueeze", e))?
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision q unsqueeze", e))?
             .contiguous()
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision q contiguous", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision q contiguous", e))?;
         let k = k
             .transpose(0, 1)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision k transpose", e))?
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision k transpose", e))?
             .unsqueeze(0)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision k unsqueeze", e))?
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision k unsqueeze", e))?
             .contiguous()
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision k contiguous", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision k contiguous", e))?;
         let v = v
             .transpose(0, 1)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision v transpose", e))?
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision v transpose", e))?
             .unsqueeze(0)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision v unsqueeze", e))?
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision v unsqueeze", e))?
             .contiguous()
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision v contiguous", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision v contiguous", e))?;
 
         let seq_len = q
             .dim(2)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision q dim", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision q dim", e))?;
         let attn = if seq_len > VISION_CHUNKED_ATTN_SEQ_THRESHOLD {
             chunked_vision_attention(&q, &k, &v, self.scale, VISION_CHUNKED_ATTN_CHUNK_SIZE)
-                .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision attention", e))?
+                .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision attention", e))?
         } else {
             scaled_dot_product_attention(&q, &k, &v, None, self.scale, false)
-                .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision attention", e))?
+                .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision attention", e))?
         };
         let attn = attn
             .transpose(1, 2)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision attn transpose", e))?
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision attn transpose", e))?
             .reshape((seq_len, self.num_heads * self.head_dim))
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision attn reshape", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision attn reshape", e))?;
         self.proj
             .forward(&attn)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision proj", e))
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision proj", e))
     }
 }
 
@@ -283,9 +283,9 @@ impl VisionMlp {
     fn load(cfg: &Qwen2VlVisionConfig, vb: VarBuilder) -> Result<Self, Error> {
         let hidden_dim = cfg.mlp_hidden_dim();
         let fc1 = linear(cfg.embed_dim, hidden_dim, vb.pp("mlp.fc1"))
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "load vision fc1", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "load vision fc1", e))?;
         let fc2 = linear(hidden_dim, cfg.embed_dim, vb.pp("mlp.fc2"))
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "load vision fc2", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "load vision fc2", e))?;
         let act = VisionAct::from_str(cfg.hidden_act.as_str())?;
         Ok(Self { fc1, fc2, act })
     }
@@ -294,11 +294,11 @@ impl VisionMlp {
         let x = self
             .fc1
             .forward(xs)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision fc1", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision fc1", e))?;
         let x = self.act.forward(&x)?;
         self.fc2
             .forward(&x)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision fc2", e))
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision fc2", e))
     }
 }
 
@@ -317,9 +317,9 @@ impl VisionBlock {
             ..Default::default()
         };
         let norm1 = layer_norm(cfg.embed_dim, norm_cfg, vb.pp("norm1"))
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "load vision norm1", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "load vision norm1", e))?;
         let norm2 = layer_norm(cfg.embed_dim, norm_cfg, vb.pp("norm2"))
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "load vision norm2", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "load vision norm2", e))?;
         let attn = VisionAttention::load(cfg, vb.clone())?;
         let mlp = VisionMlp::load(cfg, vb)?;
         Ok(Self {
@@ -334,12 +334,12 @@ impl VisionBlock {
         let normed = self
             .norm1
             .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision norm1 forward", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision norm1 forward", e))?;
         let attn_out = self.attn.forward(&normed, cos, sin)?;
         let hidden_states = (hidden_states + attn_out).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "MinerU2.5: vision attn residual failed",
+                "Qwen2-VL: vision attn residual failed",
                 e,
             )
         })?;
@@ -347,12 +347,12 @@ impl VisionBlock {
         let normed = self
             .norm2
             .forward(&hidden_states)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision norm2 forward", e))?;
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision norm2 forward", e))?;
         let mlp_out = self.mlp.forward(&normed)?;
         (hidden_states + mlp_out).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
-                "MinerU2.5: vision mlp residual failed",
+                "Qwen2-VL: vision mlp residual failed",
                 e,
             )
         })
@@ -402,7 +402,7 @@ impl Qwen2VlVisionModel {
                 cfg.spatial_merge_size,
                 cfg.hidden_size,
                 false,
-                "MinerU2.5",
+                "Qwen2-VL",
             )?)
         } else {
             None
@@ -411,13 +411,13 @@ impl Qwen2VlVisionModel {
         if !head_dim.is_multiple_of(2) {
             return Err(Error::Config {
                 message: format!(
-                    "MinerU2.5: head_dim {} must be even for rotary embeddings",
+                    "Qwen2-VL: head_dim {} must be even for rotary embeddings",
                     head_dim
                 ),
             });
         }
         let rotary_pos_emb =
-            VisionRotaryEmbedding::new(head_dim / 2, 10000.0, "MinerU2.5", vb.device())?;
+            VisionRotaryEmbedding::new(head_dim / 2, 10000.0, "Qwen2-VL", vb.device())?;
         Ok(Self {
             patch_embed,
             blocks,
@@ -450,17 +450,17 @@ impl Qwen2VlVisionModel {
             let num_patches = t * h * w;
             let patches = pixel_values
                 .narrow(0, offset, num_patches)
-                .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision narrow patches", e))?;
+                .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision narrow patches", e))?;
             offset += num_patches;
 
             let mut hidden = self.patch_embed.forward(&patches)?;
             let (hpos, wpos) =
-                merge_grouped_positions((t, h, w), self.spatial_merge_size, "MinerU2.5")?;
+                merge_grouped_positions((t, h, w), self.spatial_merge_size, "Qwen2-VL")?;
             let (cos, sin) = vision_rotary_cos_sin(
                 &rotary_full,
                 &hpos,
                 &wpos,
-                "MinerU2.5",
+                "Qwen2-VL",
                 pixel_values.device(),
             )?;
             for block in &self.blocks {
@@ -471,7 +471,7 @@ impl Qwen2VlVisionModel {
 
         let refs: Vec<&Tensor> = outputs.iter().collect();
         Tensor::cat(&refs, 0)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision tokens cat", e))
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision tokens cat", e))
     }
 
     pub fn forward(
@@ -480,7 +480,7 @@ impl Qwen2VlVisionModel {
         grid_thw: &[(usize, usize, usize)],
     ) -> Result<Tensor, Error> {
         let merger = self.merger.as_ref().ok_or_else(|| Error::Config {
-            message: "MinerU2.5: vision merger not loaded (backbone-only model)".to_string(),
+            message: "Qwen2-VL: vision merger not loaded (backbone-only model)".to_string(),
         })?;
         let mut outputs: Vec<Tensor> = Vec::with_capacity(grid_thw.len());
 
@@ -498,18 +498,18 @@ impl Qwen2VlVisionModel {
             let num_patches = t * h * w;
             let patches = pixel_values
                 .narrow(0, offset, num_patches)
-                .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision narrow patches", e))?;
+                .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision narrow patches", e))?;
             offset += num_patches;
 
             let mut hidden = self.patch_embed.forward(&patches)?;
 
             let (hpos, wpos) =
-                merge_grouped_positions((t, h, w), self.spatial_merge_size, "MinerU2.5")?;
+                merge_grouped_positions((t, h, w), self.spatial_merge_size, "Qwen2-VL")?;
             let (cos, sin) = vision_rotary_cos_sin(
                 &rotary_full,
                 &hpos,
                 &wpos,
-                "MinerU2.5",
+                "Qwen2-VL",
                 pixel_values.device(),
             )?;
 
@@ -523,6 +523,6 @@ impl Qwen2VlVisionModel {
 
         let refs: Vec<&Tensor> = outputs.iter().collect();
         Tensor::cat(&refs, 0)
-            .map_err(|e| candle_to_ocr_inference("MinerU2.5", "vision outputs cat", e))
+            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision outputs cat", e))
     }
 }
