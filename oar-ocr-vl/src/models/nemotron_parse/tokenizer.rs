@@ -15,33 +15,57 @@ pub(super) struct NemotronTokenizer {
 struct TokenId {
     id: u32,
     content: String,
+    normalized: bool,
 }
 
 #[derive(Deserialize)]
 struct Checkpoint {
+    normalizer: Option<NormalizerWrapper>,
     #[serde(default)]
     added_tokens: Vec<TokenId>,
 }
 
+impl Checkpoint {
+    fn normalized_aliases(&self) -> tokenizers::Result<HashSet<String>> {
+        let mut aliases = HashSet::new();
+        if let Some(normalizer) = &self.normalizer {
+            let mut first_spellings = HashMap::new();
+            for token in self.added_tokens.iter().filter(|t| t.normalized) {
+                let spelling = token.content.as_str();
+                let mut pattern = NormalizedString::from(spelling);
+                normalizer.normalize(&mut pattern)?;
+                let first = first_spellings
+                    .entry(pattern.get().to_owned())
+                    .or_insert(spelling);
+                if *first != spelling {
+                    aliases.insert(token.content.clone());
+                }
+            }
+        }
+        Ok(aliases)
+    }
+}
+
 impl NemotronTokenizer {
     pub(super) fn from_bytes(bytes: &[u8]) -> tokenizers::Result<Self> {
-        let direct = Tokenizer::from_bytes(bytes);
         let checkpoint: Checkpoint = serde_json::from_slice(bytes)?;
-        let tokenizer = match direct {
-            Ok(inner) => Self {
-                inner,
+        // Some trie versions accept duplicate patterns. Choose the winner in checkpoint
+        // order before tokenizers can insert those patterns in hash-map order.
+        let aliases = checkpoint.normalized_aliases()?;
+        let tokenizer = match checkpoint.normalizer {
+            Some(normalizer) if !aliases.is_empty() => {
+                Self::from_normalized_aliases(bytes, normalizer, &aliases)?
+            }
+            _ => Self {
+                inner: Tokenizer::from_bytes(bytes)?,
                 aliases: HashMap::new(),
             },
-            Err(err) if err.to_string().contains("DuplicatePatternError") => {
-                Self::from_normalized_aliases(bytes, &checkpoint.added_tokens)?
-            }
-            Err(err) => return Err(err),
         };
 
         if tokenizer.inner.get_decoder().is_none() {
             return Err("Nemotron Parse tokenizer has no decoder".into());
         }
-        for TokenId { id, content } in checkpoint.added_tokens {
+        for TokenId { id, content, .. } in checkpoint.added_tokens {
             if tokenizer.added_spelling(id) != Some(content.as_str()) {
                 return Err(
                     format!("Nemotron Parse tokenizer expected {content:?} at ID {id}").into(),
@@ -51,11 +75,15 @@ impl NemotronTokenizer {
         Ok(tokenizer)
     }
 
-    fn from_normalized_aliases(bytes: &[u8], entries: &[TokenId]) -> tokenizers::Result<Self> {
+    fn from_normalized_aliases(
+        bytes: &[u8],
+        normalizer: NormalizerWrapper,
+        alias_spellings: &HashSet<String>,
+    ) -> tokenizers::Result<Self> {
         // Load every entry in checkpoint order before filtering the matcher. This lets
         // tokenizers assign sequential new IDs and reuse IDs already in the BPE model.
         let mut json: serde_json::Value = serde_json::from_slice(bytes)?;
-        let normalizer: NormalizerWrapper = serde_json::from_value(json["normalizer"].take())?;
+        json["normalizer"] = serde_json::Value::Null;
         let mut inner: Tokenizer = serde_json::from_value(json)?;
         let added = inner.get_added_vocabulary();
 
@@ -64,23 +92,14 @@ impl NemotronTokenizer {
         let ids = WordLevel::builder()
             .vocab(added.get_vocab().clone())
             .build()?;
-        let mut seen = HashSet::new();
         let mut matches = Vec::new();
         let mut aliases = HashMap::new();
-        for entry in entries {
-            let id = ids
-                .token_to_id(&entry.content)
-                .ok_or_else(|| format!("missing added token {:?}", entry.content))?;
-            let token = &added.get_added_tokens_decoder()[&id];
-            if token.normalized {
-                let mut pattern = NormalizedString::from(token.content.as_str());
-                normalizer.normalize(&mut pattern)?;
-                if !seen.insert(pattern.get().to_owned()) {
-                    aliases.insert(id, token.content.clone());
-                    continue;
-                }
+        for (&id, token) in added.get_added_tokens_decoder() {
+            if token.normalized && alias_spellings.contains(&token.content) {
+                aliases.insert(id, token.content.clone());
+            } else {
+                matches.push(token.clone());
             }
-            matches.push(token.clone());
         }
 
         let mut matcher = AddedVocabulary::new();
@@ -162,6 +181,8 @@ mod tests {
             (6, "<predict_bbox>", false),
         ]))
         .unwrap();
+        // Detect an unfiltered matcher even if its hash order happens to pick both first IDs.
+        assert_eq!(tokenizer.aliases.len(), 2);
         assert_eq!(
             tokenizer.encode("aΎϓΥ\u{301}<predict_bbox>").unwrap(),
             [0, 2, 2, 2, 6]
