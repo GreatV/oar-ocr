@@ -4,6 +4,11 @@ use candle_core::{CpuStorage, CustomOp1, CustomOp2, InplaceOp2, Layout, Result, 
 pub(crate) mod dynamic_kv;
 pub(crate) mod moe;
 
+#[cfg(test)]
+mod test_device;
+#[cfg(test)]
+pub(crate) use test_device::CudaTestDevice;
+
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/oar_vl_kernels.ptx"));
 pub(crate) const CUDA_KERNEL_MODULE: &str = "oar_vl_kernels";
 const PARTITIONS_PER_ROW: usize = 8;
@@ -432,12 +437,12 @@ impl CustomOp2 for SampleWithConfidence {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_core::{DType, Device, Tensor};
+    use candle_core::{DType, Tensor};
 
     #[cfg(feature = "cuda")]
     #[test]
     fn stable_bf16_argmax_masks_ids_and_keeps_first_tie() -> Result<()> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         let logits = Tensor::from_vec(vec![0.0f32, 10.0, 3.0, 10.0, 9.0, 1.0], (1, 6), &device)?
@@ -454,7 +459,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn gelu_tanh_bf16_rounds_once_from_f32() -> Result<()> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         // A dense sweep of [-8, 8), where GELU's curvature is, plus signed
@@ -475,7 +480,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn stable_f32_argmax_masks_ids_for_every_row() -> Result<()> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         let logits = Tensor::from_vec(vec![1.0f32, 8.0, 7.0, 0.0, 2.0, 9.0], (2, 3), &device)?;
@@ -489,7 +494,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn gpu_sampling_returns_stable_greedy_and_selected_probability() -> Result<()> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         let logits = Tensor::from_vec(vec![2.0f32, 1.0, 0.0, 2.0, 2.0, 0.0], (2, 3), &device)?
@@ -515,7 +520,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn gpu_sampling_uses_cdf_uniforms() -> Result<()> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         let logits = Tensor::from_vec(vec![0.0f32, 0.0, 0.0, 0.0], (2, 2), &device)?;

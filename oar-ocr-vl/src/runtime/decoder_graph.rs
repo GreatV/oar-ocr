@@ -72,11 +72,6 @@ impl CudaGraphInputs {
     }
 }
 
-/// Serializes CUDA graph self-tests across the crate so concurrent stream
-/// captures do not collide on a shared GPU.
-#[cfg(all(test, feature = "cuda"))]
-pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// Field-wise teardown for a graph's input bundle.
 ///
 /// Dropping the bundle whole would let one field's destructor stash a CUDA
@@ -1032,9 +1027,8 @@ mod tests {
     #[test]
     fn persistent_kv_lengths_update_device_storage() -> candle_core::Result<()> {
         use super::CudaGraphKvLengths;
-        use candle_core::Device;
 
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         let lengths = CudaGraphKvLengths::new(1, &device)?;

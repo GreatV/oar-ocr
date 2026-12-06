@@ -1614,7 +1614,7 @@ mod tests {
 
     #[test]
     fn prefill_second_chunk_uses_its_own_tokens_and_weights() -> candle_core::Result<()> {
-        let Ok(dev) = Device::new_cuda(0) else {
+        let Ok(dev) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         let (experts, k, h, i) = (4, 3, 16, 24);

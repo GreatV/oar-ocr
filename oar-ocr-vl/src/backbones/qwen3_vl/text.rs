@@ -2395,8 +2395,7 @@ mod tests {
     #[test]
     fn cuda_decode_graph_captures_and_matches_eager() {
         use candle_nn::Linear;
-        let _gpu = crate::runtime::decoder_graph::GPU_TEST_LOCK.lock();
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return;
         };
         let cfg = valid_tiny_config();

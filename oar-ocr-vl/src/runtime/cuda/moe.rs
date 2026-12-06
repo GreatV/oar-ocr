@@ -190,11 +190,10 @@ fn launch_projection<T: CudaDType + DeviceRepr>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_core::Device;
 
     #[test]
     fn router_softmax_keeps_slot_order_and_unnormalized_probabilities() -> Result<()> {
-        let Ok(dev) = Device::new_cuda(0) else {
+        let Ok(dev) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         for (tokens, experts, k) in [(1, 64, 6), (4, 137, 16), (8, 256, 1)] {
@@ -224,7 +223,7 @@ mod tests {
 
     #[test]
     fn active_expert_projections_match_float_reference() -> Result<()> {
-        let Ok(dev) = Device::new_cuda(0) else {
+        let Ok(dev) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         for dtype in [DType::F16, DType::BF16] {

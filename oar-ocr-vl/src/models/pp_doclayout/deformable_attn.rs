@@ -399,7 +399,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_fused_attention_matches_the_tensor_reference() -> Result<()> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             eprintln!("skipping: no CUDA device");
             return Ok(());
         };

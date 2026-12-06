@@ -1405,7 +1405,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_gqa_cache_views_match_flattened_history_bits() -> Result<()> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         check_gqa_cache_views(&device, DType::F32)?;

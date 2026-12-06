@@ -187,11 +187,10 @@ mod tests {
 
     #[test]
     fn empty_completion_renders_empty_markdown() {
-        use crate::nemotron_parse::{Generation, parse_generation};
-        use tokenizers::Tokenizer;
+        use crate::nemotron_parse::{Generation, NemotronTokenizer, parse_generation};
 
         // A subset of the checkpoint's byte-level vocabulary, including ordinary HTML characters.
-        let tokenizer = Tokenizer::from_bytes(br#"{
+        let tokenizer = NemotronTokenizer::from_bytes(br#"{
             "model":{"type":"BPE","vocab":{"<s>":0,"</s>":2,"<predict_bbox>":50004,"<":50,"s":105,">":52,"x":110,"/":37},"merges":[]},
             "decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true}
         }"#).unwrap();

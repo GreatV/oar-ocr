@@ -616,7 +616,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_greedy_argmax_prefers_the_first_tied_token() -> candle_core::Result<()> {
-        let Ok(device) = Device::new_cuda(0) else {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
         for dtype in [DType::F32, DType::BF16] {
