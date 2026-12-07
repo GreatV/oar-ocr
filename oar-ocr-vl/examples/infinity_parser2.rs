@@ -38,14 +38,6 @@ enum Task {
     Doc2md,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum Dtype {
-    /// BF16 on CUDA, F32 elsewhere
-    Auto,
-    F32,
-    Bf16,
-}
-
 #[derive(Parser)]
 #[command(name = "infinity_parser2")]
 #[command(about = "Infinity-Parser2-Flash document parsing - layout JSON and Markdown")]
@@ -68,7 +60,7 @@ struct Args {
 
     /// Model dtype (default: auto)
     #[arg(long, value_enum, default_value = "auto")]
-    dtype: Dtype,
+    dtype: utils::Dtype,
 
     /// Maximum number of tokens to generate per page
     #[arg(long, default_value_t = oar_ocr_vl::infinity_parser2::DEFAULT_MAX_NEW_TOKENS)]
@@ -90,12 +82,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Task::Doc2json => InfinityParser2Task::Doc2Json,
         Task::Doc2md => InfinityParser2Task::Doc2Md,
     };
-    let mut runtime = RuntimeConfig::new(parse_device(&args.device)?);
-    match args.dtype {
-        Dtype::Auto => {}
-        Dtype::F32 => runtime = runtime.with_dtype(candle_core::DType::F32),
-        Dtype::Bf16 => runtime = runtime.with_dtype(candle_core::DType::BF16),
-    }
+    let runtime =
+        RuntimeConfig::new(parse_device(&args.device)?).with_dtype_policy(args.dtype.into());
     let model_dir = args.model_dir.unwrap_or_else(|| PathBuf::from(REPO_ID));
 
     info!("Loading {REPO_ID} from: {}", model_dir.display());

@@ -1,4 +1,4 @@
-//! Contiguous F32 patch packing for the regular HGNet and FPN convolutions.
+//! Contiguous patch packing for the regular HGNet and FPN convolutions.
 
 use super::layers::Activation;
 use crate::runtime::metal::ops::{BiasActivation, try_channel_bias_activation};
@@ -33,7 +33,7 @@ impl CustomOp1 for Im2Col {
             &pipeline,
             [(x, layout)],
             &self.grid,
-            DType::F32,
+            x.dtype(),
             self.shape.clone(),
             Grid::Linear(self.grid[0] as usize),
         )
@@ -76,9 +76,9 @@ pub(super) fn try_conv2d(
     let (batch, channels, height, width) = x.dims4().ok()?;
     let (out_channels, inputs, kh, kw) = conv.weight().dims4().ok()?;
     if !x.device().is_metal()
-        || x.dtype() != DType::F32
+        || !matches!(x.dtype(), DType::F32 | DType::F16)
         || !x.is_contiguous()
-        || conv.weight().dtype() != DType::F32
+        || conv.weight().dtype() != x.dtype()
         || channels != inputs
         || kh != kw
         || cfg.groups != 1
@@ -88,9 +88,11 @@ pub(super) fn try_conv2d(
     {
         return None;
     }
-    let kernel = match kh {
-        2 => "im2col_2x2",
-        3 => "im2col_3x3",
+    let kernel = match (kh, x.dtype()) {
+        (2, DType::F32) => "im2col_2x2",
+        (3, DType::F32) => "im2col_3x3",
+        (2, DType::F16) => "im2col_2x2_f16",
+        (3, DType::F16) => "im2col_3x3_f16",
         _ => return None,
     };
     let out = |n: usize| Some(n.checked_add(2 * cfg.padding)?.checked_sub(kh)? / cfg.stride + 1);
@@ -106,7 +108,7 @@ pub(super) fn try_conv2d(
     let depth = channels.checked_mul(kh * kw)?;
     // A partial F32 GEMM reduction tile can round differently with the
     // transposed multiplication, including the deformation head's 258 inputs.
-    if !depth.is_multiple_of(8) {
+    if x.dtype() == DType::F32 && !depth.is_multiple_of(8) {
         return None;
     }
     let rows = batch.checked_mul(pixels)?.checked_mul(channels)?;
@@ -145,6 +147,81 @@ mod tests {
     use candle_core::{Device, Module};
     use candle_nn::Conv2dConfig;
 
+    #[test]
+    fn native_half_convolutions_match_f32_with_offset_inputs() -> Result<()> {
+        use super::super::dw_conv2d::FastConv2d;
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let channels = 3;
+        let x = offset_fixture((2, channels, 9, 11), DType::F16, |i| {
+            (i % 23) as f32 / 32. - 0.25
+        })?;
+        let mx = x.to_device(&dev)?;
+        assert_eq!(mx.layout().start_offset(), 1);
+        let bias = offset_fixture(channels, DType::F16, |i| i as f32 / 16. - 0.125)?;
+        let x32 = x.to_dtype(DType::F32)?;
+        for kernel in [2, 3] {
+            for groups in [1, channels] {
+                let w = offset_fixture(
+                    (channels, channels / groups, kernel, kernel),
+                    DType::F16,
+                    |i| (i % 19) as f32 / 16. - 0.5,
+                )?;
+                for (stride, padding) in [(1, 0), (1, 1), (2, 0), (2, 1)] {
+                    let cfg = Conv2dConfig {
+                        groups,
+                        stride,
+                        padding,
+                        ..Default::default()
+                    };
+                    for b in [Some(&bias), None] {
+                        let cpu = Conv2d::new(
+                            w.to_dtype(DType::F32)?,
+                            b.map(|b| b.to_dtype(DType::F32)).transpose()?,
+                            cfg,
+                        );
+                        let metal = Conv2d::new(
+                            w.to_device(&dev)?,
+                            b.map(|b| b.to_device(&dev)).transpose()?,
+                            cfg,
+                        );
+                        let fast = FastConv2d::new(metal.clone())
+                            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                        for act in [Activation::Identity, Activation::Relu, Activation::Silu] {
+                            let y = if groups == 1 {
+                                try_conv2d(&metal, &mx, act).expect("native F16 im2col")?
+                            } else {
+                                fast.forward_with_act(&mx, act)?
+                            };
+                            assert_eq!(y.dtype(), DType::F16);
+                            let reference = act.forward(&cpu.forward(&x32)?)?;
+                            let err = (y.to_device(&Device::Cpu)?.to_dtype(DType::F32)?
+                                - reference)?
+                                .abs()?
+                                .max_all()?
+                                .to_scalar::<f32>()?;
+                            assert!(
+                                err < 5e-3,
+                                "kernel {kernel}, stride {stride}, groups {groups}, {act:?}: {err}"
+                            );
+                        }
+                        let empty = Tensor::zeros((0, channels, 9, 11), DType::F16, &dev)?;
+                        assert_eq!(
+                            fast.forward_with_act(&empty, Activation::Relu)?.dims(),
+                            [
+                                0,
+                                channels,
+                                (9 + 2 * padding - kernel) / stride + 1,
+                                (11 + 2 * padding - kernel) / stride + 1
+                            ]
+                        );
+                    }
+                }
+            }
+        }
+        dev.synchronize()
+    }
     #[test]
     fn metal_packed_convolutions_match_eager() -> Result<()> {
         let Ok(device) = Device::new_metal(0) else {

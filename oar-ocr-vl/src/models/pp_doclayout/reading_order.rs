@@ -234,7 +234,11 @@ impl PositionRelationEmbedding {
         let embedding = Tensor::from_vec(data, (batch, channels, seq, seq), device)
             .infer("reading-order relation embedding")?;
         self.pos_proj
-            .forward(&embedding)
+            .forward(
+                &embedding
+                    .to_dtype(self.pos_proj.weight().dtype())
+                    .infer("relation projection dtype")?,
+            )
             .infer("reading-order relation projection")
     }
 }
@@ -318,19 +322,27 @@ impl EncoderLayer {
         let scaled_query =
             (query / (self.head_dim as f64).sqrt()).infer("reading-order query scale")?;
         let scores = scaled_query
+            .to_dtype(DType::F32)
+            .infer("reading-order query dtype")?
             .matmul(
-                &key.transpose(2, 3)
+                &key.to_dtype(DType::F32)
+                    .and_then(|t| t.transpose(2, 3))
                     .and_then(|t| t.contiguous())
                     .infer("reading-order key transpose")?,
             )
             .infer("reading-order scores")?;
         // The relation bias is added unscaled, unlike LayoutLMv3.
-        let scores = (scores + relation_bias)
-            .infer("reading-order relation bias")?
-            .broadcast_add(attention_mask)
-            .infer("reading-order attention mask")?;
+        let scores = (scores
+            + relation_bias
+                .to_dtype(DType::F32)
+                .infer("order bias dtype")?)
+        .infer("reading-order relation bias")?
+        .broadcast_add(attention_mask)
+        .infer("reading-order attention mask")?;
 
-        let probs = cogview_softmax(&scores)?;
+        let probs = cogview_softmax(&scores)?
+            .to_dtype(value.dtype())
+            .infer("attention probability dtype")?;
         let context = probs
             .matmul(&value)
             .infer("reading-order context")?
@@ -406,8 +418,12 @@ impl GlobalPointer {
             .infer("global pointer keys")?;
 
         let logits = queries
+            .to_dtype(DType::F32)
+            .infer("global pointer score dtype")?
             .matmul(
                 &keys
+                    .to_dtype(DType::F32)
+                    .infer("global pointer key dtype")?
                     .transpose(1, 2)
                     .and_then(|t| t.contiguous())
                     .infer("global pointer key transpose")?,

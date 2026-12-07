@@ -1,5 +1,25 @@
 //! Common utilities for oar-ocr-vl examples.
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum Dtype {
+    Auto,
+    Bf16,
+    F16,
+    F32,
+}
+
+impl From<Dtype> for oar_ocr_vl::DTypePolicy {
+    fn from(value: Dtype) -> Self {
+        use oar_ocr_vl::DType;
+        match value {
+            Dtype::Auto => Self::Auto,
+            Dtype::Bf16 => Self::Fixed(DType::BF16),
+            Dtype::F16 => Self::Fixed(DType::F16),
+            Dtype::F32 => Self::Fixed(DType::F32),
+        }
+    }
+}
+
 #[allow(dead_code)]
 pub mod structure_match;
 

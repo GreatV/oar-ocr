@@ -58,6 +58,7 @@ pub(super) fn load_folded_conv(
 ) -> Result<FastConv2d, Error> {
     let err = |e| infer_err("load folded convolution", e);
     let weight = conv_vb
+        .to_dtype(DType::F32)
         .get(
             (
                 out_channels,
@@ -68,6 +69,7 @@ pub(super) fn load_folded_conv(
             "weight",
         )
         .map_err(err)?;
+    let norm_vb = norm_vb.to_dtype(DType::F32);
     let norm = |name: &str| norm_vb.get(out_channels, name).map_err(err);
     let (weight, bias) = fold_batch_norm(
         &weight,
@@ -215,6 +217,46 @@ mod tests {
     use super::*;
     use candle_nn::{BatchNormConfig, ModuleT};
     use std::collections::HashMap;
+
+    #[test]
+    fn half_convolution_folds_before_rounding_small_batch_norm_variance() -> candle_core::Result<()>
+    {
+        let device = Device::Cpu;
+        // The variance rounds to zero in F16. Folding after conversion would
+        // overstate this weight by sqrt(2).
+        let mut weights = HashMap::new();
+        weights.insert(
+            "conv.weight".into(),
+            Tensor::ones((1, 1, 1, 1), DType::F32, &device)?,
+        );
+        for (name, value) in [
+            ("weight", 1e-4f32),
+            ("bias", 0.),
+            ("running_mean", 0.),
+            ("running_var", 1e-8),
+        ] {
+            weights.insert(format!("norm.{name}"), Tensor::new(&[value], &device)?);
+        }
+        let vb = VarBuilder::from_tensors(weights, DType::F16, &device);
+        let conv = load_folded_conv(
+            1,
+            1,
+            1,
+            Conv2dConfig::default(),
+            1e-8,
+            vb.pp("conv"),
+            vb.pp("norm"),
+        )
+        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+        let folded = conv.conv().weight();
+        assert_eq!(folded.dtype(), DType::F16);
+        let value = folded
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?[0];
+        assert!((value - std::f32::consts::FRAC_1_SQRT_2).abs() < 5e-4);
+        Ok(())
+    }
 
     /// The folded convolution equals convolution then eval-mode batch norm,
     /// for plain and grouped (depthwise) convolutions.

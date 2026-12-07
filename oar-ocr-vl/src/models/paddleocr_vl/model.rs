@@ -20,6 +20,19 @@ use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
+// Four-bit QKV can repeat table headers in the explicitly requested Metal F16 mode.
+// Auto can independently fall back to F16 if its BF16 device probe fails.
+fn qkv_quantization(runtime: &crate::RuntimeConfig) -> crate::Quantization {
+    if runtime.quantization == crate::Quantization::Q4
+        && runtime.dtype == crate::DTypePolicy::Fixed(DType::F16)
+        && runtime.device.is_metal()
+    {
+        crate::Quantization::Q8
+    } else {
+        runtime.quantization
+    }
+}
+
 fn greedy_batch_tokens(logits: &Tensor, finished: &[bool]) -> candle_core::Result<Vec<u32>> {
     // Keep Candle's existing argmax semantics, including backend-specific
     // ties/NaNs. Reducing the same last axis batches its unchanged row kernels.
@@ -112,6 +125,7 @@ impl PaddleOcrVl {
         model_dir: impl AsRef<Path>,
         runtime: crate::RuntimeConfig,
     ) -> Result<Self, Error> {
+        let qkv_quant = qkv_quantization(&runtime);
         let (device, dtype, quant) = runtime.resolve_all();
         let model_dir = model_dir.as_ref();
         let cfg = PaddleOcrVlConfig::from_path(model_dir.join("config.json"))?;
@@ -145,7 +159,7 @@ impl PaddleOcrVl {
                 .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load safetensors", e))?
         };
 
-        let llm = Ernie4_5Model::load(&cfg, vb.pp("model"), quant)?;
+        let llm = Ernie4_5Model::load(&cfg, vb.pp("model"), quant, qkv_quant)?;
         let encode = |prompt: &str| {
             tokenizer
                 .encode(prompt, false)
@@ -646,6 +660,25 @@ impl PreparedPrompt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn only_explicit_metal_half_protects_four_bit_qkv() {
+        use crate::{Quantization, RuntimeConfig};
+        let Ok(device) = Device::new_metal(0) else {
+            return;
+        };
+        let metal = RuntimeConfig::new(device).with_quantization(Quantization::Q4);
+        assert_eq!(qkv_quantization(&metal), Quantization::Q4);
+        assert_eq!(
+            qkv_quantization(&metal.with_dtype(DType::F16)),
+            Quantization::Q8
+        );
+        let cpu = RuntimeConfig::new(Device::Cpu)
+            .with_dtype(DType::F16)
+            .with_quantization(Quantization::Q4);
+        assert_eq!(qkv_quantization(&cpu), Quantization::Q4);
+    }
 
     #[cfg(feature = "cuda")]
     #[test]

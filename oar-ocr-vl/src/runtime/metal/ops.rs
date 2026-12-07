@@ -98,6 +98,7 @@ pub(crate) fn try_channel_bias_activation(
     }
     let kernel = match x.dtype() {
         DType::F32 if act != BiasActivation::Identity => "nchw_bias_activation_f32",
+        DType::F16 if act != BiasActivation::Identity => "nchw_bias_activation_f16",
         _ if act != BiasActivation::Identity => return None,
         DType::BF16 => "vision_add_bias_bf16",
         DType::F16 => "vision_add_bias_f16",
@@ -532,6 +533,28 @@ mod tests {
             }
         }
         dev.synchronize()
+    }
+
+    #[test]
+    fn metal_half_channel_bias_activation_matches_f32() -> Result<()> {
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let x = fixture((2, 5, 7, 11), DType::F16, &device, |i| {
+            (i % 29) as f32 / 9. - 1.5
+        })?;
+        let bias = fixture(5, DType::F16, &device, |i| i as f32 / 7. - 0.5)?;
+        let cpu = |t: &Tensor| t.to_device(&Device::Cpu)?.to_dtype(DType::F32);
+        let sum = cpu(&x)?.broadcast_add(&cpu(&bias)?.reshape((1, 5, 1, 1))?)?;
+        for (activation, expected) in [
+            (BiasActivation::Identity, sum.clone()),
+            (BiasActivation::Relu, sum.relu()?),
+            (BiasActivation::Silu, candle_nn::ops::silu(&sum)?),
+        ] {
+            let actual = try_channel_bias_activation(&x, &bias, 1, activation).unwrap()?;
+            assert_close(&actual, &expected.to_dtype(DType::F16)?, 1e-3)?;
+        }
+        Ok(())
     }
 
     #[test]

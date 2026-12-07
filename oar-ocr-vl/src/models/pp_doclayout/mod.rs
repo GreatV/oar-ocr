@@ -58,11 +58,27 @@ mod v4;
 
 use crate::error::Error;
 use crate::layout::{LayoutDetections, LayoutPostprocessOptions, LayoutPrediction, LayoutSource};
+use crate::{DType, DTypePolicy, RuntimeConfig};
 use image::RgbImage;
 
 pub use config::{PpDocLayoutConfig, PpDocLayoutV4Config, PpDocLayoutVersion, ReadingOrderConfig};
 pub use model::{Detection, PpDocLayout};
 pub use v4::PpDocLayoutV4;
+
+/// V2 checkpoint interface provided by the shared V2/V3 detector.
+pub type PpDocLayoutV2 = PpDocLayout;
+/// V3 checkpoint interface provided by the shared V2/V3 detector.
+pub type PpDocLayoutV3 = PpDocLayout;
+
+fn layout_dtype(policy: DTypePolicy) -> Result<DType, Error> {
+    match policy {
+        DTypePolicy::Auto => Ok(DType::F32),
+        DTypePolicy::Fixed(dtype @ (DType::F32 | DType::F16 | DType::BF16)) => Ok(dtype),
+        DTypePolicy::Fixed(dtype) => Err(Error::config(format!(
+            "PP-DocLayout requires f32, f16 or bf16 compute, got {dtype:?}"
+        ))),
+    }
+}
 
 /// A native layout detector selected from the checkpoint's model type.
 #[non_exhaustive]
@@ -79,10 +95,20 @@ impl PpDocLayoutSource {
         dir: impl AsRef<std::path::Path>,
         device: candle_core::Device,
     ) -> Result<Self, Error> {
+        Self::from_dir_with_runtime(dir, RuntimeConfig::new(device))
+    }
+
+    /// Load the checkpoint with an explicit compute policy. Auto uses F32 for layout.
+    pub fn from_dir_with_runtime(
+        dir: impl AsRef<std::path::Path>,
+        runtime: RuntimeConfig,
+    ) -> Result<Self, Error> {
         let dir = dir.as_ref();
         match checkpoint_model_type(dir)?.as_str() {
-            "pp_doclayout_v2" | "pp_doclayout_v3" => Ok(PpDocLayout::from_dir(dir, device)?.into()),
-            "pp_doclayout_v4" => Ok(PpDocLayoutV4::from_dir(dir, device)?.into()),
+            "pp_doclayout_v2" | "pp_doclayout_v3" => {
+                Ok(PpDocLayout::from_dir_with_runtime(dir, runtime)?.into())
+            }
+            "pp_doclayout_v4" => Ok(PpDocLayoutV4::from_dir_with_runtime(dir, runtime)?.into()),
             other => Err(Error::config(format!(
                 "unsupported PP-DocLayout model_type {other:?}"
             ))),
@@ -142,4 +168,26 @@ pub fn checkpoint_model_type(
         "config.json",
     )?;
     Ok(config.model_type)
+}
+
+#[cfg(test)]
+mod dtype_tests {
+    use super::*;
+
+    #[test]
+    fn layout_policy_preserves_f32_auto_and_rejects_non_floating_weights() {
+        assert_eq!(layout_dtype(DTypePolicy::Auto).unwrap(), DType::F32);
+        for dtype in [DType::F16, DType::F32, DType::BF16] {
+            assert_eq!(layout_dtype(DTypePolicy::Fixed(dtype)).unwrap(), dtype);
+        }
+        let runtime = RuntimeConfig::new(candle_core::Device::Cpu).with_dtype(DType::U8);
+        assert!(matches!(
+            PpDocLayoutV4::from_dir_with_runtime(".", runtime.clone()),
+            Err(Error::Config { .. })
+        ));
+        assert!(matches!(
+            PpDocLayout::from_dir_with_runtime(".", runtime),
+            Err(Error::Config { .. })
+        ));
+    }
 }

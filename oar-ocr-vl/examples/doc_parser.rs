@@ -126,6 +126,9 @@ enum ModelName {
     about = "Unified external-layout DocParser - supports PaddleOCR-VL, PaddleOCR-VL-1.5/1.6/1.8, GLM-OCR, TeleOCR, jina-ocr-v1, WeVisDoc, and VenusOCR"
 )]
 struct Args {
+    /// Compute dtype for inference.
+    #[arg(long, value_enum, default_value = "auto")]
+    dtype: utils::Dtype,
     /// Decoder weight quantization (none, q8 or q4).
     #[arg(long, default_value = "none")]
     quantization: oar_ocr_vl::Quantization,
@@ -220,8 +223,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     info!("Loading PP-DocLayout...");
-    let layout = PpDocLayoutSource::from_dir(&args.layout_dir, device.clone())?;
-    let runtime = oar_ocr_vl::RuntimeConfig::new(device).with_quantization(args.quantization);
+    let runtime = oar_ocr_vl::RuntimeConfig::new(device)
+        .with_dtype_policy(args.dtype.into())
+        .with_quantization(args.quantization);
+    let layout = PpDocLayoutSource::from_dir_with_runtime(&args.layout_dir, runtime.clone())?;
     run_model(layout, runtime, options, &existing_images, &args)
 }
 

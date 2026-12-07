@@ -62,6 +62,7 @@ impl From<LayoutCandidate> for LayoutDetectionElement {
 pub(super) fn load_weights(
     dir: &Path,
     device: &Device,
+    dtype: DType,
     name: &str,
 ) -> Result<VarBuilder<'static>, Error> {
     let weights = dir.join("model.safetensors");
@@ -72,7 +73,7 @@ pub(super) fn load_weights(
         )));
     }
     // SAFETY: the checkpoint files must remain unchanged while the model uses the mapping.
-    unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DType::F32, device) }
+    unsafe { VarBuilder::from_mmaped_safetensors(&[weights], dtype, device) }
         .infer("map safetensors")
 }
 
@@ -232,7 +233,11 @@ impl Detector {
             })
             .collect();
         let (anchors, valid_mask) = generate_anchors(&shapes, num_coords, vb.device())?;
-        let cached_anchors = (shapes, anchors, valid_mask);
+        let cached_anchors = (
+            shapes,
+            anchors,
+            valid_mask.to_dtype(vb.dtype()).infer("anchor mask dtype")?,
+        );
 
         let enc_output_vb = vb.pp("enc_output");
         Ok(Self {
@@ -301,7 +306,11 @@ impl Detector {
             if *cached_shapes == shapes && anchors.device().same_device(source.device()) {
                 (anchors.clone(), mask.clone())
             } else {
-                generate_anchors(&shapes, self.num_coords, source.device())?
+                let (anchors, mask) = generate_anchors(&shapes, self.num_coords, source.device())?;
+                (
+                    anchors,
+                    mask.to_dtype(source.dtype()).infer("anchor mask dtype")?,
+                )
             };
         let memory = source.broadcast_mul(&valid_mask).infer("anchor masking")?;
         let output_memory = self
@@ -317,6 +326,8 @@ impl Detector {
         let enc_coords = self
             .enc_bbox_head
             .forward(&output_memory)?
+            .to_dtype(DType::F32)
+            .infer("encoder box dtype")?
             .broadcast_add(&anchors)
             .infer("encoder box head")?;
 
@@ -356,6 +367,7 @@ fn topk_indices(enc_class: &Tensor, k: usize) -> Result<Vec<u32>, Error> {
         .max(candle_core::D::Minus1)
         .infer("encoder class max")?
         .flatten_all()
+        .and_then(|t| t.to_dtype(DType::F32))
         .and_then(|t| t.to_vec1::<f32>())
         .infer("encoder class to host")?;
     let mut order: Vec<u32> = (0..scores.len() as u32).collect();
@@ -432,6 +444,7 @@ pub struct PpDocLayout {
     config: PpDocLayoutConfig,
     version: PpDocLayoutVersion,
     device: Device,
+    dtype: DType,
     score_threshold: f32,
     max_elements: usize,
     postprocess_options: LayoutPostprocessOptions,
@@ -459,11 +472,21 @@ impl PpDocLayout {
     /// Loads a checkpoint directory containing `config.json` and
     /// `model.safetensors`.
     pub fn from_dir(dir: impl AsRef<Path>, device: Device) -> Result<Self, Error> {
+        Self::from_dir_with_runtime(dir, crate::RuntimeConfig::new(device))
+    }
+
+    /// Load with the requested compute dtype. The automatic layout policy uses F32.
+    pub fn from_dir_with_runtime(
+        dir: impl AsRef<Path>,
+        runtime: crate::RuntimeConfig,
+    ) -> Result<Self, Error> {
+        let dtype = super::layout_dtype(runtime.dtype)?;
+        let device = runtime.device;
         let dir = dir.as_ref();
         let config = PpDocLayoutConfig::from_path(dir.join("config.json"))?;
         let version = config.version()?;
 
-        let vb = load_weights(dir, &device, MODEL_NAME)?;
+        let vb = load_weights(dir, &device, dtype, MODEL_NAME)?;
         let v3 = version == PpDocLayoutVersion::V3;
         let detector = Detector::load(&config, v3, v3, 4, vb.clone())?;
         let (reading_order, v3_order) = match version {
@@ -484,6 +507,7 @@ impl PpDocLayout {
             config,
             version,
             device,
+            dtype,
             score_threshold: Self::DEFAULT_SCORE_THRESHOLD,
             max_elements: Self::DEFAULT_MAX_ELEMENTS,
             postprocess_options: LayoutPostprocessOptions::paddlex(),
@@ -538,7 +562,7 @@ impl PpDocLayout {
         options: &LayoutPostprocessOptions,
         geometry: bool,
     ) -> Result<Vec<(LayoutCandidate, Option<BoundingBox>)>, Error> {
-        let prepared = preprocess(image, &self.device, DType::F32)?;
+        let prepared = preprocess(image, &self.device, self.dtype)?;
         let output = self.forward_detector(
             &prepared,
             geometry && options.shape_mode != LayoutShapeMode::Rect,
@@ -707,10 +731,12 @@ impl PpDocLayout {
     ) -> Result<Vec<LayoutCandidate>, Error> {
         let logit_values = logits
             .flatten_all()
+            .and_then(|t| t.to_dtype(DType::F32))
             .and_then(|t| t.to_vec1::<f32>())
             .infer("logits to host")?;
         let box_values = boxes
             .flatten_all()
+            .and_then(|t| t.to_dtype(DType::F32))
             .and_then(|t| t.to_vec1::<f32>())
             .infer("boxes to host")?;
 

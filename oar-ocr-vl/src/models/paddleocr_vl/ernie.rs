@@ -46,6 +46,7 @@ impl Ernie4_5Attention {
         cfg: &PaddleOcrVlConfig,
         vb: candle_nn::VarBuilder,
         quant: crate::Quantization,
+        qkv_quant: crate::Quantization,
     ) -> Result<Self, Error> {
         let kv_width = cfg.num_key_value_heads * cfg.head_dim;
         let qkv_proj = ParallelLinear::load_with_bias_quantized(
@@ -56,7 +57,7 @@ impl Ernie4_5Attention {
                 ("v_proj", kv_width),
             ],
             cfg.use_bias,
-            quant,
+            qkv_quant,
             vb.clone(),
         )?;
         let o_proj = LinearLayer::load_b(
@@ -282,8 +283,9 @@ impl Ernie4_5DecoderLayer {
         cfg: &PaddleOcrVlConfig,
         vb: candle_nn::VarBuilder,
         quant: crate::Quantization,
+        qkv_quant: crate::Quantization,
     ) -> Result<Self, Error> {
-        let self_attn = Ernie4_5Attention::load(cfg, vb.pp("self_attn"), quant)?;
+        let self_attn = Ernie4_5Attention::load(cfg, vb.pp("self_attn"), quant, qkv_quant)?;
         let mlp = SwiGluMlp::load_with_bias_quantized(
             cfg.hidden_size,
             cfg.intermediate_size,
@@ -406,6 +408,7 @@ impl Ernie4_5Model {
         cfg: &PaddleOcrVlConfig,
         vb: candle_nn::VarBuilder,
         quant: crate::Quantization,
+        qkv_quant: crate::Quantization,
     ) -> Result<Self, Error> {
         let embed_tokens =
             candle_nn::embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("embed_tokens"))
@@ -416,6 +419,7 @@ impl Ernie4_5Model {
                 cfg,
                 vb.pp(format!("layers.{i}")),
                 quant,
+                qkv_quant,
             )?);
         }
         let norm = candle_nn::rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm"))

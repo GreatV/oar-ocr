@@ -44,14 +44,6 @@ enum Task {
     Table,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum Dtype {
-    /// BF16 on CUDA, F32 elsewhere
-    Auto,
-    F32,
-    Bf16,
-}
-
 #[derive(Parser)]
 #[command(name = "venusocr")]
 #[command(about = "VenusOCR 2.0 region recognition - text, formula, and table")]
@@ -74,7 +66,7 @@ struct Args {
 
     /// Model dtype (default: auto)
     #[arg(long, value_enum, default_value = "auto")]
-    dtype: Dtype,
+    dtype: utils::Dtype,
 
     /// Load the PTPv2 draft from <model-dir>/ptp2 for speculative decoding
     #[arg(long, default_value_t = false)]
@@ -106,12 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Task::Table => VenusOcrTask::Table,
     };
     let device = parse_device(&args.device)?;
-    let mut runtime = RuntimeConfig::new(device.clone());
-    match args.dtype {
-        Dtype::Auto => {}
-        Dtype::F32 => runtime = runtime.with_dtype(candle_core::DType::F32),
-        Dtype::Bf16 => runtime = runtime.with_dtype(candle_core::DType::BF16),
-    }
+    let runtime = RuntimeConfig::new(device.clone()).with_dtype_policy(args.dtype.into());
 
     info!("Loading VenusOCR from: {}", args.model_dir.display());
     let load_start = Instant::now();
@@ -130,7 +117,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     if let Some(layout_dir) = &args.layout_dir {
-        let parser = LayoutPageParser::new(PpDocLayoutSource::from_dir(layout_dir, device)?, model);
+        let parser = LayoutPageParser::new(
+            PpDocLayoutSource::from_dir_with_runtime(
+                layout_dir,
+                RuntimeConfig::new(device).with_dtype_policy(args.dtype.into()),
+            )?,
+            model,
+        );
         if args.warmup
             && let Some(first) = args.images.first()
         {

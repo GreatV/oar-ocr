@@ -14,6 +14,9 @@ use tracing::{error, info, warn};
 #[command(name = "mineru")]
 #[command(about = "MinerU2.5 / MinerU2.5-Pro two-stage document parser")]
 struct Args {
+    /// Compute dtype for inference.
+    #[arg(long, value_enum, default_value = "auto")]
+    dtype: utils::Dtype,
     /// Decoder weight quantization (none, q8 or q4).
     #[arg(long, default_value = "none")]
     quantization: oar_ocr_vl::Quantization,
@@ -56,7 +59,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let load_start = Instant::now();
     let model = MinerU::from_dir_with_runtime(
         &args.model_dir,
-        oar_ocr_vl::RuntimeConfig::new(device).with_quantization(args.quantization),
+        oar_ocr_vl::RuntimeConfig::new(device)
+            .with_dtype_policy(args.dtype.into())
+            .with_quantization(args.quantization),
     )?;
     info!("Model loaded in {:.2?}", load_start.elapsed());
     let options = MinerUParseOptions::default()

@@ -28,6 +28,9 @@ use oar_ocr_vl::utils::parse_device;
 #[command(name = "ovisocr2")]
 #[command(about = "OvisOCR2 model-native full-page document-to-Markdown parsing")]
 struct Args {
+    /// Compute dtype for inference.
+    #[arg(long, value_enum, default_value = "auto")]
+    dtype: utils::Dtype,
     /// Decoder weight quantization (none, q8 or q4).
     #[arg(long, default_value = "none")]
     quantization: oar_ocr_vl::Quantization,
@@ -93,7 +96,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let load_start = Instant::now();
     let model = OvisOcr2::from_dir_with_runtime(
         &args.model_dir,
-        oar_ocr_vl::RuntimeConfig::new(device).with_quantization(args.quantization),
+        oar_ocr_vl::RuntimeConfig::new(device)
+            .with_dtype_policy(args.dtype.into())
+            .with_quantization(args.quantization),
     )?;
     info!(
         "Model loaded in {:.2}ms",

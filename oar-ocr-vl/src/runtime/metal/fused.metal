@@ -272,9 +272,13 @@ INSTANTIATE(pack_norm_rotary, ushort, bf16)
 INSTANTIATE(pack_norm_rotary, half, f16)
 INSTANTIATE(pack_norm_rotary, float, f32)
 
-kernel void nchw_bias_activation_f32(device const float* x, device const float* bias,
-                                     device float* out, constant uint* p, uint i [[thread_position_in_grid]]) {
+template<typename T>
+kernel void nchw_bias_activation(device const T* x, device const T* bias,
+                                 device T* out, constant uint* p, uint i [[thread_position_in_grid]]) {
     if (i >= p[0]) return;
-    float v = x[i] + bias[(i / p[2]) % p[1]];
+    float v = float(x[i]) + float(bias[(i / p[2]) % p[1]]);
     out[i] = p[3] == 1 ? max(v, 0.f) : v / (1.f + exp(-v));
 }
+
+INSTANTIATE(nchw_bias_activation, float, f32)
+INSTANTIATE(nchw_bias_activation, half, f16)

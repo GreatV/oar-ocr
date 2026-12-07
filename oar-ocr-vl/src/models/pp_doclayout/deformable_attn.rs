@@ -5,7 +5,7 @@
 //! padding_mode="zeros")`) weighted by the attention weights, replacing the
 //! dozens of gather, mask and blend tensor ops of
 //! [`reference_attention`](super::decoder::reference_attention). CPU, CUDA
-//! and macOS Metal have fused F32 implementations for up to [`MAX_GPU_LEVELS`] levels.
+//! and macOS Metal accept F32 values. Metal also accepts F16 values. GPU kernels support up to [`MAX_GPU_LEVELS`] levels.
 
 use super::decoder::LevelShape;
 use super::err::infer_err;
@@ -25,18 +25,18 @@ const MAX_GPU_LEVELS: usize = 4;
 
 /// Whether the fused op handles this value tensor and level layout.
 pub(super) fn supports(value: &Tensor, shapes: &[LevelShape]) -> bool {
-    value.dtype() == DType::F32
-        && !shapes.is_empty()
+    !shapes.is_empty()
         && shapes.len() <= MAX_GPU_LEVELS
-        && (value.device().is_cpu()
-            || value.device().is_cuda()
-            || (cfg!(all(feature = "metal", target_os = "macos")) && value.device().is_metal()))
+        && ((value.dtype() == DType::F32 && (value.device().is_cpu() || value.device().is_cuda()))
+            || (cfg!(all(feature = "metal", target_os = "macos"))
+                && value.device().is_metal()
+                && matches!(value.dtype(), DType::F32 | DType::F16)))
 }
 
 /// `value` `(batch, sum(h*w), heads * head_dim)`, `locations`
 /// `(batch, queries, heads, levels, points, 2)` and `weights`
-/// `(batch, queries, heads, levels, points)`, all F32; returns
-/// `(batch, queries, heads * head_dim)`.
+/// `(batch, queries, heads, levels, points)`. Locations and weights are F32. Returns
+/// `(batch, queries, heads * head_dim)` in the value dtype.
 pub(super) fn multi_scale_deformable_attention(
     value: &Tensor,
     locations: &Tensor,
@@ -64,7 +64,7 @@ pub(super) fn multi_scale_deformable_attention(
         levels: shapes.iter().map(|s| (s.height, s.width)).collect(),
     };
     if batch == 0 || num_queries == 0 || d_model == 0 {
-        return Tensor::zeros((batch, num_queries, d_model), DType::F32, value.device())
+        return Tensor::zeros((batch, num_queries, d_model), value.dtype(), value.device())
             .map_err(err);
     }
     if num_levels != op.levels.len() {
@@ -248,11 +248,13 @@ impl CustomOp3 for MsDeformAttn {
         use crate::runtime::metal::{Grid, dispatch, load_pipeline};
 
         self.validate(value_layout, locations_layout, weights_layout)?;
-        if [value, locations, weights]
-            .iter()
-            .any(|s| s.dtype() != DType::F32)
-        {
-            candle_core::bail!("deformable attention requires F32 values, locations and weights")
+        let kernel = match value.dtype() {
+            DType::F32 => "ms_deformable_attn_f32",
+            DType::F16 => "ms_deformable_attn_f16",
+            dtype => candle_core::bail!("unsupported deformable attention value dtype {dtype:?}"),
+        };
+        if locations.dtype() != DType::F32 || weights.dtype() != DType::F32 {
+            candle_core::bail!("deformable sampling coordinates and weights must be F32")
         }
         if self.levels.len() > MAX_GPU_LEVELS {
             candle_core::bail!(
@@ -294,7 +296,7 @@ impl CustomOp3 for MsDeformAttn {
             value.device(),
             file!(),
             include_str!("deformable_attn.metal"),
-            "ms_deformable_attn_f32",
+            kernel,
         )?;
         dispatch(
             &pipeline,
@@ -304,7 +306,7 @@ impl CustomOp3 for MsDeformAttn {
                 (weights, weights_layout),
             ],
             &params,
-            DType::F32,
+            value.dtype(),
             shape,
             Grid::Linear(params.count as usize),
         )
@@ -513,6 +515,26 @@ mod tests {
             let error = (&actual - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
             assert!(error < 1e-5, "deformable attention error={error}");
         }
+        let value_half = offset_fixture((b, total, heads * dim), DType::F16, |i| {
+            (i % 101) as f32 / 101. - 0.5
+        })?;
+        let v = value_half.to_device(&metal)?;
+        assert!(supports(&v, &shapes));
+        let fused = multi_scale_deformable_attention(&v, &l, &w, &shapes, heads).unwrap();
+        assert_eq!(fused.dtype(), DType::F16);
+        let expected = reference_attention(
+            &value_half.to_dtype(DType::F32)?,
+            &locations,
+            &weights,
+            &shapes,
+            heads,
+        )
+        .unwrap();
+        let err = (fused.to_device(&Device::Cpu)?.to_dtype(DType::F32)? - expected)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(err < 1e-3, "F16 deformable attention error={err}");
         Ok(())
     }
 

@@ -51,7 +51,7 @@ impl GlobalPointer {
             linear(cfg.hidden_size, head_size, vb.pp(name)).infer("load v4 global pointer")
         };
         let diagonal = (!antisymmetric)
-            .then(|| scaled_eye(cfg.num_queries, 1e4, vb.dtype(), vb.device()))
+            .then(|| scaled_eye(cfg.num_queries, 1e4, DType::F32, vb.device()))
             .transpose()
             .infer("identity matrix")?;
         Ok(Self {
@@ -66,7 +66,10 @@ impl GlobalPointer {
     fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
         let queries = self.q_proj.forward(x)?;
         let keys = self.k_proj.forward(x)?.transpose(1, 2)?.contiguous()?;
-        let logits = (queries.matmul(&keys)? * (self.head_size as f64).powf(-0.5))?;
+        let logits = (queries
+            .to_dtype(DType::F32)?
+            .matmul(&keys.to_dtype(DType::F32)?)?
+            * (self.head_size as f64).powf(-0.5))?;
         if self.antisymmetric {
             let transposed = logits.transpose(1, 2)?.contiguous()?;
             return logits - transposed;
@@ -108,7 +111,8 @@ impl S2rFusion {
                 return Ok(fallback);
             }
             // Cast on the host: Metal has no F64.
-            vb.get(1, name)
+            vb.to_dtype(DType::F32)
+                .get(1, name)
                 .and_then(|t| t.to_device(&Device::Cpu))
                 .and_then(|t| t.to_dtype(DType::F64))
                 .and_then(|t| t.to_vec1::<f64>())
@@ -124,7 +128,7 @@ impl S2rFusion {
             },
             steps: cfg.s2r_steps,
             damping: cfg.s2r_damping,
-            off_diagonal: off_diagonal(cfg.num_queries, vb.dtype(), vb.device())
+            off_diagonal: off_diagonal(cfg.num_queries, DType::F32, vb.device())
                 .infer("off-diagonal mask")?,
         })
     }
@@ -196,9 +200,9 @@ impl DeformHead {
         ];
         let read_centers = |vb: &VarBuilder, name: &str| -> Option<Result<Vec<f32>, Error>> {
             vb.contains_tensor(name).then(|| {
-                vb.get(bins, name)
+                vb.to_dtype(DType::F32)
+                    .get(bins, name)
                     .and_then(|t| t.to_device(&Device::Cpu))
-                    .and_then(|t| t.to_dtype(DType::F32))
                     .and_then(|t| t.to_vec1::<f32>())
                     .infer("load v4 deformation bins")
             })
@@ -363,6 +367,7 @@ pub struct PpDocLayoutV4 {
     deform_head: Option<DeformHead>,
     config: PpDocLayoutV4Config,
     device: Device,
+    dtype: DType,
     score_threshold: f32,
     max_elements: usize,
     postprocess_options: LayoutPostprocessOptions,
@@ -378,9 +383,19 @@ impl PpDocLayoutV4 {
     /// Loads a checkpoint directory containing `config.json` and
     /// `model.safetensors`.
     pub fn from_dir(dir: impl AsRef<Path>, device: Device) -> Result<Self, Error> {
+        Self::from_dir_with_runtime(dir, crate::RuntimeConfig::new(device))
+    }
+
+    /// Load with the requested compute dtype. The automatic layout policy uses F32.
+    pub fn from_dir_with_runtime(
+        dir: impl AsRef<Path>,
+        runtime: crate::RuntimeConfig,
+    ) -> Result<Self, Error> {
+        let dtype = super::layout_dtype(runtime.dtype)?;
+        let device = runtime.device;
         let dir = dir.as_ref();
         let config = PpDocLayoutV4Config::from_path(dir.join("config.json"))?;
-        let vb = load_weights(dir, &device, MODEL_NAME)?;
+        let vb = load_weights(dir, &device, dtype, MODEL_NAME)?;
         let trunk = config.detector_config();
         let detector = Detector::load(&trunk, false, false, config.num_coords, vb.clone())?;
         let model_vb = vb.pp("model");
@@ -402,6 +417,7 @@ impl PpDocLayoutV4 {
                 && model_vb.contains_tensor("deform_bin_centers")
             {
                 head.bin_centers = model_vb
+                    .to_dtype(DType::F32)
                     .get(config.deform_kbins, "deform_bin_centers")
                     .and_then(|t| t.to_vec1::<f32>())
                     .infer("load v4 deformation bins")?;
@@ -431,6 +447,7 @@ impl PpDocLayoutV4 {
             deform_head,
             config,
             device,
+            dtype,
             score_threshold: Self::DEFAULT_SCORE_THRESHOLD,
             max_elements: Self::DEFAULT_MAX_ELEMENTS,
             postprocess_options: LayoutPostprocessOptions::paddlex(),
@@ -479,7 +496,7 @@ impl PpDocLayoutV4 {
         image: &RgbImage,
         options: &LayoutPostprocessOptions,
     ) -> Result<V4Prediction, Error> {
-        let prepared = preprocess(image, &self.device, DType::F32)?;
+        let prepared = preprocess(image, &self.device, self.dtype)?;
         let output = self.forward(&prepared)?;
         let candidates = self.postprocess(&output, &prepared, options)?;
         let mut candidates = filter_candidates(candidates, image.width(), image.height(), options);

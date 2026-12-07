@@ -592,8 +592,12 @@ impl AnyPageParser {
         let runtime = crate::RuntimeConfig::new(device.clone())
             .with_dtype_policy(options.dtype)
             .with_quantization(options.quantization);
-        let load_layout =
-            || PpDocLayoutSource::from_dir(required_layout_dir(options, model)?, device.clone());
+        let load_layout = || {
+            PpDocLayoutSource::from_dir_with_runtime(
+                required_layout_dir(options, model)?,
+                crate::RuntimeConfig::new(device.clone()).with_dtype_policy(options.dtype),
+            )
+        };
         // Sibling variants of one family share its loader; the loaders tell
         // revisions apart from the directory's own config structure, which the
         // ID has already vouched for.
