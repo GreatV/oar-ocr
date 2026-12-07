@@ -1,0 +1,36 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct Params {
+    uint count, channels, height, width, out_h, out_w, kernel_size, stride, padding;
+};
+
+// One thread per output pixel in contiguous NCHW order.
+kernel void depthwise_conv2d_f32(
+    device const float* input [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant Params& p [[buffer(4)]],
+    uint index [[thread_position_in_grid]]
+) {
+    if (index >= p.count) return;
+    uint ox = index % p.out_w;
+    uint oy = (index / p.out_w) % p.out_h;
+    uint plane = (index / p.out_w) / p.out_h;
+    uint channel = plane % p.channels;
+    device const float* src = input + size_t(plane) * p.height * p.width;
+    device const float* taps = weight + size_t(channel) * p.kernel_size * p.kernel_size;
+    float sum = 0.0f;
+    for (uint ky = 0; ky < p.kernel_size; ++ky) {
+        uint y = oy * p.stride + ky - p.padding;
+        if (y >= p.height) continue; // unsigned underflow also skips the top padding
+        for (uint kx = 0; kx < p.kernel_size; ++kx) {
+            uint x = ox * p.stride + kx - p.padding;
+            if (x < p.width) {
+                sum = fma(src[size_t(y) * p.width + x], taps[size_t(ky) * p.kernel_size + kx], sum);
+            }
+        }
+    }
+    output[index] = sum + bias[channel];
+}

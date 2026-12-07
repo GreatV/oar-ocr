@@ -4,16 +4,15 @@
 //! samples of every level and point (`grid_sample(align_corners=False,
 //! padding_mode="zeros")`) weighted by the attention weights, replacing the
 //! dozens of gather, mask and blend tensor ops of
-//! [`reference_attention`](super::decoder::reference_attention). CPU runs it
-//! with rayon and CUDA with `deformable_attn.cu`; other devices, dtypes, or
-//! more than [`MAX_CUDA_LEVELS`] levels keep the tensor path.
+//! [`reference_attention`](super::decoder::reference_attention). CPU, CUDA
+//! and macOS Metal have fused F32 implementations for up to [`MAX_GPU_LEVELS`] levels.
 
 use super::decoder::LevelShape;
 use super::err::infer_err;
 use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::cuda::CUDA_KERNEL_MODULE;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
 use candle_core::backend::BackendStorage;
 use candle_core::{CpuStorage, CustomOp3, DType, Layout, Result, Shape, Tensor};
 use rayon::prelude::*;
@@ -21,15 +20,17 @@ use rayon::prelude::*;
 #[cfg(feature = "cuda")]
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/oar_vl_kernels.ptx"));
 
-/// Levels the CUDA kernel takes as scalar arguments.
-const MAX_CUDA_LEVELS: usize = 4;
+/// Number of level descriptors carried inline by the GPU kernels.
+const MAX_GPU_LEVELS: usize = 4;
 
 /// Whether the fused op handles this value tensor and level layout.
 pub(super) fn supports(value: &Tensor, shapes: &[LevelShape]) -> bool {
     value.dtype() == DType::F32
         && !shapes.is_empty()
-        && shapes.len() <= MAX_CUDA_LEVELS
-        && (value.device().is_cpu() || value.device().is_cuda())
+        && shapes.len() <= MAX_GPU_LEVELS
+        && (value.device().is_cpu()
+            || value.device().is_cuda()
+            || (cfg!(all(feature = "metal", target_os = "macos")) && value.device().is_metal()))
 }
 
 /// `value` `(batch, sum(h*w), heads * head_dim)`, `locations`
@@ -234,6 +235,80 @@ impl CustomOp3 for MsDeformAttn {
         Ok((CpuStorage::F32(output), self.output_shape()))
     }
 
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn metal_fwd(
+        &self,
+        value: &candle_core::MetalStorage,
+        value_layout: &Layout,
+        locations: &candle_core::MetalStorage,
+        locations_layout: &Layout,
+        weights: &candle_core::MetalStorage,
+        weights_layout: &Layout,
+    ) -> Result<(candle_core::MetalStorage, Shape)> {
+        use crate::runtime::metal::{Grid, dispatch_f32, load_pipeline};
+
+        self.validate(value_layout, locations_layout, weights_layout)?;
+        if [value, locations, weights]
+            .iter()
+            .any(|s| s.dtype() != DType::F32)
+        {
+            candle_core::bail!("deformable attention requires F32 values, locations and weights")
+        }
+        if self.levels.len() > MAX_GPU_LEVELS {
+            candle_core::bail!(
+                "deformable attention Metal kernel takes at most {MAX_GPU_LEVELS} levels"
+            )
+        }
+        #[repr(C)]
+        struct Params {
+            count: u32,
+            queries: u32,
+            heads: u32,
+            head_dim: u32,
+            levels: u32,
+            points: u32,
+            total_len: u32,
+            heights: [u32; MAX_GPU_LEVELS],
+            widths: [u32; MAX_GPU_LEVELS],
+            offsets: [u32; MAX_GPU_LEVELS],
+        }
+        let shape = self.output_shape();
+        let mut params = Params {
+            count: shape.elem_count().try_into()?,
+            queries: self.num_queries.try_into()?,
+            heads: self.num_heads.try_into()?,
+            head_dim: self.head_dim.try_into()?,
+            levels: self.levels.len().try_into()?,
+            points: self.num_points.try_into()?,
+            total_len: self.total_len.try_into()?,
+            heights: [0; MAX_GPU_LEVELS],
+            widths: [0; MAX_GPU_LEVELS],
+            offsets: [0; MAX_GPU_LEVELS],
+        };
+        for (i, (&(h, w), offset)) in self.levels.iter().zip(self.level_offsets()).enumerate() {
+            params.heights[i] = h.try_into()?;
+            params.widths[i] = w.try_into()?;
+            params.offsets[i] = offset.try_into()?;
+        }
+        let pipeline = load_pipeline(
+            value.device(),
+            file!(),
+            include_str!("deformable_attn.metal"),
+            "ms_deformable_attn_f32",
+        )?;
+        dispatch_f32(
+            &pipeline,
+            [
+                (value, value_layout),
+                (locations, locations_layout),
+                (weights, weights_layout),
+            ],
+            &params,
+            shape,
+            Grid::Linear,
+        )
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -248,9 +323,9 @@ impl CustomOp3 for MsDeformAttn {
         use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
 
         self.validate(value_layout, locations_layout, weights_layout)?;
-        if self.levels.len() > MAX_CUDA_LEVELS {
+        if self.levels.len() > MAX_GPU_LEVELS {
             candle_core::bail!(
-                "deformable attention CUDA kernel takes at most {MAX_CUDA_LEVELS} levels"
+                "deformable attention CUDA kernel takes at most {MAX_GPU_LEVELS} levels"
             )
         }
         let device = value.device().clone();
@@ -265,7 +340,7 @@ impl CustomOp3 for MsDeformAttn {
             candle_core::bail!("deformable attention CUDA kernel needs a non-empty output")
         }
         let output = unsafe { device.alloc::<f32>(elements) }?;
-        let mut dims = [(0u32, 0u32, 0u32); MAX_CUDA_LEVELS];
+        let mut dims = [(0u32, 0u32, 0u32); MAX_GPU_LEVELS];
         for (slot, (&(h, w), offset)) in dims
             .iter_mut()
             .zip(self.levels.iter().zip(self.level_offsets()))
@@ -392,6 +467,52 @@ mod tests {
     #[test]
     fn fused_attention_matches_the_tensor_reference() -> Result<()> {
         check_against_reference(&Device::Cpu)
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_attention_matches_cpu_and_reference_at_four_levels() -> Result<()> {
+        use crate::runtime::metal::offset_fixture;
+
+        let Ok(metal) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let shapes =
+            [(5, 7), (3, 4), (2, 2), (1, 1)].map(|(height, width)| LevelShape { height, width });
+        let (b, queries, heads, dim, points) = (2, 5, 3, 7, 5);
+        let total: usize = shapes.iter().map(LevelShape::len).sum();
+        let value = offset_fixture((b, total, heads * dim), DType::F32, |i| {
+            (i % 101) as f32 / 101. - 0.5
+        })?;
+        let coords = [-0.75, 0.5, 0.0, 1.0, 0.25, 0.5, 1.3, -0.2, 1.0, 0.0];
+        let locations = offset_fixture(
+            (b, queries, heads, shapes.len(), points, 2),
+            DType::F32,
+            |i| coords[i % coords.len()],
+        )?;
+        let weights = offset_fixture((b, queries, heads, shapes.len(), points), DType::F32, |i| {
+            (1 + i % 19) as f32 / 19.
+        })?;
+        let (v, l, w) = (
+            value.to_device(&metal)?,
+            locations.to_device(&metal)?,
+            weights.to_device(&metal)?,
+        );
+        assert!(supports(&v, &shapes));
+        let actual = multi_scale_deformable_attention(&v, &l, &w, &shapes, heads)
+            .unwrap()
+            .to_device(&Device::Cpu)?;
+        for expected in [
+            multi_scale_deformable_attention(&value, &locations, &weights, &shapes, heads).unwrap(),
+            reference_attention(&value, &locations, &weights, &shapes, heads).unwrap(),
+            reference_attention(&v, &l, &w, &shapes, heads)
+                .unwrap()
+                .to_device(&Device::Cpu)?,
+        ] {
+            let error = (&actual - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(error < 1e-5, "deformable attention error={error}");
+        }
+        Ok(())
     }
 
     /// The CUDA kernel against the tensor reference on the GPU; skipped when
