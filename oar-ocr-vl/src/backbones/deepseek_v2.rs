@@ -520,41 +520,13 @@ impl MoeFeedForward {
             .pp("gate")
             .get((cfg.n_routed_experts, cfg.hidden_size), "weight")
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load MoE gate", e))?;
-        let experts_vb = vb.pp("experts");
-        let mut gate_up: Vec<Tensor> = Vec::with_capacity(cfg.n_routed_experts);
-        let mut down: Vec<Tensor> = Vec::with_capacity(cfg.n_routed_experts);
-        for index in 0..cfg.n_routed_experts {
-            let expert = experts_vb.pp(index);
-            let gate_proj = expert
-                .get(
-                    (cfg.moe_intermediate_size, cfg.hidden_size),
-                    "gate_proj.weight",
-                )
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load expert gate_proj", e))?;
-            let up_proj = expert
-                .get(
-                    (cfg.moe_intermediate_size, cfg.hidden_size),
-                    "up_proj.weight",
-                )
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load expert up_proj", e))?;
-            let down_proj = expert
-                .get(
-                    (cfg.hidden_size, cfg.moe_intermediate_size),
-                    "down_proj.weight",
-                )
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load expert down_proj", e))?;
-            gate_up.push(
-                Tensor::cat(&[&gate_proj, &up_proj], 0)
-                    .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "stack expert gate_up", e))?,
-            );
-            down.push(down_proj);
-        }
-        let refs: Vec<&Tensor> = gate_up.iter().collect();
-        let gate_up_w = Tensor::stack(&refs, 0)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "stack MoE gate_up", e))?;
-        let refs: Vec<&Tensor> = down.iter().collect();
-        let down_w = Tensor::stack(&refs, 0)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "stack MoE down", e))?;
+        let (gate_up_w, down_w) = Self::load_expert_weights(
+            vb.pp("experts"),
+            cfg.n_routed_experts,
+            cfg.hidden_size,
+            cfg.moe_intermediate_size,
+        )
+        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load MoE expert weights", e))?;
         let shared_experts = SwiGluMlp::load(
             cfg.hidden_size,
             cfg.moe_intermediate_size * cfg.n_shared_experts,
@@ -569,6 +541,38 @@ impl MoeFeedForward {
             n_experts: cfg.n_routed_experts,
             intermediate: cfg.moe_intermediate_size,
         })
+    }
+
+    fn load_expert_weights(
+        vb: VarBuilder,
+        experts: usize,
+        hidden: usize,
+        intermediate: usize,
+    ) -> candle_core::Result<(Tensor, Tensor)> {
+        let device = vb.device().clone();
+        // On Metal, cat/stack would queue thousands of blits and keep their
+        // source buffers resident alongside power-of-two-sized destinations.
+        // Upload just the two finished, exact-sized stacks per layer instead.
+        let vb = if device.is_metal() {
+            vb.set_device(candle_core::Device::Cpu)
+        } else {
+            vb
+        };
+        let mut gate_up = Vec::with_capacity(experts);
+        let mut down = Vec::with_capacity(experts);
+        for index in 0..experts {
+            let expert = vb.pp(index);
+            let gate = expert.get((intermediate, hidden), "gate_proj.weight")?;
+            let up = expert.get((intermediate, hidden), "up_proj.weight")?;
+            gate_up.push(Tensor::cat(&[gate, up], 0)?);
+            down.push(expert.get((hidden, intermediate), "down_proj.weight")?);
+        }
+        let stack_and_transfer = |parts: Vec<Tensor>| {
+            let stacked = Tensor::stack(&parts, 0)?;
+            drop(parts);
+            stacked.to_device(&device)
+        };
+        Ok((stack_and_transfer(gate_up)?, stack_and_transfer(down)?))
     }
 
     /// Router scores and the on-device greedy top-k (descending, unnormalized
@@ -1605,6 +1609,66 @@ impl DeepSeekV2MtpBlock {
     #[cfg(feature = "cuda")]
     pub(crate) fn kv_cache_len(&self) -> usize {
         self.0.kv_cache_len()
+    }
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+mod metal_tests {
+    use super::*;
+    use candle_core::{Device, Storage};
+    use std::collections::HashMap;
+
+    #[test]
+    fn metal_expert_stacks_match_cpu_without_allocation_padding() -> candle_core::Result<()> {
+        let Ok(metal) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        // Three experts make both stacks a non-power-of-two number of pages.
+        let (experts, hidden, intermediate) = (3, 128, 64);
+        let mut weights = HashMap::new();
+        for expert in 0..experts {
+            for (part, (name, shape)) in [
+                ("gate_proj", (intermediate, hidden)),
+                ("up_proj", (intermediate, hidden)),
+                ("down_proj", (hidden, intermediate)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let data = (0..hidden * intermediate)
+                    .map(|i| ((i + expert * 19 + part * 41) % 127) as f32)
+                    .collect::<Vec<_>>();
+                weights.insert(
+                    format!("{expert}.{name}.weight"),
+                    Tensor::from_vec(data, shape, &Device::Cpu)?,
+                );
+            }
+        }
+        let vb = VarBuilder::from_tensors(weights, DType::BF16, &Device::Cpu);
+        let cpu = MoeFeedForward::load_expert_weights(vb.clone(), experts, hidden, intermediate)?;
+        let gpu = MoeFeedForward::load_expert_weights(
+            vb.set_device(metal.clone()),
+            experts,
+            hidden,
+            intermediate,
+        )?;
+        for (actual, expected) in [(gpu.0, cpu.0), (gpu.1, cpu.1)] {
+            assert!(actual.device().same_device(&metal));
+            assert_eq!(actual.dims(), expected.dims());
+            assert_eq!(
+                actual.flatten_all()?.to_vec1::<half::bf16>()?,
+                expected.flatten_all()?.to_vec1::<half::bf16>()?,
+            );
+            let (storage, _) = actual.storage_and_layout();
+            let Storage::Metal(storage) = &*storage else {
+                unreachable!()
+            };
+            assert_eq!(
+                storage.buffer().length(),
+                actual.elem_count() * actual.dtype().size_in_bytes(),
+            );
+        }
+        Ok(())
     }
 }
 
