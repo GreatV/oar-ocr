@@ -48,6 +48,8 @@ mod err;
 mod hgnetv2;
 mod layers;
 mod mask_head;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal_conv;
 mod model;
 mod order;
 mod processing;

@@ -99,6 +99,11 @@ fn try_metal_sdpa(
         return Ok(None);
     }
 
+    // Full Metal SDPA takes strides for batch, heads and rows only.
+    if query_len > 1 && [q, k, v].iter().any(|t| t.stride()[3] != 1) {
+        return Ok(None);
+    }
+
     let expanded_mask = match mask {
         Some(mask) if mask.dims() == [batch, num_heads, query_len, kv_len] => Some(mask.clone()),
         Some(mask) => Some(mask.broadcast_as((batch, num_heads, query_len, kv_len))?),
@@ -288,6 +293,56 @@ pub(crate) fn chunked_vision_attention(
     Tensor::cat(&chunks, 2)
 }
 
+/// Materialize a fallback head layout for Candle's eager GEMMs.
+pub(crate) fn contiguous_vision_heads(x: &Tensor) -> Result<Tensor> {
+    if x.device().is_metal()
+        && matches!(x.dtype(), DType::BF16 | DType::F16)
+        && !x.layout().start_offset().is_multiple_of(2)
+        && !x.is_contiguous()
+    {
+        // The generic Metal strided copy requires four-byte buffer alignment.
+        // Stage this uncommon fallback layout through an aligned buffer.
+        return x
+            .to_device(&Device::Cpu)?
+            .contiguous()?
+            .to_device(x.device());
+    }
+    x.contiguous()
+}
+
+/// Metal can attend to the whole sequence without materializing scores.
+/// Other devices and unsupported Metal shapes retain the bounded query chunks.
+pub(crate) fn vision_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f64,
+    chunk_size: usize,
+) -> Result<Tensor> {
+    let len = q.dim(2)?;
+    // A singleton query uses eager attention with model-dtype rounding. Keep
+    // that result when the former chunking left a final row on its own.
+    let singleton =
+        chunk_size == 1 || (chunk_size > 1 && len > chunk_size && len % chunk_size == 1);
+    if chunk_size > 0
+        && !singleton
+        && let Some(output) = try_fused_sdpa(q, k, v, None, scale, false)?
+    {
+        return Ok(output);
+    }
+    if q.device().is_metal() {
+        // The eager Metal GEMMs accept fewer batch/row strides than tiled SDPA.
+        return chunked_vision_attention(
+            &contiguous_vision_heads(q)?,
+            &contiguous_vision_heads(k)?,
+            &contiguous_vision_heads(v)?,
+            scale,
+            chunk_size,
+        );
+    }
+    chunked_vision_attention(q, k, v, scale, chunk_size)
+}
+
 /// Full bidirectional attention for a ViT page. Bound the eager score scratch by chunking queries.
 pub(crate) fn global_vision_attention(
     query: &Tensor,
@@ -302,7 +357,7 @@ pub(crate) fn global_vision_attention(
             let chunk =
                 attention_query_chunk(batch * heads, length, ATTENTION_CHUNK_SCRATCH_BUDGET)
                     .min(256);
-            chunked_vision_attention(query, key, value, scale, chunk)
+            vision_attention(query, key, value, scale, chunk)
         }
     }
 }
@@ -1349,6 +1404,80 @@ mod tests {
             .abs()?
             .max_all()?
             .to_scalar::<f32>()
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_global_vision_attention_matches_chunked_reference() -> Result<()> {
+        use crate::runtime::metal::offset_fixture;
+
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        for (dim, dtype) in [
+            (64, DType::BF16),
+            (72, DType::F16),
+            (80, DType::F32),
+            (48, DType::F32),
+        ] {
+            for len in [257, 278] {
+                let tensor = |seed| {
+                    offset_fixture((2, len, 3, dim), dtype, |i| {
+                        ((i * 31 + seed) % 257) as f32 / 128. - 1.
+                    })?
+                    .transpose(1, 2)
+                };
+                let (q, k, v) = (tensor(11usize)?, tensor(43usize)?, tensor(71usize)?);
+                let scale = 1.0 / (dim as f64).sqrt();
+                let eager = chunked_vision_attention(
+                    &q.to_dtype(DType::F32)?.contiguous()?,
+                    &k.to_dtype(DType::F32)?.contiguous()?,
+                    &v.to_dtype(DType::F32)?.contiguous()?,
+                    scale,
+                    31,
+                )?;
+                let (q, k, v) = (
+                    q.to_device(&device)?,
+                    k.to_device(&device)?,
+                    v.to_device(&device)?,
+                );
+                assert_eq!(q.layout().start_offset(), 1);
+                assert_eq!(
+                    try_fused_sdpa(&q, &k, &v, None, scale, false)?.is_some(),
+                    dim != 48
+                );
+                let actual = global_vision_attention(&q, &k, &v)?;
+                let old = chunked_vision_attention(
+                    &contiguous_vision_heads(&q)?,
+                    &contiguous_vision_heads(&k)?,
+                    &contiguous_vision_heads(&v)?,
+                    scale,
+                    256,
+                )?;
+                assert!(
+                    f32_bits(&actual)? == f32_bits(&old)?,
+                    "head width {dim}, length {len}, max drift {}",
+                    max_abs_diff(&actual, &old)?
+                );
+                let tolerance = match dtype {
+                    DType::BF16 => 0.008,
+                    DType::F16 => 0.002,
+                    _ => 2e-5,
+                };
+                assert!(max_abs_diff(&actual.to_device(&Device::Cpu)?, &eager)? < tolerance);
+            }
+        }
+        // The full kernel has no last-axis stride parameter.
+        let strided = offset_fixture((1, 2, 64, 37), DType::F16, |i| (i % 53) as f32 / 32.)?
+            .transpose(2, 3)?
+            .to_device(&device)?;
+        assert!(try_fused_sdpa(&strided, &strided, &strided, None, 0.125, false)?.is_none());
+        let packed = contiguous_vision_heads(&strided)?;
+        assert!(
+            f32_bits(&global_vision_attention(&strided, &strided, &strided)?)?
+                == f32_bits(&global_vision_attention(&packed, &packed, &packed)?)?
+        );
+        device.synchronize()
     }
 
     fn check_gqa_cache_views(device: &Device, dtype: DType) -> Result<()> {

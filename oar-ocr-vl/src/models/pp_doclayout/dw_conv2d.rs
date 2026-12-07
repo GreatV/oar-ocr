@@ -5,7 +5,8 @@
 //! convolution still goes through im2col. [`FastConv2d`] wraps a loaded
 //! [`Conv2d`] and runs depthwise convolutions as one direct op on CPU, CUDA,
 //! and macOS Metal, and 1x1 convolutions as one matmul.
-//! Other configurations, dtypes and devices use the wrapped convolution.
+//! On Metal, small regular F32 convolutions pack patches for the same GEMM.
+//! Other configurations use the wrapped convolution.
 
 use super::err::infer_err;
 use crate::error::Error;
@@ -110,10 +111,17 @@ impl Module for FastConv2d {
                         height * width,
                     ))?)?
                     .reshape((batch, weight.dim(0)?, height, width))?;
-                match bias {
-                    Some(bias) => out.broadcast_add(bias),
-                    None => Ok(out),
+                let Some(bias) = bias else {
+                    return Ok(out);
+                };
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                if out.device().is_metal()
+                    && let Some(result) =
+                        crate::runtime::metal::ops::try_channel_bias(&out, &bias.flatten_all()?, 1)
+                {
+                    return result;
                 }
+                out.broadcast_add(bias)
             }
             Path::Depthwise {
                 weight,
@@ -150,6 +158,10 @@ impl Module for FastConv2d {
                     out_w,
                 };
                 x.contiguous()?.apply_op3_no_bwd(weight, bias, &op)
+            }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Path::General if x.device().is_metal() => {
+                super::metal_conv::try_conv2d(&self.conv, x).unwrap_or_else(|| self.conv.forward(x))
             }
             _ => self.conv.forward(x),
         }

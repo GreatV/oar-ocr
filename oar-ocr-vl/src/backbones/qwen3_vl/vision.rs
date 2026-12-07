@@ -11,6 +11,7 @@
 use crate::backbones::patch_merger::{MergerKeys, SpatialPatchMerger};
 use crate::error::Error;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
+use crate::runtime::layers::{add_channel_bias, linear_forward};
 use crate::runtime::tensor::{
     VisionRotaryEmbedding, gelu_tanh, merge_grouped_positions, vision_qkv_rotary,
     vision_rotary_cos_sin,
@@ -159,7 +160,7 @@ impl PatchEmbed {
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "transpose patch weight", e))?;
         patches
             .matmul(&weight_t)
-            .and_then(|output| output.broadcast_add(&self.bias))
+            .and_then(|output| add_channel_bias(&output, &self.bias))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "patch embedding", e))
     }
 }
@@ -208,15 +209,13 @@ impl VisionAttention {
     /// Non-causal attention over one image's patches.
     fn forward(&self, hidden_states: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, Error> {
         use crate::runtime::attention::{
-            VISION_CHUNKED_ATTN_SEQ_THRESHOLD, chunked_vision_attention, flash_attention,
-            scaled_dot_product_attention,
+            VISION_CHUNKED_ATTN_SEQ_THRESHOLD, flash_attention, scaled_dot_product_attention,
+            vision_attention,
         };
         let sequence_length = hidden_states
             .dim(0)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision sequence length", e))?;
-        let qkv = self
-            .qkv
-            .forward(hidden_states)
+        let qkv = linear_forward(&self.qkv, hidden_states)
             .and_then(|qkv| qkv.reshape((sequence_length, 3, self.num_heads, self.head_dim)))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision qkv projection", e))?;
         let (q, k, v) = vision_qkv_rotary(&qkv, cos, sin, MODEL_NAME)?;
@@ -227,7 +226,7 @@ impl VisionAttention {
             Some(output) => output,
             None if sequence_length > VISION_CHUNKED_ATTN_SEQ_THRESHOLD => {
                 let chunk_size = vision_chunk_size(self.num_heads, sequence_length);
-                chunked_vision_attention(&q, &k, &v, self.scale, chunk_size).map_err(|e| {
+                vision_attention(&q, &k, &v, self.scale, chunk_size).map_err(|e| {
                     candle_to_ocr_inference(MODEL_NAME, "chunked vision attention", e)
                 })?
             }
@@ -238,8 +237,7 @@ impl VisionAttention {
             .transpose(1, 2)
             .and_then(|value| value.reshape((sequence_length, self.num_heads * self.head_dim)))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "reshape vision attention", e))?;
-        self.proj
-            .forward(&attention)
+        linear_forward(&self.proj, &attention)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision output projection", e))
     }
 }
@@ -303,14 +301,10 @@ impl VisionMlp {
             .saturating_mul(self.intermediate_size)
             .saturating_mul(element_size);
         if on_cuda || intermediate_bytes <= budget {
-            let hidden_states = self
-                .linear_fc1
-                .forward(hidden_states)
+            let hidden_states = linear_forward(&self.linear_fc1, hidden_states)
                 .and_then(|value| self.activate(&value))
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision MLP fc1", e))?;
-            return self
-                .linear_fc2
-                .forward(&hidden_states)
+            return linear_forward(&self.linear_fc2, &hidden_states)
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision MLP fc2", e));
         }
         const CHUNK: usize = 8192;
@@ -319,14 +313,11 @@ impl VisionMlp {
         while start < rows {
             let len = (rows - start).min(CHUNK);
             let chunk = hidden_states.narrow(0, start, len)?;
-            let activated = self
-                .linear_fc1
-                .forward(&chunk)
+            let activated = linear_forward(&self.linear_fc1, &chunk)
                 .and_then(|value| self.activate(&value))
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision MLP fc1", e))?;
             chunks.push(
-                self.linear_fc2
-                    .forward(&activated)
+                linear_forward(&self.linear_fc2, &activated)
                     .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision MLP fc2", e))?,
             );
             start += len;

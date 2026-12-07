@@ -2,6 +2,7 @@ use super::config::GlmOcrVisionConfig;
 use crate::error::Error;
 use crate::runtime::attention::on_compute_device;
 use crate::runtime::layers::SwiGluMlp;
+use crate::runtime::layers::{add_channel_bias, linear_forward};
 use crate::runtime::tensor::{VisionRotaryEmbedding, rope_native};
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
 use candle_core::{D, DType, Device, IndexOp, Tensor};
@@ -64,7 +65,7 @@ impl GlmOcrVisionPatchEmbed {
                 e,
             )
         })?;
-        out.broadcast_add(&self.bias).map_err(|e| {
+        add_channel_bias(&out, &self.bias).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
                 "GLM-OCR: patch_embed bias add",
@@ -150,9 +151,7 @@ impl GlmOcrVisionAttention {
                 e,
             )
         })?;
-        let qkv = self
-            .qkv
-            .forward(hidden_states)
+        let qkv = linear_forward(&self.qkv, hidden_states)
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision qkv forward", e))?;
         let qkv = qkv
             .reshape((seq_len, 3, self.num_heads, self.head_dim))
@@ -205,111 +204,34 @@ impl GlmOcrVisionAttention {
         let q = rope_native(&q, &cos, &sin, "GLM-OCR")?;
         let k = rope_native(&k, &cos, &sin, "GLM-OCR")?;
 
-        let q = q
-            .transpose(0, 1)
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "GLM-OCR: vision q transpose",
-                    e,
-                )
-            })?
-            .contiguous()
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "GLM-OCR: vision q contiguous",
-                    e,
-                )
-            })?;
-        let k = k
-            .transpose(0, 1)
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "GLM-OCR: vision k transpose",
-                    e,
-                )
-            })?
-            .contiguous()
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "GLM-OCR: vision k contiguous",
-                    e,
-                )
-            })?;
-        let v = v
-            .transpose(0, 1)
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "GLM-OCR: vision v transpose",
-                    e,
-                )
-            })?
-            .contiguous()
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "GLM-OCR: vision v contiguous",
-                    e,
-                )
-            })?;
-
-        let q = q.unsqueeze(0).map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "GLM-OCR: vision q unsqueeze",
-                e,
-            )
-        })?;
-        let k = k.unsqueeze(0).map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "GLM-OCR: vision k unsqueeze",
-                e,
-            )
-        })?;
-        let v = v.unsqueeze(0).map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "GLM-OCR: vision v unsqueeze",
-                e,
-            )
-        })?;
-
-        // Unlike the other vision towers (flash first), this tower keeps the
-        // original eager sdpa call below the chunk threshold: GLM-OCR mostly
-        // serves DocParser region crops, which are small, and those must stay
-        // bitwise-compatible with the released behavior. Only oversized pages
-        // (which previously errored or stalled) switch kernels — flash when
-        // available, query-chunked eager otherwise.
-        let attn = if seq_len <= crate::runtime::attention::VISION_CHUNKED_ATTN_SEQ_THRESHOLD {
-            crate::runtime::attention::scaled_dot_product_attention(
-                &q,
-                &k,
-                &v,
-                None,
-                self.scaling,
-                false,
-            )
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision attention", e))?
-        } else {
-            match crate::runtime::attention::flash_attention(&q, &k, &v, self.scaling, false)
-                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision flash attention", e))?
-            {
-                Some(output) => output,
-                None => crate::runtime::attention::chunked_vision_attention(
-                    &q,
-                    &k,
-                    &v,
-                    self.scaling,
-                    crate::runtime::attention::VISION_CHUNKED_ATTN_CHUNK_SIZE,
-                )
-                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "chunked vision attention", e))?,
+        let attend = || -> candle_core::Result<Tensor> {
+            use crate::runtime::attention::{
+                VISION_CHUNKED_ATTN_CHUNK_SIZE, VISION_CHUNKED_ATTN_SEQ_THRESHOLD,
+                chunked_vision_attention, flash_attention, scaled_dot_product_attention,
+                vision_attention,
+            };
+            let heads = |x: Tensor| x.transpose(0, 1)?.unsqueeze(0);
+            let (q, k, v) = (heads(q)?, heads(k)?, heads(v)?);
+            if q.device().is_metal() {
+                let chunk = if seq_len <= VISION_CHUNKED_ATTN_SEQ_THRESHOLD {
+                    seq_len.max(1)
+                } else {
+                    VISION_CHUNKED_ATTN_CHUNK_SIZE
+                };
+                return vision_attention(&q, &k, &v, self.scaling, chunk);
             }
+            let (q, k, v) = (q.contiguous()?, k.contiguous()?, v.contiguous()?);
+            // Small CUDA region crops retain the released eager GEMM shapes.
+            if seq_len <= VISION_CHUNKED_ATTN_SEQ_THRESHOLD {
+                return scaled_dot_product_attention(&q, &k, &v, None, self.scaling, false);
+            }
+            if let Some(output) = flash_attention(&q, &k, &v, self.scaling, false)? {
+                return Ok(output);
+            }
+            chunked_vision_attention(&q, &k, &v, self.scaling, VISION_CHUNKED_ATTN_CHUNK_SIZE)
         };
+        let attn =
+            attend().map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision attention", e))?;
         let attn = attn
             .transpose(1, 2)
             .map_err(|e| {
@@ -328,8 +250,7 @@ impl GlmOcrVisionAttention {
                 )
             })?;
 
-        self.proj
-            .forward(&attn)
+        linear_forward(&self.proj, &attn)
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision proj forward", e))
     }
 }
@@ -437,9 +358,7 @@ impl GlmOcrVisionPatchMerger {
     }
 
     fn forward(&self, hidden_state: &Tensor) -> Result<Tensor, Error> {
-        let hidden_state = self
-            .proj
-            .forward(hidden_state)
+        let hidden_state = linear_forward(&self.proj, hidden_state)
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision merger proj forward", e))?;
         let hidden_state = self
             .post_projection_norm

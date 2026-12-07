@@ -146,15 +146,3 @@ template [[host_name("sam_relative_bias_" #S)]] kernel void sam_relative_bias<T>
 template [[host_name("sam_softmax_" #S)]] kernel void sam_softmax<T>(device const T*, device const float*, device T*, constant uint2&, uint, uint, uint);
 SAM(ushort, bf16)
 SAM(half, f16)
-
-// Last-axis bias on a contiguous GEMM result. Each thread handles one element;
-// the generic strided broadcast would divide through every tensor dimension.
-template<typename T>
-kernel void vision_add_bias(device const T* x, device const T* bias, device T* out,
-                            constant uint2& shape, uint i [[thread_position_in_grid]]) {
-    if (i < shape.x) out[i] = from_f32<T>(to_f32(x[i]) + to_f32(bias[i % shape.y]));
-}
-#define VISION_BIAS(T, S) \
-template [[host_name("vision_add_bias_" #S)]] kernel void vision_add_bias<T>(device const T*, device const T*, device T*, constant uint2&, uint);
-VISION_BIAS(ushort, bf16)
-VISION_BIAS(half, f16)

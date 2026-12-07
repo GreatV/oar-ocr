@@ -9,6 +9,7 @@
 
 use crate::error::Error;
 use crate::runtime::errors::candle_to_ocr_inference;
+use crate::runtime::layers::linear_forward;
 use candle_core::Tensor;
 use candle_nn::{LayerNorm, LayerNormConfig, Linear, Module, VarBuilder, layer_norm, linear};
 
@@ -111,13 +112,10 @@ impl SpatialPatchMerger {
                 .and_then(|normed| normed.reshape(merged_shape))
         }
         .map_err(|e| candle_to_ocr_inference(model_name, "merger norm", e))?;
-        let hidden = self
-            .fc1
-            .forward(&merged)
+        let hidden = linear_forward(&self.fc1, &merged)
             .and_then(|hidden| hidden.gelu_erf())
             .map_err(|e| candle_to_ocr_inference(model_name, "merger fc1", e))?;
-        self.fc2
-            .forward(&hidden)
+        linear_forward(&self.fc2, &hidden)
             .map_err(|e| candle_to_ocr_inference(model_name, "merger fc2", e))
     }
 }
