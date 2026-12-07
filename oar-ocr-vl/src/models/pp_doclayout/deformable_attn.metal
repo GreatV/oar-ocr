@@ -6,11 +6,12 @@ struct Params {
     uint heights[4], widths[4], offsets[4];
 };
 
-kernel void ms_deformable_attn_f32(
-    device const float* value [[buffer(0)]],
+template<typename T>
+kernel void ms_deformable_attn(
+    device const T* value [[buffer(0)]],
     device const float* locations [[buffer(1)]],
     device const float* weights [[buffer(2)]],
-    device float* output [[buffer(3)]],
+    device T* output [[buffer(3)]],
     constant Params& p [[buffer(4)]],
     uint index [[thread_position_in_grid]]
 ) {
@@ -35,9 +36,12 @@ kernel void ms_deformable_attn_f32(
                 float scale = weights[sample] * (factor.x * factor.y);
                 size_t pos = p.offsets[level] + size_t(pixel.y) * size.x + pixel.x;
                 size_t at = ((size_t(batch) * p.total_len + pos) * p.heads + head) * p.head_dim + channel;
-                acc = fma(scale, value[at], acc);
+                acc = fma(scale, float(value[at]), acc);
             }
         }
     }
     output[index] = acc;
 }
+
+template [[host_name("ms_deformable_attn_f32")]] kernel decltype(ms_deformable_attn<float>) ms_deformable_attn<float>;
+template [[host_name("ms_deformable_attn_f16")]] kernel decltype(ms_deformable_attn<half>) ms_deformable_attn<half>;

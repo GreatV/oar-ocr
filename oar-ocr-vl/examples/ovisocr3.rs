@@ -15,6 +15,9 @@ struct Args {
     model_dir: PathBuf,
     #[arg(short, long, default_value = "auto")]
     device: String,
+    /// Compute dtype for inference.
+    #[arg(long, value_enum, default_value = "auto")]
+    dtype: utils::Dtype,
     /// Decoder weight quantization (none, q8 or q4).
     #[arg(long, default_value = "none")]
     quantization: Quantization,
@@ -27,8 +30,9 @@ struct Args {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     utils::init_tracing();
     let args = Args::parse();
-    let runtime =
-        RuntimeConfig::new(parse_device(&args.device)?).with_quantization(args.quantization);
+    let runtime = RuntimeConfig::new(parse_device(&args.device)?)
+        .with_dtype_policy(args.dtype.into())
+        .with_quantization(args.quantization);
     let model = OvisOcr3::from_dir_with_runtime(&args.model_dir, runtime)?;
     let images = args
         .images

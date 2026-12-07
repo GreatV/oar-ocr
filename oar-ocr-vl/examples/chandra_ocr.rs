@@ -42,14 +42,6 @@ enum Task {
     Ocr,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum Dtype {
-    /// BF16 on CUDA, F32 elsewhere
-    Auto,
-    F32,
-    Bf16,
-}
-
 #[derive(Parser)]
 #[command(name = "chandra_ocr")]
 #[command(about = "Chandra OCR 2 page OCR - HTML layout blocks and Markdown")]
@@ -76,7 +68,7 @@ struct Args {
 
     /// Model dtype (default: auto)
     #[arg(long, value_enum, default_value = "auto")]
-    dtype: Dtype,
+    dtype: utils::Dtype,
 
     /// Maximum number of tokens to generate per page
     #[arg(long, default_value_t = oar_ocr_vl::chandra_ocr::DEFAULT_MAX_NEW_TOKENS)]
@@ -101,12 +93,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = ChandraOcr2ParseOptions::default()
         .with_task(task)
         .with_include_headers_footers(args.include_headers_footers);
-    let mut runtime = RuntimeConfig::new(parse_device(&args.device)?);
-    match args.dtype {
-        Dtype::Auto => {}
-        Dtype::F32 => runtime = runtime.with_dtype(candle_core::DType::F32),
-        Dtype::Bf16 => runtime = runtime.with_dtype(candle_core::DType::BF16),
-    }
+    let runtime =
+        RuntimeConfig::new(parse_device(&args.device)?).with_dtype_policy(args.dtype.into());
     let model_dir = args.model_dir.unwrap_or_else(|| PathBuf::from(REPO_ID));
 
     info!("Loading {REPO_ID} from: {}", model_dir.display());

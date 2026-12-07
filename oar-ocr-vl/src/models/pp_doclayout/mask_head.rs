@@ -225,6 +225,7 @@ pub(super) fn mask_to_box_coordinate(masks: &Tensor) -> Result<Tensor, Error> {
     let (batch, count, height, width) = masks.dims4().infer("mask box shape")?;
     let values = masks
         .flatten_all()
+        .and_then(|t| t.to_dtype(candle_core::DType::F32))
         .and_then(|t| t.to_vec1::<f32>())
         .infer("mask box to host")?;
 

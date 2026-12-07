@@ -22,7 +22,7 @@
 
 mod utils;
 
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tracing::{error, info};
@@ -34,14 +34,6 @@ use oar_ocr_vl::typhoon_ocr::{
 use oar_ocr_vl::utils::image::load_image;
 use oar_ocr_vl::utils::parse_device;
 use utils::token_fingerprint;
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum Dtype {
-    /// BF16 on CUDA, F32 elsewhere
-    Auto,
-    F32,
-    Bf16,
-}
 
 #[derive(Parser)]
 #[command(name = "typhoon_ocr")]
@@ -77,7 +69,7 @@ struct Args {
 
     /// Model dtype (default: auto)
     #[arg(long, value_enum, default_value = "auto")]
-    dtype: Dtype,
+    dtype: utils::Dtype,
 
     /// Maximum number of tokens to generate per page
     #[arg(long, default_value_t = oar_ocr_vl::typhoon_ocr::DEFAULT_MAX_NEW_TOKENS)]
@@ -103,12 +95,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = TyphoonOcr2ParseOptions::default()
         .with_task(task.clone())
         .with_keep_header_footer(args.keep_header_footer);
-    let mut runtime = RuntimeConfig::new(parse_device(&args.device)?);
-    match args.dtype {
-        Dtype::Auto => {}
-        Dtype::F32 => runtime = runtime.with_dtype(candle_core::DType::F32),
-        Dtype::Bf16 => runtime = runtime.with_dtype(candle_core::DType::BF16),
-    }
+    let runtime =
+        RuntimeConfig::new(parse_device(&args.device)?).with_dtype_policy(args.dtype.into());
 
     info!("Loading Typhoon OCR V2 from: {}", args.model_dir.display());
     let load_start = Instant::now();

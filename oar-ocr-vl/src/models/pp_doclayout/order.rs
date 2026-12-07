@@ -22,6 +22,7 @@ pub(super) fn order_sequence(order_logits: &Tensor) -> Result<Vec<usize>, Error>
     }
     let scores = order_logits
         .flatten_all()
+        .and_then(|t| t.to_dtype(candle_core::DType::F32))
         .and_then(|t| t.to_vec1::<f32>())
         .infer("order logits to host")?;
 

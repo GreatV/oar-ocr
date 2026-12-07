@@ -200,6 +200,7 @@ pub use api::generation::GenerationOptions;
 pub use api::page_parser::PageParser;
 pub use api::recognition::{BackendCapabilities, RecognitionBackend, RecognitionTask};
 pub use api::runtime::{DTypePolicy, Quantization, RuntimeConfig};
+pub use candle_core::DType;
 pub use doc_parser::{DocParser, DocParserConfig, DocParserOptions, DocParserProfile};
 pub use document::dpp::{DppBlockOptions, DppOptions, DppOutput, DppPageContext};
 pub use document::page::{DocumentBlock, DocumentOutput, PageDocument, ParseDiagnostic};
@@ -213,7 +214,8 @@ pub use layout::{
 pub use pipeline::page_parser::{LayoutPageParser, LayoutPageParserOptions};
 pub use pipeline::page_preprocessing::PagePreprocessor;
 pub use pp_doclayout::{
-    PpDocLayout, PpDocLayoutSource, PpDocLayoutV4, PpDocLayoutV4Config, PpDocLayoutVersion,
+    PpDocLayout, PpDocLayoutSource, PpDocLayoutV2, PpDocLayoutV3, PpDocLayoutV4,
+    PpDocLayoutV4Config, PpDocLayoutVersion,
 };
 pub use runtime::device::auto_device;
 pub use structure::{LayoutElement, LayoutElementType, StructureResult, TableResult, TableType};

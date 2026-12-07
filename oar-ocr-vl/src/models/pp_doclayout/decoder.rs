@@ -159,6 +159,9 @@ impl DeformableAttention {
                 ))
             })
             .infer("deformable attention weights")?;
+        let weights = weights
+            .to_dtype(DType::F32)
+            .infer("deformable weight dtype")?;
         let weights = candle_nn::ops::softmax_last_dim(&weights)
             .and_then(|t| {
                 t.reshape((
@@ -181,6 +184,9 @@ impl DeformableAttention {
             .narrow(5, 2, 2)
             .infer("deformable reference sizes")?;
 
+        let offsets = offsets
+            .to_dtype(DType::F32)
+            .infer("deformable coordinate dtype")?;
         let scaled_offsets = ((offsets / self.num_points as f64)
             .infer("deformable offset scale")?
             .broadcast_mul(&sizes)
@@ -200,7 +206,15 @@ impl DeformableAttention {
                 self.num_heads,
             )?
         } else {
-            reference_attention(&value, &locations, &weights, shapes, self.num_heads)?
+            reference_attention(
+                &value.to_dtype(DType::F32).infer("sampling value dtype")?,
+                &locations,
+                &weights,
+                shapes,
+                self.num_heads,
+            )?
+            .to_dtype(value.dtype())
+            .infer("sampling output dtype")?
         };
         self.output_proj
             .forward(&output)
@@ -567,7 +581,11 @@ impl Decoder {
         let mut logits = None;
 
         for (idx, layer) in self.layers.iter().enumerate() {
-            let position = self.query_pos_head.forward(&reference)?;
+            let position = self.query_pos_head.forward(
+                &reference
+                    .to_dtype(hidden.dtype())
+                    .infer("position projection dtype")?,
+            )?;
             // V4 quads place the deformable sampling grid on their enclosing
             // rectangle, while the position embedding sees the full quad.
             let sampling_box = if self.num_coords == 4 {
@@ -609,8 +627,9 @@ impl Decoder {
                 }
             };
 
-            let refined =
-                (corners + inverse_sigmoid(&reference)?).infer("decoder box refinement")?;
+            let refined = (corners.to_dtype(DType::F32).infer("box refinement dtype")?
+                + inverse_sigmoid(&reference)?)
+            .infer("decoder box refinement")?;
             reference = candle_nn::ops::sigmoid(&refined).infer("decoder box sigmoid")?;
             logits = Some(class_logits);
         }
@@ -652,7 +671,11 @@ pub(super) fn quad_to_rect(quad: &Tensor) -> Result<Tensor, Error> {
 /// `log(x / (1 - x))` with the upstream clamping.
 pub(super) fn inverse_sigmoid(x: &Tensor) -> Result<Tensor, Error> {
     const EPS: f64 = 1e-5;
-    let x = x.clamp(0f64, 1f64).infer("inverse sigmoid clamp")?;
+    let x = x
+        .to_dtype(DType::F32)
+        .infer("inverse sigmoid dtype")?
+        .clamp(0f64, 1f64)
+        .infer("inverse sigmoid clamp")?;
     let numerator = x
         .clamp(EPS, f64::INFINITY)
         .infer("inverse sigmoid numerator")?;

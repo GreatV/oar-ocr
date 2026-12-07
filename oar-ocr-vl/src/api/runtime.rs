@@ -11,7 +11,8 @@ pub enum Quantization {
     None,
     /// Eight-bit weights with a scale per 32 values (1.0625 bytes per weight).
     Q8,
-    /// Four-bit decoder weights with an eight-bit output head.
+    /// Four-bit decoder weights with an eight-bit output head. PaddleOCR-VL also
+    /// keeps its attention QKV projections in Q8 when F16 is explicitly selected on Metal.
     /// Metal uses affine groups of 32 (0.625 bytes per weight). CPU and CUDA use Q4_K or Q4_0.
     Q4,
 }

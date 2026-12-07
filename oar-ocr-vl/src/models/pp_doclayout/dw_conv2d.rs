@@ -5,7 +5,7 @@
 //! convolution still goes through im2col. [`FastConv2d`] wraps a loaded
 //! [`Conv2d`] and runs depthwise convolutions as one direct op on CPU, CUDA,
 //! and macOS Metal, and 1x1 convolutions as one matmul.
-//! On Metal, small regular F32 convolutions pack patches for the same GEMM.
+//! On Metal, small regular F32 and F16 convolutions pack patches for the same GEMM.
 //! Other configurations use the wrapped convolution.
 
 use super::err::infer_err;
@@ -133,12 +133,11 @@ impl FastConv2d {
                 kernel,
                 stride,
                 padding,
-            } if x.dtype() == DType::F32
-                && weight.dtype() == DType::F32
-                && (x.device().is_cpu()
-                    || x.device().is_cuda()
+            } if x.dtype() == weight.dtype()
+                && ((x.dtype() == DType::F32 && (x.device().is_cpu() || x.device().is_cuda()))
                     || (cfg!(all(feature = "metal", target_os = "macos"))
-                        && x.device().is_metal())) =>
+                        && x.device().is_metal()
+                        && matches!(x.dtype(), DType::F32 | DType::F16))) =>
             {
                 let (batch, channels, height, width) = x.dims4()?;
                 let out = |size: usize| {
@@ -296,8 +295,15 @@ impl CustomOp3 for DepthwiseConv {
         use crate::runtime::metal::{Grid, dispatch, load_pipeline};
 
         self.validate(x_layout, weight_layout, bias_layout)?;
-        if [x, weight, bias].iter().any(|s| s.dtype() != DType::F32) {
-            candle_core::bail!("depthwise convolution requires F32 input, weight and bias")
+        let kernel = match x.dtype() {
+            DType::F32 => "depthwise_conv2d_f32",
+            DType::F16 => "depthwise_conv2d_f16",
+            dtype => candle_core::bail!("unsupported depthwise convolution dtype {dtype:?}"),
+        };
+        if weight.dtype() != x.dtype() || bias.dtype() != x.dtype() {
+            candle_core::bail!(
+                "depthwise convolution requires matching input, weight and bias dtypes"
+            )
         }
         #[repr(C)]
         struct Params {
@@ -329,17 +335,12 @@ impl CustomOp3 for DepthwiseConv {
                 _ => 0,
             },
         };
-        let pipeline = load_pipeline(
-            x.device(),
-            file!(),
-            include_str!("dw_conv2d.metal"),
-            "depthwise_conv2d_f32",
-        )?;
+        let pipeline = load_pipeline(x.device(), file!(), include_str!("dw_conv2d.metal"), kernel)?;
         dispatch(
             &pipeline,
             [(x, x_layout), (weight, weight_layout), (bias, bias_layout)],
             &params,
-            DType::F32,
+            x.dtype(),
             shape,
             Grid::Linear(params.count as usize),
         )
