@@ -2,7 +2,7 @@ use super::config::GlmOcrVisionConfig;
 use crate::error::Error;
 use crate::runtime::attention::on_compute_device;
 use crate::runtime::layers::SwiGluMlp;
-use crate::runtime::tensor::rope_native;
+use crate::runtime::tensor::{VisionRotaryEmbedding, rope_native};
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
 use candle_core::{D, DType, Device, IndexOp, Tensor};
 use candle_nn::{
@@ -76,58 +76,24 @@ impl GlmOcrVisionPatchEmbed {
 
 #[derive(Debug, Clone)]
 struct GlmOcrVisionRotaryEmbedding {
-    inv_freq: Tensor,
+    frequencies: VisionRotaryEmbedding,
+    dtype: DType,
 }
 
 impl GlmOcrVisionRotaryEmbedding {
     fn new(dim: usize, device: &Device, dtype: DType) -> Result<Self, Error> {
-        // Shared with MinerU2.5 / PaddleOCR-VL: `1 / theta^(i/dim)` computed in
-        // f64 then narrowed to f32 (theta = 10000). The subsequent dtype cast
-        // dominates any f64-vs-f32 difference at the model's working precision.
-        let inv_freq = crate::utils::vision_inv_freq(dim, 10000.0, "GLM-OCR", device)?
-            .to_dtype(dtype)
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "GLM-OCR: cast vision inv_freq",
-                    e,
-                )
-            })?;
-        Ok(Self { inv_freq })
+        Ok(Self {
+            frequencies: VisionRotaryEmbedding::new(dim, 10_000.0, "GLM-OCR", device)?,
+            dtype,
+        })
     }
 
-    fn forward(&self, seqlen: usize) -> Result<Tensor, Error> {
-        let device = self.inv_freq.device();
-        let dtype = self.inv_freq.dtype();
-
-        let inv_len = self.inv_freq.dims1().map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "GLM-OCR: vision inv_freq dims1",
-                e,
-            )
-        })?;
-
-        // Use on_compute_device to handle Metal's lack of support for arange
-        on_compute_device(device, |compute_device| {
-            let seq = Tensor::arange(0u32, seqlen as u32, compute_device)?
-                .to_dtype(dtype)?
-                .reshape((seqlen, 1))?;
-
-            let inv = self
-                .inv_freq
-                .to_device(compute_device)?
-                .reshape((1, inv_len))?;
-
-            seq.matmul(&inv)
-        })
-        .map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "GLM-OCR: vision rope forward failed",
-                e,
-            )
-        })
+    fn forward(&self, seqlen: usize, device: &Device) -> Result<Tensor, Error> {
+        // Round only the completed F32 outer product to the vision model's dtype.
+        Ok(self
+            .frequencies
+            .forward(seqlen, device)?
+            .to_dtype(self.dtype)?)
     }
 }
 
@@ -609,7 +575,7 @@ impl GlmOcrVisionModel {
         })?;
 
         let max_grid = h.max(w);
-        let rotary_full = self.rotary_pos_emb.forward(max_grid)?;
+        let rotary_full = self.rotary_pos_emb.forward(max_grid, device)?;
         let pos_ids_flat = pos_ids.flatten(0, 1).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
@@ -762,5 +728,48 @@ impl GlmOcrVisionModel {
             })?;
 
         self.merger.forward(&hidden)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_vision_rotary(device: &Device, dtype: DType) -> Result<(), Error> {
+        let (dim, len) = (12, 301);
+        let table = GlmOcrVisionRotaryEmbedding::new(dim, device, dtype)?.forward(len, device)?;
+        assert!(table.device().same_device(device));
+        assert_eq!(table.dtype(), dtype);
+        assert_eq!(table.dims(), [len, dim / 2]);
+        let actual = table.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+        for (pos, row) in actual.iter().enumerate() {
+            for (pair, &angle) in row.iter().enumerate() {
+                let inv = 10_000f64.powf(-((2 * pair) as f64) / dim as f64) as f32;
+                let expected = pos as f32 * inv;
+                let expected = match dtype {
+                    DType::BF16 => half::bf16::from_f32(expected).to_f32(),
+                    DType::F16 => half::f16::from_f32(expected).to_f32(),
+                    _ => expected,
+                };
+                assert_eq!(angle, expected, "position {pos}, frequency {pair}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vision_rotary_rounds_after_the_outer_product() -> Result<(), Error> {
+        check_vision_rotary(&Device::Cpu, DType::F32)?;
+        check_vision_rotary(&Device::Cpu, DType::F16)?;
+        check_vision_rotary(&Device::Cpu, DType::BF16)
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_bf16_vision_rotary_matches_cpu_frequencies() -> Result<(), Error> {
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        check_vision_rotary(&device, DType::BF16)
     }
 }
