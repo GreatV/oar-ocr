@@ -246,10 +246,8 @@ pub(super) fn reference_attention(
         .and_then(|t| t.contiguous())
         .and_then(|t| t.reshape((batch, num_heads, num_queries, num_levels, num_points, 1)))
         .infer("deformable weight permute")?;
-    // Fold (levels, points) into one axis and reduce a rank-3 view. The
-    // natural `sum(4).sum(3)` over the rank-6 product is wrong on Metal:
-    // candle's strided reduce mis-indexes any non-final axis of a rank>=5
-    // tensor (issue #177).
+    // Fold levels and points into one axis so each channel accumulates its
+    // weighted samples in a single reduction.
     let blended = sampled
         .broadcast_mul(&weights)
         .and_then(|t| t.contiguous())
@@ -729,11 +727,10 @@ mod tests {
         Ok(())
     }
 
-    /// Fails once candle's Metal rank>=5 reduce agrees with CPU, which is the
-    /// signal to drop the fold in `DeformableAttention::forward`.
+    /// Check the non-final axis reduction and the decoder's folded form against CPU.
     #[cfg(all(feature = "metal", target_os = "macos"))]
     #[test]
-    fn metal_rank5_strided_reduce_is_still_broken() -> candle_core::Result<()> {
+    fn metal_rank5_strided_reduce_matches_cpu() -> candle_core::Result<()> {
         let Ok(metal) = Device::new_metal(0) else {
             return Ok(());
         };
@@ -749,26 +746,19 @@ mod tests {
                 .to_scalar::<f32>()
         };
 
-        // Reducing axis 3 of a rank-5 tensor: still broken upstream.
-        let broken = max_diff(&cpu_t.sum(3)?, &metal_t.sum(3)?)?;
+        let strided = max_diff(&cpu_t.sum(3)?, &metal_t.sum(3)?)?;
+        assert!(
+            strided < 1e-4,
+            "Metal rank-5 strided reduction diverged from CPU by {strided}"
+        );
 
-        // The folded rank-3 equivalent agrees with CPU.
         let fold = |t: &Tensor| -> candle_core::Result<Tensor> {
             t.contiguous()?.reshape((2 * 3 * 4, 5, 6))?.sum(1)
         };
         let folded = max_diff(&fold(&cpu_t)?, &fold(&metal_t)?)?;
         assert!(
             folded < 1e-4,
-            "folded rank-3 reduction should match CPU, diverged by {folded}"
-        );
-
-        // Asserted, not just logged: cargo swallows output from passing tests,
-        // so a note here would never reach anyone. Failing is the point — when
-        // candle fixes the kernel this test says so and the fold can go.
-        assert!(
-            broken >= 1e-4,
-            "candle's Metal rank-5 strided reduce now matches CPU (max diff {broken}); \
-             the fold in DeformableAttention::forward can be simplified"
+            "Metal folded rank-3 reduction diverged from CPU by {folded}"
         );
         Ok(())
     }

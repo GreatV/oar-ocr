@@ -147,8 +147,39 @@ QWEN35_DEFINE_GATED_DELTA_KERNEL(gated_delta_rule_f32, float)
 #undef QWEN35_DEFINE_GATED_DELTA_KERNEL
 
 namespace {
-template<typename T> __device__ T gd_exp(T x) { return hexp(x); }
-template<> __device__ float gd_exp(float x) { return expf(x); }
+// Candle 0.11.1 uses half arithmetic for F16 sigmoid and SiLU. Its BF16
+// kernels evaluate the activations in F32 and round once to BF16.
+template<typename T>
+__device__ T gd_sigmoid(T x) {
+  return T(1.f) / (T(1.f) + hexp(-x));
+}
+
+template<>
+__device__ float gd_sigmoid(float x) {
+  return 1.f / (1.f + expf(-x));
+}
+
+template<>
+__device__ __nv_bfloat16 gd_sigmoid(__nv_bfloat16 x) {
+  const float xf = __bfloat162float(x);
+  return __float2bfloat16(1.0f / (1.0f + expf(-xf)));
+}
+
+template<typename T>
+__device__ T gd_silu(T x) {
+  return x / (T(1.f) + hexp(-x));
+}
+
+template<>
+__device__ float gd_silu(float x) {
+  return x / (1.f + expf(-x));
+}
+
+template<>
+__device__ __nv_bfloat16 gd_silu(__nv_bfloat16 x) {
+  const float xf = __bfloat162float(x);
+  return __float2bfloat16(xf / (1.0f + expf(-xf)));
+}
 
 // Each thread owns eight state values for the whole sequence. Each block
 // owns sixteen disjoint V columns, so no other block touches its state.
@@ -184,7 +215,7 @@ __device__ void gd_tiled(float* state, const T* mixed, const T* proj,
       const float a = float(ba[heads + head]) + params[head];
       const float softplus = fmaxf(a, 0.f) + logf(1.f + expf(-fabsf(a)));
       decay = expf(params[heads + head] * softplus);
-      beta = float(T(1.f) / (T(1.f) + gd_exp(-ba[head])));
+      beta = float(gd_sigmoid(ba[head]));
     }
     __syncthreads();
     for (int stride = D / 2; stride >= 32; stride /= 2) {
@@ -265,7 +296,7 @@ __device__ void gd_conv_step(T* state, const T* proj, const float* weight,
     for (int i = 0; i < stride; ++i) products[i] += products[i + stride];
   }
   const T x = T(products[0]);
-  window[taps] = x / (T(1.f) + gd_exp(-x));
+  window[taps] = gd_silu(x);
 }
 
 template<typename T>
