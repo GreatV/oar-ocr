@@ -113,7 +113,13 @@ pub(crate) fn dispatch<P, const N: usize>(
     let encoder = guard.as_ref();
     encoder.set_compute_pipeline_state(pipeline);
     for (index, (storage, layout)) in inputs.into_iter().enumerate() {
-        let offset = layout.start_offset() * storage.dtype().size_in_bytes();
+        // A padded convolution can produce pixels from an empty input view.
+        // Metal rejects its one-past-the-end offset even though no lane reads it.
+        let offset = if layout.start_offset() != 0 && !layout.dims().contains(&0) {
+            layout.start_offset() * storage.dtype().size_in_bytes()
+        } else {
+            0
+        };
         encoder.set_input_buffer(index, Some(storage.buffer()), offset);
     }
     encoder.set_output_buffer(N, Some(output.buffer()), 0);

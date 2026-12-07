@@ -263,13 +263,9 @@ pub(crate) fn sam_attention(
         return Tensor::zeros((batch, h, w, heads * d), qkv.dtype(), qkv.device());
     }
     let grid = [h.try_into()?, w.try_into()?];
-    let packed = copy_rows(
-        qkv,
-        "sam_pack_qkv",
-        (3, batch * heads, seq, d),
-        d,
-        [seq, heads, batch, d],
-    )?;
+    let packed = super::ops::try_pack_qkv(qkv, None, None)
+        .ok_or_else(|| candle_core::Error::Msg("unsupported SAM QKV layout".into()))??
+        .reshape((3, batch * heads, seq, d))?;
     let (q, k, v) = (packed.get(0)?, packed.get(1)?, packed.get(2)?);
     let bias = q.apply_op3_no_bwd(rh, rw, &RelativeBias(grid))?;
     // Bound both the low-precision score and probability allocations to 32 MiB each.
@@ -285,12 +281,9 @@ pub(crate) fn sam_attention(
         parts.push(weights.matmul(&v.narrow(0, start, n)?)?);
     }
     let out = Tensor::cat(&parts, 0)?;
-    copy_rows(
-        &out,
-        "sam_merge_heads",
+    crate::runtime::tensor::merge_heads(
+        &out.reshape((batch, heads, seq, d))?,
         (batch, h, w, heads * d),
-        d,
-        [seq, heads, batch, d],
     )
 }
 
@@ -375,12 +368,9 @@ mod tests {
                 &candle_nn::ops::softmax_last_dim(&logits)?.to_dtype(ty)?,
                 0.0001,
             )?;
-            let merged = copy_rows(
-                &x.to_device(&dev)?,
-                "sam_merge_heads",
+            let merged = crate::runtime::tensor::merge_heads(
+                &x.to_device(&dev)?.unsqueeze(0)?,
                 (1, h, w, n * d),
-                d,
-                [seq, n, 1, d],
             )?;
             close(&merged, &x.transpose(0, 1)?.reshape((1, h, w, n * d))?, 0.)?;
         }

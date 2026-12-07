@@ -9,6 +9,7 @@
 //! Other configurations use the wrapped convolution.
 
 use super::err::infer_err;
+use super::layers::Activation;
 use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::cuda::CUDA_KERNEL_MODULE;
@@ -101,7 +102,12 @@ impl FastConv2d {
 
 impl Module for FastConv2d {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        match &self.path {
+        self.forward_with_act(x, Activation::Identity)
+    }
+}
+impl FastConv2d {
+    pub(super) fn forward_with_act(&self, x: &Tensor, activation: Activation) -> Result<Tensor> {
+        let out = match &self.path {
             Path::Pointwise { weight, bias } if x.dtype() == weight.dtype() => {
                 let (batch, channels, height, width) = x.dims4()?;
                 let out = weight
@@ -111,17 +117,15 @@ impl Module for FastConv2d {
                         height * width,
                     ))?)?
                     .reshape((batch, weight.dim(0)?, height, width))?;
-                let Some(bias) = bias else {
-                    return Ok(out);
-                };
                 #[cfg(all(feature = "metal", target_os = "macos"))]
-                if out.device().is_metal()
-                    && let Some(result) =
-                        crate::runtime::metal::ops::try_channel_bias(&out, &bias.flatten_all()?, 1)
-                {
-                    return result;
+                if out.device().is_metal() {
+                    let channel_bias = bias.as_ref().map(Tensor::flatten_all).transpose()?;
+                    return super::metal_conv::finish(&out, channel_bias.as_ref(), 1, activation);
                 }
-                out.broadcast_add(bias)
+                match bias {
+                    Some(b) => out.broadcast_add(b),
+                    None => Ok(out),
+                }
             }
             Path::Depthwise {
                 weight,
@@ -156,15 +160,26 @@ impl Module for FastConv2d {
                     padding: *padding,
                     out_h,
                     out_w,
+                    #[cfg(all(feature = "metal", target_os = "macos"))]
+                    activation,
                 };
-                x.contiguous()?.apply_op3_no_bwd(weight, bias, &op)
+                let out = x.contiguous()?.apply_op3_no_bwd(weight, bias, &op)?;
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                if x.device().is_metal() && !matches!(activation, Activation::Gelu) {
+                    return Ok(out);
+                }
+                Ok(out)
             }
             #[cfg(all(feature = "metal", target_os = "macos"))]
             Path::General if x.device().is_metal() => {
-                super::metal_conv::try_conv2d(&self.conv, x).unwrap_or_else(|| self.conv.forward(x))
+                if let Some(result) = super::metal_conv::try_conv2d(&self.conv, x, activation) {
+                    return result;
+                }
+                self.conv.forward(x)
             }
             _ => self.conv.forward(x),
-        }
+        }?;
+        activation.forward(&out)
     }
 }
 
@@ -179,6 +194,8 @@ struct DepthwiseConv {
     padding: usize,
     out_h: usize,
     out_w: usize,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    activation: Activation,
 }
 
 impl DepthwiseConv {
@@ -293,6 +310,7 @@ impl CustomOp3 for DepthwiseConv {
             kernel: u32,
             stride: u32,
             padding: u32,
+            activation: u32,
         }
         let shape = self.shape();
         let params = Params {
@@ -305,6 +323,11 @@ impl CustomOp3 for DepthwiseConv {
             kernel: self.kernel.try_into()?,
             stride: self.stride.try_into()?,
             padding: self.padding.try_into()?,
+            activation: match self.activation {
+                Activation::Relu => 1,
+                Activation::Silu => 2,
+                _ => 0,
+            },
         };
         let pipeline = load_pipeline(
             x.device(),

@@ -2,7 +2,7 @@
 using namespace metal;
 
 struct Params {
-    uint count, channels, height, width, out_h, out_w, kernel_size, stride, padding;
+    uint count, channels, height, width, out_h, out_w, kernel_size, stride, padding, activation;
 };
 
 // One thread per output pixel in contiguous NCHW order.
@@ -32,5 +32,8 @@ kernel void depthwise_conv2d_f32(
             }
         }
     }
-    output[index] = sum + bias[channel];
+    float v = sum + bias[channel];
+    if (p.activation == 1) v = max(v, 0.f);
+    if (p.activation == 2) v = v / (1.f + exp(-v));
+    output[index] = v;
 }

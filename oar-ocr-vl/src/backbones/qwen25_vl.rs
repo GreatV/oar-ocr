@@ -310,11 +310,9 @@ impl TeleOcrVisionAttention {
                 .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision segments cat", e))?
         };
 
-        let attn = attn
-            .transpose(1, 2)
-            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision attn transpose", e))?
-            .reshape((seq_len, self.num_heads * self.head_dim))
-            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision attn reshape", e))?;
+        let attn =
+            crate::runtime::tensor::merge_heads(&attn, (seq_len, self.num_heads * self.head_dim))
+                .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision merge heads", e))?;
         linear_forward(&self.proj, &attn)
             .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision proj", e))
     }
@@ -360,18 +358,10 @@ impl TeleOcrVisionBlock {
             .forward(hidden_states)
             .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision norm1 forward", e))?;
         let attn_out = self.attn.forward(&normed, cos, sin, segments)?;
-        let hidden_states = (hidden_states + attn_out).map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "Qwen2.5-VL: vision attn residual failed",
-                e,
-            )
-        })?;
-
-        let normed = self
-            .norm2
-            .forward(&hidden_states)
-            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision norm2 forward", e))?;
+        let (hidden_states, normed) =
+            crate::runtime::layers::add_rms_norm(hidden_states, &attn_out, &self.norm2).map_err(
+                |e| candle_to_ocr_inference("Qwen2.5-VL", "vision residual and norm2", e),
+            )?;
         let mlp_out = self.mlp.forward(&normed)?;
         (hidden_states + mlp_out).map_err(|e| {
             candle_to_ocr_processing(

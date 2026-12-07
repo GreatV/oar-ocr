@@ -129,6 +129,27 @@ pub(crate) fn apply_rotary_f32(
     Ok((apply(q, "q")?, apply(k, "k")?))
 }
 
+/// Merge `[batch, heads, sequence, dim]` into the requested token-major shape.
+pub(crate) fn merge_heads(
+    x: &Tensor,
+    shape: impl Into<candle_core::Shape>,
+) -> candle_core::Result<Tensor> {
+    let shape = shape.into();
+    let transposed = x.transpose(1, 2)?;
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if !transposed.is_contiguous()
+        && let Some(result) = super::metal::ops::try_merge_heads(x)
+    {
+        return result?.reshape(shape);
+    }
+    transposed.reshape(shape)
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) fn unpack_vision_heads(packed: Tensor) -> candle_core::Result<(Tensor, Tensor, Tensor)> {
+    Ok((packed.get(0)?, packed.get(1)?, packed.get(2)?))
+}
+
 /// Apply vision RoPE to a freshly projected `[sequence, 3, heads, dim]` and
 /// return contiguous Q, K and V in attention's `[1, heads, sequence, dim]` layout.
 pub(crate) fn vision_qkv_rotary(
@@ -140,11 +161,14 @@ pub(crate) fn vision_qkv_rotary(
     let layout_err = |e| rotary_err(model_name, "vision QKV layout", e);
     #[cfg(all(feature = "metal", target_os = "macos"))]
     if qkv.device().is_metal() {
+        if let Some(result) = super::metal::ops::try_pack_qkv(qkv, Some((cos, sin)), None) {
+            return result.and_then(unpack_vision_heads).map_err(layout_err);
+        }
         // One permutation lays out all three projections for attention. The
         // Q/K slices are now contiguous inputs to the fused rotary kernel.
         let packed = qkv
             .permute((1, 2, 0, 3))
-            .and_then(|x| x.contiguous())
+            .and_then(|x| super::attention::contiguous_vision_heads(&x))
             .map_err(layout_err)?;
         let head = |i| {
             packed
@@ -291,6 +315,10 @@ pub(crate) fn rope_native(
     sin: &Tensor,
     model_name: &str,
 ) -> Result<Tensor, Error> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if let Some(result) = super::metal::ops::try_rotary_native(x, cos, sin, false) {
+        return result.map_err(|e| rotary_err(model_name, "apply", e));
+    }
     let rotated = rotate_half(x)?;
     x.broadcast_mul(cos)
         .and_then(|lhs| rotated.broadcast_mul(sin).and_then(|rhs| &lhs + &rhs))
@@ -339,6 +367,10 @@ pub(crate) fn rope_partial(
         .map_err(|e| rotary_err(model_name, "head dimension", e))?;
     if rotary_dim == head_dim {
         return rope_native(x, cos, sin, model_name);
+    }
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if let Some(result) = super::metal::ops::try_rotary_native(x, cos, sin, true) {
+        return result.map_err(|e| rotary_err(model_name, "partial", e));
     }
     let rotary = x
         .narrow(D::Minus1, 0, rotary_dim)

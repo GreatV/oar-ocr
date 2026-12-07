@@ -914,9 +914,10 @@ fn clip_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor, Error> {
         && let Some(out) =
             crate::runtime::attention::try_fused_sdpa(&q, &k, &v, None, scale, false)?
     {
-        return Ok(out
-            .transpose(1, 2)?
-            .reshape((batch, seq, heads * head_dim))?);
+        return Ok(crate::runtime::tensor::merge_heads(
+            &out,
+            (batch, seq, heads * head_dim),
+        )?);
     }
     let out = match crate::runtime::attention::flash_attention(&q, &k, &v, scale, false)? {
         Some(output) => output,

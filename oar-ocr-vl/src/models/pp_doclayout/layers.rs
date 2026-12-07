@@ -30,11 +30,15 @@ impl Activation {
     }
 
     pub(super) fn apply(&self, x: &Tensor) -> Result<Tensor, Error> {
+        self.forward(x).infer("activation")
+    }
+
+    pub(super) fn forward(self, x: &Tensor) -> candle_core::Result<Tensor> {
         match self {
             Self::Identity => Ok(x.clone()),
-            Self::Relu => x.relu().infer("relu"),
-            Self::Silu => x.silu().infer("silu"),
-            Self::Gelu => x.gelu_erf().infer("gelu"),
+            Self::Relu => x.relu(),
+            Self::Silu => x.silu(),
+            Self::Gelu => x.gelu_erf(),
         }
     }
 }
@@ -149,8 +153,9 @@ impl ConvNormLayer {
     }
 
     pub(super) fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
-        let x = self.conv.forward(x).infer("conv-norm convolution")?;
-        self.activation.apply(&x)
+        self.conv
+            .forward_with_act(x, self.activation)
+            .infer("conv-norm convolution")
     }
 
     /// V3 mask convolutions are stored under the ResNet-style parameter names.

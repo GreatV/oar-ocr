@@ -222,11 +222,9 @@ impl VisionAttention {
             scaled_dot_product_attention(&q, &k, &v, None, self.scale, false)
                 .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision attention", e))?
         };
-        let attn = attn
-            .transpose(1, 2)
-            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision attn transpose", e))?
-            .reshape((seq_len, self.num_heads * self.head_dim))
-            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision attn reshape", e))?;
+        let attn =
+            crate::runtime::tensor::merge_heads(&attn, (seq_len, self.num_heads * self.head_dim))
+                .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision merge heads", e))?;
         linear_forward(&self.proj, &attn)
             .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision proj", e))
     }

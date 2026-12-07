@@ -233,10 +233,11 @@ impl VisionAttention {
             None => scaled_dot_product_attention(&q, &k, &v, None, self.scale, false)
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision attention", e))?,
         };
-        let attention = attention
-            .transpose(1, 2)
-            .and_then(|value| value.reshape((sequence_length, self.num_heads * self.head_dim)))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "reshape vision attention", e))?;
+        let attention = crate::runtime::tensor::merge_heads(
+            &attention,
+            (sequence_length, self.num_heads * self.head_dim),
+        )
+        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision merge heads", e))?;
         linear_forward(&self.proj, &attention)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision output projection", e))
     }

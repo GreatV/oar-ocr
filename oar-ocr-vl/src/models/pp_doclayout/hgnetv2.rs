@@ -9,7 +9,7 @@ use super::err::{InferenceResult, MODEL_NAME};
 use super::layers::load_folded_conv;
 use crate::error::Error;
 use candle_core::{D, Tensor};
-use candle_nn::{Conv2dConfig, Module, VarBuilder};
+use candle_nn::{Conv2dConfig, VarBuilder};
 
 /// Stage layout of the `L` architecture, the only one these checkpoints use.
 const STEM_CHANNELS: [usize; 3] = [3, 32, 48];
@@ -64,12 +64,14 @@ impl ConvLayer {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
-        let x = self.conv.forward(x).infer("backbone convolution")?;
-        if self.activation {
-            x.relu().infer("backbone relu")
+        let act = if self.activation {
+            super::layers::Activation::Relu
         } else {
-            Ok(x)
-        }
+            super::layers::Activation::Identity
+        };
+        self.conv
+            .forward_with_act(x, act)
+            .infer("backbone convolution")
     }
 }
 
