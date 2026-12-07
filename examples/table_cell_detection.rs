@@ -97,13 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Detected model type: {}", variant.as_str());
 
-    // Log device configuration
-    info!("Using device: {}", args.device);
     let ort_config = parse_device_config(&args.device)?;
-
-    if ort_config.is_some() {
-        info!("CUDA execution provider configured successfully");
-    }
 
     // Build the table cell detection predictor
     let mut predictor_builder = TableCellDetectionPredictor::builder()

@@ -222,15 +222,13 @@ impl OrtSessionConfig {
         Self::default()
     }
 
-    /// Select available compiled accelerators in CUDA(0), CoreML, DirectML(0)
-    /// order, with CPU as the final fallback.
+    /// Try compiled CUDA(0), then DirectML(0) on Windows, with CPU as the fallback.
     ///
     /// Provider registration is probed during model or pipeline construction,
     /// before choosing pipeline batch defaults. Use [`Self::resolve_auto`] to
     /// resolve the selection explicitly. Unavailable accelerators are omitted.
     /// DirectML uses sequential execution and disables memory patterns.
-    /// TensorRT, OpenVINO, and WebGPU require explicit configuration because of
-    /// their initialization cost and compatibility requirements.
+    /// CoreML, TensorRT, OpenVINO, and WebGPU require explicit configuration.
     pub fn auto() -> Self {
         let mut candidates = vec![
             #[cfg(feature = "cuda")]
@@ -240,11 +238,6 @@ impl OrtSessionConfig {
                 arena_extend_strategy: None,
                 cudnn_conv_algo_search: None,
                 cudnn_conv_use_max_workspace: None,
-            },
-            #[cfg(all(feature = "coreml", any(target_os = "macos", target_os = "ios")))]
-            OrtExecutionProvider::CoreML {
-                ane_only: None,
-                subgraphs: None,
             },
             #[cfg(all(feature = "directml", target_os = "windows"))]
             OrtExecutionProvider::DirectML { device_id: Some(0) },
@@ -516,22 +509,29 @@ mod tests {
                 cudnn_conv_algo_search: None,
                 cudnn_conv_use_max_workspace: None,
             },
-            OrtExecutionProvider::CoreML {
-                ane_only: None,
-                subgraphs: None,
-            },
             OrtExecutionProvider::DirectML { device_id: Some(0) },
         ]
     }
 
-    #[cfg(not(any(feature = "cuda", feature = "coreml", feature = "directml")))]
+    #[cfg(not(any(feature = "cuda", all(feature = "directml", target_os = "windows"))))]
     #[test]
-    fn auto_without_accelerator_features_is_cpu_only() {
+    fn auto_without_cuda_or_directml_candidates_is_cpu_only() {
         let auto = OrtSessionConfig::auto();
         let cpu = OrtSessionConfig::new().with_execution_providers(vec![OrtExecutionProvider::CPU]);
         assert_eq!(
             serde_json::to_value(auto).unwrap(),
             serde_json::to_value(cpu).unwrap()
+        );
+    }
+
+    #[cfg(feature = "coreml")]
+    #[test]
+    fn auto_excludes_coreml_even_when_compiled() {
+        let providers = OrtSessionConfig::auto().get_execution_providers();
+        assert!(
+            !providers
+                .iter()
+                .any(|provider| matches!(provider, OrtExecutionProvider::CoreML { .. }))
         );
     }
 
@@ -701,10 +701,6 @@ mod tests {
         assert_eq!(
             config.get_execution_providers(),
             [
-                OrtExecutionProvider::CoreML {
-                    ane_only: None,
-                    subgraphs: None
-                },
                 OrtExecutionProvider::DirectML { device_id: Some(0) },
                 OrtExecutionProvider::CPU,
             ]

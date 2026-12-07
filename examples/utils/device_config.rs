@@ -90,7 +90,7 @@ pub fn apply_ort_overrides(
 ///
 /// # Supported formats
 ///
-/// - `"auto"` -> Available compiled accelerators, with CPU fallback
+/// - `"auto"` -> Compiled CUDA(0), then DirectML(0) on Windows, with CPU fallback
 /// - `"cpu"` -> CPU execution provider (returns None as CPU is default)
 /// - `"cuda"` or `"cuda:0"` -> CUDA execution provider with device ID
 /// - `"directml"`, `"directml:0"`, or `"dml:0"` -> DirectML execution provider
@@ -105,7 +105,7 @@ pub fn apply_ort_overrides(
 /// # Returns
 ///
 /// * `Ok(None)` - For CPU device (no special config needed)
-/// * `Ok(Some(config))` - For CUDA device with appropriate configuration
+/// * `Ok(Some(config))` - Automatic provider candidates or the requested accelerator configuration
 /// * `Err(...)` - If device string is invalid or unsupported
 ///
 /// # Examples
@@ -127,9 +127,12 @@ pub fn parse_device_config(
     let device_lower = device.to_lowercase();
 
     if device_lower == "auto" {
-        return Ok(Some(OrtSessionConfig::auto()));
+        let config = OrtSessionConfig::auto();
+        tracing::info!(providers = ?config.get_execution_providers(), "Automatic ONNX Runtime provider candidates");
+        return Ok(Some(config));
     }
 
+    tracing::info!(device = %device_lower, "Requested ONNX Runtime device");
     if device_lower == "cpu" {
         // CPU is the default, no need for special config
         return Ok(None);
@@ -322,7 +325,7 @@ pub fn parse_device_config(
 mod tests {
     use super::*;
 
-    #[cfg(not(any(feature = "cuda", feature = "coreml", feature = "directml")))]
+    #[cfg(not(any(feature = "cuda", all(feature = "directml", target_os = "windows"))))]
     #[test]
     fn auto_is_case_insensitive_and_falls_back_to_cpu() {
         for name in ["auto", "AUTO", "Auto"] {
@@ -338,6 +341,20 @@ mod tests {
     #[test]
     fn cpu_needs_no_explicit_session_config() {
         assert!(parse_device_config("cpu").unwrap().is_none());
+    }
+
+    #[cfg(feature = "coreml")]
+    #[test]
+    fn parses_explicit_coreml() {
+        let config = parse_device_config("CoreML").unwrap().unwrap();
+        assert!(matches!(
+            config.get_execution_providers().as_slice(),
+            [OrtExecutionProvider::CoreML { .. }]
+        ));
+        assert_eq!(
+            config.coreml_config().unwrap().model_format,
+            Some(OrtCoreMLModelFormat::MLProgram)
+        );
     }
 
     #[cfg(feature = "directml")]

@@ -9,7 +9,9 @@ cargo install oar-ocr-cli
 cargo install oar-ocr-cli --features cuda --force
 ```
 
-The default build runs on CPU. Use `--features cuda` for NVIDIA or `--features metal` on macOS for Core ML and Metal. The default `--device auto` selects an available compiled accelerator before CPU.
+The default build runs on CPU. With `--device auto`, the ONNX commands (`ocr`, `structure`, and `indra`) try CUDA device 0 when built with `--features cuda`, then DirectML device 0 on Windows with `--features directml`, and fall back to CPU.
+
+On Apple Silicon, `auto` uses CPU for those three commands. To request CoreML explicitly, build with `--features coreml` or `--features metal` and pass `--device coreml` (`--device metal` is also accepted). For vision-language parsing, build with `--features metal`. Then `oar parse --device auto` selects Metal when available, and `oar parse --device metal` requests it explicitly.
 
 ## Quick Start
 
@@ -40,7 +42,7 @@ For a custom OCR pair, pass `--det`, `--rec`, and `--dict` together to `ocr` or 
 
 | Flag | Behavior |
 |---|---|
-| `--device` | A comma-separated list such as `cuda:0,cuda:1` runs one replica per entry and preserves input order. Repeating an entry loads another copy on that device, including VL weights. |
+| `--device` | Pass `auto`, `metal`, or `coreml` individually. CPU and CUDA entries can be combined in a comma-separated list such as `cuda:0,cuda:1`. Each entry runs one replica, preserving input order. Repeated entries load another copy on that device, including VL weights. |
 | `--pages`, `--dpi` | Select 1-based PDF pages in document order (e.g. `1-3,5`), at 144 DPI by default. Duplicates collapse and out-of-range pages are errors. Selection applies to each PDF. |
 | `--format` | OCR supports `text` (default) and `json`. Structure and parse support `markdown` (default), `json`, and `doclang`. Indra also accepts `text`. |
 | `-o DIR`, `--output DIR` | Write one file per image or selected page. Existing files are protected. Without this option, results go to stdout and warn-level logs to stderr. Add `-v` for progress. |

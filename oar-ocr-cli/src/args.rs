@@ -23,8 +23,9 @@ pub(crate) struct Cli {
 
 #[derive(Args)]
 pub(crate) struct Common {
-    /// auto, cpu, cuda:N, metal, or a comma list like
-    /// cuda:0,cuda:1 to run one pipeline replica per device (duplicates allowed)
+    /// Device for inference (auto, cpu, cuda:N, metal, or coreml). On macOS, use coreml
+    /// for ONNX pipelines or metal for VL parsing. A comma-separated list of cpu or
+    /// cuda:N entries runs one replica per entry (duplicates allowed).
     #[arg(
         long,
         global = true,
@@ -235,7 +236,7 @@ fn model(value: &str) -> Result<AnyPageParserModel, String> {
 
 fn device(value: &str) -> Result<String, String> {
     let normalized = value.to_ascii_lowercase();
-    if matches!(normalized.as_str(), "auto" | "cpu" | "metal") {
+    if matches!(normalized.as_str(), "auto" | "cpu" | "metal" | "coreml") {
         return Ok(normalized);
     }
     if let Some(index) = normalized.strip_prefix("cuda:")
@@ -244,30 +245,23 @@ fn device(value: &str) -> Result<String, String> {
     {
         return Ok(format!("cuda:{index}"));
     }
-    Err("device must be auto, cpu, cuda:N (non-negative N), or metal".into())
+    Err("device must be auto, cpu, cuda:N (non-negative N), metal, or coreml".into())
 }
 
 /// Parse a comma-separated device list into validated device specs.
-/// Duplicates are allowed (`cuda:0,cuda:0` runs two replicas on one GPU);
-/// mixing `auto` with explicit devices or `metal` with anything is not.
+/// CPU and CUDA entries can be combined or repeated. Auto, Metal, and CoreML
+/// each require a single entry.
 pub(crate) fn device_list(value: &str) -> Result<String, String> {
-    let parts: Vec<&str> = value.split(',').map(str::trim).collect();
-    if parts.len() > 1 && parts.contains(&"auto") {
-        return Err("auto cannot be combined with other devices".into());
-    }
-    if parts.len() > 1 && parts.contains(&"metal") {
-        return Err("metal cannot be combined with other devices".into());
-    }
-    let normalized: Vec<String> = parts
-        .iter()
-        .map(|part| device(part))
+    let normalized = value
+        .split(',')
+        .map(|part| device(part.trim()))
         .collect::<Result<Vec<_>, _>>()?;
     if normalized.len() > 1
-        && !normalized
+        && let Some(exclusive) = normalized
             .iter()
-            .all(|d| d.starts_with("cuda:") || d == "cpu")
+            .find(|d| d.as_str() != "cpu" && !d.starts_with("cuda:"))
     {
-        return Err("multi-device lists may only contain cuda:N or cpu entries".into());
+        return Err(format!("{exclusive} cannot be combined with other devices"));
     }
     Ok(normalized.join(","))
 }
@@ -301,6 +295,25 @@ mod tests {
             .is_ok()
         );
     }
+
+    #[test]
+    fn auto_metal_and_coreml_require_a_single_device_regardless_of_case() {
+        for (input, normalized) in [("AUTO", "auto"), ("Metal", "metal"), ("CoreML", "coreml")] {
+            let cli = Cli::try_parse_from(["oar", "ocr", "page.png", "--device", input]).unwrap();
+            assert_eq!(cli.common.device, normalized);
+            for list in [
+                format!("{input},cpu"),
+                format!("cuda:0, {input}"),
+                format!("{input},{input}"),
+            ] {
+                assert_eq!(
+                    device_list(&list).unwrap_err(),
+                    format!("{normalized} cannot be combined with other devices")
+                );
+            }
+        }
+    }
+
     #[test]
     fn parses_formats_overrides_and_offline_model_listing() {
         let cli = Cli::try_parse_from([
@@ -328,12 +341,9 @@ mod tests {
         };
         assert!(args.format == OcrFormat::Json);
         assert_eq!(args.models.rec, Some(PathBuf::from("custom.onnx")));
-        // Device lists: duplicates allowed, mixing auto/metal rejected.
         assert_eq!(device_list("cuda:0,cuda:1").unwrap(), "cuda:0,cuda:1");
         assert_eq!(device_list("CUDA:0, cuda:0").unwrap(), "cuda:0,cuda:0");
         assert_eq!(device_list("cpu,cuda:0").unwrap(), "cpu,cuda:0");
-        assert!(device_list("auto,cuda:0").is_err());
-        assert!(device_list("cuda:0,metal").is_err());
         assert!(device_list("cuda:0,gpu").is_err());
         let listed =
             Cli::try_parse_from(["oar", "ocr", "page.png", "--device", "cuda:0,cuda:0"]).unwrap();

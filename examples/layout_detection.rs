@@ -172,13 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Detected model type: {}", model_type);
 
-    // Parse device configuration
-    info!("Using device: {}", args.device);
     let ort_config = parse_device_config(&args.device)?;
-
-    if ort_config.is_some() {
-        info!("CUDA execution provider configured successfully");
-    }
 
     // Build the layout detection predictor
     let mut base_config = match model_type.to_lowercase().replace('-', "_").as_str() {
