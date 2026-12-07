@@ -118,6 +118,27 @@ Choose a full-page parser or pair a layout detector with a region recognizer. Se
 - [Benchmarking](https://github.com/GreatV/oar-ocr/blob/main/docs/benchmarking.md) and [FAQ](https://github.com/GreatV/oar-ocr/blob/main/docs/FAQ.md)
 - [Classic examples](https://github.com/GreatV/oar-ocr/tree/main/examples) and [vision-language examples](https://github.com/GreatV/oar-ocr/tree/main/oar-ocr-vl/examples)
 
+## Projects Using OAR-OCR
+
+| Project | Stars | How it uses OAR-OCR |
+| --- | --- | --- |
+| [PDF Inspector](https://github.com/firecrawl/pdf-inspector) | [![PDF Inspector GitHub stars](https://img.shields.io/github/stars/firecrawl/pdf-inspector?style=social)](https://github.com/firecrawl/pdf-inspector) | Inspects PDFs and extracts text from page images. |
+| [LiteParse](https://github.com/run-llama/liteparse) | [![LiteParse GitHub stars](https://img.shields.io/github/stars/run-llama/liteparse?style=social)](https://github.com/run-llama/liteparse) | Parses documents with an optional OCR backend. |
+| [DonSeTch](https://github.com/dondai44423/donsetch) | [![DonSeTch GitHub stars](https://img.shields.io/github/stars/dondai44423/donsetch?style=social)](https://github.com/dondai44423/donsetch) | Extracts text from scanned PDFs for AI agents. |
+| [AnyMD](https://github.com/SylphxAI/anymd) | [![AnyMD GitHub stars](https://img.shields.io/github/stars/SylphxAI/anymd?style=social)](https://github.com/SylphxAI/anymd) | Converts documents to Markdown using `oar-ocr-vl` for visual document parsing. |
+| [ADK-Rust](https://github.com/zavora-ai/adk-rust) | [![ADK-Rust GitHub stars](https://img.shields.io/github/stars/zavora-ai/adk-rust?style=social)](https://github.com/zavora-ai/adk-rust) | Provides OCR tools for AI agents in Rust. |
+| [SocAI](https://github.com/socai-io/socai) | [![SocAI GitHub stars](https://img.shields.io/github/stars/socai-io/socai?style=social)](https://github.com/socai-io/socai) | Extracts text from images for media processing. |
+| [LumineCapture](https://github.com/Netflate/LumineCapture) | [![LumineCapture GitHub stars](https://img.shields.io/github/stars/Netflate/LumineCapture?style=social)](https://github.com/Netflate/LumineCapture) | Recognizes text in screenshots. |
+| [Compass](https://github.com/crabbuild/compass) | [![Compass GitHub stars](https://img.shields.io/github/stars/crabbuild/compass?style=social)](https://github.com/crabbuild/compass) | Reads text from images for codebase analysis. |
+| [ProtonSearch](https://github.com/PranshulSoni/protonsearch) | [![ProtonSearch GitHub stars](https://img.shields.io/github/stars/PranshulSoni/protonsearch?style=social)](https://github.com/PranshulSoni/protonsearch) | Extracts text from images for search indexing. |
+| [Knovum](https://github.com/madebyzan/knovum) | [![Knovum GitHub stars](https://img.shields.io/github/stars/madebyzan/knovum?style=social)](https://github.com/madebyzan/knovum) | Indexes scanned pages and images for local search and source-linked answers. |
+| [Super ScreenShot](https://github.com/SergioRibera/sss) | [![Super ScreenShot GitHub stars](https://img.shields.io/github/stars/SergioRibera/sss?style=social)](https://github.com/SergioRibera/sss) | Adds text recognition to cross-platform screenshot tools. |
+| [AutoRename-PDF](https://github.com/realspqrk/autorename-pdf) | [![AutoRename-PDF GitHub stars](https://img.shields.io/github/stars/realspqrk/autorename-pdf?style=social)](https://github.com/realspqrk/autorename-pdf) | Reads scanned documents to suggest descriptive PDF filenames. |
+| [RawMangaReader](https://github.com/SunDoge/RawMangaReader) | [![RawMangaReader GitHub stars](https://img.shields.io/github/stars/SunDoge/RawMangaReader?style=social)](https://github.com/SunDoge/RawMangaReader) | Recognizes Japanese manga text, including vertical writing. |
+| [LovelyCarve](https://github.com/LovelyTeams/LovelyCarve) | [![LovelyCarve GitHub stars](https://img.shields.io/github/stars/LovelyTeams/LovelyCarve?style=social)](https://github.com/LovelyTeams/LovelyCarve) | Extracts text from images during digital forensic analysis. |
+
+Using OAR-OCR in your project? [Open an issue](https://github.com/GreatV/oar-ocr/issues/new) or submit a pull request to add it here.
+
 ## Acknowledgments
 
 - [ort](https://github.com/pykeio/ort) provides the Rust bindings for ONNX Runtime.
