@@ -36,23 +36,6 @@ kernel void sam_patchify(device const ushort* x, device ushort* out, constant Co
     }
 }
 
-// [batch, seq, parts, heads, dim] -> [parts, batch, heads, seq, dim]
-kernel void sam_pack_qkv(device const ushort* x, device ushort* out, constant uint4& p,
-                         uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
-    uint seq = p.x, heads = p.y, batch = p.z, dim = p.w;
-    uint head = row / seq % heads, b = row / seq / heads % batch, part = row / seq / heads / batch;
-    size_t src = (((size_t(b) * seq + row % seq) * 3 + part) * heads + head) * dim;
-    for (uint c = lane; c < dim; c += 32) out[size_t(row) * dim + c] = x[src + c];
-}
-
-// [batch, heads, seq, dim] -> [batch, seq, heads, dim]
-kernel void sam_merge_heads(device const ushort* x, device ushort* out, constant uint4& p,
-                            uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
-    uint seq = p.x, heads = p.y, dim = p.w;
-    size_t src = ((size_t(row / heads / seq) * heads + row % heads) * seq + row / heads % seq) * dim;
-    for (uint c = lane; c < dim; c += 32) out[size_t(row) * dim + c] = x[src + c];
-}
-
 // Each SIMD group multiplies eight queries sharing an axis coordinate by
 // eight relative-position vectors. Accumulate the 64 channels in the same
 // 8-wide matrix fragments as Candle's F32 GEMM.

@@ -118,11 +118,11 @@ impl<const N: usize> ParallelLinear<N> {
         })
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
     pub(crate) fn forward_packed(&self, x: &Tensor) -> Result<Tensor> {
         match self {
-            Self::Packed { linear, .. } => linear.forward(x),
-            Self::Separate(_) => candle_core::bail!("CUDA GDN requires packed projections"),
+            Self::Packed { linear, .. } => linear_forward(linear, x),
+            Self::Separate(_) => candle_core::bail!("expected packed linear projections"),
         }
     }
 
@@ -288,6 +288,15 @@ pub(crate) fn residual_rms_norm(
     if let Some(pair) = fused_residual_norm(x, delta, norm.weight(), norm.eps())? {
         return Ok(pair);
     }
+    add_rms_norm(x, delta, norm)
+}
+
+/// Vision blocks retain their eager residual and RMS normalization on non-Metal devices.
+pub(crate) fn add_rms_norm(
+    x: &Tensor,
+    delta: &Tensor,
+    norm: &candle_nn::RmsNorm,
+) -> Result<(Tensor, Tensor)> {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     if let Some(result) = super::metal::ops::try_residual_rms_norm(x, delta, norm) {
         return result;

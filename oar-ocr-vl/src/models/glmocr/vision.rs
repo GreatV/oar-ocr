@@ -143,26 +143,22 @@ impl GlmOcrVisionAttention {
         })
     }
 
-    fn forward(&self, hidden_states: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, Error> {
-        let seq_len = hidden_states.dim(0).map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "GLM-OCR: vision attention seq_len",
-                e,
-            )
-        })?;
-        let qkv = linear_forward(&self.qkv, hidden_states)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision qkv forward", e))?;
-        let qkv = qkv
-            .reshape((seq_len, 3, self.num_heads, self.head_dim))
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "GLM-OCR: vision qkv reshape",
-                    e,
-                )
-            })?;
-
+    fn project_heads(
+        &self,
+        qkv: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor), Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(result) = crate::runtime::metal::ops::try_pack_qkv(
+            qkv,
+            Some((cos, sin)),
+            Some((&self.q_norm, &self.k_norm)),
+        ) {
+            return result
+                .and_then(crate::runtime::tensor::unpack_vision_heads)
+                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision normalized QKV", e));
+        }
         let q = qkv.i((.., 0, .., ..)).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
@@ -204,14 +200,41 @@ impl GlmOcrVisionAttention {
         let q = rope_native(&q, &cos, &sin, "GLM-OCR")?;
         let k = rope_native(&k, &cos, &sin, "GLM-OCR")?;
 
+        let heads = |x: Tensor| {
+            x.transpose(0, 1)
+                .and_then(|t| t.unsqueeze(0))
+                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision heads", e))
+        };
+        Ok((heads(q)?, heads(k)?, heads(v)?))
+    }
+
+    fn forward(&self, hidden_states: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, Error> {
+        let seq_len = hidden_states.dim(0).map_err(|e| {
+            candle_to_ocr_processing(
+                crate::error::ProcessingStage::TensorOperation,
+                "GLM-OCR: vision attention seq_len",
+                e,
+            )
+        })?;
+        let qkv = linear_forward(&self.qkv, hidden_states)
+            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision qkv forward", e))?;
+        let qkv = qkv
+            .reshape((seq_len, 3, self.num_heads, self.head_dim))
+            .map_err(|e| {
+                candle_to_ocr_processing(
+                    crate::error::ProcessingStage::TensorOperation,
+                    "GLM-OCR: vision qkv reshape",
+                    e,
+                )
+            })?;
+
+        let (q, k, v) = self.project_heads(&qkv, cos, sin)?;
         let attend = || -> candle_core::Result<Tensor> {
             use crate::runtime::attention::{
                 VISION_CHUNKED_ATTN_CHUNK_SIZE, VISION_CHUNKED_ATTN_SEQ_THRESHOLD,
                 chunked_vision_attention, flash_attention, scaled_dot_product_attention,
                 vision_attention,
             };
-            let heads = |x: Tensor| x.transpose(0, 1)?.unsqueeze(0);
-            let (q, k, v) = (heads(q)?, heads(k)?, heads(v)?);
             if q.device().is_metal() {
                 let chunk = if seq_len <= VISION_CHUNKED_ATTN_SEQ_THRESHOLD {
                     seq_len.max(1)
@@ -232,23 +255,9 @@ impl GlmOcrVisionAttention {
         };
         let attn =
             attend().map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision attention", e))?;
-        let attn = attn
-            .transpose(1, 2)
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "GLM-OCR: vision attn transpose",
-                    e,
-                )
-            })?
-            .reshape((seq_len, self.num_heads * self.head_dim))
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "GLM-OCR: vision attn reshape",
-                    e,
-                )
-            })?;
+        let attn =
+            crate::runtime::tensor::merge_heads(&attn, (seq_len, self.num_heads * self.head_dim))
+                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision merge heads", e))?;
 
         linear_forward(&self.proj, &attn)
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision proj forward", e))
@@ -289,17 +298,9 @@ impl GlmOcrVisionBlock {
             .forward(hidden_states)
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision norm1 forward", e))?;
         let attn_out = self.attn.forward(&normed, cos, sin)?;
-        let hidden_states = (hidden_states + attn_out).map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "GLM-OCR: vision residual add",
-                e,
-            )
-        })?;
-        let normed = self
-            .norm2
-            .forward(&hidden_states)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision norm2 forward", e))?;
+        let (hidden_states, normed) =
+            crate::runtime::layers::add_rms_norm(hidden_states, &attn_out, &self.norm2)
+                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision residual and norm2", e))?;
         let mlp_out = self
             .mlp
             .forward_with_activation(&normed, self.mlp_act)

@@ -162,27 +162,48 @@ impl VisionAttention {
         })
     }
 
-    fn forward(
+    fn project_heads(
         &self,
         hidden_states: &Tensor,
         rope_emb: Option<(&Tensor, &Tensor)>,
-    ) -> Result<Tensor, Error> {
-        let (b, seq, embed_dim) = hidden_states
+    ) -> Result<(Tensor, Tensor, Tensor), Error> {
+        let (b, seq, _) = hidden_states
             .dims3()
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision attn dims3", e))?;
-
-        let [q, k, v] = self
-            .qkv
-            .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision QKV", e))?;
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision projection shape", e))?;
         let shape = (b, seq, self.num_heads, self.head_dim);
-        let reshape = |x: Tensor| {
-            x.reshape(shape)
-                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision QKV reshape", e))
+        let project = || -> candle_core::Result<[Tensor; 3]> {
+            let [q, k, v] = self.qkv.forward(hidden_states)?;
+            Ok([q.reshape(shape)?, k.reshape(shape)?, v.reshape(shape)?])
         };
-        let q = reshape(q)?;
-        let k = reshape(k)?;
-        let v = reshape(v)?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let (q, k, v) = if hidden_states.device().is_metal() {
+            let packed = self
+                .qkv
+                .forward_packed(hidden_states)
+                .and_then(|t| t.reshape((b, seq, 3, self.num_heads, self.head_dim)))
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision packed QKV", e))?;
+            if let Some(result) = crate::runtime::metal::ops::try_pack_qkv(&packed, rope_emb, None)
+            {
+                return result
+                    .and_then(crate::runtime::tensor::unpack_vision_heads)
+                    .map_err(|e| {
+                        candle_to_ocr_inference(self.model_name, "vision packed heads", e)
+                    });
+            }
+            let part = |i| {
+                packed
+                    .i((.., .., i, .., ..))
+                    .map_err(|e| candle_to_ocr_inference(self.model_name, "vision QKV slice", e))
+            };
+            (part(0usize)?, part(1usize)?, part(2usize)?)
+        } else {
+            let [q, k, v] =
+                project().map_err(|e| candle_to_ocr_inference(self.model_name, "vision QKV", e))?;
+            (q, k, v)
+        };
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        let [q, k, v] =
+            project().map_err(|e| candle_to_ocr_inference(self.model_name, "vision QKV", e))?;
         let (q, k) = if let Some((cos, sin)) = rope_emb {
             // (seq, head_dim) -> (1, seq, 1, head_dim)
             let layout = |table: &Tensor| {
@@ -199,7 +220,19 @@ impl VisionAttention {
             x.transpose(1, 2)
                 .map_err(|e| candle_to_ocr_inference(self.model_name, "vision attention heads", e))
         };
-        let (q, k, v) = (heads(q)?, heads(k)?, heads(v)?);
+        Ok((heads(q)?, heads(k)?, heads(v)?))
+    }
+
+    fn forward(
+        &self,
+        hidden_states: &Tensor,
+        rope_emb: Option<(&Tensor, &Tensor)>,
+    ) -> Result<Tensor, Error> {
+        let (b, seq, embed_dim) = hidden_states
+            .dims3()
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision attn dims3", e))?;
+
+        let (q, k, v) = self.project_heads(hidden_states, rope_emb)?;
         // Tiled Metal SDPA consumes the transposed views directly. Above the
         // threshold the released eager path rounds scores and probabilities
         // in the model dtype; substituting full SDPA changes those outputs.
@@ -208,10 +241,7 @@ impl VisionAttention {
                 crate::runtime::attention::try_fused_sdpa(&q, &k, &v, None, self.scale, false)
                     .map_err(|e| candle_to_ocr_inference(self.model_name, "vision fused sdpa", e))?
         {
-            let attn_output = fused
-                .transpose(1, 2)
-                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out transpose", e))?
-                .reshape((b, seq, embed_dim))
+            let attn_output = crate::runtime::tensor::merge_heads(&fused, (b, seq, embed_dim))
                 .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out reshape", e))?;
             return linear_forward(&self.out_proj, &attn_output)
                 .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out_proj", e));
@@ -298,10 +328,7 @@ impl VisionAttention {
                 .map_err(|e| candle_to_ocr_inference(self.model_name, "vision av concat", e))?
         };
 
-        let attn_output = attn_output
-            .transpose(1, 2)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out transpose", e))?
-            .reshape((b, seq, embed_dim))
+        let attn_output = crate::runtime::tensor::merge_heads(&attn_output, (b, seq, embed_dim))
             .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out reshape", e))?;
 
         linear_forward(&self.out_proj, &attn_output)

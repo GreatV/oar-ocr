@@ -241,8 +241,9 @@ impl RepVggBlock {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
-        let y = self.conv.forward(x).infer("repvgg convolution")?;
-        self.activation.apply(&y)
+        self.conv
+            .forward_with_act(x, self.activation)
+            .infer("repvgg convolution")
     }
 }
 
