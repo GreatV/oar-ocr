@@ -12,6 +12,7 @@
 use crate::error::Error;
 use crate::runtime::attention::scaled_dot_product_attention;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
+use crate::runtime::layers::{add_channel_bias, linear_forward};
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use crate::runtime::metal::deep_encoder as metal_sam;
 use candle_core::{DType, Device, IndexOp, Tensor};
@@ -72,33 +73,6 @@ impl<T: Clone> PositionTableCache<T> {
         });
         Ok(value)
     }
-}
-
-// Candle's general strided broadcast is expensive for a channel bias over a
-// large spatial grid. Keep the same GEMM and its model-dtype rounding point.
-fn add_channel_bias(x: &Tensor, bias: &Tensor) -> candle_core::Result<Tensor> {
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    if metal_sam::supported(x)
-        && u32::try_from(x.elem_count()).is_ok()
-        && bias.is_contiguous()
-        && bias.dtype() == x.dtype()
-        && bias.dims() == [x.dim(candle_core::D::Minus1)?]
-        && u32::try_from(bias.elem_count()).is_ok()
-    {
-        return x.apply_op2_no_bwd(bias, &metal_sam::ChannelBias);
-    }
-    x.broadcast_add(bias)
-}
-
-fn vision_linear(layer: &Linear, x: &Tensor) -> candle_core::Result<Tensor> {
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    if metal_sam::supported(x)
-        && let Some(bias) = layer.bias()
-    {
-        let product = Linear::new(layer.weight().clone(), None).forward(x)?;
-        return add_channel_bias(&product, bias);
-    }
-    layer.forward(x)
 }
 
 fn quick_gelu(xs: &Tensor) -> Result<Tensor, Error> {
@@ -351,7 +325,7 @@ impl SamAttention {
         let seq = h * w;
         let nh = batch * self.heads;
         let d = self.head_dim;
-        let qkv = vision_linear(&self.qkv, &x.reshape((batch * seq, width))?)?
+        let qkv = linear_forward(&self.qkv, &x.reshape((batch * seq, width))?)?
             .reshape((batch, seq, 3, self.heads, d))?;
         let tables = || {
             self.relative_tables
@@ -363,7 +337,7 @@ impl SamAttention {
         if d == 64 && (1..=4096).contains(&seq) && nh > 0 && metal_sam::supported(&qkv) {
             let (rh, rw) = tables()?;
             let output = metal_sam::sam_attention(&qkv, &rh, &rw, h, w)?;
-            return Ok(vision_linear(&self.proj, &output)?);
+            return Ok(linear_forward(&self.proj, &output)?);
         }
         let project = |part| {
             qkv.narrow(2, part, 1)?
@@ -510,10 +484,10 @@ impl SamBlock {
             .norm2
             .forward(&x)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM norm2", e))?;
-        let hidden = vision_linear(&self.mlp_lin1, &normed)
+        let hidden = linear_forward(&self.mlp_lin1, &normed)
             .and_then(|h| h.gelu_erf())
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM mlp", e))?;
-        let out = vision_linear(&self.mlp_lin2, &hidden)
+        let out = linear_forward(&self.mlp_lin2, &hidden)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM mlp out", e))?;
         (x + out).map_err(|e| {
             candle_to_ocr_processing(
@@ -891,7 +865,7 @@ impl ClipBlock {
             .norm1
             .forward(x)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "CLIP norm1", e))?;
-        let qkv = vision_linear(&self.qkv, &normed)
+        let qkv = linear_forward(&self.qkv, &normed)
             .and_then(|qkv| qkv.reshape((batch, seq, 3, self.heads, self.head_dim)))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "CLIP qkv", e))?;
         let q = qkv.i((.., .., 0, .., ..))?;
@@ -900,7 +874,7 @@ impl ClipBlock {
         let attn = clip_attention(&q, &k, &v)?;
         let attn = attn
             .reshape((batch, seq, width))
-            .and_then(|a| vision_linear(&self.out_proj, &a))
+            .and_then(|a| linear_forward(&self.out_proj, &a))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "CLIP out_proj", e))?;
         let x = (x + attn).map_err(|e| {
             candle_to_ocr_processing(
@@ -913,10 +887,10 @@ impl ClipBlock {
             .norm2
             .forward(&x)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "CLIP norm2", e))?;
-        let hidden = vision_linear(&self.fc1, &normed)
+        let hidden = linear_forward(&self.fc1, &normed)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "CLIP fc1", e))?;
         let hidden = quick_gelu(&hidden)?;
-        let out = vision_linear(&self.fc2, &hidden)
+        let out = linear_forward(&self.fc2, &hidden)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "CLIP fc2", e))?;
         (x + out).map_err(|e| {
             candle_to_ocr_processing(
@@ -1120,7 +1094,7 @@ impl DeepEncoder {
         let vision_e = vision_e.i((.., 1.., ..))?;
         let sam_e = sam_e.flatten(2, 3)?.transpose(1, 2)?.contiguous()?;
         let concat = Tensor::cat(&[&vision_e, &sam_e], 2)?.contiguous()?;
-        vision_linear(&self.projector, &concat)
+        linear_forward(&self.projector, &concat)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision projector", e))
     }
 }

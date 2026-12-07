@@ -140,3 +140,18 @@ INSTANTIATE(add_rms_norm, ushort, bf16)
 INSTANTIATE(rotary_f32, half, f16)
 INSTANTIATE(rotary_f32, ushort, bf16)
 INSTANTIATE(rotary_f32, float, f32)
+
+// One thread per contiguous output. GEMMs have a trailing channel axis,
+// while NCHW convolutions repeat each channel bias over one spatial plane.
+template<typename T>
+kernel void vision_add_bias(device const T* x, device const T* bias, device T* out,
+                            constant uint* shape, uint i [[thread_position_in_grid]]) {
+    if (i >= shape[0]) return;
+    uint channel = (shape[2] == 1 ? i : i / shape[2]) % shape[1];
+    out[i] = from_f32<T>(to_f32(x[i]) + to_f32(bias[channel]));
+}
+#define CHANNEL_BIAS(T, S) \
+template [[host_name("vision_add_bias_" #S)]] kernel void vision_add_bias<T>(device const T*, device const T*, device T*, constant uint*, uint);
+CHANNEL_BIAS(ushort, bf16)
+CHANNEL_BIAS(half, f16)
+CHANNEL_BIAS(float, f32)

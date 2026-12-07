@@ -3,6 +3,38 @@
 use candle_core::{D, Result, Tensor};
 use candle_nn::{BatchNorm, Conv2d, Conv2dConfig, Linear, Module, ModuleT, VarBuilder};
 
+/// Add a bias along the last dimension of a projection.
+pub(crate) fn add_channel_bias(x: &Tensor, bias: &Tensor) -> Result<Tensor> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if let Some(result) = super::metal::ops::try_channel_bias(x, bias, x.rank().saturating_sub(1)) {
+        return result;
+    }
+    x.broadcast_add(bias)
+}
+
+/// Preserve the GEMM and its model-dtype rounding before adding the Metal bias.
+pub(crate) fn linear_forward(layer: &Linear, x: &Tensor) -> Result<Tensor> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if x.device().is_metal()
+        && let Some(bias) = layer.bias()
+    {
+        let product = if x.elem_count() == 0 && matches!(x.rank(), 3 | 4) {
+            // Candle's batched Linear infers the output width by dividing by
+            // the number of rows. Supply it explicitly for an empty batch.
+            let (width, leading) = x.dims().split_last().unwrap();
+            let mut output = leading.to_vec();
+            output.push(layer.weight().dim(0)?);
+            x.reshape((leading.iter().product::<usize>(), *width))?
+                .matmul(&layer.weight().t()?)?
+                .reshape(output)?
+        } else {
+            Linear::new(layer.weight().clone(), None).forward(x)?
+        };
+        return add_channel_bias(&product, bias);
+    }
+    layer.forward(x)
+}
+
 #[derive(Debug)]
 pub(crate) struct ConvNormRelu {
     conv: Conv2d,
@@ -116,7 +148,7 @@ impl<const N: usize> ParallelLinear<N> {
                 }
             }
             Self::Packed { linear, widths } => {
-                let packed = linear.forward(x)?;
+                let packed = linear_forward(linear, x)?;
                 let mut offset = 0;
                 for (slot, &width) in output.iter_mut().zip(widths) {
                     *slot = Some(packed.narrow(D::Minus1, offset, width)?);
@@ -176,7 +208,7 @@ impl SwiGluMlp {
 
     pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let [gate, up] = self.gate_up.forward(x)?;
-        self.down_proj.forward(&silu_mul(&gate, &up)?)
+        linear_forward(&self.down_proj, &silu_mul(&gate, &up)?)
     }
 
     pub(crate) fn forward_with_activation(
@@ -188,7 +220,7 @@ impl SwiGluMlp {
             return self.forward(x);
         }
         let [gate, up] = self.gate_up.forward(x)?;
-        self.down_proj.forward(&(gate.apply(&act)? * up)?)
+        linear_forward(&self.down_proj, &(gate.apply(&act)? * up)?)
     }
 
     /// Runs row-chunked on non-CUDA devices when `(rows, intermediate)` would
@@ -269,6 +301,79 @@ pub(crate) fn residual_rms_norm(
 mod tests {
     use super::*;
     use candle_core::{DType, Device};
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_channel_bias_and_linear_match_eager() -> Result<()> {
+        use crate::runtime::metal::offset_fixture;
+
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let values = |t: &Tensor| {
+            t.to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_dtype(DType::F32)?
+                .to_vec1::<f32>()
+        };
+        for dtype in [DType::BF16, DType::F16, DType::F32] {
+            let fixture =
+                |shape: &[usize]| offset_fixture(shape, dtype, |i| (i % 17) as f32 / 8. - 1.);
+            let bias = fixture(&[5])?;
+            let metal_bias = bias.to_device(&device)?;
+            let weight = fixture(&[5, 4])?;
+            let layer = Linear::new(weight.to_device(&device)?, Some(metal_bias.clone()));
+            let packed = ParallelLinear::from_fused(layer.clone(), [3, 2]);
+            for leading in [&[7][..], &[2, 3], &[2, 3, 2]] {
+                let shape = |width| [leading, &[width]].concat();
+                let x = fixture(&shape(5))?;
+                let mx = x.to_device(&device)?;
+                assert_eq!(mx.layout().start_offset(), 1);
+                assert_eq!(metal_bias.layout().start_offset(), 1);
+                assert_eq!(
+                    values(&add_channel_bias(&mx, &metal_bias)?)?,
+                    values(&x.broadcast_add(&bias)?)?
+                );
+
+                let x = fixture(&shape(4))?.to_device(&device)?;
+                let expected = layer.forward(&x)?;
+                let actual = linear_forward(&layer, &x)?;
+                assert_eq!(actual.dims(), shape(5));
+                assert_eq!(values(&actual)?, values(&expected)?);
+                let [a, b] = packed.forward(&x)?;
+                assert_eq!(
+                    values(&Tensor::cat(&[a, b], D::Minus1)?)?,
+                    values(&expected)?
+                );
+            }
+            for shape in [&[0, 5][..], &[2, 0, 5], &[0, 2, 3, 5], &[2, 3, 0]] {
+                let x = Tensor::zeros(shape, dtype, &device)?;
+                let b = Tensor::zeros(*shape.last().unwrap(), dtype, &device)?;
+                assert_eq!(add_channel_bias(&x, &b)?.dims(), shape);
+            }
+            for shape in [&[0, 4][..], &[2, 0, 4], &[0, 2, 3, 4]] {
+                let x = Tensor::zeros(shape, dtype, &device)?;
+                let mut expected = shape.to_vec();
+                *expected.last_mut().unwrap() = 5;
+                assert_eq!(linear_forward(&layer, &x)?.dims(), expected);
+            }
+            let zero_inner = Linear::new(
+                Tensor::zeros((5, 0), dtype, &device)?,
+                Some(metal_bias.clone()),
+            );
+            let x = Tensor::zeros((2, 3, 0), dtype, &device)?;
+            assert_eq!(
+                values(&linear_forward(&zero_inner, &x)?)?,
+                values(&metal_bias.broadcast_as((2, 3, 5))?)?
+            );
+            let strided = fixture(&[5, 7])?.to_device(&device)?.t()?;
+            assert_eq!(
+                values(&add_channel_bias(&strided, &metal_bias)?)?,
+                values(&strided.broadcast_add(&metal_bias)?)?
+            );
+        }
+        device.synchronize()
+    }
 
     #[test]
     fn packed_projection_slices_match_individual_linears() -> Result<()> {

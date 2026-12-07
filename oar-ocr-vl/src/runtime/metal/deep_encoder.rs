@@ -38,54 +38,6 @@ fn simd_pipeline(
     Ok(pipe)
 }
 
-pub(crate) struct ChannelBias;
-
-impl CustomOp2 for ChannelBias {
-    fn name(&self) -> &'static str {
-        "metal-channel-bias"
-    }
-    fn cpu_fwd(
-        &self,
-        _: &CpuStorage,
-        _: &Layout,
-        _: &CpuStorage,
-        _: &Layout,
-    ) -> Result<(CpuStorage, Shape)> {
-        candle_core::bail!("channel bias requires Metal")
-    }
-    fn metal_fwd(
-        &self,
-        x: &MetalStorage,
-        l: &Layout,
-        bias: &MetalStorage,
-        bl: &Layout,
-    ) -> Result<(MetalStorage, Shape)> {
-        let width = l.shape().dim(candle_core::D::Minus1)?;
-        if !l.is_contiguous()
-            || !bl.is_contiguous()
-            || bl.dims() != [width]
-            || x.dtype() != bias.dtype()
-        {
-            candle_core::bail!("invalid Metal channel bias layout");
-        }
-        let name = match x.dtype() {
-            DType::BF16 => "vision_add_bias_bf16",
-            DType::F16 => "vision_add_bias_f16",
-            other => candle_core::bail!("unsupported channel bias dtype {other:?}"),
-        };
-        let pipe = load_pipeline(x.device(), file!(), SOURCE, name)?;
-        let count = l.shape().elem_count();
-        dispatch(
-            &pipe,
-            [(x, l), (bias, bl)],
-            &[u32::try_from(count)?, u32::try_from(width)?],
-            x.dtype(),
-            l.shape().clone(),
-            Grid::Linear(count),
-        )
-    }
-}
-
 struct CopyRows {
     name: &'static str,
     shape: Shape,
@@ -374,32 +326,6 @@ mod tests {
             .max_all()?
             .to_scalar::<f32>()?;
         assert!(max <= tol, "max error {max}, limit {tol}");
-        Ok(())
-    }
-
-    #[test]
-    fn channel_bias_matches_eager_for_offset_and_empty_tensors() -> Result<()> {
-        let Ok(dev) = Device::new_metal(0) else {
-            return Ok(());
-        };
-        for ty in [DType::BF16, DType::F16] {
-            for shape in [[2, 40, 40, 17], [1, 64, 64, 3], [1, 1, 1, 1]] {
-                let x = fixture(&shape, ty, 13)?;
-                let b = fixture(shape[3], ty, 83)?;
-                let gx = x.to_device(&dev)?;
-                let gb = b.to_device(&dev)?;
-                let got = gx.apply_op2_no_bwd(&gb, &ChannelBias)?;
-                let cpu = x
-                    .to_dtype(DType::F32)?
-                    .broadcast_add(&b.to_dtype(DType::F32)?)?
-                    .to_dtype(ty)?;
-                close(&got, &cpu, 0.)?;
-                close(&got, &gx.broadcast_add(&gb)?.to_device(&Device::Cpu)?, 0.)?;
-            }
-            let x = Tensor::zeros((2, 0), ty, &dev)?;
-            let b = Tensor::zeros(0, ty, &dev)?;
-            assert_eq!(x.apply_op2_no_bwd(&b, &ChannelBias)?.dims(), [2, 0]);
-        }
         Ok(())
     }
 

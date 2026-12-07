@@ -1,10 +1,11 @@
 use crate::attention::{
-    VISION_CHUNKED_ATTN_CHUNK_SIZE, VISION_CHUNKED_ATTN_SEQ_THRESHOLD, chunked_vision_attention,
-    scaled_dot_product_attention,
+    VISION_CHUNKED_ATTN_CHUNK_SIZE, VISION_CHUNKED_ATTN_SEQ_THRESHOLD,
+    scaled_dot_product_attention, vision_attention,
 };
 use crate::backbones::patch_merger::{MergerKeys, SpatialPatchMerger};
 use crate::error::Error;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
+use crate::runtime::layers::linear_forward;
 use crate::runtime::tensor::{
     VisionRotaryEmbedding, merge_grouped_positions, vision_qkv_rotary, vision_rotary_cos_sin,
 };
@@ -204,9 +205,7 @@ impl VisionAttention {
         let seq_len = hidden_states
             .dim(0)
             .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision hidden_states dim", e))?;
-        let qkv = self
-            .qkv
-            .forward(hidden_states)
+        let qkv = linear_forward(&self.qkv, hidden_states)
             .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision qkv", e))?;
         let qkv = qkv
             .reshape((seq_len, 3, self.num_heads, self.head_dim))
@@ -217,7 +216,7 @@ impl VisionAttention {
             .dim(2)
             .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision q dim", e))?;
         let attn = if seq_len > VISION_CHUNKED_ATTN_SEQ_THRESHOLD {
-            chunked_vision_attention(&q, &k, &v, self.scale, VISION_CHUNKED_ATTN_CHUNK_SIZE)
+            vision_attention(&q, &k, &v, self.scale, VISION_CHUNKED_ATTN_CHUNK_SIZE)
                 .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision attention", e))?
         } else {
             scaled_dot_product_attention(&q, &k, &v, None, self.scale, false)
@@ -228,8 +227,7 @@ impl VisionAttention {
             .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision attn transpose", e))?
             .reshape((seq_len, self.num_heads * self.head_dim))
             .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision attn reshape", e))?;
-        self.proj
-            .forward(&attn)
+        linear_forward(&self.proj, &attn)
             .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision proj", e))
     }
 }
@@ -253,13 +251,10 @@ impl VisionMlp {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
-        let x = self
-            .fc1
-            .forward(xs)
+        let x = linear_forward(&self.fc1, xs)
             .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision fc1", e))?;
         let x = self.act.forward(&x)?;
-        self.fc2
-            .forward(&x)
+        linear_forward(&self.fc2, &x)
             .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision fc2", e))
     }
 }

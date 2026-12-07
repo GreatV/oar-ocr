@@ -1,4 +1,4 @@
-//! Fused half-precision transformer operations for Metal inference.
+//! Fused tensor operations for Metal inference.
 
 use super::{Grid, dispatch, load_pipeline};
 use candle_core::backend::BackendStorage;
@@ -24,6 +24,70 @@ fn half_pipeline(
 
 fn is_metal_half(x: &Tensor) -> bool {
     x.device().is_metal() && matches!(x.dtype(), DType::F16 | DType::BF16)
+}
+
+struct ChannelBias {
+    kernel: &'static str,
+    params: [u32; 3],
+}
+
+impl CustomOp2 for ChannelBias {
+    fn name(&self) -> &'static str {
+        "metal-channel-bias"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("channel bias requires Metal")
+    }
+
+    fn metal_fwd(
+        &self,
+        x: &MetalStorage,
+        layout: &Layout,
+        bias: &MetalStorage,
+        bias_layout: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        let pipe = load_pipeline(x.device(), file!(), SOURCE, self.kernel)?;
+        dispatch(
+            &pipe,
+            [(x, layout), (bias, bias_layout)],
+            &self.params,
+            x.dtype(),
+            layout.shape().clone(),
+            Grid::Linear(layout.shape().elem_count()),
+        )
+    }
+}
+
+pub(crate) fn try_channel_bias(x: &Tensor, bias: &Tensor, axis: usize) -> Option<Result<Tensor>> {
+    let (&width, trailing) = x.dims().get(axis..)?.split_first()?;
+    if !x.device().is_metal()
+        || !x.is_contiguous()
+        || !bias.is_contiguous()
+        || bias.dims() != [width]
+        || bias.dtype() != x.dtype()
+    {
+        return None;
+    }
+    let kernel = match x.dtype() {
+        DType::BF16 => "vision_add_bias_bf16",
+        DType::F16 => "vision_add_bias_f16",
+        DType::F32 => "vision_add_bias_f32",
+        _ => return None,
+    };
+    let inner = trailing.iter().try_fold(1usize, |a, &b| a.checked_mul(b))?;
+    let params = [
+        x.elem_count().try_into().ok()?,
+        width.try_into().ok()?,
+        inner.try_into().ok()?,
+    ];
+    Some(x.apply_op2_no_bwd(bias, &ChannelBias { kernel, params }))
 }
 
 pub(crate) enum GeluMetal {
@@ -350,6 +414,50 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn metal_channel_bias_matches_eager_over_spatial_grids() -> Result<()> {
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        for dtype in [DType::BF16, DType::F16, DType::F32] {
+            for shape in [[2, 40, 40, 17], [1, 64, 64, 3], [1, 1, 1, 1]] {
+                let x = fixture(&shape, dtype, &device, |i| {
+                    ((i * 131) % 401) as f32 / 53. - 3.
+                })?;
+                let b = fixture(shape[3], dtype, &device, |i| (i as f32 - 8.) / 17.)?;
+                let actual = layers::add_channel_bias(&x, &b)?;
+                assert_close(&actual, &x.broadcast_add(&b)?, 0.)?;
+                let cpu = |t: &Tensor| t.to_device(&Device::Cpu)?.to_dtype(DType::F32);
+                assert_close(
+                    &actual,
+                    &cpu(&x)?.broadcast_add(&cpu(&b)?)?.to_dtype(dtype)?,
+                    0.,
+                )?;
+            }
+        }
+        device.synchronize()
+    }
+
+    #[test]
+    fn metal_nchw_bias_preserves_channel_and_batch_order() -> Result<()> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let bias = fixture(5, DType::F32, &dev, |i| i as f32 / 7.)?;
+        for shape in [[2, 5, 7, 11], [0, 5, 7, 11], [2, 5, 0, 11]] {
+            let x = fixture(&shape, DType::F32, &dev, |i| (i % 29) as f32 / 11.)?;
+            let actual = try_channel_bias(&x, &bias, 1).unwrap()?;
+            assert_eq!(actual.dims(), shape);
+            if actual.elem_count() > 0 {
+                let expected = x
+                    .to_device(&Device::Cpu)?
+                    .broadcast_add(&bias.to_device(&Device::Cpu)?.reshape((1, 5, 1, 1))?)?;
+                assert_close(&actual, &expected, 0.)?;
+            }
+        }
+        dev.synchronize()
     }
 
     #[test]
