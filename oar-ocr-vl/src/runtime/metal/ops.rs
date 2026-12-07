@@ -26,11 +26,17 @@ fn is_metal_half(x: &Tensor) -> bool {
     x.device().is_metal() && matches!(x.dtype(), DType::F16 | DType::BF16)
 }
 
-pub(crate) struct GeluTanhMetal;
+pub(crate) enum GeluMetal {
+    Tanh,
+    Quick,
+}
 
-impl CustomOp1 for GeluTanhMetal {
+impl CustomOp1 for GeluMetal {
     fn name(&self) -> &'static str {
-        "metal-gelu-tanh"
+        match self {
+            Self::Tanh => "metal-gelu-tanh",
+            Self::Quick => "metal-quick-gelu",
+        }
     }
 
     fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
@@ -43,7 +49,11 @@ impl CustomOp1 for GeluTanhMetal {
         }
         let shape = layout.shape();
         let count = u32::try_from(shape.elem_count())?;
-        let pipeline = half_pipeline(x, "gelu_tanh_bf16", "gelu_tanh_f16")?;
+        let (bf16, f16) = match self {
+            Self::Tanh => ("gelu_tanh_bf16", "gelu_tanh_f16"),
+            Self::Quick => ("quick_gelu_bf16", "quick_gelu_f16"),
+        };
+        let pipeline = half_pipeline(x, bf16, f16)?;
         dispatch(
             &pipeline,
             [(x, layout)],

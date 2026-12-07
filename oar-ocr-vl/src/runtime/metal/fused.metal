@@ -106,6 +106,31 @@ kernel void rotary_f32(device const T* x [[buffer(0)]], device const float* cos 
 
 #define INSTANTIATE(func, type, suffix) \
     template [[host_name(#func "_" #suffix)]] [[kernel]] decltype(func<type>) func<type>;
+// Keep the rounding of the separate affine, sigmoid and multiply. Candle's
+// sigmoid evaluates the exponential and denominator in half for F16.
+inline half quick_gelu_value(half x) {
+    #pragma clang fp reassociate(off) contract(off)
+    half scaled = half(float(x) * 1.702f);
+    half exponential = half(fast::exp(-float(scaled)));
+    half denominator = half(1.0f + float(exponential));
+    half sigmoid = half(precise::divide(1.0f, float(denominator)));
+    return x * sigmoid;
+}
+
+inline ushort quick_gelu_value(ushort raw) {
+    float x = to_f32(raw);
+    float scaled = to_f32(f32_to_bf16(x * 1.702f));
+    float sigmoid = fast::divide(1.0f, 1.0f + fast::exp(-scaled));
+    return f32_to_bf16(x * to_f32(f32_to_bf16(sigmoid)));
+}
+
+template<typename T>
+kernel void quick_gelu(device const T* src, device T* dst, constant uint& count,
+                       uint i [[thread_position_in_grid]]) {
+    if (i < count) dst[i] = quick_gelu_value(src[i]);
+}
+INSTANTIATE(quick_gelu, half, f16)
+INSTANTIATE(quick_gelu, ushort, bf16)
 INSTANTIATE(gelu_tanh, half, f16)
 INSTANTIATE(gelu_tanh, ushort, bf16)
 INSTANTIATE(silu_mul, half, f16)

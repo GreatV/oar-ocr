@@ -1,17 +1,14 @@
 //! Device-resident routing and active-expert projections for DeepSeek-V2.
 use super::load_pipeline;
+pub(crate) use super::supports_apple7 as supported;
 use candle_core::{
     DType, MetalDevice, MetalStorage, Result, Shape, Storage, Tensor, op::BackpropOp,
 };
 use candle_metal_kernels::metal::ComputePipeline;
-use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLGPUFamily, MTLSize};
+use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLSize};
 
 const SOURCE: &str = concat!(include_str!("half.metal"), include_str!("moe.metal"));
 const SIMD_WIDTH: usize = 32;
-
-pub(crate) fn supported(device: &candle_core::Device) -> bool {
-    matches!(device, candle_core::Device::Metal(dev) if dev.metal_device().as_ref().supportsFamily(MTLGPUFamily::Apple7))
-}
 
 fn output(device: &MetalDevice, shape: impl Into<Shape>, dtype: DType) -> Result<Tensor> {
     let shape = shape.into();

@@ -1,13 +1,14 @@
 //! Runtime compilation and dispatch for the VL Metal custom ops.
 
+pub(crate) mod deep_encoder;
 pub(crate) mod moe;
 pub(crate) mod ops;
 
 use candle_core::backend::BackendStorage;
 use candle_core::metal_backend::{DeviceId, MetalError};
-use candle_core::{DType, Layout, MetalDevice, MetalStorage, Result, Shape};
+use candle_core::{DType, Device, Layout, MetalDevice, MetalStorage, Result, Shape};
 use candle_metal_kernels::metal::{ComputePipeline, Library};
-use objc2_metal::MTLSize;
+use objc2_metal::{MTLDevice, MTLGPUFamily, MTLSize};
 use std::collections::{HashMap, hash_map::Entry};
 use std::sync::{Mutex, OnceLock};
 
@@ -17,6 +18,10 @@ struct CompiledSource {
 }
 
 type Libraries = HashMap<(DeviceId, &'static str), CompiledSource>;
+
+pub(crate) fn supports_apple7(device: &Device) -> bool {
+    matches!(device, Device::Metal(dev) if dev.metal_device().as_ref().supportsFamily(MTLGPUFamily::Apple7))
+}
 
 pub(crate) fn load_pipeline(
     device: &MetalDevice,
@@ -78,27 +83,29 @@ pub(crate) fn dispatch<P, const N: usize>(
 ) -> Result<(MetalStorage, Shape)> {
     let device = inputs[0].0.device();
     let elements = shape.elem_count();
-    let width = match grid {
-        Grid::Linear(count) => count,
-        Grid::Threadgroups { width, .. } => width,
+    // Metal kernels use uint coordinates for both threads and threadgroups.
+    let (groups, rows, threads) = match grid {
+        Grid::Linear(count) => {
+            u32::try_from(count)?;
+            let threads = pipeline.max_total_threads_per_threadgroup().clamp(1, 256);
+            (count.div_ceil(threads), 1, threads)
+        }
+        Grid::Threadgroups {
+            width,
+            height: rows,
+            threads,
+        } => {
+            u32::try_from(width)?;
+            u32::try_from(rows)?;
+            (width, rows, threads)
+        }
     };
-    // Both the linear thread index and the cooperative group index are MSL uints.
-    u32::try_from(width)?;
     let output = MetalStorage::new(
         device.new_buffer(elements, dtype, "VL custom op")?,
         device.clone(),
         elements,
         dtype,
     );
-    let (groups, rows, threads) = match grid {
-        Grid::Linear(_) => {
-            let threads = pipeline.max_total_threads_per_threadgroup().clamp(1, 256);
-            (width.div_ceil(threads), 1, threads)
-        }
-        Grid::Threadgroups {
-            height, threads, ..
-        } => (width, height, threads),
-    };
     if elements == 0 || groups == 0 || rows == 0 {
         return Ok((output, shape));
     }
@@ -142,7 +149,6 @@ pub(crate) fn offset_fixture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_core::Device;
 
     #[test]
     fn metal_linear_dispatch_respects_pipeline_limit_and_empty_outputs() -> Result<()> {
@@ -187,9 +193,9 @@ mod tests {
                 );
             }
         }
-        // A nonempty output exercises the grid guard independently of the shape.
-        for (width, height) in [(0, 1), (1, 0)] {
-            let (_, shape) = dispatch(
+        // A nonempty output exercises the grid bounds independently of the shape.
+        let dispatch_grid = |width, height| {
+            dispatch(
                 &pipeline,
                 [(&input, &layout); 3],
                 &1u32,
@@ -200,8 +206,15 @@ mod tests {
                     height,
                     threads: 1,
                 },
-            )?;
+            )
+        };
+        for (width, height) in [(0, 1), (1, 0)] {
+            let (_, shape) = dispatch_grid(width, height)?;
             assert_eq!(shape.dims(), &[1]);
+        }
+        let oversized = u32::MAX as usize + 1;
+        for (width, height) in [(oversized, 0), (0, oversized)] {
+            assert!(dispatch_grid(width, height).is_err());
         }
         device.synchronize()
     }
