@@ -3,15 +3,15 @@
 //! Candle runs a grouped convolution as one im2col + GEMM per group, so a
 //! depthwise convolution over `C` channels costs `C` launches, and a 1x1
 //! convolution still goes through im2col. [`FastConv2d`] wraps a loaded
-//! [`Conv2d`] and runs depthwise convolutions as one direct op (CPU with
-//! rayon, CUDA with `dw_conv2d.cu`) and 1x1 convolutions as one matmul;
-//! every other configuration, dtype or device uses the wrapped convolution.
+//! [`Conv2d`] and runs depthwise convolutions as one direct op on CPU, CUDA,
+//! and macOS Metal, and 1x1 convolutions as one matmul.
+//! Other configurations, dtypes and devices use the wrapped convolution.
 
 use super::err::infer_err;
 use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::cuda::CUDA_KERNEL_MODULE;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
 use candle_core::backend::BackendStorage;
 use candle_core::{CpuStorage, CustomOp3, DType, Layout, Module, Result, Shape, Tensor};
 use candle_nn::Conv2d;
@@ -123,7 +123,10 @@ impl Module for FastConv2d {
                 padding,
             } if x.dtype() == DType::F32
                 && weight.dtype() == DType::F32
-                && (x.device().is_cpu() || x.device().is_cuda()) =>
+                && (x.device().is_cpu()
+                    || x.device().is_cuda()
+                    || (cfg!(all(feature = "metal", target_os = "macos"))
+                        && x.device().is_metal())) =>
             {
                 let (batch, channels, height, width) = x.dims4()?;
                 let out = |size: usize| {
@@ -251,6 +254,61 @@ impl CustomOp3 for DepthwiseConv {
         Ok((CpuStorage::F32(output), self.shape()))
     }
 
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn metal_fwd(
+        &self,
+        x: &candle_core::MetalStorage,
+        x_layout: &Layout,
+        weight: &candle_core::MetalStorage,
+        weight_layout: &Layout,
+        bias: &candle_core::MetalStorage,
+        bias_layout: &Layout,
+    ) -> Result<(candle_core::MetalStorage, Shape)> {
+        use crate::runtime::metal::{Grid, dispatch_f32, load_pipeline};
+
+        self.validate(x_layout, weight_layout, bias_layout)?;
+        if [x, weight, bias].iter().any(|s| s.dtype() != DType::F32) {
+            candle_core::bail!("depthwise convolution requires F32 input, weight and bias")
+        }
+        #[repr(C)]
+        struct Params {
+            count: u32,
+            channels: u32,
+            height: u32,
+            width: u32,
+            out_h: u32,
+            out_w: u32,
+            kernel: u32,
+            stride: u32,
+            padding: u32,
+        }
+        let shape = self.shape();
+        let params = Params {
+            count: shape.elem_count().try_into()?,
+            channels: self.channels.try_into()?,
+            height: self.height.try_into()?,
+            width: self.width.try_into()?,
+            out_h: self.out_h.try_into()?,
+            out_w: self.out_w.try_into()?,
+            kernel: self.kernel.try_into()?,
+            stride: self.stride.try_into()?,
+            padding: self.padding.try_into()?,
+        };
+        let pipeline = load_pipeline(
+            x.device(),
+            file!(),
+            include_str!("dw_conv2d.metal"),
+            "depthwise_conv2d_f32",
+        )?;
+        dispatch_f32(
+            &pipeline,
+            [(x, x_layout), (weight, weight_layout), (bias, bias_layout)],
+            &params,
+            shape,
+            Grid::Linear,
+        )
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -365,6 +423,56 @@ mod tests {
     #[test]
     fn fast_convolutions_match_candle() -> Result<()> {
         check(&Device::Cpu)
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_depthwise_matches_cpu_and_candle_with_and_without_bias() -> Result<()> {
+        use crate::runtime::metal::offset_fixture;
+
+        let Ok(metal) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let channels = 5;
+        let x = offset_fixture((2, channels, 9, 11), DType::F32, |i| {
+            (i % 29) as f32 / 29. - 0.5
+        })?;
+        let mx = x.to_device(&metal)?;
+        let bias = offset_fixture(channels, DType::F32, |i| i as f32 / 7.)?;
+        for (k, stride, padding) in [(3, 1, 0), (3, 2, 1), (5, 1, 2), (5, 2, 0)] {
+            let weight = offset_fixture((channels, 1, k, k), DType::F32, |i| {
+                (i % 17) as f32 / 17. - 0.5
+            })?;
+            let cfg = Conv2dConfig {
+                groups: channels,
+                padding,
+                stride,
+                ..Default::default()
+            };
+            for bias in [None, Some(&bias)] {
+                let cpu_conv = Conv2d::new(weight.clone(), bias.cloned(), cfg);
+                let metal_conv = Conv2d::new(
+                    weight.to_device(&metal)?,
+                    bias.map(|b| b.to_device(&metal)).transpose()?,
+                    cfg,
+                );
+                let fast = FastConv2d::new(metal_conv.clone()).unwrap();
+                assert!(matches!(fast.path, Path::Depthwise { .. }));
+                let actual = fast.forward(&mx)?.to_device(&Device::Cpu)?;
+                for expected in [
+                    cpu_conv.forward(&x)?,
+                    FastConv2d::new(cpu_conv).unwrap().forward(&x)?,
+                    metal_conv.forward(&mx)?.to_device(&Device::Cpu)?,
+                ] {
+                    let error = (&actual - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                    assert!(
+                        error < 1e-5,
+                        "k={k} stride={stride} padding={padding} error={error}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "cuda")]

@@ -11,8 +11,10 @@ pub(super) mod cuda;
 
 #[cfg(feature = "cuda")]
 use crate::runtime::cuda::CUDA_KERNEL_MODULE;
+#[cfg(test)]
+use candle_core::D;
 use candle_core::backend::BackendStorage;
-use candle_core::{CpuStorage, CustomOp3, D, DType, Layout, Result, Shape, Tensor};
+use candle_core::{CpuStorage, CustomOp3, DType, Layout, Result, Shape, Tensor};
 
 #[cfg(feature = "cuda")]
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/oar_vl_kernels.ptx"));
@@ -235,6 +237,61 @@ impl CustomOp3 for GatedDeltaRule {
         ))
     }
 
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn metal_fwd(
+        &self,
+        qkv: &candle_core::MetalStorage,
+        qkv_layout: &Layout,
+        gate_beta: &candle_core::MetalStorage,
+        gate_beta_layout: &Layout,
+        initial_state: &candle_core::MetalStorage,
+        state_layout: &Layout,
+    ) -> Result<(candle_core::MetalStorage, Shape)> {
+        use crate::runtime::metal::{Grid, dispatch_f32, load_pipeline};
+
+        self.validate_layouts(qkv_layout, gate_beta_layout, state_layout)?;
+        if gate_beta.dtype() != DType::F32 || initial_state.dtype() != DType::F32 {
+            candle_core::bail!("gated delta rule requires F32 gates and state")
+        }
+        let tiled = self.head_dim == 128;
+        let name = match (tiled, qkv.dtype()) {
+            (true, DType::F32) => "gd_tiled_f32",
+            (true, DType::F16) => "gd_tiled_f16",
+            (true, DType::BF16) => "gd_tiled_bf16",
+            (false, DType::F32) => "gd_general_f32",
+            (false, DType::F16) => "gd_general_f16",
+            (false, DType::BF16) => "gd_general_bf16",
+            (_, dtype) => candle_core::bail!("gated delta rule does not support {dtype:?} QKV"),
+        };
+        let pipeline = load_pipeline(
+            qkv.device(),
+            file!(),
+            include_str!("gated_delta.metal"),
+            name,
+        )?;
+        let params: [u32; 4] = [
+            self.batch.try_into()?,
+            self.sequence.try_into()?,
+            self.heads.try_into()?,
+            self.head_dim.try_into()?,
+        ];
+        dispatch_f32(
+            &pipeline,
+            [
+                (qkv, qkv_layout),
+                (gate_beta, gate_beta_layout),
+                (initial_state, state_layout),
+            ],
+            &params,
+            Shape::from_dims(&[self.packed_len()]),
+            Grid::Threadgroups {
+                width: self.batch * self.heads,
+                height: if tiled { 8 } else { 1 },
+                threads: 128,
+            },
+        )
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -390,19 +447,13 @@ fn validate_inputs(
 /// The returned core output is `[B, S, H, D]` in the original QKV dtype. The
 /// returned final state is `[B, H, D, D]` in F32. Q and K are L2-normalized
 /// with epsilon `1e-6`; Q additionally receives the `1/sqrt(D)` attention
-/// scale. CPU and CUDA use the packed-output [`CustomOp3`] above. Metal uses a
-/// portable Candle tensor recurrence because Candle custom ops have no Metal
-/// implementation here.
+/// scale. The packed-output [`CustomOp3`] runs the recurrence on the input device.
 pub(crate) fn gated_delta_rule(
     qkv: &Tensor,
     gate_beta: &Tensor,
     initial_state: &Tensor,
 ) -> Result<(Tensor, Tensor)> {
     let op = validate_inputs(qkv, gate_beta, initial_state)?;
-    if qkv.device().is_metal() {
-        return tensor_recurrent(qkv, gate_beta, initial_state, op);
-    }
-
     let qkv = qkv.contiguous()?;
     let gate_beta = gate_beta.contiguous()?;
     let initial_state = initial_state.contiguous()?;
@@ -420,6 +471,7 @@ pub(crate) fn gated_delta_rule(
     Ok((core, final_state))
 }
 
+#[cfg(test)]
 fn tensor_recurrent(
     qkv: &Tensor,
     gate_beta: &Tensor,
@@ -485,6 +537,50 @@ mod tests {
     const S: usize = 3;
     const H: usize = 1;
     const D_HEAD: usize = 2;
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "release-mode Metal microbenchmark"]
+    fn benchmark_metal_gated_delta_prefill() -> Result<()> {
+        let device = Device::new_metal(0)?;
+        let (seq, heads, dim) = (512, 16, 128);
+        let qkv = (0..seq * heads * 3 * dim)
+            .map(|i| ((i * 37 % 257) as f32 - 128.) / 128.)
+            .collect::<Vec<_>>();
+        let qkv = Tensor::from_vec(qkv, (1, seq, heads, 3 * dim), &device)?.to_dtype(DType::F16)?;
+        let gates = Tensor::from_vec(
+            [-0.1f32, 0.5].repeat(seq * heads),
+            (1, seq, heads, 2),
+            &device,
+        )?;
+        let state = Tensor::zeros((1, heads, dim, dim), DType::F32, &device)?;
+        device.synchronize()?;
+        for i in 0..6 {
+            let start = std::time::Instant::now();
+            let outputs = gated_delta_rule(&qkv, &gates, &state)?;
+            device.synchronize()?;
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            std::hint::black_box(outputs);
+            if i > 0 {
+                println!("GDN prefill sample {i}: {ms:.6} ms");
+            }
+        }
+        let op = validate_inputs(&qkv, &gates, &state)?;
+        let (core, final_state) = gated_delta_rule(&qkv, &gates, &state)?;
+        let (reference_core, reference_state) = tensor_recurrent(&qkv, &gates, &state, op)?;
+        for (name, actual, reference, tolerance) in [
+            ("core", core, reference_core, 1e-3),
+            ("state", final_state, reference_state, 1e-5),
+        ] {
+            let error = (actual.to_dtype(DType::F32)? - reference.to_dtype(DType::F32)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            println!("GDN prefill {name} max absolute error {error:e}");
+            assert!(error <= tolerance);
+        }
+        Ok(())
+    }
 
     fn inputs(device: &Device, dtype: DType) -> Result<(Tensor, Tensor, Tensor)> {
         let qkv = [
@@ -623,6 +719,61 @@ mod tests {
                 &expected.1,
                 state_tolerance,
             )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_prefill_and_decode_match_cpu_and_tensor_recurrence() -> Result<()> {
+        use crate::runtime::metal::offset_fixture;
+
+        let Ok(metal) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let (batch, heads) = (2, 3);
+        for dim in [4, 8, 16, 31, 64, 128, 256, 257] {
+            for dtype in [DType::F32, DType::F16, DType::BF16] {
+                let mut cpu_state = offset_fixture((batch, heads, dim, dim), DType::F32, |i| {
+                    ((i * 13 % 251) as f32 - 125.) / 500.
+                })?;
+                let mut state = cpu_state.to_device(&metal)?;
+                let mut reference_state = state.clone();
+                for seq in [5, 1] {
+                    let qkv = offset_fixture((batch, seq, heads, 3 * dim), dtype, |i| {
+                        let value = ((i * 37 % 257) as f32 - 128.) / 256.;
+                        match i / dim {
+                            0 => 0.0,          // zero query
+                            1 => value * 1e-4, // key norm dominated by epsilon
+                            _ => value,
+                        }
+                    })?;
+                    let gates = offset_fixture((batch, seq, heads, 2), DType::F32, |i| {
+                        if i % 2 == 0 {
+                            -0.03 * (1 + i % 17) as f32
+                        } else {
+                            (1 + i % 7) as f32 / 8.
+                        }
+                    })?;
+                    let (cpu_out, next_cpu) = gated_delta_rule(&qkv, &gates, &cpu_state)?;
+                    let qkv = qkv.to_device(&metal)?;
+                    let gates = gates.to_device(&metal)?;
+                    let op = validate_inputs(&qkv, &gates, &reference_state)?;
+                    let (reference, next_ref) =
+                        tensor_recurrent(&qkv, &gates, &reference_state, op)?;
+                    let (out, next) = gated_delta_rule(&qkv, &gates, &state)?;
+                    assert_eq!(out.dims(), &[batch, seq, heads, dim]);
+                    assert_eq!(out.dtype(), dtype);
+                    assert_eq!(next.dims(), &[batch, heads, dim, dim]);
+                    assert_eq!(next.dtype(), DType::F32);
+                    let tol = if dtype == DType::F32 { 1e-5 } else { 1e-3 };
+                    assert_close(&out, &cpu_out, tol)?;
+                    assert_close(&out, &reference, tol)?;
+                    assert_close(&next, &next_cpu, 1e-5)?;
+                    assert_close(&next, &next_ref, 1e-5)?;
+                    (state, cpu_state, reference_state) = (next, next_cpu, next_ref);
+                }
+            }
         }
         Ok(())
     }

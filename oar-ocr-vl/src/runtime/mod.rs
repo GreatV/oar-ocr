@@ -13,6 +13,9 @@ pub(crate) mod trace;
 #[cfg(feature = "cuda")]
 pub(crate) mod cuda;
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) mod metal;
+
 pub(crate) mod layers;
 pub(crate) mod mtp;
 
