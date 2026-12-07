@@ -1,5 +1,6 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <math.h>
 #include <math_constants.h>
 #include <stdint.h>
 
@@ -100,8 +101,8 @@ extern "C" __global__ void append_paged_kv_bf16(
   }
 }
 
-// Match Candle's separate BF16 SiLU and multiply kernels, including the BF16
-// rounding after every SiLU arithmetic operation and before multiplication.
+// Candle 0.11.1 evaluates usilu_bf16 in F32 and rounds once to BF16.
+// Its bmul_bf16 then multiplies the rounded activation in BF16.
 extern "C" __global__ void silu_mul_bf16(
     const __nv_bfloat16* gate,
     const __nv_bfloat16* up,
@@ -118,12 +119,8 @@ extern "C" __global__ void silu_mul_bf16(
   const uint32_t col = index - row * ncols;
   const uint32_t gate_index = row * gate_row_stride + col;
   const uint32_t up_index = row * up_row_stride + col;
-  const __nv_bfloat16 one = __float2bfloat16_rn(1.0f);
-  const __nv_bfloat16 gate_value = gate[gate_index];
-  const __nv_bfloat16 negative = -gate_value;
-  const __nv_bfloat16 exponential = hexp(negative);
-  const __nv_bfloat16 denominator = one + exponential;
-  const __nv_bfloat16 activated = gate_value / denominator;
+  const float gate_f = __bfloat162float(gate[gate_index]);
+  const __nv_bfloat16 activated = __float2bfloat16(gate_f / (1.0f + expf(-gate_f)));
   output[index] = activated * up[up_index];
 }
 
