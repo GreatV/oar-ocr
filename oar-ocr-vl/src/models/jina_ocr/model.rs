@@ -33,9 +33,10 @@ use crate::runtime::attention::{
 };
 use crate::runtime::checkpoint::collect_safetensors;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
+use crate::runtime::layers::LinearLayer;
 use crate::runtime::sampling::{argmax_token, select_greedy_token_masked, top3};
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{Linear, Module, VarBuilder, linear_no_bias};
+use candle_nn::{Module, VarBuilder, linear_no_bias};
 use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -114,7 +115,7 @@ pub struct JinaOcr {
     text: DeepSeekV2TextModel,
     vision: DeepEncoder,
     mtp: Option<JinaOcrMtp>,
-    lm_head: Linear,
+    lm_head: LinearLayer,
     image_newline: Tensor,
     view_separator: Tensor,
     image_token_id: u32,
@@ -153,7 +154,7 @@ impl JinaOcr {
         runtime: crate::RuntimeConfig,
         options: JinaOcrLoadOptions,
     ) -> Result<Self, Error> {
-        let (device, dtype) = runtime.resolve();
+        let (device, dtype, quant) = runtime.resolve_all();
         let model_dir = model_dir.as_ref();
         let cfg = JinaOcrConfig::from_path(model_dir.join("config.json"))?;
         let processor_cfg =
@@ -175,9 +176,10 @@ impl JinaOcr {
         };
         let (sam_cfg, clip_cfg) = cfg.vision_configs()?;
         let vision = DeepEncoder::load(&sam_cfg, &clip_cfg, cfg.text.hidden_size, vb.pp("model"))?;
-        let text = DeepSeekV2TextModel::load(&cfg.text, vb.pp("model"))?;
+        let text = DeepSeekV2TextModel::load(&cfg.text, vb.pp("model"), quant)?;
         let lm_head = linear_no_bias(cfg.text.hidden_size, cfg.text.vocab_size, vb.pp("lm_head"))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load lm_head", e))?;
+        let lm_head = LinearLayer::for_lm_head(lm_head, quant)?;
         let image_newline = vb
             .pp("model")
             .get(cfg.text.hidden_size, "image_newline")
@@ -198,8 +200,9 @@ impl JinaOcr {
                 &cfg.text,
                 text.token_embedding_weight(),
                 text.final_norm_weight(),
-                lm_head.weight().clone(),
+                lm_head.clone(),
                 vb,
+                quant,
             )?)
         } else {
             None
@@ -769,7 +772,7 @@ impl Default for AdaptiveSpec {
 pub(crate) struct GreedyEngine<'a> {
     pub(crate) model_name: &'static str,
     pub(crate) text: &'a DeepSeekV2TextModel,
-    pub(crate) lm_head: &'a Linear,
+    pub(crate) lm_head: &'a LinearLayer,
     pub(crate) mtp: Option<&'a JinaOcrMtp>,
     pub(crate) eos_token_ids: &'a [u32],
     pub(crate) device: &'a Device,
@@ -1699,7 +1702,7 @@ mod tests {
         struct TinyModel {
             text: DeepSeekV2TextModel,
             mtp: Option<JinaOcrMtp>,
-            lm_head: Linear,
+            lm_head: LinearLayer,
             eos: Vec<u32>,
         }
 
@@ -1707,20 +1710,22 @@ mod tests {
             let device = Device::Cpu;
             let cfg = tiny_config();
             let vb = random_varbuilder(&cfg, &device, with_mtp);
-            let text = DeepSeekV2TextModel::load(&cfg, vb.pp("model")).unwrap();
-            let lm_head = Linear::new(
+            let text =
+                DeepSeekV2TextModel::load(&cfg, vb.pp("model"), crate::Quantization::None).unwrap();
+            let lm_head = LinearLayer::Dense(candle_nn::Linear::new(
                 vb.get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
                     .unwrap(),
                 None,
-            );
+            ));
             let mtp = if with_mtp {
                 Some(
                     JinaOcrMtp::load(
                         &cfg,
                         text.token_embedding_weight(),
                         text.final_norm_weight(),
-                        lm_head.weight().clone(),
+                        lm_head.clone(),
                         vb.clone(),
+                        crate::Quantization::None,
                     )
                     .unwrap(),
                 )
@@ -1854,18 +1859,21 @@ mod tests {
             let cfg = tiny_config();
             let vb = random_varbuilder_typed(&cfg, &device, true, DType::BF16);
             let build = || {
-                let text = DeepSeekV2TextModel::load(&cfg, vb.pp("model")).unwrap();
-                let lm_head = Linear::new(
+                let text =
+                    DeepSeekV2TextModel::load(&cfg, vb.pp("model"), crate::Quantization::None)
+                        .unwrap();
+                let lm_head = LinearLayer::Dense(candle_nn::Linear::new(
                     vb.get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")
                         .unwrap(),
                     None,
-                );
+                ));
                 let mtp = JinaOcrMtp::load(
                     &cfg,
                     text.token_embedding_weight(),
                     text.final_norm_weight(),
-                    lm_head.weight().clone(),
+                    lm_head.clone(),
                     vb.clone(),
+                    crate::Quantization::None,
                 )
                 .unwrap();
                 TinyModel {

@@ -15,6 +15,7 @@ use crate::runtime::checkpoint::{
 };
 use crate::runtime::errors::candle_to_ocr_inference;
 use crate::runtime::image::{torch_bicubic_aa_resize, torchvision_normalization};
+use crate::runtime::layers::LinearLayer;
 use crate::runtime::sampling::argmax_token;
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Activation, Linear, Module, RmsNorm, VarBuilder, linear_no_bias, rms_norm};
@@ -332,7 +333,7 @@ pub(crate) struct PixtralQwen3 {
     vision_cfg: PixtralVisionConfig,
     projector: Projector,
     text: Qwen2VlTextModel,
-    lm_head: Linear,
+    lm_head: LinearLayer,
     // Must stay the last field: the decode graph holds a clone of the tied LM head, so this guard
     // drops last and drains CUDA errors its free may stash (see CudaGraphDrainGuard).
     #[cfg(feature = "cuda")]
@@ -341,7 +342,7 @@ pub(crate) struct PixtralQwen3 {
 
 impl PixtralQwen3 {
     pub(crate) fn load(model_dir: &Path, runtime: crate::RuntimeConfig) -> Result<Self, Error> {
-        let (device, dtype) = runtime.resolve();
+        let (device, dtype, quant) = runtime.resolve_all();
         let cfg: Config =
             load_json_config(model_dir.join("config.json"), MODEL_NAME, "config.json")?;
         cfg.validate()?;
@@ -422,7 +423,7 @@ impl PixtralQwen3 {
             })
         })()
         .map_err(err("load projector"))?;
-        let text = Qwen2VlTextModel::load(&cfg.text(), vb.pp("language_model").pp("model"))?;
+        let text = Qwen2VlTextModel::load(&cfg.text(), vb.pp("language_model").pp("model"), quant)?;
         let lm_head = if cfg.text_config.tie_word_embeddings {
             Linear::new(text.token_embedding_weight(), None)
         } else {
@@ -433,6 +434,7 @@ impl PixtralQwen3 {
             )
             .map_err(err("load lm_head"))?
         };
+        let lm_head = LinearLayer::for_lm_head(lm_head, quant)?;
         #[cfg(feature = "cuda")]
         let drain_guard = crate::runtime::decoder_graph::CudaGraphDrainGuard::new(&device);
         Ok(Self {

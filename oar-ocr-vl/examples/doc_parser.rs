@@ -126,6 +126,10 @@ enum ModelName {
     about = "Unified external-layout DocParser - supports PaddleOCR-VL, PaddleOCR-VL-1.5/1.6/1.8, GLM-OCR, TeleOCR, jina-ocr-v1, WeVisDoc, and VenusOCR"
 )]
 struct Args {
+    /// Decoder weight quantization (none, q8 or q4).
+    #[arg(long, default_value = "none")]
+    quantization: oar_ocr_vl::Quantization,
+
     /// Recognition model to use
     #[arg(short = 'n', long, value_enum, default_value = "paddleocr-vl-1.8")]
     model_name: ModelName,
@@ -217,12 +221,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Loading PP-DocLayout...");
     let layout = PpDocLayoutSource::from_dir(&args.layout_dir, device.clone())?;
-    run_model(layout, device, options, &existing_images, &args)
+    let runtime = oar_ocr_vl::RuntimeConfig::new(device).with_quantization(args.quantization);
+    run_model(layout, runtime, options, &existing_images, &args)
 }
 
 fn run_model<L: LayoutSource>(
     layout: L,
-    device: candle_core::Device,
+    runtime: oar_ocr_vl::RuntimeConfig,
     options: DocParserOptions,
     existing_images: &[PathBuf],
     args: &Args,
@@ -237,7 +242,7 @@ fn run_model<L: LayoutSource>(
         | ModelName::PaddleOcrVl18 => {
             info!("Loading PaddleOCR-VL model...");
             let load_start = Instant::now();
-            let vl = PaddleOcrVl::from_dir(&args.model_dir, device)?;
+            let vl = PaddleOcrVl::from_dir_with_runtime(&args.model_dir, runtime)?;
             info!(
                 "PaddleOCR-VL loaded in {:.2}ms",
                 load_start.elapsed().as_secs_f64() * 1000.0
@@ -251,7 +256,7 @@ fn run_model<L: LayoutSource>(
         ModelName::GlmOcr => {
             info!("Loading GLM-OCR model...");
             let load_start = Instant::now();
-            let model = GlmOcr::from_dir(&args.model_dir, device)?;
+            let model = GlmOcr::from_dir_with_runtime(&args.model_dir, runtime)?;
             info!(
                 "GLM-OCR loaded in {:.2}ms",
                 load_start.elapsed().as_secs_f64() * 1000.0
@@ -265,7 +270,7 @@ fn run_model<L: LayoutSource>(
         ModelName::TeleOcr => {
             info!("Loading TeleOCR model...");
             let load_start = Instant::now();
-            let model = TeleOcr::from_dir(&args.model_dir, device)?;
+            let model = TeleOcr::from_dir_with_runtime(&args.model_dir, runtime)?;
             info!(
                 "TeleOCR loaded in {:.2}ms",
                 load_start.elapsed().as_secs_f64() * 1000.0
@@ -279,7 +284,7 @@ fn run_model<L: LayoutSource>(
         ModelName::JinaOcr => {
             info!("Loading jina-ocr-v1 model...");
             let load_start = Instant::now();
-            let model = JinaOcr::from_dir(&args.model_dir, device)?;
+            let model = JinaOcr::from_dir_with_runtime(&args.model_dir, runtime)?;
             info!(
                 "jina-ocr-v1 loaded in {:.2}ms",
                 load_start.elapsed().as_secs_f64() * 1000.0
@@ -293,7 +298,7 @@ fn run_model<L: LayoutSource>(
         ModelName::WeVisDoc => {
             info!("Loading WeVisDoc model...");
             let load_start = Instant::now();
-            let model = WeVisDoc::from_dir(&args.model_dir, device)?;
+            let model = WeVisDoc::from_dir_with_runtime(&args.model_dir, runtime)?;
             info!(
                 "WeVisDoc loaded in {:.2}ms",
                 load_start.elapsed().as_secs_f64() * 1000.0
@@ -307,7 +312,7 @@ fn run_model<L: LayoutSource>(
         ModelName::VenusOcr => {
             info!("Loading VenusOCR model...");
             let load_start = Instant::now();
-            let model = VenusOcr::from_dir(&args.model_dir, device)?;
+            let model = VenusOcr::from_dir_with_runtime(&args.model_dir, runtime)?;
             info!(
                 "VenusOCR loaded in {:.2}ms",
                 load_start.elapsed().as_secs_f64() * 1000.0

@@ -15,6 +15,7 @@ use super::infer;
 use crate::Error;
 use crate::backbones::deepseek_v2::FeedForward;
 use crate::runtime::cache::TrimmableKvCache;
+use crate::runtime::layers::{LinearLayer, ParallelLinear};
 use candle_core::{D, DType, Device, Tensor};
 use candle_nn::{
     Embedding, Linear, Module, RmsNorm, VarBuilder, embedding, linear_no_bias, rms_norm,
@@ -479,7 +480,7 @@ impl Default for LayerCache {
 
 struct Attention {
     qkv: crate::runtime::layers::ParallelLinear<3>,
-    o_proj: Linear,
+    o_proj: LinearLayer,
     router: Router,
     heads: usize,
     head_dim: usize,
@@ -487,16 +488,23 @@ struct Attention {
 }
 
 impl Attention {
-    fn load(config: &UnlimitedOcrConfig, layer: usize, vb: VarBuilder) -> Result<Self, Error> {
+    fn load(
+        config: &UnlimitedOcrConfig,
+        layer: usize,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         let text = &config.text;
         let heads = text.num_attention_heads;
         let head_dim = text.head_dim()?;
         let width = heads * head_dim;
-        let proj = |name: &str, i, o| linear_no_bias(i, o, vb.pp(name)).map_err(infer);
+        let proj =
+            |name: &str, i, o| LinearLayer::load_no_bias(i, o, quant, vb.pp(name)).map_err(infer);
         Ok(Self {
-            qkv: crate::runtime::layers::ParallelLinear::load(
+            qkv: ParallelLinear::load_quantized(
                 text.hidden_size,
                 [("q_proj", width), ("k_proj", width), ("v_proj", width)],
+                quant,
                 vb.clone(),
             )
             .map_err(infer)?,
@@ -760,7 +768,7 @@ pub(super) struct DashDecoder {
     embed_tokens: Embedding,
     layers: Vec<Layer>,
     norm: RmsNorm,
-    lm_head: Linear,
+    lm_head: LinearLayer,
     rope: PageRope,
     params: RouterParams,
     image_token_id: u32,
@@ -770,7 +778,11 @@ pub(super) struct DashDecoder {
 
 impl DashDecoder {
     /// `vb` is the checkpoint root.
-    pub fn load(config: &UnlimitedOcrConfig, vb: VarBuilder) -> Result<Self, Error> {
+    pub fn load(
+        config: &UnlimitedOcrConfig,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         let text = &config.text;
         let sparse = &config.sparse_attention_config;
         let model = vb.pp("model");
@@ -781,9 +793,9 @@ impl DashDecoder {
                 let vb = model.pp(format!("layers.{index}"));
                 Ok(Layer {
                     input_layernorm: norm(vb.pp("input_layernorm"))?,
-                    attention: Attention::load(config, index, vb.pp("self_attn"))?,
+                    attention: Attention::load(config, index, vb.pp("self_attn"), quant)?,
                     post_attention_layernorm: norm(vb.pp("post_attention_layernorm"))?,
-                    mlp: FeedForward::load(text, index, vb)?,
+                    mlp: FeedForward::load(text, index, vb, quant)?,
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
@@ -792,8 +804,11 @@ impl DashDecoder {
                 .map_err(infer)?,
             layers,
             norm: norm(model.pp("norm"))?,
-            lm_head: linear_no_bias(text.hidden_size, text.vocab_size, vb.pp("lm_head"))
-                .map_err(infer)?,
+            lm_head: LinearLayer::for_lm_head(
+                linear_no_bias(text.hidden_size, text.vocab_size, vb.pp("lm_head"))
+                    .map_err(infer)?,
+                quant,
+            )?,
             rope: PageRope::new(config, text.head_dim()?),
             params: RouterParams {
                 block_size: sparse.sparse_block_size,
@@ -873,7 +888,7 @@ impl DashDecoder {
         position: usize,
         state: &mut PageState,
     ) -> Result<Tensor, Error> {
-        let device = self.lm_head.weight().device();
+        let device = self.embed_tokens.embeddings().device();
         let (coords, query_page) = state.advance(token, self.page_token_id);
         let (cos, sin) = self.rope.tables(&[coords], device, self.dtype)?;
         let mut hidden = Tensor::new(&[[token]], device)

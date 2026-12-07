@@ -41,7 +41,11 @@ fn encoder_and_latent_decoder_match_python_reference() -> candle_core::Result<()
     assert_close(&vision.forward(&pixels, 4, 4)?, &reference.vision);
 
     let config = &reference.config.text_config;
-    let text = TextModel::load(config, vb.pp("model.language_model"))?;
+    let text = TextModel::load(
+        config,
+        vb.pp("model.language_model"),
+        crate::Quantization::None,
+    )?;
     let head = linear_no_bias(config.hidden_size, config.vocab_size, vb.pp("lm_head"))?;
     let embeds = Tensor::from_vec(reference.embeddings, (1, 7, 8), &device)?;
     let full = head.forward(&text.forward(&embeds, 0)?)?;

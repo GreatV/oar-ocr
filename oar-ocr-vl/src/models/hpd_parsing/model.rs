@@ -252,7 +252,7 @@ impl HpdParsing {
         model_dir: impl AsRef<Path>,
         runtime: crate::RuntimeConfig,
     ) -> Result<Self, Error> {
-        let (device, dtype) = runtime.resolve();
+        let (device, dtype, quant) = runtime.resolve_all();
         let model_dir = model_dir.as_ref();
         let cfg = HpdParsingConfig::from_path(model_dir.join("config.json"))?;
         let tokenizer =
@@ -274,7 +274,7 @@ impl HpdParsing {
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load safetensors", e))?
         };
         let vision = HpdVisionModel::load(&cfg, vb.clone())?;
-        let text = SdarModel::load(&cfg.llm_config, vb.pp("language_model"), dtype)?;
+        let text = SdarModel::load(&cfg.llm_config, vb.pp("language_model"), dtype, quant)?;
         let mtp = MtpHead::load(&cfg.llm_config, vb.pp("language_model.mtp"))?;
         let mut stop_token_ids = vec![im_end, cfg.eos_token_id];
         stop_token_ids.sort_unstable();

@@ -22,7 +22,7 @@ use crate::error::Error;
 use crate::runtime::attention::CausalMaskCache;
 use crate::runtime::cache::TrimmableKvCache;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
-use crate::runtime::layers::{ParallelLinear, SwiGluMlp, residual_rms_norm};
+use crate::runtime::layers::{LinearLayer, ParallelLinear, SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::{RotaryTables, rope_native};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::{
@@ -350,7 +350,7 @@ impl SdarKvCache {
 #[derive(Debug)]
 struct SdarAttention {
     qkv: ParallelLinear<3>,
-    o_proj: Linear,
+    o_proj: LinearLayer,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
     num_heads: usize,
@@ -360,7 +360,7 @@ struct SdarAttention {
 }
 
 impl SdarAttention {
-    fn load(cfg: &SdarConfig, vb: VarBuilder) -> Result<Self, Error> {
+    fn load(cfg: &SdarConfig, vb: VarBuilder, quant: crate::Quantization) -> Result<Self, Error> {
         if !cfg
             .num_attention_heads
             .is_multiple_of(cfg.num_key_value_heads)
@@ -375,14 +375,20 @@ impl SdarAttention {
         let head_dim = cfg.head_dim()?;
         let q_dim = cfg.num_attention_heads * head_dim;
         let kv_dim = cfg.num_key_value_heads * head_dim;
-        let qkv = ParallelLinear::load_with_bias(
+        let qkv = ParallelLinear::load_with_bias_quantized(
             cfg.hidden_size,
             [("q_proj", q_dim), ("k_proj", kv_dim), ("v_proj", kv_dim)],
             cfg.attention_bias,
+            quant,
             vb.clone(),
         )?;
-        let o_proj =
-            candle_nn::linear_b(q_dim, cfg.hidden_size, cfg.attention_bias, vb.pp("o_proj"))?;
+        let o_proj = LinearLayer::load_b(
+            q_dim,
+            cfg.hidden_size,
+            cfg.attention_bias,
+            quant,
+            vb.pp("o_proj"),
+        )?;
         let q_norm = rms_norm(head_dim, cfg.rms_norm_eps, vb.pp("q_norm"))
             .map_err(|e| candle_to_ocr_inference("SDAR", "load q_norm", e))?;
         let k_norm = rms_norm(head_dim, cfg.rms_norm_eps, vb.pp("k_norm"))
@@ -601,7 +607,7 @@ pub(crate) struct SdarLayer {
 }
 
 impl SdarLayer {
-    fn load(cfg: &SdarConfig, vb: VarBuilder) -> Result<Self, Error> {
+    fn load(cfg: &SdarConfig, vb: VarBuilder, quant: crate::Quantization) -> Result<Self, Error> {
         let input_layernorm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))
             .map_err(|e| candle_to_ocr_inference("SDAR", "load input_layernorm", e))?;
         let post_attention_layernorm = rms_norm(
@@ -610,9 +616,10 @@ impl SdarLayer {
             vb.pp("post_attention_layernorm"),
         )
         .map_err(|e| candle_to_ocr_inference("SDAR", "load post_attn_ln", e))?;
-        let self_attn = SdarAttention::load(cfg, vb.pp("self_attn"))?;
-        let mlp = SwiGluMlp::load(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp"))
-            .map_err(|e| candle_to_ocr_inference("SDAR", "load mlp", e))?;
+        let self_attn = SdarAttention::load(cfg, vb.pp("self_attn"), quant)?;
+        let mlp =
+            SwiGluMlp::load_quantized(cfg.hidden_size, cfg.intermediate_size, quant, vb.pp("mlp"))
+                .map_err(|e| candle_to_ocr_inference("SDAR", "load mlp", e))?;
         Ok(Self {
             input_layernorm,
             self_attn,
@@ -636,7 +643,9 @@ pub struct SdarModel {
     embed_tokens: Embedding,
     layers: Vec<SdarLayer>,
     norm: RmsNorm,
-    lm_head: Linear,
+    lm_head: LinearLayer,
+    #[cfg(feature = "cuda")]
+    quantization: crate::Quantization,
     rotary: RotaryEmbedding,
     dtype: DType,
     device: Device,
@@ -646,13 +655,22 @@ pub struct SdarModel {
 impl SdarModel {
     /// `vb` should point at `language_model` (so `vb.pp("model")` is the
     /// decoder and `vb.pp("lm_head")` the output projection).
-    pub fn load(cfg: &SdarConfig, vb: VarBuilder, dtype: DType) -> Result<Self, Error> {
+    pub fn load(
+        cfg: &SdarConfig,
+        vb: VarBuilder,
+        dtype: DType,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         let model_vb = vb.pp("model");
         let embed_tokens = embedding(cfg.vocab_size, cfg.hidden_size, model_vb.pp("embed_tokens"))
             .map_err(|e| candle_to_ocr_inference("SDAR", "load embed_tokens", e))?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
-            layers.push(SdarLayer::load(cfg, model_vb.pp(format!("layers.{i}")))?);
+            layers.push(SdarLayer::load(
+                cfg,
+                model_vb.pp(format!("layers.{i}")),
+                quant,
+            )?);
         }
         let norm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, model_vb.pp("norm"))
             .map_err(|e| candle_to_ocr_inference("SDAR", "load norm", e))?;
@@ -668,7 +686,9 @@ impl SdarModel {
             embed_tokens,
             layers,
             norm,
-            lm_head,
+            #[cfg(feature = "cuda")]
+            quantization: quant,
+            lm_head: LinearLayer::for_lm_head(lm_head, quant)?,
             rotary,
             dtype,
             device: vb.device().clone(),
@@ -687,7 +707,10 @@ impl SdarModel {
             slots::{SlotDecoder, SlotGraph},
         };
         const LIMIT: usize = 16384;
-        if !self.supports_slots() || prompt.saturating_add(budget) > LIMIT {
+        if self.quantization != crate::Quantization::None
+            || !self.supports_slots()
+            || prompt.saturating_add(budget) > LIMIT
+        {
             return Ok(false);
         }
         let Some(cap) = decoder_cache_capacity(prompt, budget, LIMIT) else {
@@ -697,7 +720,12 @@ impl SdarModel {
             if let Some(old) = graph.take() {
                 old.dispose();
             }
-            *graph = Some(SlotGraph::capture(self, 1, cap, &self.lm_head)?);
+            *graph = Some(SlotGraph::capture(
+                self,
+                1,
+                cap,
+                self.lm_head.graph_linear()?,
+            )?);
         }
         Ok(true)
     }
@@ -930,6 +958,7 @@ mod tests {
             &cfg,
             VarBuilder::from_varmap(&vars, DType::F32, &device),
             DType::F32,
+            crate::Quantization::None,
         )?;
         let weights = vars
             .data()
@@ -942,6 +971,7 @@ mod tests {
             &cfg,
             VarBuilder::from_tensors(weights, DType::BF16, &device),
             DType::BF16,
+            crate::Quantization::None,
         )?;
         let token = |logits: &Tensor| -> candle_core::Result<u32> {
             logits

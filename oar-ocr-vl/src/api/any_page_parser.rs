@@ -331,6 +331,8 @@ impl FromStr for AnyPageParserModel {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct AnyPageParserLoadOptions {
+    /// Decoder weight storage policy.
+    pub quantization: crate::Quantization,
     /// PP-DocLayout checkpoint directory used by the layout-composed models.
     pub layout_dir: Option<PathBuf>,
     /// Granite Docling acceleration options.
@@ -344,6 +346,12 @@ pub struct AnyPageParserLoadOptions {
 }
 
 impl AnyPageParserLoadOptions {
+    /// Select decoder weight quantization when loading the model.
+    pub fn with_quantization(mut self, quantization: crate::Quantization) -> Self {
+        self.quantization = quantization;
+        self
+    }
+
     /// Set the Granite Docling acceleration options.
     pub fn with_granite_docling_options(
         mut self,
@@ -581,7 +589,9 @@ impl AnyPageParser {
         options: &AnyPageParserLoadOptions,
     ) -> Result<Self, Error> {
         let model_dir = model_dir.as_ref();
-        let runtime = crate::RuntimeConfig::new(device.clone()).with_dtype_policy(options.dtype);
+        let runtime = crate::RuntimeConfig::new(device.clone())
+            .with_dtype_policy(options.dtype)
+            .with_quantization(options.quantization);
         let load_layout =
             || PpDocLayoutSource::from_dir(required_layout_dir(options, model)?, device.clone());
         // Sibling variants of one family share its loader; the loaders tell
@@ -736,6 +746,7 @@ impl AnyPageParser {
             _ => crate::api::download::snapshot(source, model.as_str(), revision)?,
         };
         let mut load_options = AnyPageParserLoadOptions::default()
+            .with_quantization(options.quantization)
             .with_glm_options(options.glm.clone())
             .with_jina_options(options.jina.clone())
             .with_granite_docling_options(options.granite_docling.clone())

@@ -8,7 +8,9 @@
 use clap::Parser;
 use oar_ocr_vl::utils::{image::load_image, parse_device};
 use oar_ocr_vl::youtu_parsing_omni::DEFAULT_MAX_NEW_TOKENS;
-use oar_ocr_vl::{PageParser, YoutuParsingOmni, YoutuParsingOmniParseOptions};
+use oar_ocr_vl::{
+    PageParser, Quantization, RuntimeConfig, YoutuParsingOmni, YoutuParsingOmniParseOptions,
+};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -23,6 +25,9 @@ struct Args {
     /// Device: auto, cpu, cuda:N, or metal.
     #[arg(long, default_value = "auto")]
     device: String,
+    /// Decoder weight quantization (none, q8 or q4).
+    #[arg(long, default_value = "none")]
+    quantization: Quantization,
     /// Maximum generated tokens per page.
     #[arg(long, default_value_t = DEFAULT_MAX_NEW_TOKENS)]
     max_tokens: usize,
@@ -39,7 +44,9 @@ struct Args {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let model = YoutuParsingOmni::from_dir(&args.model_dir, parse_device(&args.device)?)?;
+    let runtime =
+        RuntimeConfig::new(parse_device(&args.device)?).with_quantization(args.quantization);
+    let model = YoutuParsingOmni::from_dir_with_runtime(&args.model_dir, runtime)?;
     let mut options = YoutuParsingOmniParseOptions::default().with_max_new_tokens(args.max_tokens);
     if let Some(pixels) = args.max_pixels {
         options = options.with_max_pixels(pixels);

@@ -26,14 +26,12 @@ use crate::runtime::decoder_graph::{
     drain_cuda_context_errors, drop_and_drain, next_decode_bucket, prompt_decode_bucket,
 };
 use crate::runtime::errors::candle_to_ocr_inference;
-use crate::runtime::layers::{ParallelLinear, SwiGluMlp};
+use crate::runtime::layers::{LinearLayer, ParallelLinear, SwiGluMlp};
 use crate::runtime::tensor::rope_partial;
 use candle_core::{D, DType, Tensor};
 #[cfg(feature = "cuda")]
 use candle_core::{Device, IndexOp};
-use candle_nn::{
-    Embedding, Linear, Module, RmsNorm, VarBuilder, embedding, linear_no_bias, rms_norm,
-};
+use candle_nn::{Embedding, Module, RmsNorm, VarBuilder, embedding, rms_norm};
 use serde::Deserialize;
 use std::cell::RefCell;
 
@@ -347,7 +345,7 @@ struct GatedDeltaNet {
     #[cfg(feature = "cuda")]
     gate_params: Tensor,
     norm: RmsNorm,
-    out_proj: Linear,
+    out_proj: LinearLayer,
     num_key_heads: usize,
     num_value_heads: usize,
     key_head_dim: usize,
@@ -466,6 +464,7 @@ impl GatedDeltaNet {
         cfg: &Qwen35TextConfig,
         model_name: &'static str,
         vb: VarBuilder,
+        quant: crate::Quantization,
     ) -> Result<Self, Error> {
         let key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
         let value_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
@@ -490,7 +489,7 @@ impl GatedDeltaNet {
             });
         }
 
-        let in_proj = ParallelLinear::load(
+        let in_proj = ParallelLinear::load_quantized(
             cfg.hidden_size,
             [
                 ("in_proj_qkv", conv_dim),
@@ -498,6 +497,7 @@ impl GatedDeltaNet {
                 ("in_proj_b", cfg.linear_num_value_heads),
                 ("in_proj_a", cfg.linear_num_value_heads),
             ],
+            quant,
             vb.clone(),
         )
         .map_err(|e| candle_to_ocr_inference(model_name, "load GDN projections", e))?;
@@ -524,8 +524,9 @@ impl GatedDeltaNet {
         // the zero-centred AdditiveRmsNorm used by the decoder layers.
         let norm = rms_norm(cfg.linear_value_head_dim, cfg.rms_norm_eps, vb.pp("norm"))
             .map_err(|e| candle_to_ocr_inference(model_name, "load GDN norm", e))?;
-        let out_proj = linear_no_bias(value_dim, cfg.hidden_size, vb.pp("out_proj"))
-            .map_err(|e| candle_to_ocr_inference(model_name, "load GDN out_proj", e))?;
+        let out_proj =
+            LinearLayer::load_no_bias(value_dim, cfg.hidden_size, quant, vb.pp("out_proj"))
+                .map_err(|e| candle_to_ocr_inference(model_name, "load GDN out_proj", e))?;
 
         Ok(Self {
             in_proj,
@@ -708,6 +709,7 @@ impl GatedDeltaNet {
     fn forward(&self, hidden_states: &Tensor) -> Result<Tensor, Error> {
         #[cfg(feature = "cuda")]
         if hidden_states.device().is_cuda()
+            && !self.in_proj.is_quantized()
             && self.key_head_dim == 128
             && self.conv_kernel_size <= 8
         {
@@ -866,7 +868,7 @@ impl GatedDeltaNet {
 #[derive(Debug)]
 struct FullAttention {
     qkv_proj: ParallelLinear<3>,
-    o_proj: Linear,
+    o_proj: LinearLayer,
     q_norm: AdditiveRmsNorm,
     k_norm: AdditiveRmsNorm,
     num_heads: usize,
@@ -883,6 +885,7 @@ impl FullAttention {
         cfg: &Qwen35TextConfig,
         model_name: &'static str,
         vb: VarBuilder,
+        quant: crate::Quantization,
     ) -> Result<Self, Error> {
         if !cfg
             .num_attention_heads
@@ -896,19 +899,21 @@ impl FullAttention {
             });
         }
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-        let qkv_proj = ParallelLinear::load(
+        let qkv_proj = ParallelLinear::load_quantized(
             cfg.hidden_size,
             [
                 ("q_proj", cfg.num_attention_heads * cfg.head_dim * 2),
                 ("k_proj", kv_dim),
                 ("v_proj", kv_dim),
             ],
+            quant,
             vb.clone(),
         )
         .map_err(|e| candle_to_ocr_inference(model_name, "load QKV projection", e))?;
-        let o_proj = linear_no_bias(
+        let o_proj = LinearLayer::load_no_bias(
             cfg.num_attention_heads * cfg.head_dim,
             cfg.hidden_size,
+            quant,
             vb.pp("o_proj"),
         )
         .map_err(|e| candle_to_ocr_inference(model_name, "load attention o_proj", e))?;
@@ -1044,8 +1049,8 @@ impl FullAttention {
     fn prepare_dynamic_cache(&self, cache_len: usize) -> Result<(), Error> {
         let template = Tensor::zeros(
             (1, self.num_kv_heads, 1, self.head_dim),
-            self.qkv_proj.weight().dtype(),
-            self.qkv_proj.weight().device(),
+            self.qkv_proj.graph_weight()?.dtype(),
+            self.qkv_proj.graph_weight()?.device(),
         )
         .map_err(|e| candle_to_ocr_inference(self.model_name, "dynamic KV template", e))?;
         let released = self
@@ -1197,14 +1202,21 @@ impl DecoderLayer {
         layer_type: &str,
         model_name: &'static str,
         vb: VarBuilder,
+        quant: crate::Quantization,
     ) -> Result<Self, Error> {
         let mixer = match layer_type {
-            "linear_attention" => {
-                TokenMixer::Linear(GatedDeltaNet::load(cfg, model_name, vb.pp("linear_attn"))?)
-            }
-            "full_attention" => {
-                TokenMixer::Full(FullAttention::load(cfg, model_name, vb.pp("self_attn"))?)
-            }
+            "linear_attention" => TokenMixer::Linear(GatedDeltaNet::load(
+                cfg,
+                model_name,
+                vb.pp("linear_attn"),
+                quant,
+            )?),
+            "full_attention" => TokenMixer::Full(FullAttention::load(
+                cfg,
+                model_name,
+                vb.pp("self_attn"),
+                quant,
+            )?),
             other => {
                 return Err(Error::Config {
                     message: format!("{model_name}: unsupported decoder layer type '{other}'"),
@@ -1213,8 +1225,13 @@ impl DecoderLayer {
         };
         Ok(Self {
             mixer,
-            mlp: SwiGluMlp::load(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp"))
-                .map_err(|e| candle_to_ocr_inference(model_name, "load MLP", e))?,
+            mlp: SwiGluMlp::load_quantized(
+                cfg.hidden_size,
+                cfg.intermediate_size,
+                quant,
+                vb.pp("mlp"),
+            )
+            .map_err(|e| candle_to_ocr_inference(model_name, "load MLP", e))?,
             input_layernorm: AdditiveRmsNorm::load(
                 cfg.hidden_size,
                 cfg.rms_norm_eps,
@@ -1349,6 +1366,8 @@ pub(crate) struct Qwen35TextModel {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
+    quantization: crate::Quantization,
+    #[cfg(feature = "cuda")]
     decode_graph: GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
     embed_tokens: Embedding,
     layers: Vec<DecoderLayer>,
@@ -1379,7 +1398,7 @@ impl Qwen35TextModel {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled;
+            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
             if !enabled {
                 self.pending_capture_bucket.borrow_mut().take();
                 if self.decode_graph.is_some() && self.kv_cache_len() == 0 {
@@ -1398,6 +1417,7 @@ impl Qwen35TextModel {
         cfg: &Qwen35TextConfig,
         model_name: &'static str,
         vb: VarBuilder,
+        quant: crate::Quantization,
     ) -> Result<Self, Error> {
         if cfg.layer_types.len() != cfg.num_hidden_layers {
             return Err(Error::Config {
@@ -1417,6 +1437,7 @@ impl Qwen35TextModel {
                 layer_type,
                 model_name,
                 vb.pp(format!("layers.{index}")),
+                quant,
             )?);
         }
         let norm =
@@ -1436,7 +1457,9 @@ impl Qwen35TextModel {
             norm,
             rotary_emb,
             #[cfg(feature = "cuda")]
-            cuda_graphs: true,
+            cuda_graphs: quant == crate::Quantization::None,
+            #[cfg(feature = "cuda")]
+            quantization: quant,
             #[cfg(feature = "cuda")]
             decode_graph: GraphSlot::default(),
             #[cfg(feature = "cuda")]
@@ -1608,7 +1631,7 @@ impl Qwen35TextModel {
         &self,
         cache_len: usize,
         prompt_len: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<bool, Error> {
         let model_name = self.model_name;
         let prepared: Result<(), Error> = self
@@ -1657,7 +1680,7 @@ impl Qwen35TextModel {
                 embeddings.dtype(),
                 prompt_len + 1,
                 kv_positions,
-                lm_head.clone(),
+                lm_head.graph_linear()?.clone(),
                 &device,
             )
         })();
@@ -1759,16 +1782,17 @@ impl Qwen35TextModel {
         &self,
         inputs_embeds: &Tensor,
         position_ids: &Tensor,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<Option<Tensor>, Error> {
         let model_name = self.model_name;
         if !self.cuda_graphs {
             return Ok(None);
         }
         // A caller can supply a different head even when the bucket fits.
+        let dense_head = lm_head.graph_linear()?;
         let head_changed_capacity = self.decode_graph.borrow().as_ref().and_then(|graph| {
-            let changed = graph.inputs.lm_head.weight().id() != lm_head.weight().id()
-                || graph.inputs.lm_head.bias().map(Tensor::id) != lm_head.bias().map(Tensor::id);
+            let changed = graph.inputs.lm_head.weight().id() != dense_head.weight().id()
+                || graph.inputs.lm_head.bias().map(Tensor::id) != dense_head.bias().map(Tensor::id);
             changed.then_some(graph.cache_len)
         });
         if let Some(capacity) = head_changed_capacity {
@@ -1863,7 +1887,7 @@ impl Qwen35TextModel {
         &self,
         _inputs_embeds: &Tensor,
         _position_ids: &Tensor,
-        _lm_head: &Linear,
+        _lm_head: &LinearLayer,
     ) -> Result<Option<Tensor>, Error> {
         Ok(None)
     }
@@ -2064,7 +2088,7 @@ mod tests {
         let cfg = tiny_graph_config();
         let vb = VarBuilder::from_tensors(tiny_graph_tensors(&cfg, device), DType::F32, device)
             .pp("layers.0.linear_attn");
-        let gdn = GatedDeltaNet::load(&cfg, "test", vb)?;
+        let gdn = GatedDeltaNet::load(&cfg, "test", vb, crate::Quantization::None)?;
         let (_, channels, taps) = gdn.decode_conv_weight.dims3()?;
         let width = channels + cfg.linear_num_value_heads * (cfg.linear_value_head_dim + 2);
         let proj = Tensor::arange(0u32, (2 * 7 * width) as u32, device)?
@@ -2112,8 +2136,8 @@ mod tests {
         for dtype in [DType::F32, DType::F16, DType::BF16] {
             let vb = VarBuilder::from_tensors(tiny_graph_tensors(&cfg, &device), dtype, &device)
                 .pp("layers.0.linear_attn");
-            let tiled = GatedDeltaNet::load(&cfg, "test", vb.clone())?;
-            let general = GatedDeltaNet::load(&cfg, "test", vb)?;
+            let tiled = GatedDeltaNet::load(&cfg, "test", vb.clone(), crate::Quantization::None)?;
+            let general = GatedDeltaNet::load(&cfg, "test", vb, crate::Quantization::None)?;
             for seq in [3usize, 1, 1, 4, 1] {
                 let x = Tensor::arange(0u32, (2 * seq * cfg.hidden_size) as u32, &device)?
                     .to_dtype(DType::F32)?
@@ -2191,7 +2215,7 @@ mod tests {
         cfg.validate()?;
         let tensors = tiny_graph_tensors(&cfg, &device);
         let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
-        let model = Qwen35TextModel::load(&cfg, "Qwen3.5-test", vb)?;
+        let model = Qwen35TextModel::load(&cfg, "Qwen3.5-test", vb, crate::Quantization::None)?;
 
         // Prefill four tokens through the production forward.
         let prompt = Tensor::from_vec(vec![1u32, 2, 3, 4], (1, 4), &device).unwrap();
@@ -2563,9 +2587,12 @@ mod tests {
         let tensors = tiny_graph_tensors(&cfg, &device);
 
         let vb = VarBuilder::from_tensors(tensors.clone(), DType::BF16, &device);
-        let graphed = Qwen35TextModel::load(&cfg, "Qwen3.5-test", vb)?;
+        let graphed = Qwen35TextModel::load(&cfg, "Qwen3.5-test", vb, crate::Quantization::None)?;
         // Tied LM head, built exactly as `OvisOcr2::from_dir` builds it.
-        let lm_head = Linear::new(graphed.token_embedding_weight(), None);
+        let lm_head = LinearLayer::Dense(candle_nn::Linear::new(
+            graphed.token_embedding_weight(),
+            None,
+        ));
 
         // Prefill four tokens, then let the first decode step capture — the
         // production ordering. Preparing alone must not capture: a page
@@ -2603,11 +2630,11 @@ mod tests {
 
         // Eager reference: an identical model without a captured graph.
         let vb = VarBuilder::from_tensors(tensors, DType::BF16, &device);
-        let eager = Qwen35TextModel::load(&cfg, "Qwen3.5-test", vb)?;
+        let eager = Qwen35TextModel::load(&cfg, "Qwen3.5-test", vb, crate::Quantization::None)?;
         let embeds = eager.embed(&prompt)?;
         eager.forward(&embeds, &prompt_positions)?;
         let hidden = eager.forward(&eager.embed(&token)?, &pos4)?;
-        let logits_eager = Linear::new(eager.token_embedding_weight(), None)
+        let logits_eager = candle_nn::Linear::new(eager.token_embedding_weight(), None)
             .forward(
                 &hidden
                     .i((0, 0, ..))
@@ -2681,8 +2708,9 @@ mod tests {
         let pos4 = Tensor::from_vec(vec![4i64; 3], (3, 1, 1), &device).unwrap();
 
         let vb = VarBuilder::from_tensors(tensors, DType::BF16, &device);
-        let model = Qwen35TextModel::load(&cfg, "Qwen3.5-test", vb)?;
-        let lm_head = Linear::new(model.token_embedding_weight(), None);
+        let model = Qwen35TextModel::load(&cfg, "Qwen3.5-test", vb, crate::Quantization::None)?;
+        let lm_head =
+            LinearLayer::Dense(candle_nn::Linear::new(model.token_embedding_weight(), None));
         let embeds = model.embed(&prompt)?;
         model.forward(&embeds, &prompt_positions)?;
         model.prepare_decode_graph(4, 16)?;

@@ -17,11 +17,12 @@ use crate::backbones::deepseek_v2::{DeepSeekV2MtpBlock, DeepSeekV2TextConfig};
 use crate::error::Error;
 use crate::runtime::attention::RotaryEmbedding;
 use crate::runtime::errors::candle_to_ocr_inference;
+use crate::runtime::layers::LinearLayer;
 use crate::runtime::mtp::{MtpBlock, MtpDraftHead, load_mtp_fusion_weights};
 #[cfg(feature = "cuda")]
 use candle_core::DType;
 use candle_core::Tensor;
-use candle_nn::{Embedding, Linear, RmsNorm, VarBuilder};
+use candle_nn::{Embedding, RmsNorm, VarBuilder};
 
 #[derive(Debug)]
 pub(crate) struct JinaOcrMtpBlock {
@@ -111,20 +112,20 @@ impl JinaOcrMtp {
         text_cfg: &DeepSeekV2TextConfig,
         embed_weight: Tensor,
         norm_weight: Tensor,
-        head_weight: Tensor,
+        shared_head: LinearLayer,
         vb: VarBuilder,
+        quant: crate::Quantization,
     ) -> Result<Self, Error> {
         let vb = vb.pp("mtp_module").pp("heads").pp(0);
         let embed_tokens = Embedding::new(embed_weight, text_cfg.hidden_size);
         let shared_norm = RmsNorm::new(norm_weight, text_cfg.rms_norm_eps);
-        let shared_head = Linear::new(head_weight, None);
         let (enorm, hnorm, eh_proj) =
             load_mtp_fusion_weights("JinaOCR", text_cfg.hidden_size, text_cfg.rms_norm_eps, &vb)?;
-        let block = DeepSeekV2MtpBlock::load(text_cfg, vb.pp("mtp_block"))?;
+        let block = DeepSeekV2MtpBlock::load(text_cfg, vb.pp("mtp_block"), quant)?;
         let rotary =
             RotaryEmbedding::new_dynamic(text_cfg.head_dim()?, text_cfg.rope_theta, vb.device())?;
 
-        Ok(Self::new(
+        Self::new(
             embed_tokens,
             enorm,
             hnorm,
@@ -133,6 +134,7 @@ impl JinaOcrMtp {
             shared_norm,
             shared_head,
             vb.device(),
-        ))
+            quant,
+        )
     }
 }

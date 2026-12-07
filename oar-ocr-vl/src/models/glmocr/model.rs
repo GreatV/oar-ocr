@@ -10,6 +10,7 @@ use crate::backbones::qwen_vl_processing::text_position_ids;
 use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::CudaGraphDrainGuard;
+use crate::runtime::layers::LinearLayer;
 #[cfg(feature = "cuda")]
 use crate::runtime::sampling::DeviceRepetitionHistory;
 use crate::runtime::sampling::penalize_logits_tensor;
@@ -62,7 +63,7 @@ pub struct GlmOcr {
     #[cfg(feature = "cuda")]
     mtp: Option<GlmOcrMtpModel>,
     vision: GlmOcrVisionModel,
-    lm_head: Linear,
+    lm_head: LinearLayer,
     eos_token_ids: Vec<u32>,
     image_token_id: u32,
     repetition_penalty: f32,
@@ -103,7 +104,7 @@ impl GlmOcr {
     ) -> Result<Self, Error> {
         #[cfg(not(feature = "cuda"))]
         let _ = options;
-        let (device, dtype) = runtime.resolve();
+        let (device, dtype, quant) = runtime.resolve_all();
         let model_dir = model_dir.as_ref();
         let cfg = GlmOcrConfig::from_path(model_dir.join("config.json"))?;
         let image_cfg =
@@ -134,7 +135,7 @@ impl GlmOcr {
 
         let image_token_id = cfg.image_token_id;
         let vb_language_model = vb.pp("model").pp("language_model");
-        let text = GlmOcrTextModel::load(&cfg.text_config, vb_language_model.clone())?;
+        let text = GlmOcrTextModel::load(&cfg.text_config, vb_language_model.clone(), quant)?;
         #[cfg(feature = "cuda")]
         let mtp =
             if device.is_cuda() && cfg.text_config.num_nextn_predict_layers == 1 && options.mtp {
@@ -142,6 +143,7 @@ impl GlmOcr {
                     &cfg.text_config,
                     cfg.text_config.num_hidden_layers,
                     vb_language_model,
+                    quant,
                 )?)
             } else {
                 None
@@ -158,6 +160,7 @@ impl GlmOcr {
             )
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "load lm_head", e))?
         };
+        let lm_head = LinearLayer::for_lm_head(lm_head, quant)?;
 
         let eos_token_ids = match &cfg.text_config.eos_token_id {
             EosTokenId::Single(v) => vec![*v],

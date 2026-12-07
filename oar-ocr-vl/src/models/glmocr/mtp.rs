@@ -7,6 +7,7 @@
 use super::config::GlmOcrTextConfig;
 use super::text::{GlmOcrTextDecoderLayer, GlmOcrTextRotaryEmbedding};
 use crate::error::Error;
+use crate::runtime::layers::LinearLayer;
 use crate::runtime::mtp::{MtpBlock, MtpDraftHead, load_mtp_fusion_weights};
 use crate::utils::candle_to_ocr_inference;
 use candle_core::{DType, Tensor};
@@ -69,13 +70,14 @@ impl GlmOcrMtpModel {
         cfg: &GlmOcrTextConfig,
         layer_index: usize,
         vb_language_model: VarBuilder,
+        quant: crate::Quantization,
     ) -> Result<Self, Error> {
         let vb = vb_language_model.pp("layers").pp(layer_index);
         let embed_tokens = embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("embed_tokens"))
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "load MTP embeddings", e))?;
         let (enorm, hnorm, eh_proj) =
             load_mtp_fusion_weights("GLM-OCR", cfg.hidden_size, cfg.rms_norm_eps, &vb)?;
-        let layer = GlmOcrTextDecoderLayer::load(cfg, vb.clone())?;
+        let layer = GlmOcrTextDecoderLayer::load(cfg, vb.clone(), quant)?;
         let shared_norm = rms_norm(
             cfg.hidden_size,
             cfg.rms_norm_eps,
@@ -90,15 +92,16 @@ impl GlmOcrMtpModel {
         .map_err(|e| candle_to_ocr_inference("GLM-OCR", "load MTP shared head", e))?;
         let rotary_emb = GlmOcrTextRotaryEmbedding::new(cfg, vb.device())?;
 
-        Ok(Self::new(
+        Self::new(
             embed_tokens,
             enorm,
             hnorm,
             eh_proj,
             GlmOcrMtpBlock { layer, rotary_emb },
             shared_norm,
-            shared_head,
+            LinearLayer::for_lm_head(shared_head, quant)?,
             vb_language_model.device(),
-        ))
+            quant,
+        )
     }
 }

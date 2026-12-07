@@ -9,6 +9,7 @@ use crate::attention::{
     combine_masks, create_causal_mask, create_generation_mask_if_needed, create_left_padding_mask,
 };
 use crate::error::Error;
+use crate::runtime::layers::LinearLayer;
 #[cfg(feature = "cuda")]
 use crate::runtime::sampling::DeviceRepetitionHistory;
 #[cfg(test)]
@@ -114,6 +115,7 @@ pub struct HunyuanOcr {
     image_cfg: HunyuanOcrImageProcessorConfig,
     tokenizer: Tokenizer,
     llm: HunyuanLlm,
+    quantized_head: Option<LinearLayer>,
     dflash: Option<DFlashModel>,
     vision: HunyuanVisionModel,
     stop_token_ids: Vec<u32>,
@@ -145,7 +147,7 @@ impl HunyuanOcr {
         model_dir: impl AsRef<Path>,
         runtime: crate::RuntimeConfig,
     ) -> Result<Self, Error> {
-        let (device, dtype) = runtime.resolve();
+        let (device, dtype, quant) = runtime.resolve_all();
         let model_dir = model_dir.as_ref();
 
         let cfg = HunyuanOcrConfig::from_path(model_dir.join("config.json"))?;
@@ -181,7 +183,15 @@ impl HunyuanOcr {
                 .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "load safetensors shards", e))?
         };
 
-        let llm = HunyuanLlm::load(&cfg, vb.pp("model"))?;
+        let llm = HunyuanLlm::load(&cfg, vb.pp("model"), quant)?;
+        let quantized_head = if quant == crate::Quantization::None {
+            None
+        } else {
+            Some(LinearLayer::for_lm_head(
+                candle_nn::Linear::new(llm.token_embedding_weight(), None),
+                quant,
+            )?)
+        };
         let vision = HunyuanVisionModel::load(&cfg.vision_config, version, vb.pp("vit"))?;
 
         // V1.5's generation_config.json omits the value, while its reference
@@ -199,6 +209,7 @@ impl HunyuanOcr {
             image_cfg,
             tokenizer,
             llm,
+            quantized_head,
             dflash: None,
             vision,
             stop_token_ids,
@@ -254,6 +265,7 @@ impl HunyuanOcr {
             model.dtype,
             &model.device,
             &model.llm.token_embedding_weight(),
+            model.quantized_head.clone(),
         )?;
         if dflash.config().hidden_size != model.cfg.hidden_size
             || dflash.config().vocab_size != model.cfg.vocab_size
@@ -1197,22 +1209,15 @@ impl HunyuanOcr {
                 e,
             )
         })?;
-        let w = self.llm.token_embedding_weight();
-        let wt = w.transpose(0, 1).map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "HunyuanOCR: transpose embedding weight failed",
-                e,
-            )
-        })?;
-        hidden
-            .matmul(&wt)
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "matmul logits", e))?
+        self.logits_from_hidden_batch(&hidden)?
             .squeeze(0)
             .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "squeeze logits", e))
     }
 
     fn logits_from_hidden_batch(&self, hidden: &Tensor) -> Result<Tensor, Error> {
+        if let Some(head) = &self.quantized_head {
+            return Ok(candle_nn::Module::forward(head, hidden)?);
+        }
         let w = self.llm.token_embedding_weight();
         let wt = w.transpose(0, 1).map_err(|e| {
             candle_to_ocr_processing(

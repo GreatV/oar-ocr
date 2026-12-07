@@ -16,12 +16,10 @@ use crate::error::Error;
 use crate::runtime::attention::{RotaryEmbedding, flash_attention, scaled_dot_product_attention};
 use crate::runtime::cache::TrimmableKvCache;
 use crate::runtime::errors::candle_to_ocr_inference;
-use crate::runtime::layers::{ParallelLinear, SwiGluMlp, residual_rms_norm, silu_mul};
+use crate::runtime::layers::{LinearLayer, ParallelLinear, SwiGluMlp, residual_rms_norm, silu_mul};
 use crate::runtime::tensor::rope_native;
 use candle_core::{DType, IndexOp, Tensor};
-use candle_nn::{
-    Embedding, Linear, Module, RmsNorm, VarBuilder, embedding, linear_no_bias, rms_norm,
-};
+use candle_nn::{Embedding, Module, RmsNorm, VarBuilder, embedding, rms_norm};
 use std::cell::RefCell;
 
 #[cfg(feature = "cuda")]
@@ -290,7 +288,7 @@ impl DeepSeekV2TextConfig {
 #[derive(Debug)]
 struct DeepSeekV2Attention {
     qkv: ParallelLinear<3>,
-    o_proj: Linear,
+    o_proj: LinearLayer,
     heads: usize,
     head_dim: usize,
     scaling: f64,
@@ -298,20 +296,26 @@ struct DeepSeekV2Attention {
 }
 
 impl DeepSeekV2Attention {
-    fn load(cfg: &DeepSeekV2TextConfig, vb: VarBuilder) -> Result<Self, Error> {
+    fn load(
+        cfg: &DeepSeekV2TextConfig,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         let head_dim = cfg.head_dim()?;
-        let qkv = ParallelLinear::load(
+        let qkv = ParallelLinear::load_quantized(
             cfg.hidden_size,
             [
                 ("q_proj", cfg.num_attention_heads * head_dim),
                 ("k_proj", cfg.num_key_value_heads * head_dim),
                 ("v_proj", cfg.num_key_value_heads * head_dim),
             ],
+            quant,
             vb.clone(),
         )?;
-        let o_proj = linear_no_bias(
+        let o_proj = LinearLayer::load_no_bias(
             cfg.num_attention_heads * head_dim,
             cfg.hidden_size,
+            quant,
             vb.pp("o_proj"),
         )
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load o_proj", e))?;
@@ -413,8 +417,8 @@ impl DeepSeekV2Attention {
     fn prepare_dynamic_cache(&self, query_len: usize, cache_len: usize) -> Result<(), Error> {
         let template = Tensor::zeros(
             (1, self.heads, query_len, self.head_dim),
-            self.qkv.weight().dtype(),
-            self.qkv.weight().device(),
+            self.qkv.graph_weight()?.dtype(),
+            self.qkv.graph_weight()?.device(),
         )
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "dynamic KV template", e))?;
         self.kv_cache
@@ -513,7 +517,11 @@ pub(crate) struct MoeFeedForward {
 }
 
 impl MoeFeedForward {
-    fn load(cfg: &DeepSeekV2TextConfig, vb: VarBuilder) -> Result<Self, Error> {
+    fn load(
+        cfg: &DeepSeekV2TextConfig,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         let gate = vb
             .pp("gate")
             .get((cfg.n_routed_experts, cfg.hidden_size), "weight")
@@ -525,9 +533,10 @@ impl MoeFeedForward {
             cfg.moe_intermediate_size,
         )
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load MoE expert weights", e))?;
-        let shared_experts = SwiGluMlp::load(
+        let shared_experts = SwiGluMlp::load_quantized(
             cfg.hidden_size,
             cfg.moe_intermediate_size * cfg.n_shared_experts,
+            quant,
             vb.pp("shared_experts"),
         )?;
         Ok(Self {
@@ -895,16 +904,18 @@ impl FeedForward {
         cfg: &DeepSeekV2TextConfig,
         index: usize,
         vb: VarBuilder,
+        quant: crate::Quantization,
     ) -> Result<Self, Error> {
         let is_moe = cfg.n_routed_experts > 0
             && index >= cfg.first_k_dense_replace
             && index.is_multiple_of(cfg.moe_layer_freq);
         Ok(if is_moe {
-            Self::Moe(MoeFeedForward::load(cfg, vb.pp("mlp"))?)
+            Self::Moe(MoeFeedForward::load(cfg, vb.pp("mlp"), quant)?)
         } else {
-            Self::Dense(SwiGluMlp::load(
+            Self::Dense(SwiGluMlp::load_quantized(
                 cfg.hidden_size,
                 cfg.intermediate_size,
+                quant,
                 vb.pp("mlp"),
             )?)
         })
@@ -919,10 +930,15 @@ impl FeedForward {
 }
 
 impl DecoderLayer {
-    fn load(cfg: &DeepSeekV2TextConfig, index: usize, vb: VarBuilder) -> Result<Self, Error> {
+    fn load(
+        cfg: &DeepSeekV2TextConfig,
+        index: usize,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         Ok(Self {
-            attention: DeepSeekV2Attention::load(cfg, vb.pp("self_attn"))?,
-            mlp: FeedForward::load(cfg, index, vb.clone())?,
+            attention: DeepSeekV2Attention::load(cfg, vb.pp("self_attn"), quant)?,
+            mlp: FeedForward::load(cfg, index, vb.clone(), quant)?,
             input_layernorm: rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load input_layernorm", e))?,
             post_attention_layernorm: rms_norm(
@@ -1050,6 +1066,8 @@ pub(crate) struct DeepSeekV2TextModel {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
+    quantization: crate::Quantization,
+    #[cfg(feature = "cuda")]
     decode_graph: GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
     #[cfg(feature = "cuda")]
     verification_graph: GraphSlot<VerificationGraph>,
@@ -1067,7 +1085,7 @@ impl DeepSeekV2TextModel {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled;
+            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
             if !enabled {
                 self.invalidate_cuda_graph();
             }
@@ -1076,7 +1094,11 @@ impl DeepSeekV2TextModel {
         let _ = enabled;
     }
 
-    pub(crate) fn load(cfg: &DeepSeekV2TextConfig, vb: VarBuilder) -> Result<Self, Error> {
+    pub(crate) fn load(
+        cfg: &DeepSeekV2TextConfig,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         let embed_tokens = embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("embed_tokens"))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load token embeddings", e))?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
@@ -1085,6 +1107,7 @@ impl DeepSeekV2TextModel {
                 cfg,
                 index,
                 vb.pp(format!("layers.{index}")),
+                quant,
             )?);
         }
         let norm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm"))
@@ -1095,7 +1118,9 @@ impl DeepSeekV2TextModel {
         let _drain_guard = CudaGraphDrainGuard::new(vb.device());
         Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: true,
+            cuda_graphs: quant == crate::Quantization::None,
+            #[cfg(feature = "cuda")]
+            quantization: quant,
             #[cfg(feature = "cuda")]
             decode_graph: GraphSlot::default(),
             #[cfg(feature = "cuda")]
@@ -1150,7 +1175,11 @@ impl DeepSeekV2TextModel {
     }
 
     /// Logits of the single last position, for step-wise greedy decoding.
-    fn project_logits(&self, hidden_states: &Tensor, lm_head: &Linear) -> Result<Tensor, Error> {
+    fn project_logits(
+        &self,
+        hidden_states: &Tensor,
+        lm_head: &impl Module,
+    ) -> Result<Tensor, Error> {
         lm_head
             .forward(hidden_states)
             .and_then(|logits| logits.i((0, 0, ..)))
@@ -1161,7 +1190,7 @@ impl DeepSeekV2TextModel {
     fn project_all_logits(
         &self,
         hidden_states: &Tensor,
-        lm_head: &Linear,
+        lm_head: &impl Module,
     ) -> Result<Tensor, Error> {
         lm_head
             .forward(hidden_states)
@@ -1176,7 +1205,7 @@ impl DeepSeekV2TextModel {
         inputs_embeds: &Tensor,
         position_ids: &Tensor,
         attention_mask: Option<&Tensor>,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<Tensor, Error> {
         #[cfg(feature = "cuda")]
         if attention_mask.is_none() {
@@ -1198,7 +1227,7 @@ impl DeepSeekV2TextModel {
         &self,
         inputs_embeds: &Tensor,
         position_ids: &Tensor,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<(Tensor, Tensor), Error> {
         #[cfg(feature = "cuda")]
         {
@@ -1225,7 +1254,7 @@ impl DeepSeekV2TextModel {
         &self,
         inputs_embeds: &Tensor,
         position_ids: &Tensor,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<(Tensor, Tensor), Error> {
         #[cfg(feature = "cuda")]
         let query_len = inputs_embeds
@@ -1273,7 +1302,7 @@ impl DeepSeekV2TextModel {
         &self,
         prompt_len: usize,
         max_new_tokens: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<(), Error> {
         #[cfg(feature = "cuda")]
         if !self.cuda_graphs {
@@ -1320,7 +1349,7 @@ impl DeepSeekV2TextModel {
         prompt_len: usize,
         max_new_tokens: usize,
         query_len: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<Option<usize>, Error> {
         if query_len == 0 || !self.cuda_graphs {
             self.invalidate_cuda_graph();
@@ -1372,8 +1401,11 @@ impl DeepSeekV2TextModel {
     pub(crate) fn capture_ar_cuda_graph_with_capacity(
         &self,
         cache_len: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<(), Error> {
+        if !self.cuda_graphs {
+            return Ok(());
+        }
         self.capture_cuda_graph(cache_len, lm_head)
     }
 
@@ -1401,7 +1433,7 @@ impl DeepSeekV2TextModel {
         &self,
         query_len: usize,
         cache_len: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
         body: fn(&Self, &CudaGraphInputs) -> Result<Vec<Tensor>, Error>,
     ) -> Result<Option<DecoderCudaGraph<CudaGraphInputs>>, Error> {
         let embeddings = self.embed_tokens.embeddings();
@@ -1424,7 +1456,7 @@ impl DeepSeekV2TextModel {
             embeddings.dtype(),
             query_len,
             None,
-            lm_head.clone(),
+            lm_head.graph_linear()?.clone(),
             device,
         )?;
         let graph = capture_decoder_graph(device, MODEL_NAME, self, inputs, body, cache_len)?;
@@ -1433,7 +1465,7 @@ impl DeepSeekV2TextModel {
     }
 
     #[cfg(feature = "cuda")]
-    fn capture_cuda_graph(&self, cache_len: usize, lm_head: &Linear) -> Result<(), Error> {
+    fn capture_cuda_graph(&self, cache_len: usize, lm_head: &LinearLayer) -> Result<(), Error> {
         if self.decode_graph.is_some() {
             return Ok(());
         }
@@ -1465,7 +1497,7 @@ impl DeepSeekV2TextModel {
         &self,
         cache_len: usize,
         query_len: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<(), Error> {
         if let Some(graph) =
             self.capture_graph(query_len, cache_len, lm_head, Self::verification_graph_body)?
@@ -1614,10 +1646,14 @@ impl DeepSeekV2TextModel {
 pub(crate) struct DeepSeekV2MtpBlock(DecoderLayer);
 
 impl DeepSeekV2MtpBlock {
-    pub(crate) fn load(cfg: &DeepSeekV2TextConfig, vb: VarBuilder) -> Result<Self, Error> {
+    pub(crate) fn load(
+        cfg: &DeepSeekV2TextConfig,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         let mut dense_cfg = cfg.clone();
         dense_cfg.n_routed_experts = 0;
-        Ok(Self(DecoderLayer::load(&dense_cfg, 0, vb)?))
+        Ok(Self(DecoderLayer::load(&dense_cfg, 0, vb, quant)?))
     }
 
     pub(crate) fn forward(

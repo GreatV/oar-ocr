@@ -1,11 +1,12 @@
 use super::config::TextConfig;
+use crate::Quantization;
 use crate::runtime::{
     attention::{
         ATTENTION_CHUNK_SCRATCH_BUDGET, attention_query_chunk, flash_attention,
         scaled_dot_product_attention_gqa,
     },
     cache::TrimmableKvCache,
-    layers::SwiGluMlp,
+    layers::{LinearLayer, ParallelLinear, SwiGluMlp},
 };
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{
@@ -49,10 +50,8 @@ impl Rope {
 pub(super) struct Block {
     norm: RmsNorm,
     post: RmsNorm,
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    out: Linear,
+    qkv: ParallelLinear<3>,
+    out: LinearLayer,
     mlp: SwiGluMlp,
     heads: usize,
     kv_heads: usize,
@@ -61,18 +60,33 @@ pub(super) struct Block {
     residual: f64,
 }
 impl Block {
-    pub fn load(c: &TextConfig, vb: VarBuilder) -> Result<Self> {
+    pub fn load(c: &TextConfig, vb: VarBuilder, quant: Quantization) -> Result<Self> {
         let d = c.hidden_size;
         let hd = d / c.num_attention_heads;
         let attn = vb.pp("self_attn");
+        let norm = rms_norm(d, c.rms_norm_eps, vb.pp("input_layernorm"))?;
+        let post = rms_norm(d, c.rms_norm_eps, vb.pp("post_attention_layernorm"))?;
+        let kv = hd * c.num_key_value_heads;
+        let qkv = if quant == Quantization::None {
+            ParallelLinear::Separate([
+                linear_no_bias(d, d, attn.pp("q_proj"))?,
+                linear_no_bias(d, kv, attn.pp("k_proj"))?,
+                linear_no_bias(d, kv, attn.pp("v_proj"))?,
+            ])
+        } else {
+            ParallelLinear::load_quantized(
+                d,
+                [("q_proj", d), ("k_proj", kv), ("v_proj", kv)],
+                quant,
+                attn.clone(),
+            )?
+        };
         Ok(Self {
-            norm: rms_norm(d, c.rms_norm_eps, vb.pp("input_layernorm"))?,
-            post: rms_norm(d, c.rms_norm_eps, vb.pp("post_attention_layernorm"))?,
-            q: linear_no_bias(d, d, attn.pp("q_proj"))?,
-            k: linear_no_bias(d, hd * c.num_key_value_heads, attn.pp("k_proj"))?,
-            v: linear_no_bias(d, hd * c.num_key_value_heads, attn.pp("v_proj"))?,
-            out: linear_no_bias(d, d, attn.pp("o_proj"))?,
-            mlp: SwiGluMlp::load(d, c.intermediate_size, vb.pp("mlp"))?,
+            norm,
+            post,
+            qkv,
+            out: LinearLayer::load_no_bias(d, d, quant, attn.pp("o_proj"))?,
+            mlp: SwiGluMlp::load_quantized(d, c.intermediate_size, quant, vb.pp("mlp"))?,
             heads: c.num_attention_heads,
             kv_heads: c.num_key_value_heads,
             head_dim: hd,
@@ -83,17 +97,25 @@ impl Block {
     fn qkv(&self, x: &Tensor, cs: &(Tensor, Tensor)) -> Result<(Tensor, Tensor, Tensor)> {
         let norm = self.norm.forward(x)?;
         let (b, s, _) = x.dims3()?;
-        let project = |p: &Linear, h| {
-            p.forward(&norm)?
-                .reshape((b, s, h, self.head_dim))?
+        let project = |p: &Tensor, h| {
+            p.reshape((b, s, h, self.head_dim))?
                 .transpose(1, 2)?
                 .contiguous()
         };
         let rotate = |p| candle_nn::rotary_emb::rope(&p, &cs.0.contiguous()?, &cs.1.contiguous()?);
+        if let ParallelLinear::Separate([q, k, v]) = &self.qkv {
+            // Dense graph capture and eager inference both interleave projection with RoPE.
+            return Ok((
+                rotate(project(&q.forward(&norm)?, self.heads)?)?,
+                rotate(project(&k.forward(&norm)?, self.kv_heads)?)?,
+                project(&v.forward(&norm)?, self.kv_heads)?,
+            ));
+        }
+        let [q, k, v] = self.qkv.forward(&norm)?;
         Ok((
-            rotate(project(&self.q, self.heads)?)?,
-            rotate(project(&self.k, self.kv_heads)?)?,
-            project(&self.v, self.kv_heads)?,
+            rotate(project(&q, self.heads)?)?,
+            rotate(project(&k, self.kv_heads)?)?,
+            project(&v, self.kv_heads)?,
         ))
     }
     fn finish(&self, x: &Tensor, attn: Tensor) -> Result<Tensor> {
@@ -175,12 +197,12 @@ pub(super) struct Text {
     pub embed: Embedding,
     pub blocks: Vec<Block>,
     pub norm: RmsNorm,
-    pub head: Linear,
+    pub head: LinearLayer,
     pub multiplier: f64,
     pub logits_scaling: f64,
 }
 impl Text {
-    pub fn load(c: &TextConfig, vb: VarBuilder) -> Result<Self> {
+    pub fn load(c: &TextConfig, vb: VarBuilder, quant: Quantization) -> Result<Self> {
         let text = vb.pp("model.text_model");
         let embed = embedding(c.vocab_size, c.hidden_size, text.pp("embed_tokens"))?;
         let head = if !c.tie_word_embeddings {
@@ -189,10 +211,10 @@ impl Text {
             Linear::new(embed.embeddings().clone(), None)
         };
         Ok(Self {
-            head,
+            head: LinearLayer::for_lm_head(head, quant)?,
             embed,
             blocks: (0..c.num_hidden_layers)
-                .map(|i| Block::load(c, text.pp("layers").pp(i)))
+                .map(|i| Block::load(c, text.pp("layers").pp(i), quant))
                 .collect::<Result<_>>()?,
             norm: rms_norm(c.hidden_size, c.rms_norm_eps, text.pp("norm"))?,
             multiplier: c.embedding_multiplier,

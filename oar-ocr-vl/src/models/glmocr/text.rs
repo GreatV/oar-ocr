@@ -10,12 +10,10 @@ use crate::runtime::decoder_graph::decoder_cache_capacity;
 use crate::runtime::decoder_graph::{
     CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, GraphSlot, capture_decoder_graph,
 };
-use crate::runtime::layers::{ParallelLinear, SwiGluMlp, residual_rms_norm};
+use crate::runtime::layers::{LinearLayer, ParallelLinear, SwiGluMlp, residual_rms_norm};
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
 use candle_core::{D, DType, Device, IndexOp, Tensor};
-use candle_nn::{
-    Embedding, Linear, Module, RmsNorm, VarBuilder, embedding, linear_no_bias, rms_norm,
-};
+use candle_nn::{Embedding, Module, RmsNorm, VarBuilder, embedding, rms_norm};
 use std::cell::RefCell;
 
 #[cfg(any(feature = "cuda", test))]
@@ -454,7 +452,7 @@ impl GlmOcrTextRotaryEmbedding {
 #[derive(Debug, Clone)]
 struct GlmOcrTextAttention {
     qkv: ParallelLinear<3>,
-    o_proj: Linear,
+    o_proj: LinearLayer,
     num_heads: usize,
     num_kv_heads: usize,
     num_kv_groups: usize,
@@ -464,7 +462,11 @@ struct GlmOcrTextAttention {
 }
 
 impl GlmOcrTextAttention {
-    fn load(cfg: &GlmOcrTextConfig, vb: VarBuilder) -> Result<Self, Error> {
+    fn load(
+        cfg: &GlmOcrTextConfig,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         if !cfg
             .num_attention_heads
             .is_multiple_of(cfg.num_key_value_heads)
@@ -479,7 +481,7 @@ impl GlmOcrTextAttention {
 
         let q_width = cfg.num_attention_heads * cfg.head_dim;
         let kv_width = cfg.num_key_value_heads * cfg.head_dim;
-        let qkv = ParallelLinear::load_with_bias(
+        let qkv = ParallelLinear::load_with_bias_quantized(
             cfg.hidden_size,
             [
                 ("q_proj", q_width),
@@ -487,11 +489,13 @@ impl GlmOcrTextAttention {
                 ("v_proj", kv_width),
             ],
             false,
+            quant,
             vb.pp("self_attn"),
         )?;
-        let o_proj = linear_no_bias(
+        let o_proj = LinearLayer::load_no_bias(
             cfg.num_attention_heads * cfg.head_dim,
             cfg.hidden_size,
+            quant,
             vb.pp("self_attn").pp("o_proj"),
         )
         .map_err(|e| candle_to_ocr_inference("GLM-OCR", "text o_proj", e))?;
@@ -701,8 +705,8 @@ impl GlmOcrTextAttention {
     fn prepare_dynamic_cache(&self, query_len: usize, cache_len: usize) -> Result<(), Error> {
         let template = Tensor::zeros(
             (1, self.num_kv_heads, query_len, self.head_dim),
-            self.qkv.weight().dtype(),
-            self.qkv.weight().device(),
+            self.qkv.graph_weight()?.dtype(),
+            self.qkv.graph_weight()?.device(),
         )
         .map_err(|e| candle_to_ocr_inference("GLM-OCR", "dynamic KV template", e))?;
         self.kv_cache
@@ -789,10 +793,19 @@ pub(super) struct GlmOcrTextDecoderLayer {
 }
 
 impl GlmOcrTextDecoderLayer {
-    pub(super) fn load(cfg: &GlmOcrTextConfig, vb: VarBuilder) -> Result<Self, Error> {
-        let self_attn = GlmOcrTextAttention::load(cfg, vb.clone())?;
-        let mlp = SwiGluMlp::load_fused(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp"))
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "text mlp", e))?;
+    pub(super) fn load(
+        cfg: &GlmOcrTextConfig,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
+        let self_attn = GlmOcrTextAttention::load(cfg, vb.clone(), quant)?;
+        let mlp = SwiGluMlp::load_fused_quantized(
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            quant,
+            vb.pp("mlp"),
+        )
+        .map_err(|e| candle_to_ocr_inference("GLM-OCR", "text mlp", e))?;
         let input_layernorm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "text input_layernorm", e))?;
         let post_attention_layernorm = rms_norm(
@@ -905,6 +918,8 @@ pub struct GlmOcrTextModel {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
+    quantization: crate::Quantization,
+    #[cfg(feature = "cuda")]
     decode_graph: GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
     #[cfg(feature = "cuda")]
     verification_graph: GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
@@ -922,7 +937,7 @@ impl GlmOcrTextModel {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled;
+            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
             if !enabled {
                 self.invalidate_cuda_graph();
             }
@@ -931,7 +946,11 @@ impl GlmOcrTextModel {
         let _ = enabled;
     }
 
-    pub fn load(cfg: &GlmOcrTextConfig, vb: VarBuilder) -> Result<Self, Error> {
+    pub fn load(
+        cfg: &GlmOcrTextConfig,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         let embed_tokens = embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("embed_tokens"))
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "text embed_tokens", e))?;
         let rotary_emb = GlmOcrTextRotaryEmbedding::new(cfg, vb.device())?;
@@ -939,7 +958,7 @@ impl GlmOcrTextModel {
         let vb_layers = vb.pp("layers");
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for idx in 0..cfg.num_hidden_layers {
-            layers.push(GlmOcrTextDecoderLayer::load(cfg, vb_layers.pp(idx))?);
+            layers.push(GlmOcrTextDecoderLayer::load(cfg, vb_layers.pp(idx), quant)?);
         }
         let norm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm"))
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "text norm", e))?;
@@ -948,7 +967,9 @@ impl GlmOcrTextModel {
         let _drain_guard = CudaGraphDrainGuard::new(vb.device());
         Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: true,
+            cuda_graphs: quant == crate::Quantization::None,
+            #[cfg(feature = "cuda")]
+            quantization: quant,
             #[cfg(feature = "cuda")]
             decode_graph: GraphSlot::default(),
             #[cfg(feature = "cuda")]
@@ -998,7 +1019,11 @@ impl GlmOcrTextModel {
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "text norm forward", e))
     }
 
-    fn project_logits(&self, hidden_states: &Tensor, lm_head: &Linear) -> Result<Tensor, Error> {
+    fn project_logits(
+        &self,
+        hidden_states: &Tensor,
+        lm_head: &impl Module,
+    ) -> Result<Tensor, Error> {
         lm_head
             .forward(hidden_states)
             .and_then(|logits| logits.i((0, 0, ..)))
@@ -1009,7 +1034,7 @@ impl GlmOcrTextModel {
     fn project_all_logits(
         &self,
         hidden_states: &Tensor,
-        lm_head: &Linear,
+        lm_head: &impl Module,
     ) -> Result<Tensor, Error> {
         lm_head
             .forward(hidden_states)
@@ -1021,7 +1046,7 @@ impl GlmOcrTextModel {
         &self,
         inputs_embeds: &Tensor,
         position_ids: &Tensor,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<Tensor, Error> {
         #[cfg(feature = "cuda")]
         {
@@ -1043,7 +1068,7 @@ impl GlmOcrTextModel {
         &self,
         inputs_embeds: &Tensor,
         position_ids: &Tensor,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<(Tensor, Tensor), Error> {
         let query_len = inputs_embeds
             .dim(1)
@@ -1083,7 +1108,7 @@ impl GlmOcrTextModel {
         &self,
         prompt_len: usize,
         max_new_tokens: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<(), Error> {
         #[cfg(feature = "cuda")]
         if !self.cuda_graphs {
@@ -1129,7 +1154,7 @@ impl GlmOcrTextModel {
         prompt_len: usize,
         max_new_tokens: usize,
         query_len: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<Option<usize>, Error> {
         if query_len == 0 || !self.cuda_graphs {
             self.invalidate_cuda_graph();
@@ -1183,7 +1208,7 @@ impl GlmOcrTextModel {
         slot: &GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
         query_len: usize,
         cache_len: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
         body: fn(&Self, &CudaGraphInputs) -> Result<Vec<Tensor>, Error>,
     ) -> Result<(), Error> {
         let embeddings = self.embed_tokens.embeddings();
@@ -1206,7 +1231,7 @@ impl GlmOcrTextModel {
             embeddings.dtype(),
             query_len,
             None,
-            lm_head.clone(),
+            lm_head.graph_linear()?.clone(),
             device,
         )?;
         let graph = capture_decoder_graph(device, "GLM-OCR", self, inputs, body, cache_len)?;
@@ -1216,7 +1241,7 @@ impl GlmOcrTextModel {
     }
 
     #[cfg(feature = "cuda")]
-    fn capture_cuda_graph(&self, cache_len: usize, lm_head: &Linear) -> Result<(), Error> {
+    fn capture_cuda_graph(&self, cache_len: usize, lm_head: &LinearLayer) -> Result<(), Error> {
         if self.decode_graph.is_some() {
             return Ok(());
         }
@@ -1248,7 +1273,7 @@ impl GlmOcrTextModel {
         &self,
         cache_len: usize,
         query_len: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<(), Error> {
         self.capture_graph(
             &self.verification_graph,
