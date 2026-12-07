@@ -18,9 +18,9 @@ use crate::error::Error;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
 use crate::runtime::layers::SwiGluMlp;
 use crate::runtime::tensor::{
-    VisionRotaryEmbedding, apply_rotary_f32, merge_grouped_positions, vision_rotary_cos_sin,
+    VisionRotaryEmbedding, merge_grouped_positions, vision_qkv_rotary, vision_rotary_cos_sin,
 };
-use candle_core::{IndexOp, Tensor};
+use candle_core::Tensor;
 use candle_nn::{Linear, Module, VarBuilder, linear, rms_norm};
 use serde::Deserialize;
 
@@ -285,39 +285,7 @@ impl TeleOcrVisionAttention {
         let qkv = qkv
             .reshape((seq_len, 3, self.num_heads, self.head_dim))
             .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision qkv reshape", e))?;
-        let q = qkv
-            .i((.., 0, .., ..))
-            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision q slice", e))?;
-        let k = qkv
-            .i((.., 1, .., ..))
-            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision k slice", e))?;
-        let v = qkv
-            .i((.., 2, .., ..))
-            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision v slice", e))?;
-
-        let cos = cos
-            .unsqueeze(1)
-            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision cos layout", e))?;
-        let sin = sin
-            .unsqueeze(1)
-            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision sin layout", e))?;
-        let (q, k) = apply_rotary_f32(&q, &k, &cos, &sin, "Qwen2.5-VL")?;
-
-        let q = q
-            .transpose(0, 1)
-            .and_then(|q| q.unsqueeze(0))
-            .and_then(|q| q.contiguous())
-            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision q layout", e))?;
-        let k = k
-            .transpose(0, 1)
-            .and_then(|k| k.unsqueeze(0))
-            .and_then(|k| k.contiguous())
-            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision k layout", e))?;
-        let v = v
-            .transpose(0, 1)
-            .and_then(|v| v.unsqueeze(0))
-            .and_then(|v| v.contiguous())
-            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision v layout", e))?;
+        let (q, k, v) = vision_qkv_rotary(&qkv, cos, sin, "Qwen2.5-VL")?;
 
         let mut outputs = Vec::with_capacity(segments.len());
         for &(start, len) in segments {

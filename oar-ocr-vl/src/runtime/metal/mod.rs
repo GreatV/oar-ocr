@@ -1,5 +1,7 @@
 //! Runtime compilation and dispatch for the VL Metal custom ops.
 
+pub(crate) mod ops;
+
 use candle_core::backend::BackendStorage;
 use candle_core::metal_backend::{DeviceId, MetalError};
 use candle_core::{DType, Layout, MetalDevice, MetalStorage, Result, Shape};
@@ -54,8 +56,8 @@ pub(crate) fn load_pipeline(
 }
 
 pub(crate) enum Grid {
-    /// One thread per output element, in uniform groups of up to 256.
-    Linear,
+    /// Number of independent work items, in uniform groups of up to 256.
+    Linear(usize),
     /// All threads in each group participate in cooperative reductions.
     Threadgroups {
         width: usize,
@@ -64,33 +66,31 @@ pub(crate) enum Grid {
     },
 }
 
-/// Encode a three-input custom op with an F32 output and inline kernel parameters.
-pub(crate) fn dispatch_f32<P>(
+/// Bind the inputs, then the output buffer and inline kernel parameters.
+pub(crate) fn dispatch<P, const N: usize>(
     pipeline: &ComputePipeline,
-    inputs: [(&MetalStorage, &Layout); 3],
+    inputs: [(&MetalStorage, &Layout); N],
     params: &P,
+    dtype: DType,
     shape: Shape,
     grid: Grid,
 ) -> Result<(MetalStorage, Shape)> {
     let device = inputs[0].0.device();
     let elements = shape.elem_count();
     let width = match grid {
-        Grid::Linear => elements,
+        Grid::Linear(count) => count,
         Grid::Threadgroups { width, .. } => width,
     };
     // Both the linear thread index and the cooperative group index are MSL uints.
     u32::try_from(width)?;
     let output = MetalStorage::new(
-        device.new_buffer(elements, DType::F32, "VL custom op")?,
+        device.new_buffer(elements, dtype, "VL custom op")?,
         device.clone(),
         elements,
-        DType::F32,
+        dtype,
     );
-    if elements == 0 {
-        return Ok((output, shape));
-    }
     let (groups, rows, threads) = match grid {
-        Grid::Linear => {
+        Grid::Linear(_) => {
             let threads = pipeline.max_total_threads_per_threadgroup().clamp(1, 256);
             (width.div_ceil(threads), 1, threads)
         }
@@ -98,6 +98,9 @@ pub(crate) fn dispatch_f32<P>(
             height, threads, ..
         } => (width, height, threads),
     };
+    if elements == 0 || groups == 0 || rows == 0 {
+        return Ok((output, shape));
+    }
     let guard = device.command_encoder()?;
     let encoder = guard.as_ref();
     encoder.set_compute_pipeline_state(pipeline);
@@ -105,8 +108,8 @@ pub(crate) fn dispatch_f32<P>(
         let offset = layout.start_offset() * storage.dtype().size_in_bytes();
         encoder.set_input_buffer(index, Some(storage.buffer()), offset);
     }
-    encoder.set_output_buffer(3, Some(output.buffer()), 0);
-    encoder.set_bytes(4, params);
+    encoder.set_output_buffer(N, Some(output.buffer()), 0);
+    encoder.set_bytes(N + 1, params);
     let size = |width, height| MTLSize {
         width,
         height,
@@ -166,12 +169,13 @@ mod tests {
         );
         let layout = Layout::contiguous(1);
         for count in [0, limit + 1] {
-            let (output, shape) = dispatch_f32(
+            let (output, shape) = dispatch(
                 &pipeline,
                 [(&input, &layout); 3],
                 &u32::try_from(count)?,
+                DType::F32,
                 Shape::from(count),
-                Grid::Linear,
+                Grid::Linear(count),
             )?;
             assert_eq!(shape.dims(), &[count]);
             if count > 0 {
@@ -181,6 +185,22 @@ mod tests {
                     vec![limit as f32; count]
                 );
             }
+        }
+        // A nonempty output exercises the grid guard independently of the shape.
+        for (width, height) in [(0, 1), (1, 0)] {
+            let (_, shape) = dispatch(
+                &pipeline,
+                [(&input, &layout); 3],
+                &1u32,
+                DType::F32,
+                Shape::from(1),
+                Grid::Threadgroups {
+                    width,
+                    height,
+                    threads: 1,
+                },
+            )?;
+            assert_eq!(shape.dims(), &[1]);
         }
         device.synchronize()
     }

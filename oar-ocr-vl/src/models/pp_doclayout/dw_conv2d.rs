@@ -264,7 +264,7 @@ impl CustomOp3 for DepthwiseConv {
         bias: &candle_core::MetalStorage,
         bias_layout: &Layout,
     ) -> Result<(candle_core::MetalStorage, Shape)> {
-        use crate::runtime::metal::{Grid, dispatch_f32, load_pipeline};
+        use crate::runtime::metal::{Grid, dispatch, load_pipeline};
 
         self.validate(x_layout, weight_layout, bias_layout)?;
         if [x, weight, bias].iter().any(|s| s.dtype() != DType::F32) {
@@ -300,12 +300,13 @@ impl CustomOp3 for DepthwiseConv {
             include_str!("dw_conv2d.metal"),
             "depthwise_conv2d_f32",
         )?;
-        dispatch_f32(
+        dispatch(
             &pipeline,
             [(x, x_layout), (weight, weight_layout), (bias, bias_layout)],
             &params,
+            DType::F32,
             shape,
-            Grid::Linear,
+            Grid::Linear(params.count as usize),
         )
     }
 

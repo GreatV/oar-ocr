@@ -245,7 +245,7 @@ impl CustomOp3 for MsDeformAttn {
         weights: &candle_core::MetalStorage,
         weights_layout: &Layout,
     ) -> Result<(candle_core::MetalStorage, Shape)> {
-        use crate::runtime::metal::{Grid, dispatch_f32, load_pipeline};
+        use crate::runtime::metal::{Grid, dispatch, load_pipeline};
 
         self.validate(value_layout, locations_layout, weights_layout)?;
         if [value, locations, weights]
@@ -296,7 +296,7 @@ impl CustomOp3 for MsDeformAttn {
             include_str!("deformable_attn.metal"),
             "ms_deformable_attn_f32",
         )?;
-        dispatch_f32(
+        dispatch(
             &pipeline,
             [
                 (value, value_layout),
@@ -304,8 +304,9 @@ impl CustomOp3 for MsDeformAttn {
                 (weights, weights_layout),
             ],
             &params,
+            DType::F32,
             shape,
-            Grid::Linear,
+            Grid::Linear(params.count as usize),
         )
     }
 

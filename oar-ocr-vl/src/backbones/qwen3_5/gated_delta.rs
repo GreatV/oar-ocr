@@ -247,7 +247,7 @@ impl CustomOp3 for GatedDeltaRule {
         initial_state: &candle_core::MetalStorage,
         state_layout: &Layout,
     ) -> Result<(candle_core::MetalStorage, Shape)> {
-        use crate::runtime::metal::{Grid, dispatch_f32, load_pipeline};
+        use crate::runtime::metal::{Grid, dispatch, load_pipeline};
 
         self.validate_layouts(qkv_layout, gate_beta_layout, state_layout)?;
         if gate_beta.dtype() != DType::F32 || initial_state.dtype() != DType::F32 {
@@ -275,7 +275,7 @@ impl CustomOp3 for GatedDeltaRule {
             self.heads.try_into()?,
             self.head_dim.try_into()?,
         ];
-        dispatch_f32(
+        dispatch(
             &pipeline,
             [
                 (qkv, qkv_layout),
@@ -283,6 +283,7 @@ impl CustomOp3 for GatedDeltaRule {
                 (initial_state, state_layout),
             ],
             &params,
+            DType::F32,
             Shape::from_dims(&[self.packed_len()]),
             Grid::Threadgroups {
                 width: self.batch * self.heads,

@@ -1,0 +1,134 @@
+#include <metal_stdlib>
+using namespace metal;
+
+inline float to_f32(float x) { return x; }
+inline float to_f32(half x) { return float(x); }
+inline float to_f32(ushort raw) { return as_type<float>(uint(raw) << 16); }
+
+inline ushort f32_to_bf16(float x) {
+    uint bits = as_type<uint>(x);
+    // Keep NaNs quiet even if their only payload bits are in the low half.
+    if ((bits & 0x7fffffffU) > 0x7f800000U) return ushort((bits >> 16) | 0x40U);
+    return ushort((bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16);
+}
+
+template<typename T> inline T from_f32(float x) { return T(x); }
+template<> inline ushort from_f32<ushort>(float x) { return f32_to_bf16(x); }
+
+template<typename T>
+kernel void gelu_tanh(device const T* src [[buffer(0)]], device T* dst [[buffer(1)]],
+                      constant uint& count [[buffer(2)]], uint index [[thread_position_in_grid]]) {
+    if (index >= count) return;
+    float x = to_f32(src[index]);
+    float t = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+    dst[index] = from_f32<T>(0.5f * x * (1.0f + precise::tanh(t)));
+}
+
+inline ushort silu(ushort gate) {
+    float g = to_f32(gate);
+    return f32_to_bf16(g / (1.0f + exp(-g)));
+}
+
+inline half silu(half gate) {
+    #pragma clang fp reassociate(off) contract(off)
+    // Keep the half rounding points of Candle's Metal SiLU.
+    half exponential = half(exp(-float(gate)));
+    half denominator = half(1.0f + float(exponential));
+    return half(precise::divide(float(gate), float(denominator)));
+}
+
+struct SiluParams {
+    uint count, width, gate_stride, up_stride;
+};
+
+template<typename T>
+kernel void silu_mul(device const T* gate [[buffer(0)]], device const T* up [[buffer(1)]],
+                     device T* dst [[buffer(2)]], constant SiluParams& p [[buffer(3)]],
+                     uint index [[thread_position_in_grid]]) {
+    // Preserve the rounded activation before multiplying by the up projection.
+    #pragma clang fp reassociate(off) contract(off)
+    if (index >= p.count) return;
+    uint row = index / p.width, col = index % p.width;
+    T activated = silu(gate[size_t(row) * p.gate_stride + col]);
+    dst[index] = from_f32<T>(to_f32(activated) * to_f32(up[size_t(row) * p.up_stride + col]));
+}
+
+struct NormParams {
+    uint count, width;
+    float eps;
+};
+
+template<typename T>
+kernel void add_rms_norm(device const T* x [[buffer(0)]], device const T* delta [[buffer(1)]],
+                         device const T* weight [[buffer(2)]], device T* dst [[buffer(3)]],
+                         constant NormParams& p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+                         uint groups [[simdgroups_per_threadgroup]]) {
+    size_t base = size_t(row) * p.width;
+    if (base >= p.count) return;  // Uniform across the entire threadgroup.
+    float squares = 0.0f;
+    for (size_t col = tid; col < p.width; col += threads) {
+        T residual = from_f32<T>(to_f32(x[base + col]) + to_f32(delta[base + col]));
+        dst[base + col] = residual;
+        float v = to_f32(residual);
+        squares = fma(v, v, squares);
+    }
+    // At most 256 threads are dispatched. Each SIMD group publishes one sum.
+    threadgroup float partials[256];
+    threadgroup float inv_rms;
+    float partial = simd_sum(squares);
+    if (lane == 0) partials[simd] = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float total = 0.0f;
+        for (uint i = 0; i < groups; ++i) total += partials[i];
+        inv_rms = rsqrt(total / float(p.width) + p.eps);
+        if (is_same<T, ushort>::value) inv_rms = to_f32(f32_to_bf16(inv_rms));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (size_t col = tid; col < p.width; col += threads) {
+        // Candle Metal rounds the inverse in BF16 and the scaled residual in F16.
+        float normalized = to_f32(dst[base + col]) * inv_rms;
+        if (is_same<T, half>::value) normalized = float(half(normalized));
+        dst[p.count + base + col] = from_f32<T>(normalized * to_f32(weight[col]));
+    }
+}
+
+// The final dimension is contiguous. Broadcast leading dimensions have zero stride.
+struct RotaryParams {
+    uint count, half_dim, leading;
+    uint dims[4], cos_stride[4], sin_stride[4];
+};
+
+template<typename T>
+kernel void rotary_f32(device const T* x [[buffer(0)]], device const float* cos [[buffer(1)]],
+                       device const float* sin [[buffer(2)]], device T* dst [[buffer(3)]],
+                       constant RotaryParams& p [[buffer(4)]], uint index [[thread_position_in_grid]]) {
+    #pragma clang fp contract(off)
+    if (index >= p.count) return;
+    uint row = index / p.half_dim, col = index % p.half_dim;
+    size_t pos = size_t(row) * 2 * p.half_dim + col;
+    size_t c = col, s = col;
+    for (uint d = 0; d < p.leading; ++d) {
+        uint coord = row % p.dims[d];
+        row /= p.dims[d];
+        c += size_t(coord) * p.cos_stride[d];
+        s += size_t(coord) * p.sin_stride[d];
+    }
+    float x0 = to_f32(x[pos]), x1 = to_f32(x[pos + p.half_dim]);
+    dst[pos] = from_f32<T>(x0 * cos[c] - x1 * sin[s]);
+    dst[pos + p.half_dim] = from_f32<T>(x1 * cos[c + p.half_dim] + x0 * sin[s + p.half_dim]);
+}
+
+#define INSTANTIATE(func, type, suffix) \
+    template [[host_name(#func "_" #suffix)]] [[kernel]] decltype(func<type>) func<type>;
+INSTANTIATE(gelu_tanh, half, f16)
+INSTANTIATE(gelu_tanh, ushort, bf16)
+INSTANTIATE(silu_mul, half, f16)
+INSTANTIATE(silu_mul, ushort, bf16)
+INSTANTIATE(add_rms_norm, half, f16)
+INSTANTIATE(add_rms_norm, ushort, bf16)
+INSTANTIATE(rotary_f32, half, f16)
+INSTANTIATE(rotary_f32, ushort, bf16)
+INSTANTIATE(rotary_f32, float, f32)

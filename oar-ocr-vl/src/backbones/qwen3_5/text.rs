@@ -384,6 +384,23 @@ fn depthwise_causal_conv(
     output.to_dtype(dtype)
 }
 
+/// Retain the final taps of each channel for the next convolution.
+fn conv_state_tail(context: &Tensor, taps: usize) -> candle_core::Result<Tensor> {
+    let start = context.dim(2)?.saturating_sub(taps);
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if context.device().is_metal() {
+        // A 2D row copy binds a device pointer and accepts odd half-element
+        // offsets. Candle's generic rank-3 strided copy requires 4-byte alignment.
+        let (batch, channels, _) = context.dims3()?;
+        return context
+            .flatten_to(1)?
+            .narrow(1, start, taps)?
+            .contiguous()?
+            .reshape((batch, channels, taps));
+    }
+    context.narrow(2, start, taps)
+}
+
 fn cached_depthwise_conv_step(
     state: &Tensor,
     mixed: &Tensor,
@@ -555,7 +572,7 @@ impl GatedDeltaNet {
                     candle_to_ocr_inference(self.model_name, "GDN causal convolution", e)
                 })?;
                 let new_state = if seq_len >= self.conv_kernel_size {
-                    mixed.narrow(2, seq_len - self.conv_kernel_size, self.conv_kernel_size)
+                    conv_state_tail(mixed, self.conv_kernel_size)
                 } else {
                     let padding = Tensor::zeros(
                         (batch, channels, self.conv_kernel_size - seq_len),
@@ -604,18 +621,9 @@ impl GatedDeltaNet {
                     .map_err(|e| {
                         candle_to_ocr_inference(self.model_name, "GDN causal convolution", e)
                     })?;
-                let context_len = joined.dim(2).map_err(|e| {
-                    candle_to_ocr_inference(self.model_name, "GDN convolution cache length", e)
+                let new_state = conv_state_tail(&joined, self.conv_kernel_size).map_err(|e| {
+                    candle_to_ocr_inference(self.model_name, "GDN update conv state", e)
                 })?;
-                let new_state = joined
-                    .narrow(
-                        2,
-                        context_len - self.conv_kernel_size,
-                        self.conv_kernel_size,
-                    )
-                    .map_err(|e| {
-                        candle_to_ocr_inference(self.model_name, "GDN update conv state", e)
-                    })?;
                 (output, new_state)
             }
         };
@@ -2001,6 +2009,22 @@ mod tests {
     use super::*;
     use candle_core::{Device, IndexOp};
     use candle_nn::{Conv1d, Conv1dConfig};
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_conv_state_tail_copies_odd_offsets_for_each_channel() -> candle_core::Result<()> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let cpu = Tensor::arange(0f32, 42., &Device::Cpu)?.reshape((2, 3, 7))?;
+        let expected = cpu.narrow(2, 3, 4)?.to_vec3::<f32>()?;
+        for dtype in [DType::BF16, DType::F16] {
+            let history = super::conv_state_tail(&cpu.to_dtype(dtype)?.to_device(&dev)?, 4)?;
+            assert!(history.is_contiguous());
+            assert_eq!(history.to_dtype(DType::F32)?.to_vec3::<f32>()?, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn additive_norm_preserves_f32_offset() -> Result<(), Error> {

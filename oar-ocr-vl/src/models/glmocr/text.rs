@@ -39,46 +39,24 @@ fn rotate_half_interleaved(x: &Tensor) -> Result<Tensor, Error> {
             message: format!("GLM-OCR: head_dim must be even, got {d}"),
         });
     }
-    let half = d / 2;
-    let x = x.reshape((b, h, s, half, 2)).map_err(|e| {
+    let rotate = || -> candle_core::Result<Tensor> {
+        let pairs = x.reshape((x.elem_count() / 2, 2))?;
+        let even = pairs.narrow(1, 0, 1)?;
+        let odd = pairs.narrow(1, 1, 1)?;
+        // Metal's strided unary kernel requires a four-byte aligned input.
+        // A two-column row copy accepts the half-element offset of the odd lane.
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let odd = if x.device().is_metal() && matches!(x.dtype(), DType::F16 | DType::BF16) {
+            odd.contiguous()?
+        } else {
+            odd
+        };
+        Tensor::cat(&[&odd.neg()?, &even], 1)?.reshape((b, h, s, d))
+    };
+    rotate().map_err(|e| {
         candle_to_ocr_processing(
             crate::error::ProcessingStage::TensorOperation,
-            "GLM-OCR: rotate_half reshape",
-            e,
-        )
-    })?;
-    let x_even = x.i((.., .., .., .., 0)).map_err(|e| {
-        candle_to_ocr_processing(
-            crate::error::ProcessingStage::TensorOperation,
-            "GLM-OCR: rotate_half even slice",
-            e,
-        )
-    })?;
-    let x_odd = x.i((.., .., .., .., 1)).map_err(|e| {
-        candle_to_ocr_processing(
-            crate::error::ProcessingStage::TensorOperation,
-            "GLM-OCR: rotate_half odd slice",
-            e,
-        )
-    })?;
-    let x_odd = x_odd.neg().map_err(|e| {
-        candle_to_ocr_processing(
-            crate::error::ProcessingStage::TensorOperation,
-            "GLM-OCR: rotate_half neg",
-            e,
-        )
-    })?;
-    let stacked = Tensor::stack(&[&x_odd, &x_even], D::Minus1).map_err(|e| {
-        candle_to_ocr_processing(
-            crate::error::ProcessingStage::TensorOperation,
-            "GLM-OCR: rotate_half stack",
-            e,
-        )
-    })?;
-    stacked.flatten_from(D::Minus2).map_err(|e| {
-        candle_to_ocr_processing(
-            crate::error::ProcessingStage::TensorOperation,
-            "GLM-OCR: rotate_half flatten",
+            "GLM-OCR: interleaved rotation",
             e,
         )
     })
@@ -1383,6 +1361,31 @@ impl GlmOcrTextModel {
 #[cfg(test)]
 mod tests {
     use super::{GLM_DECODE_CACHE_LEN, ar_cuda_graph_capacity};
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_interleaved_rope_negates_odd_half_elements() -> candle_core::Result<()> {
+        use candle_core::{DType, Device, Tensor};
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let x = Tensor::arange(0f32, 48., &Device::Cpu)?.reshape((1, 2, 4, 6))?;
+        let expected = (0..24)
+            .flat_map(|i| [-((2 * i + 1) as f32), (2 * i) as f32])
+            .collect::<Vec<_>>();
+        for dtype in [DType::BF16, DType::F16] {
+            let rotated = super::rotate_half_interleaved(&x.to_dtype(dtype)?.to_device(&dev)?)
+                .map_err(candle_core::Error::wrap)?;
+            assert_eq!(
+                rotated
+                    .flatten_all()?
+                    .to_dtype(DType::F32)?
+                    .to_vec1::<f32>()?,
+                expected
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn ar_graph_capacity_uses_bounded_power_of_two_buckets() {
