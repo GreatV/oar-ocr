@@ -147,7 +147,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(any(feature = "cuda", feature = "coreml", feature = "directml")))]
+    #[cfg(not(any(feature = "cuda", all(feature = "directml", target_os = "windows"))))]
     #[test]
     fn auto_cpu_uses_cpu_batch_defaults_and_preserves_overrides() {
         let config = OrtSessionConfig::auto();

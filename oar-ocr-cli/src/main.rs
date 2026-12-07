@@ -469,13 +469,13 @@ fn ort_device(device: &str, verbose: bool) -> Result<OrtSessionConfig> {
     let config = match device {
         "auto" => OrtSessionConfig::auto().resolve_auto(),
         "cpu" => OrtSessionConfig::new().with_execution_providers(vec![OrtExecutionProvider::CPU]),
-        "metal" => {
+        "coreml" | "metal" => {
             ensure!(
                 cfg!(all(
                     target_os = "macos",
                     any(feature = "metal", feature = "coreml")
                 )),
-                "Metal/CoreML requires macOS and a build with --features metal; use --device cpu instead"
+                "CoreML requires macOS and a build with --features coreml or --features metal"
             );
             OrtSessionConfig::new().with_execution_providers(vec![
                 OrtExecutionProvider::CoreML {
@@ -501,7 +501,7 @@ fn ort_device(device: &str, verbose: bool) -> Result<OrtSessionConfig> {
                 OrtExecutionProvider::CPU,
             ])
         }
-        _ => bail!("unsupported device; use auto, cpu, cuda:N, or metal"),
+        _ => bail!("unsupported device. Use auto, cpu, cuda:N, metal, or coreml"),
     };
     if device != "auto" && device != "cpu" {
         config
@@ -520,6 +520,10 @@ fn load_parser(
     model: AnyPageParserModel,
     device: &str,
 ) -> Result<AnyPageParser> {
+    ensure!(
+        device != "coreml",
+        "--device coreml is for ONNX pipelines. For vision-language parsing on macOS, use --device metal with --features metal."
+    );
     if device.starts_with("cuda:") {
         ensure!(
             cfg!(feature = "cuda"),
@@ -917,6 +921,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_redirects_coreml_to_metal_before_loading_models() {
+        let cli = Cli::try_parse_from([
+            "oar",
+            "parse",
+            "page.png",
+            "--device",
+            "coreml",
+            "--model-dir",
+            "Cargo.toml",
+        ])
+        .unwrap();
+        let Command::Parse(args) = cli.command else {
+            panic!("expected parse")
+        };
+        let Err(error) = load_parser(
+            &args,
+            AnyPageParserModel::PaddleOcrVl1_8,
+            &cli.common.device,
+        ) else {
+            panic!("expected CoreML to be rejected")
+        };
+        assert!(error.to_string().contains("--device metal"));
+    }
 
     #[test]
     fn classic_and_vl_doclang_match_and_stream_as_one_document() {

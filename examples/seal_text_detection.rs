@@ -96,13 +96,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    // Log device configuration
-    info!("Using device: {}", args.device);
     let ort_config = parse_device_config(&args.device)?.unwrap_or_default();
-
-    if ort_config.execution_providers.is_some() {
-        info!("CUDA execution provider configured successfully");
-    }
 
     // Build predictor
     let predictor = match SealTextDetectionPredictor::builder()

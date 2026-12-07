@@ -153,9 +153,18 @@ mod tests {
             },
             OrtExecutionProvider::CPU,
         ]);
+        let coreml = OrtSessionConfig::new().with_execution_providers(vec![
+            OrtExecutionProvider::CoreML {
+                ane_only: None,
+                subgraphs: None,
+            },
+            OrtExecutionProvider::CPU,
+        ]);
         assert!(validate_workers(3, &[cpu.clone(), cpu.clone()]).is_ok());
-        assert!(validate_workers(1, std::slice::from_ref(&gpu)).is_ok());
-        assert!(validate_workers(3, &[cpu.clone(), gpu]).is_err());
+        for accelerator in [gpu, coreml] {
+            assert!(validate_workers(1, std::slice::from_ref(&accelerator)).is_ok());
+            assert!(validate_workers(3, &[cpu.clone(), accelerator]).is_err());
+        }
         assert!(validate_workers(0, &[cpu]).is_err());
         for flag in ["--workers", "--batch-size"] {
             assert!(
