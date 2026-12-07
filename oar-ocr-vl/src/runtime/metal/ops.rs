@@ -7,7 +7,7 @@ use candle_core::{
 };
 use candle_metal_kernels::metal::ComputePipeline;
 
-const SOURCE: &str = include_str!("fused.metal");
+const SOURCE: &str = concat!(include_str!("half.metal"), include_str!("fused.metal"));
 
 fn half_pipeline(
     input: &MetalStorage,

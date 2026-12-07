@@ -1,5 +1,6 @@
 //! Runtime compilation and dispatch for the VL Metal custom ops.
 
+pub(crate) mod moe;
 pub(crate) mod ops;
 
 use candle_core::backend::BackendStorage;

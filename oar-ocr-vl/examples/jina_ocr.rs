@@ -44,8 +44,7 @@ struct Args {
     #[arg(long, default_value_t = DEFAULT_MAX_NEW_TOKENS)]
     max_tokens: usize,
 
-    /// Opt in to FastMTP speculative decoding (CUDA only; off by default
-    /// because graphed plain decoding is faster on typical pages)
+    /// Opt in to FastMTP speculative decoding on CUDA or Metal
     #[arg(long)]
     mtp: bool,
 }
