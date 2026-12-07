@@ -42,7 +42,7 @@ pub(crate) fn gelu_tanh(xs: &Tensor) -> candle_core::Result<Tensor> {
         && xs.is_contiguous()
         && u32::try_from(xs.elem_count()).is_ok()
     {
-        return xs.apply_op1_no_bwd(&super::metal::ops::GeluTanhMetal);
+        return xs.apply_op1_no_bwd(&super::metal::ops::GeluMetal::Tanh);
     }
     match xs.dtype() {
         DType::F16 | DType::BF16 => xs.to_dtype(DType::F32)?.gelu()?.to_dtype(xs.dtype()),

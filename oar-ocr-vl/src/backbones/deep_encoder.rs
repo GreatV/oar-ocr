@@ -12,6 +12,8 @@
 use crate::error::Error;
 use crate::runtime::attention::scaled_dot_product_attention;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use crate::runtime::metal::deep_encoder as metal_sam;
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{
     Conv2d, Conv2dConfig, LayerNorm, LayerNormConfig, Linear, Module, VarBuilder, layer_norm,
@@ -72,7 +74,42 @@ impl<T: Clone> PositionTableCache<T> {
     }
 }
 
+// Candle's general strided broadcast is expensive for a channel bias over a
+// large spatial grid. Keep the same GEMM and its model-dtype rounding point.
+fn add_channel_bias(x: &Tensor, bias: &Tensor) -> candle_core::Result<Tensor> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if metal_sam::supported(x)
+        && u32::try_from(x.elem_count()).is_ok()
+        && bias.is_contiguous()
+        && bias.dtype() == x.dtype()
+        && bias.dims() == [x.dim(candle_core::D::Minus1)?]
+        && u32::try_from(bias.elem_count()).is_ok()
+    {
+        return x.apply_op2_no_bwd(bias, &metal_sam::ChannelBias);
+    }
+    x.broadcast_add(bias)
+}
+
+fn vision_linear(layer: &Linear, x: &Tensor) -> candle_core::Result<Tensor> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if metal_sam::supported(x)
+        && let Some(bias) = layer.bias()
+    {
+        let product = Linear::new(layer.weight().clone(), None).forward(x)?;
+        return add_channel_bias(&product, bias);
+    }
+    layer.forward(x)
+}
+
 fn quick_gelu(xs: &Tensor) -> Result<Tensor, Error> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if xs.device().is_metal()
+        && matches!(xs.dtype(), DType::F16 | DType::BF16)
+        && xs.is_contiguous()
+        && u32::try_from(xs.elem_count()).is_ok()
+    {
+        return Ok(xs.apply_op1_no_bwd(&crate::runtime::metal::ops::GeluMetal::Quick)?);
+    }
     let scaled =
         (xs * 1.702f64).map_err(|e| candle_to_ocr_inference(MODEL_NAME, "quick_gelu scale", e))?;
     let sig = candle_nn::ops::sigmoid(&scaled)
@@ -314,10 +351,20 @@ impl SamAttention {
         let seq = h * w;
         let nh = batch * self.heads;
         let d = self.head_dim;
-        let qkv = self
-            .qkv
-            .forward(&x.reshape((batch * seq, width))?)?
+        let qkv = vision_linear(&self.qkv, &x.reshape((batch * seq, width))?)?
             .reshape((batch, seq, 3, self.heads, d))?;
+        let tables = || {
+            self.relative_tables
+                .get_or_create((h, w), DType::F32, x.device(), || {
+                    self.prepare_relative_tables((h, w))
+                })
+        };
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if d == 64 && (1..=4096).contains(&seq) && nh > 0 && metal_sam::supported(&qkv) {
+            let (rh, rw) = tables()?;
+            let output = metal_sam::sam_attention(&qkv, &rh, &rw, h, w)?;
+            return Ok(vision_linear(&self.proj, &output)?);
+        }
         let project = |part| {
             qkv.narrow(2, part, 1)?
                 .squeeze(2)?
@@ -328,11 +375,7 @@ impl SamAttention {
         let q = project(0)?;
         let kt = project(1)?.transpose(1, 2)?;
         let v = project(2)?;
-        let (rh, rw) =
-            self.relative_tables
-                .get_or_create((h, w), DType::F32, x.device(), || {
-                    self.prepare_relative_tables((h, w))
-                })?;
+        let (rh, rw) = tables()?;
         // Each row (column) shares its relative table across all heads and columns (rows).
         let q32 = q.to_dtype(DType::F32)?.reshape((nh, h, w, d))?;
         let height_bias = q32
@@ -467,14 +510,10 @@ impl SamBlock {
             .norm2
             .forward(&x)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM norm2", e))?;
-        let hidden = self
-            .mlp_lin1
-            .forward(&normed)
+        let hidden = vision_linear(&self.mlp_lin1, &normed)
             .and_then(|h| h.gelu_erf())
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM mlp", e))?;
-        let out = self
-            .mlp_lin2
-            .forward(&hidden)
+        let out = vision_linear(&self.mlp_lin2, &hidden)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM mlp out", e))?;
         (x + out).map_err(|e| {
             candle_to_ocr_processing(
@@ -496,6 +535,13 @@ fn window_partition(
 ) -> Result<(Tensor, (usize, usize)), Error> {
     let pad_h = (size - side_h % size) % size;
     let pad_w = (size - side_w % size) % size;
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if metal_sam::supported(x) {
+        return Ok((
+            metal_sam::partition(x, size)?,
+            (side_h + pad_h, side_w + pad_w),
+        ));
+    }
     let x = if pad_h > 0 {
         x.pad_with_zeros(1, 0, pad_h)
     } else {
@@ -542,6 +588,10 @@ fn window_unpartition(
     side_h: usize,
     side_w: usize,
 ) -> Result<Tensor, Error> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if side_h != 0 && side_w != 0 && metal_sam::supported(windows) {
+        return Ok(metal_sam::unpartition(windows, side_h, side_w)?);
+    }
     let (n, _, _, channels) = windows.dims4()?;
     let batch = n / ((padded_h / size) * (padded_w / size));
     let x = windows
@@ -709,8 +759,8 @@ impl SamVisionModel {
         let width_out = self.patch_embed_weight.dim(0)?;
         let x = patches
             .flatten(0, 1)?
-            .matmul(&self.patch_embed_weight.t()?.to_dtype(patches.dtype())?)?
-            .broadcast_add(&self.patch_embed_bias)?;
+            .matmul(&self.patch_embed_weight.t()?.to_dtype(patches.dtype())?)?;
+        let x = add_channel_bias(&x, &self.patch_embed_bias)?;
         let x = x.reshape((batch, grid_h, grid_w, width_out))?;
 
         let pos_embed = self.positions((grid_h, grid_w), x.dtype())?;
@@ -722,8 +772,7 @@ impl SamVisionModel {
         }
 
         // Neck + downsampling convs: (B, C, H, W) layout.
-        let x = x.permute((0, 3, 1, 2))?.contiguous()?;
-        let x = self.neck_conv1.forward(&x)?;
+        let x = self.neck_projection(&x)?;
         let x = layer_norm_2d(&x, &self.neck_norm1.0, &self.neck_norm1.1, 1e-6)?;
         let x = self.neck_conv2.forward(&x)?;
         let x = layer_norm_2d(&x, &self.neck_norm2.0, &self.neck_norm2.1, 1e-6)?;
@@ -731,6 +780,24 @@ impl SamVisionModel {
         self.net_3
             .forward(&x)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "SAM downsampler", e))
+    }
+
+    fn neck_projection(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if metal_sam::supported(x) {
+            // The bias-free 1×1 convolution has one weight per channel pair.
+            // Only transpose the narrower result before the two NCHW norms.
+            let (batch, h, w, c) = x.dims4()?;
+            let weight = self.neck_conv1.weight().flatten_from(1)?.t()?;
+            return x
+                .reshape((batch * h * w, c))?
+                .matmul(&weight)?
+                .reshape((batch, h, w, weight.dim(1)?))?
+                .permute((0, 3, 1, 2))?
+                .contiguous();
+        }
+        self.neck_conv1
+            .forward(&x.permute((0, 3, 1, 2))?.contiguous()?)
     }
 
     fn positions(&self, grid: (usize, usize), dtype: DType) -> Result<Tensor, Error> {
@@ -764,6 +831,10 @@ fn conv_patchify(pixel_values: &Tensor, p: usize) -> Result<Tensor, Error> {
     let (batch, channels, height, width) = pixel_values
         .dims4()
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "patchify input shape", e))?;
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if height.is_multiple_of(p) && width.is_multiple_of(p) && metal_sam::supported(pixel_values) {
+        return Ok(metal_sam::patchify(pixel_values, p)?);
+    }
     let grid_h = height / p;
     let grid_w = width / p;
     pixel_values
@@ -820,9 +891,7 @@ impl ClipBlock {
             .norm1
             .forward(x)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "CLIP norm1", e))?;
-        let qkv = self
-            .qkv
-            .forward(&normed)
+        let qkv = vision_linear(&self.qkv, &normed)
             .and_then(|qkv| qkv.reshape((batch, seq, 3, self.heads, self.head_dim)))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "CLIP qkv", e))?;
         let q = qkv.i((.., .., 0, .., ..))?;
@@ -831,7 +900,7 @@ impl ClipBlock {
         let attn = clip_attention(&q, &k, &v)?;
         let attn = attn
             .reshape((batch, seq, width))
-            .and_then(|a| self.out_proj.forward(&a))
+            .and_then(|a| vision_linear(&self.out_proj, &a))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "CLIP out_proj", e))?;
         let x = (x + attn).map_err(|e| {
             candle_to_ocr_processing(
@@ -844,14 +913,10 @@ impl ClipBlock {
             .norm2
             .forward(&x)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "CLIP norm2", e))?;
-        let hidden = self
-            .fc1
-            .forward(&normed)
+        let hidden = vision_linear(&self.fc1, &normed)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "CLIP fc1", e))?;
         let hidden = quick_gelu(&hidden)?;
-        let out = self
-            .fc2
-            .forward(&hidden)
+        let out = vision_linear(&self.fc2, &hidden)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "CLIP fc2", e))?;
         (x + out).map_err(|e| {
             candle_to_ocr_processing(
@@ -870,6 +935,15 @@ fn clip_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor, Error> {
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "CLIP attention shape", e))?;
     let scale = 1.0 / (head_dim as f64).sqrt();
     let (q, k, v) = (q.transpose(1, 2)?, k.transpose(1, 2)?, v.transpose(1, 2)?);
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if q.device().is_metal()
+        && let Some(out) =
+            crate::runtime::attention::try_fused_sdpa(&q, &k, &v, None, scale, false)?
+    {
+        return Ok(out
+            .transpose(1, 2)?
+            .reshape((batch, seq, heads * head_dim))?);
+    }
     let out = match crate::runtime::attention::flash_attention(&q, &k, &v, scale, false)? {
         Some(output) => output,
         None => scaled_dot_product_attention(
@@ -1046,8 +1120,7 @@ impl DeepEncoder {
         let vision_e = vision_e.i((.., 1.., ..))?;
         let sam_e = sam_e.flatten(2, 3)?.transpose(1, 2)?.contiguous()?;
         let concat = Tensor::cat(&[&vision_e, &sam_e], 2)?.contiguous()?;
-        self.projector
-            .forward(&concat)
+        vision_linear(&self.projector, &concat)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision projector", e))
     }
 }
@@ -1161,6 +1234,37 @@ mod tests {
         Ok(())
     }
 
+    fn fixture_weights(
+        sam: &SamConfig,
+        clip: &ClipConfig,
+        output_dim: usize,
+    ) -> Result<std::collections::HashMap<String, Tensor>, Error> {
+        let dev = &Device::Cpu;
+        // Fill every checkpoint tensor, including the bias-free neck convolutions.
+        let vars = candle_nn::VarMap::new();
+        let _ = DeepEncoder::load(
+            sam,
+            clip,
+            output_dim,
+            VarBuilder::from_varmap(&vars, DType::F32, dev),
+        )?;
+        let mut weights = std::collections::HashMap::new();
+        for (name, var) in vars.data().lock().unwrap().iter() {
+            let mut rng = name
+                .bytes()
+                .fold(7u32, |s, b| s.wrapping_mul(31).wrapping_add(b.into()));
+            let scale = if var.rank() == 1 { 0.5 } else { 0.02 };
+            let data = (0..var.elem_count())
+                .map(|_| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (rng as f32 / u32::MAX as f32 - 0.5) * scale
+                })
+                .collect::<Vec<_>>();
+            weights.insert(name.clone(), Tensor::from_vec(data, var.shape(), dev)?);
+        }
+        Ok(weights)
+    }
+
     #[test]
     fn padded_windows_and_batched_towers_match_individual_tiles() -> Result<(), Error> {
         let dev = &Device::Cpu;
@@ -1182,28 +1286,7 @@ mod tests {
             layer_norm_eps: 1e-5,
             pretrained_grid_side: 2,
         };
-        // Fill every checkpoint tensor, including the bias-free neck convolutions.
-        let vars = candle_nn::VarMap::new();
-        let _ = DeepEncoder::load(
-            &sam,
-            &clip,
-            6,
-            VarBuilder::from_varmap(&vars, DType::F32, dev),
-        )?;
-        let mut weights = std::collections::HashMap::new();
-        for (name, var) in vars.data().lock().unwrap().iter() {
-            let mut rng = name
-                .bytes()
-                .fold(7u32, |s, b| s.wrapping_mul(31).wrapping_add(b.into()));
-            let scale = if var.rank() == 1 { 0.5 } else { 0.02 };
-            let data = (0..var.elem_count())
-                .map(|_| {
-                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-                    (rng as f32 / u32::MAX as f32 - 0.5) * scale
-                })
-                .collect::<Vec<_>>();
-            weights.insert(name.clone(), Tensor::from_vec(data, var.shape(), dev)?);
-        }
+        let weights = fixture_weights(&sam, &clip, 6)?;
         let encoder = DeepEncoder::load(
             &sam,
             &clip,
@@ -1234,6 +1317,182 @@ mod tests {
         };
         check(&|x| encoder.sam.forward(x))?;
         check(&|x| encoder.forward(x))
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn metal_patch_windows_match_eager() -> Result<(), Error> {
+        use crate::runtime::metal::offset_fixture;
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        for dtype in [DType::BF16, DType::F16] {
+            for (h, w, size, c) in [
+                (1, 1, 1, 1),
+                (40, 40, 14, 5),
+                (64, 64, 14, 64),
+                (6, 9, 3, 3),
+            ] {
+                let x = offset_fixture((2, h, w, c), dtype, |i| ((i * 31) % 503) as f32 / 31.)?;
+                let g = x.to_device(&dev)?;
+                assert_ne!(g.layout().start_offset(), 0);
+                let (actual, padded) = window_partition(&g, h, w, size)?;
+                let (expected, cpu_padded) = window_partition(&x, h, w, size)?;
+                assert_eq!(padded, cpu_padded);
+                assert_close(
+                    &actual.to_device(&Device::Cpu)?.to_dtype(DType::F32)?,
+                    &expected.to_dtype(DType::F32)?,
+                    0.,
+                )?;
+                // Use an independent offset for the input to the inverse copy.
+                let off = offset_fixture(actual.shape(), dtype, |i| ((i * 13) % 353) as f32 / 29.)?;
+                let restore = |v: &Tensor| window_unpartition(v, size, padded.0, padded.1, h, w);
+                assert_close(
+                    &restore(&off.to_device(&dev)?)?
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)?,
+                    &restore(&off)?.to_dtype(DType::F32)?,
+                    0.,
+                )?;
+            }
+            for p in [1, 3, 16] {
+                let x = offset_fixture((2, 3, 2 * p, 3 * p), dtype, |i| (i % 347) as f32)?;
+                assert_close(
+                    &conv_patchify(&x.to_device(&dev)?, p)?
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)?,
+                    &conv_patchify(&x, p)?.to_dtype(DType::F32)?,
+                    0.,
+                )?;
+            }
+            let empty = Tensor::zeros((0, 3, 16, 16), dtype, &dev)?;
+            assert_eq!(conv_patchify(&empty, 16)?.dims(), [0, 1, 768]);
+            let empty = Tensor::zeros((0, 1, 1, 16), dtype, &dev)?;
+            let (win, _) = window_partition(&empty, 1, 1, 14)?;
+            assert_eq!(
+                window_unpartition(&win, 14, 14, 14, 1, 1)?.dims(),
+                empty.dims()
+            );
+            assert!(conv_patchify(&Tensor::zeros((1, 3, 3, 4), dtype, &dev)?, 2).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_quick_gelu_matches_eager() -> Result<(), Error> {
+        use crate::runtime::metal::offset_fixture;
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        for dtype in [DType::BF16, DType::F16] {
+            // Cover every finite input, including sigmoid underflow and
+            // affine products at half-precision rounding boundaries.
+            let values = (0..=u16::MAX)
+                .map(|bits| match dtype {
+                    DType::F16 => half::f16::from_bits(bits).to_f32(),
+                    _ => half::bf16::from_bits(bits).to_f32(),
+                })
+                .filter(|v| v.is_finite())
+                .collect::<Vec<_>>();
+            let x = offset_fixture(values.len(), dtype, |i| values[i])?.to_device(&dev)?;
+            let expected = x.mul(&candle_nn::ops::sigmoid(&x.affine(1.702, 0.)?)?)?;
+            assert_close(
+                &quick_gelu(&x)?.to_dtype(DType::F32)?,
+                &expected.to_dtype(DType::F32)?,
+                0.,
+            )?;
+            let empty = Tensor::zeros((0, 1, 1, 16), dtype, &dev)?;
+            assert_eq!(quick_gelu(&empty)?.dims(), empty.dims());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn half_precision_metal_towers_match_cpu() -> Result<(), Error> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let sam = SamConfig {
+            depth: 2,
+            width: 64,
+            heads: 1,
+            patch_size: 2,
+            global_attn_indexes: vec![1],
+            window_size: 3,
+            pretrained_grid_side: 12,
+            out_channels: 64,
+        };
+        let clip = ClipConfig {
+            depth: 2,
+            width: 64,
+            heads: 1,
+            ffn_hidden_size: 128,
+            layer_norm_eps: 1e-5,
+            pretrained_grid_side: 3,
+        };
+        let weights = fixture_weights(&sam, &clip, 24)?;
+        let pixels = Tensor::arange(0f32, 2. * 3. * 12. * 18., &Device::Cpu)?
+            .sin()?
+            .reshape((2, 3, 12, 18))?;
+        for dtype in [DType::BF16, DType::F16] {
+            let rounded = weights
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), v.to_dtype(dtype)?)))
+                .collect::<candle_core::Result<std::collections::HashMap<_, _>>>()?;
+            let cpu = DeepEncoder::load(
+                &sam,
+                &clip,
+                24,
+                VarBuilder::from_tensors(rounded.clone(), DType::F32, &Device::Cpu),
+            )?;
+            let gpu = DeepEncoder::load(
+                &sam,
+                &clip,
+                24,
+                VarBuilder::from_tensors(rounded, dtype, &dev),
+            )?;
+            let neck_input =
+                crate::runtime::metal::offset_fixture((2, 5, 7, sam.width), dtype, |i| {
+                    (i % 67) as f32 / 97.
+                })?;
+            // Form the eager reference's NCHW buffer on the host. The Metal
+            // projection itself receives the offset NHWC view.
+            let nchw = neck_input
+                .permute((0, 3, 1, 2))?
+                .contiguous()?
+                .to_device(&dev)?;
+            let neck_output = gpu.sam.neck_projection(&neck_input.to_device(&dev)?)?;
+            assert_close(
+                &neck_output.to_dtype(DType::F32)?,
+                &gpu.sam.neck_conv1.forward(&nchw)?.to_dtype(DType::F32)?,
+                0.,
+            )?;
+            assert!(
+                gpu.sam
+                    .forward(&Tensor::zeros((0, 3, 12, 18), dtype, &dev)?)
+                    .is_err()
+            );
+            let p = pixels.to_dtype(dtype)?;
+            let expected = cpu.sam.forward(&p.to_dtype(DType::F32)?)?;
+            let input = p.to_device(&dev)?;
+            let as_cpu = |x: Tensor| x.to_device(&Device::Cpu)?.to_dtype(DType::F32);
+            let tol = if dtype == DType::BF16 { 0.006 } else { 0.001 };
+            assert_close(&as_cpu(gpu.sam.forward(&input)?)?, &expected, tol)?;
+            let clip_input = expected.to_dtype(dtype)?;
+            assert_close(
+                &as_cpu(gpu.clip.forward(&clip_input.to_device(&dev)?)?)?,
+                &cpu.clip.forward(&clip_input.to_dtype(DType::F32)?)?,
+                tol,
+            )?;
+            assert_close(
+                &as_cpu(gpu.forward(&input)?)?,
+                &cpu.forward(&p.to_dtype(DType::F32)?)?,
+                tol,
+            )?;
+        }
+        Ok(())
     }
 
     #[test]
