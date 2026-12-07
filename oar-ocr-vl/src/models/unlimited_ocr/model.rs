@@ -113,7 +113,7 @@ impl UnlimitedOcr {
                 "Unlimited-OCR tokenizer <PAGE>/<image> ids do not match the config",
             ));
         }
-        let (device, dtype) = runtime.resolve();
+        let (device, dtype, quant) = runtime.resolve_all();
         let files = collect_safetensors(dir, MODEL_NAME)?;
         // SAFETY: checkpoint files must remain unchanged while the model is alive.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, &device) }
@@ -126,7 +126,7 @@ impl UnlimitedOcr {
             .pp("model")
             .get(hidden, "view_seperator")
             .map_err(infer)?;
-        let decoder = DashDecoder::load(&config, vb)?;
+        let decoder = DashDecoder::load(&config, vb, quant)?;
         Ok(Self {
             config,
             tokenizer,

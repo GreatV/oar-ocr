@@ -13,7 +13,7 @@ use crate::runtime::decoder_graph::{
     CudaGraphDrainGuard, CudaGraphKvLengths, DecoderCudaGraph, DecoderGraphInputs, GraphSlot,
     capture_decoder_graph, cuda_graph_error, drop_and_drain,
 };
-use crate::runtime::layers::{SwiGluMlp, residual_rms_norm};
+use crate::runtime::layers::{LinearLayer, SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::apply_rotary_f32;
 use crate::utils::candle_to_ocr_inference;
 #[cfg(feature = "cuda")]
@@ -36,8 +36,8 @@ fn ar_cuda_graph_capacity(prompt_len: usize, max_new_tokens: usize) -> Option<us
 
 #[derive(Debug)]
 struct HunyuanAttention {
-    qkv_proj: candle_nn::Linear,
-    o_proj: candle_nn::Linear,
+    qkv_proj: LinearLayer,
+    o_proj: LinearLayer,
     query_layernorm: Option<candle_nn::RmsNorm>,
     key_layernorm: Option<candle_nn::RmsNorm>,
     num_heads: usize,
@@ -49,7 +49,11 @@ struct HunyuanAttention {
 }
 
 impl HunyuanAttention {
-    fn load(cfg: &HunyuanOcrConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
+    fn load(
+        cfg: &HunyuanOcrConfig,
+        vb: candle_nn::VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         if !cfg
             .num_attention_heads
             .is_multiple_of(cfg.num_key_value_heads)
@@ -83,10 +87,11 @@ impl HunyuanAttention {
         let qkv_weight = Tensor::cat(&[q_proj.weight(), k_proj.weight(), v_proj.weight()], 0)
             .and_then(|x| x.contiguous())
             .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "fuse qkv weights", e))?;
-        let qkv_proj = candle_nn::Linear::new(qkv_weight, None);
-        let o_proj = candle_nn::linear_no_bias(
+        let qkv_proj = LinearLayer::from_linear(candle_nn::Linear::new(qkv_weight, None), quant)?;
+        let o_proj = LinearLayer::load_no_bias(
             cfg.num_attention_heads * cfg.head_dim,
             cfg.hidden_size,
+            quant,
             vb.pp("o_proj"),
         )
         .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "load o_proj", e))?;
@@ -402,7 +407,7 @@ impl HunyuanAttention {
 
     #[cfg(feature = "cuda")]
     fn prepare_dynamic_cache(&self, query_len: usize, cache_len: usize) -> Result<(), Error> {
-        let device = self.qkv_proj.weight().device();
+        let device = self.qkv_proj.graph_linear()?.weight().device();
         let template = Tensor::zeros(
             (1, self.num_kv_heads, query_len, self.head_dim),
             candle_core::DType::F16,
@@ -530,10 +535,15 @@ struct HunyuanDecoderLayer {
 }
 
 impl HunyuanDecoderLayer {
-    fn load(cfg: &HunyuanOcrConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
-        let self_attn = HunyuanAttention::load(cfg, vb.pp("self_attn"))?;
-        let mlp = SwiGluMlp::load(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp"))
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "load mlp", e))?;
+    fn load(
+        cfg: &HunyuanOcrConfig,
+        vb: candle_nn::VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
+        let self_attn = HunyuanAttention::load(cfg, vb.pp("self_attn"), quant)?;
+        let mlp =
+            SwiGluMlp::load_quantized(cfg.hidden_size, cfg.intermediate_size, quant, vb.pp("mlp"))
+                .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "load mlp", e))?;
         let input_layernorm =
             candle_nn::rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))
                 .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "load input_layernorm", e))?;
@@ -648,6 +658,8 @@ pub struct HunyuanLlm {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
+    quantization: crate::Quantization,
+    #[cfg(feature = "cuda")]
     decode_graph: GraphSlot<DecoderCudaGraph<TargetGraphInputs>>,
     embed_tokens: candle_nn::Embedding,
     layers: Vec<HunyuanDecoderLayer>,
@@ -669,7 +681,7 @@ impl HunyuanLlm {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled;
+            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
             if !enabled {
                 self.invalidate_cuda_graph();
             }
@@ -678,7 +690,11 @@ impl HunyuanLlm {
         let _ = enabled;
     }
 
-    pub fn load(cfg: &HunyuanOcrConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
+    pub fn load(
+        cfg: &HunyuanOcrConfig,
+        vb: candle_nn::VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         let embed_tokens =
             candle_nn::embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("embed_tokens"))
                 .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "load embed_tokens", e))?;
@@ -687,6 +703,7 @@ impl HunyuanLlm {
             layers.push(HunyuanDecoderLayer::load(
                 cfg,
                 vb.pp(format!("layers.{i}")),
+                quant,
             )?);
         }
         let norm = candle_nn::rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm"))
@@ -719,7 +736,9 @@ impl HunyuanLlm {
         let _drain_guard = CudaGraphDrainGuard::new(vb.device());
         Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: true,
+            cuda_graphs: quant == crate::Quantization::None,
+            #[cfg(feature = "cuda")]
+            quantization: quant,
             #[cfg(feature = "cuda")]
             decode_graph: GraphSlot::default(),
             embed_tokens,

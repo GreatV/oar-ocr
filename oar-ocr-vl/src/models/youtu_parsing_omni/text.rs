@@ -1,10 +1,12 @@
 use super::config::TextConfig;
 use super::layers::{Mlp, cos_sin, rotary};
+use crate::Quantization;
 use crate::runtime::attention::{
     ATTENTION_CHUNK_SCRATCH_BUDGET, attention_query_chunk, flash_attention,
     scaled_dot_product_attention,
 };
 use crate::runtime::cache::TrimmableKvCache;
+use crate::runtime::layers::LinearLayer;
 use candle_core::{DType, Result, Tensor};
 use candle_nn::{
     Embedding, Linear, Module, RmsNorm, VarBuilder, embedding, linear_no_bias, rms_norm,
@@ -12,38 +14,40 @@ use candle_nn::{
 use std::cell::RefCell;
 
 struct Attention {
-    query_a: Option<(Linear, RmsNorm)>,
-    query_b: Linear,
-    kv_a: Linear,
+    query_a: Option<(LinearLayer, RmsNorm)>,
+    query_b: LinearLayer,
+    kv_a: LinearLayer,
     kv_norm: RmsNorm,
     kv_b: Linear,
     key_weight: Tensor,
     value_weight: Tensor,
-    output: Linear,
+    output: LinearLayer,
     cfg: TextConfig,
     cache: RefCell<TrimmableKvCache>,
 }
 
 impl Attention {
-    fn load(cfg: &TextConfig, vb: VarBuilder<'_>) -> Result<Self> {
+    fn load(cfg: &TextConfig, vb: VarBuilder<'_>, quant: Quantization) -> Result<Self> {
         let query_a = cfg
             .q_lora_rank
             .map(|rank| {
                 Ok::<_, candle_core::Error>((
-                    linear_no_bias(cfg.hidden_size, rank, vb.pp("q_a_proj"))?,
+                    LinearLayer::load_no_bias(cfg.hidden_size, rank, quant, vb.pp("q_a_proj"))?,
                     rms_norm(rank, 1e-6, vb.pp("q_a_layernorm"))?,
                 ))
             })
             .transpose()?;
-        let query_b = linear_no_bias(
+        let query_b = LinearLayer::load_no_bias(
             cfg.q_lora_rank.unwrap_or(cfg.hidden_size),
             cfg.num_attention_heads * cfg.qk_head_dim,
+            quant,
             vb.pp(if query_a.is_some() {
                 "q_b_proj"
             } else {
                 "q_proj"
             }),
         )?;
+        // Prefill and absorbed decode use two views of this same KV up-projection.
         let kv_b = linear_no_bias(
             cfg.kv_lora_rank,
             cfg.num_attention_heads * (cfg.qk_nope_head_dim + cfg.v_head_dim),
@@ -57,9 +61,10 @@ impl Attention {
         Ok(Self {
             query_a,
             query_b,
-            kv_a: linear_no_bias(
+            kv_a: LinearLayer::load_no_bias(
                 cfg.hidden_size,
                 cfg.kv_lora_rank + cfg.qk_rope_head_dim,
+                quant,
                 vb.pp("kv_a_proj_with_mqa"),
             )?,
             kv_norm: rms_norm(cfg.kv_lora_rank, 1e-6, vb.pp("kv_a_layernorm"))?,
@@ -75,9 +80,10 @@ impl Attention {
                 .contiguous()?
                 .unsqueeze(0)?,
             kv_b,
-            output: linear_no_bias(
+            output: LinearLayer::load_no_bias(
                 cfg.num_attention_heads * cfg.v_head_dim,
                 cfg.hidden_size,
+                quant,
                 vb.pp("o_proj"),
             )?,
             cfg: cfg.clone(),
@@ -264,16 +270,16 @@ struct Layer {
 }
 
 impl Layer {
-    fn load(cfg: &TextConfig, vb: VarBuilder<'_>) -> Result<Self> {
+    fn load(cfg: &TextConfig, vb: VarBuilder<'_>, quant: Quantization) -> Result<Self> {
         Ok(Self {
-            attention: Attention::load(cfg, vb.pp("self_attn"))?,
+            attention: Attention::load(cfg, vb.pp("self_attn"), quant)?,
             input_norm: rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))?,
             post_norm: rms_norm(
                 cfg.hidden_size,
                 cfg.rms_norm_eps,
                 vb.pp("post_attention_layernorm"),
             )?,
-            mlp: Mlp::load(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp"))?,
+            mlp: Mlp::load_quantized(cfg.hidden_size, cfg.intermediate_size, quant, vb.pp("mlp"))?,
         })
     }
 
@@ -294,11 +300,11 @@ pub(super) struct TextModel {
 }
 
 impl TextModel {
-    pub fn load(cfg: &TextConfig, vb: VarBuilder<'_>) -> Result<Self> {
+    pub fn load(cfg: &TextConfig, vb: VarBuilder<'_>, quant: Quantization) -> Result<Self> {
         Ok(Self {
             embedding: embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("embed_tokens"))?,
             layers: (0..cfg.num_hidden_layers)
-                .map(|i| Layer::load(cfg, vb.pp(format!("layers.{i}"))))
+                .map(|i| Layer::load(cfg, vb.pp(format!("layers.{i}")), quant))
                 .collect::<Result<_>>()?,
             norm: rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm"))?,
             cfg: cfg.clone(),
@@ -342,6 +348,37 @@ mod tests {
     use candle_core::Device;
 
     #[test]
+    fn quantized_latent_attention_supports_prefill_and_cached_decode() -> Result<()> {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/reference.json")).unwrap();
+        let mut cfg: TextConfig =
+            serde_json::from_value(fixture["config"]["text_config"].clone()).unwrap();
+        cfg.hidden_size = 64;
+        cfg.intermediate_size = 96;
+        cfg.q_lora_rank = Some(32);
+        cfg.kv_lora_rank = 32;
+        cfg.num_attention_heads = 8;
+        let device = &Device::Cpu;
+        for quant in [Quantization::Q8, Quantization::Q4] {
+            let text = TextModel::load(&cfg, VarBuilder::zeros(DType::F32, device), quant)?;
+            let attn = &text.layers[0].attention;
+            assert!(attn.query_a.as_ref().unwrap().0.is_quantized());
+            assert!(
+                attn.query_b.is_quantized()
+                    && attn.kv_a.is_quantized()
+                    && attn.output.is_quantized()
+            );
+            for (offset, len) in [(0, 3), (3, 1)] {
+                let x = Tensor::ones((1, len, cfg.hidden_size), DType::F32, device)?;
+                let y = text.forward(&x, offset)?;
+                assert_eq!(y.dims(), x.dims());
+                assert_eq!(y.abs()?.sum_all()?.to_scalar::<f32>()?, 0.);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn incremental_f32_cache_matches_full_cache_cast() -> Result<()> {
         let reference: serde_json::Value =
             serde_json::from_str(include_str!("fixtures/reference.json")).unwrap();
@@ -353,7 +390,11 @@ mod tests {
             DType::F32,
             &device,
         )?;
-        let attention = Attention::load(&cfg, vb.pp("model.language_model.layers.0.self_attn"))?;
+        let attention = Attention::load(
+            &cfg,
+            vb.pp("model.language_model.layers.0.self_attn"),
+            Quantization::None,
+        )?;
         for dtype in [DType::F32, DType::BF16] {
             for batch in [1, 2] {
                 attention.cache.borrow_mut().reset();

@@ -51,7 +51,7 @@ impl Ernie4_5Model {
         &self,
         slots: usize,
         capacity: usize,
-        lm_head: &Linear,
+        lm_head: &super::LinearLayer,
     ) -> Result<(), Error> {
         if self
             .batch_graphs
@@ -76,7 +76,7 @@ impl Ernie4_5Model {
         let inputs = BatchInputs {
             metadata: Tensor::zeros((4, slots), DType::U32, device)?,
             caches,
-            lm_head: lm_head.clone(),
+            lm_head: lm_head.graph_linear()?.clone(),
         };
         let graph = capture_decoder_graph(
             device,
@@ -199,7 +199,7 @@ impl Ernie4_5Model {
         prompts: &[PreparedPrompt],
         budget: usize,
         capacity: usize,
-        lm_head: &Linear,
+        lm_head: &super::LinearLayer,
         is_stop: impl Fn(u32) -> bool,
     ) -> Result<Vec<Vec<u32>>, Error> {
         let slots = prompts

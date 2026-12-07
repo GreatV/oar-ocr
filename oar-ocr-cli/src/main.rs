@@ -551,7 +551,8 @@ fn load_parser(
         );
         let device = oar_ocr_vl::utils::parse_device(device)
             .context("could not create the requested device; try --device cpu")?;
-        let mut options = AnyPageParserLoadOptions::default();
+        let mut options =
+            AnyPageParserLoadOptions::default().with_quantization(args.quantization.into());
         if let Some(layout) = &args.layout_dir {
             options = options.with_layout_dir(layout);
         }
@@ -561,7 +562,8 @@ fn load_parser(
     #[cfg(feature = "auto-download")]
     {
         use oar_ocr_vl::{AnyPageParserPretrainedOptions, DownloadSource};
-        let mut options = AnyPageParserPretrainedOptions::default();
+        let mut options =
+            AnyPageParserPretrainedOptions::default().with_quantization(args.quantization.into());
         if let Some(source) = args.source {
             options = options.with_source(match source {
                 args::Source::Modelscope => DownloadSource::ModelScope,

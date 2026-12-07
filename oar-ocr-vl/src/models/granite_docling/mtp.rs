@@ -22,7 +22,7 @@ impl Head {
             hnorm: norm("hnorm")?,
             post: norm("post_norm")?,
             project: linear_no_bias(2 * c.hidden_size, c.hidden_size, vb.pp("eh_proj"))?,
-            block: Block::load(c, vb)?,
+            block: Block::load(c, vb, crate::Quantization::None)?,
         })
     }
     fn predict(

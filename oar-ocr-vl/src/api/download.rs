@@ -28,6 +28,8 @@ pub(super) const QWEN35_FILES: &[&str] = &[
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct AnyPageParserPretrainedOptions {
+    /// Decoder weight storage policy.
+    pub quantization: crate::Quantization,
     /// Granite Docling acceleration options.
     pub granite_docling: crate::GraniteDoclingLoadOptions,
     /// GLM-OCR load options.
@@ -48,6 +50,12 @@ pub struct AnyPageParserPretrainedOptions {
 }
 
 impl AnyPageParserPretrainedOptions {
+    /// Select decoder weight quantization when loading the model.
+    pub fn with_quantization(mut self, quantization: crate::Quantization) -> Self {
+        self.quantization = quantization;
+        self
+    }
+
     /// Set the Granite Docling acceleration options.
     pub fn with_granite_docling_options(
         mut self,

@@ -5,6 +5,7 @@ use super::vision::VisionModel;
 use super::{DEFAULT_PROMPT, YoutuParsingOmniParseOptions};
 use crate::runtime::checkpoint::{collect_safetensors, load_optional_json_config};
 use crate::runtime::errors::candle_to_ocr_inference;
+use crate::runtime::layers::LinearLayer;
 use crate::{BatchResult, Error, RuntimeConfig};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Linear, Module, VarBuilder, linear_no_bias};
@@ -47,7 +48,7 @@ pub struct YoutuParsingOmni {
     tokenizer: Tokenizer,
     text: TextModel,
     vision: VisionModel,
-    head: Linear,
+    head: LinearLayer,
     stop_ids: Vec<u32>,
     stop_mask: Tensor,
     device: Device,
@@ -73,7 +74,7 @@ impl YoutuParsingOmni {
         model_dir: impl AsRef<Path>,
         runtime: RuntimeConfig,
     ) -> Result<Self, Error> {
-        let (device, dtype) = runtime.resolve();
+        let (device, dtype, quant) = runtime.resolve_all();
         let dir = model_dir.as_ref();
         let cfg = Config::load(&dir.join("config.json"))?;
         let image_cfg = ImageConfig::load(&dir.join("processor_config.json"), &cfg.omni_config)?;
@@ -96,7 +97,7 @@ impl YoutuParsingOmni {
         // SAFETY: Checkpoint files must remain unchanged while the model is loaded.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, &device) }
             .map_err(|e| candle_to_ocr_inference("Youtu-Parsing-Omni", "load weights", e))?;
-        let text = TextModel::load(&cfg.text_config, vb.pp("model.language_model"))?;
+        let text = TextModel::load(&cfg.text_config, vb.pp("model.language_model"), quant)?;
         let vision = VisionModel::load(&cfg.omni_config, vb.pp("model.omni_model"))?;
         let head = if cfg.tie_word_embeddings {
             Linear::new(text.embedding.embeddings().clone(), None)
@@ -156,7 +157,7 @@ impl YoutuParsingOmni {
             tokenizer,
             text,
             vision,
-            head,
+            head: LinearLayer::for_lm_head(head, quant)?,
             stop_ids,
             stop_mask,
             device,

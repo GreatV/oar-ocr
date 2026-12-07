@@ -23,12 +23,12 @@ use crate::runtime::decoder_graph::{
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{decoder_cache_capacity, slots::SlotGraph};
 use crate::runtime::errors::candle_to_ocr_inference;
-use crate::runtime::layers::{ParallelLinear, SwiGluMlp, residual_rms_norm};
+use crate::runtime::layers::{LinearLayer, ParallelLinear, SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::{RotaryTables, rope_native};
 #[cfg(feature = "cuda")]
 use candle_core::DType;
 use candle_core::{IndexOp, Tensor};
-use candle_nn::{Embedding, Linear, Module, VarBuilder, embedding, linear_no_bias, rms_norm};
+use candle_nn::{Embedding, Module, VarBuilder, embedding, rms_norm};
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -66,7 +66,7 @@ pub struct Qwen2VlTextConfig {
 #[derive(Debug)]
 struct Qwen2VlAttention {
     qkv: ParallelLinear<3>,
-    o_proj: Linear,
+    o_proj: LinearLayer,
     /// Per-head RMSNorm applied to Q after projection, before RoPE.
     q_norm: Option<candle_nn::RmsNorm>,
     /// Per-head RMSNorm applied to K after projection, before RoPE.
@@ -81,7 +81,11 @@ struct Qwen2VlAttention {
 }
 
 impl Qwen2VlAttention {
-    fn load(cfg: &Qwen2VlTextConfig, vb: VarBuilder) -> Result<Self, Error> {
+    fn load(
+        cfg: &Qwen2VlTextConfig,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         if !cfg
             .num_attention_heads
             .is_multiple_of(cfg.num_key_value_heads)
@@ -98,7 +102,7 @@ impl Qwen2VlAttention {
         // MinerU2.5 keeps them on q/k/v. `o_proj` never carries one.
         let q_width = cfg.num_attention_heads * cfg.head_dim;
         let kv_width = cfg.num_key_value_heads * cfg.head_dim;
-        let qkv = ParallelLinear::load_with_bias(
+        let qkv = ParallelLinear::load_with_bias_quantized(
             cfg.hidden_size,
             [
                 ("q_proj", q_width),
@@ -106,11 +110,13 @@ impl Qwen2VlAttention {
                 ("v_proj", kv_width),
             ],
             cfg.attention_bias,
+            quant,
             vb.pp("self_attn"),
         )?;
-        let o_proj = linear_no_bias(
+        let o_proj = LinearLayer::load_no_bias(
             cfg.num_attention_heads * head_dim,
             cfg.hidden_size,
+            quant,
             vb.pp("self_attn.o_proj"),
         )
         .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load o_proj", e))?;
@@ -248,8 +254,8 @@ impl Qwen2VlAttention {
     fn prepare_dynamic_cache(&self, query_len: usize, cache_len: usize) -> Result<(), Error> {
         let template = Tensor::zeros(
             (1, self.num_kv_heads, query_len, self.head_dim),
-            self.qkv.weight().dtype(),
-            self.qkv.weight().device(),
+            self.qkv.graph_weight()?.dtype(),
+            self.qkv.graph_weight()?.device(),
         )
         .map_err(|e| candle_to_ocr_inference(self.model_name, "dynamic KV template", e))?;
         self.kv_cache
@@ -342,10 +348,15 @@ pub struct Qwen2VlDecoderLayer {
 }
 
 impl Qwen2VlDecoderLayer {
-    fn load(cfg: &Qwen2VlTextConfig, vb: VarBuilder) -> Result<Self, Error> {
-        let self_attn = Qwen2VlAttention::load(cfg, vb.clone())?;
-        let mlp = SwiGluMlp::load(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp"))
-            .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load mlp", e))?;
+    fn load(
+        cfg: &Qwen2VlTextConfig,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
+        let self_attn = Qwen2VlAttention::load(cfg, vb.clone(), quant)?;
+        let mlp =
+            SwiGluMlp::load_quantized(cfg.hidden_size, cfg.intermediate_size, quant, vb.pp("mlp"))
+                .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load mlp", e))?;
         let input_layernorm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))
             .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load input_layernorm", e))?;
         let post_attention_layernorm = rms_norm(
@@ -423,6 +434,8 @@ pub struct Qwen2VlTextModel {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
+    quantization: crate::Quantization,
+    #[cfg(feature = "cuda")]
     decode_graph: GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
     #[cfg(feature = "cuda")]
     batch_graphs: GraphMap<usize, SlotGraph>,
@@ -444,7 +457,7 @@ impl Qwen2VlTextModel {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled;
+            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
             if !enabled {
                 self.invalidate_cuda_graph();
                 self.clear_batch_graphs();
@@ -454,14 +467,18 @@ impl Qwen2VlTextModel {
         let _ = enabled;
     }
 
-    pub fn load(cfg: &Qwen2VlTextConfig, vb: VarBuilder) -> Result<Self, Error> {
+    pub fn load(
+        cfg: &Qwen2VlTextConfig,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         let embed_tokens = embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("embed_tokens"))
             .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load embed_tokens", e))?;
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
             let layer_vb = vb.pp(format!("layers.{i}"));
-            layers.push(Qwen2VlDecoderLayer::load(cfg, layer_vb)?);
+            layers.push(Qwen2VlDecoderLayer::load(cfg, layer_vb, quant)?);
         }
 
         let norm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm"))
@@ -477,7 +494,9 @@ impl Qwen2VlTextModel {
         let _drain_guard = CudaGraphDrainGuard::new(vb.device());
         Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: true,
+            cuda_graphs: quant == crate::Quantization::None,
+            #[cfg(feature = "cuda")]
+            quantization: quant,
             #[cfg(feature = "cuda")]
             decode_graph: GraphSlot::default(),
             #[cfg(feature = "cuda")]
@@ -578,7 +597,11 @@ impl Qwen2VlTextModel {
         Ok(())
     }
 
-    fn project_logits(&self, hidden_states: &Tensor, lm_head: &Linear) -> Result<Tensor, Error> {
+    fn project_logits(
+        &self,
+        hidden_states: &Tensor,
+        lm_head: &impl Module,
+    ) -> Result<Tensor, Error> {
         lm_head
             .forward(hidden_states)
             .and_then(|logits| logits.i((0, 0, ..)))
@@ -590,7 +613,7 @@ impl Qwen2VlTextModel {
         inputs_embeds: &Tensor,
         position_ids: &Tensor,
         attention_mask: Option<&Tensor>,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<Tensor, Error> {
         #[cfg(feature = "cuda")]
         {
@@ -639,7 +662,7 @@ impl Qwen2VlTextModel {
         slots: usize,
         prompt: usize,
         budget: usize,
-        head: &Linear,
+        head: &LinearLayer,
     ) -> Result<Option<std::cell::Ref<'_, SlotGraph>>, Error> {
         if !self.supports_batch_graph() {
             return Ok(None);
@@ -663,7 +686,7 @@ impl Qwen2VlTextModel {
             .is_none_or(|g| g.cache_len < capacity)
         {
             self.batch_graphs.remove(&slots);
-            let captured = SlotGraph::capture(self, slots, capacity, head)?;
+            let captured = SlotGraph::capture(self, slots, capacity, head.graph_linear()?)?;
             self.batch_graphs.insert(slots, captured);
         }
         Ok(self.batch_graphs.get_ref(&slots))
@@ -687,7 +710,7 @@ impl Qwen2VlTextModel {
         &self,
         prompt_len: usize,
         max_new_tokens: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<(), Error> {
         #[cfg(feature = "cuda")]
         if !self.cuda_graphs {
@@ -728,7 +751,7 @@ impl Qwen2VlTextModel {
     }
 
     #[cfg(feature = "cuda")]
-    fn capture_cuda_graph(&self, cache_len: usize, lm_head: &Linear) -> Result<(), Error> {
+    fn capture_cuda_graph(&self, cache_len: usize, lm_head: &LinearLayer) -> Result<(), Error> {
         if self.decode_graph.is_some() {
             return Ok(());
         }
@@ -755,7 +778,7 @@ impl Qwen2VlTextModel {
             embeddings.dtype(),
             query_len,
             None,
-            lm_head.clone(),
+            lm_head.graph_linear()?.clone(),
             device,
         )?;
         let graph = capture_decoder_graph(
@@ -897,6 +920,8 @@ impl crate::runtime::decoder_graph::slots::SlotDecoder for Qwen2VlTextModel {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cuda")]
+    use super::LinearLayer;
     use super::{Qwen2VlTextConfig, Qwen2VlTextModel};
     #[cfg(feature = "cuda")]
     use candle_core::IndexOp;
@@ -1027,6 +1052,7 @@ mod tests {
             let model = Qwen2VlTextModel::load(
                 &cfg,
                 VarBuilder::from_tensors(tensors, DType::F32, &device),
+                crate::Quantization::None,
             )
             .unwrap();
             let embeds = model
@@ -1049,6 +1075,7 @@ mod tests {
             let Err(err) = Qwen2VlTextModel::load(
                 &cfg,
                 VarBuilder::from_tensors(tensors, DType::F32, &device),
+                crate::Quantization::None,
             ) else {
                 panic!("missing gated weight {missing} must fail");
             };
@@ -1066,7 +1093,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     fn greedy_decode(
         model: &Qwen2VlTextModel,
-        lm_head: &candle_nn::Linear,
+        lm_head: &LinearLayer,
         ids: &[u32],
         steps: usize,
         graphed: bool,
@@ -1151,10 +1178,14 @@ mod tests {
                 DType::BF16,
                 &device,
             );
-            let lm_head = candle_nn::Linear::new(tensors["lm_head.weight"].clone(), None);
+            let lm_head = LinearLayer::Dense(candle_nn::Linear::new(
+                tensors["lm_head.weight"].clone(),
+                None,
+            ));
             let model = Qwen2VlTextModel::load(
                 &cfg,
                 VarBuilder::from_tensors(tensors, DType::BF16, &device),
+                crate::Quantization::None,
             )
             .unwrap();
             let short: Vec<u32> = (0..12).map(|i| 1 + i % 60).collect();
@@ -1172,6 +1203,42 @@ mod tests {
                 greedy_decode(&model, &lm_head, &short, 6, true)
             );
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn quantized_cuda_decode_bypasses_graphs_after_reenable() -> Result<(), crate::Error> {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
+            return Ok(());
+        };
+        let cfg = Qwen2VlTextConfig {
+            hidden_size: 256,
+            intermediate_size: 384,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 128,
+            mrope_section: vec![16, 24, 24],
+            ..unit_config(MINERU_TUNING)
+        };
+        for quant in [crate::Quantization::Q8, crate::Quantization::Q4] {
+            let weights = test_var_map(&cfg, true, false, DType::BF16, &device);
+            let head = LinearLayer::for_lm_head(
+                candle_nn::Linear::new(weights["lm_head.weight"].clone(), None),
+                quant,
+            )?;
+            let vb = VarBuilder::from_tensors(weights, DType::BF16, &device);
+            let mut model = Qwen2VlTextModel::load(&cfg, vb, quant)?;
+            model.set_cuda_graphs(true);
+            model.prepare_ar_cuda_graph(4, 2, &head)?;
+            assert!(!model.decode_graph_captured());
+            assert!(!model.supports_batch_graph());
+            assert!(model.batch_graph(2, 4, 2, &head)?.is_none());
+            assert_eq!(
+                greedy_decode(&model, &head, &[1, 2, 3, 4], 2, false).len(),
+                2
+            );
+        }
+        Ok(())
     }
 
     #[cfg(feature = "cuda")]
@@ -1198,10 +1265,14 @@ mod tests {
             DType::BF16,
             &device,
         );
-        let head = candle_nn::Linear::new(weights["lm_head.weight"].clone(), None);
+        let head = LinearLayer::Dense(candle_nn::Linear::new(
+            weights["lm_head.weight"].clone(),
+            None,
+        ));
         let model = Qwen2VlTextModel::load(
             &cfg,
             VarBuilder::from_tensors(weights, DType::BF16, &device),
+            crate::Quantization::None,
         )?;
         let graph = model.batch_graph(2, 17, 5, &head)?.unwrap();
         for lens in [[3usize, 17], [11, 2]] {

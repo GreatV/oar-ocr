@@ -13,13 +13,13 @@ use crate::runtime::decoder_graph::{
     CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, GraphMap, GraphSlot,
     capture_decoder_graph,
 };
-use crate::runtime::layers::{ParallelLinear, SwiGluMlp, residual_rms_norm};
+use crate::runtime::layers::{LinearLayer, ParallelLinear, SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::rope_native;
 use crate::utils::candle_to_ocr_inference;
 #[cfg(feature = "cuda")]
 use candle_core::DType;
 use candle_core::{IndexOp, Tensor};
-use candle_nn::{Linear, Module};
+use candle_nn::Module;
 use std::cell::RefCell;
 
 #[cfg(feature = "cuda")]
@@ -32,7 +32,7 @@ const PADDLE_DECODE_CACHE_LEN: usize = 16_384;
 #[derive(Debug)]
 struct Ernie4_5Attention {
     qkv_proj: ParallelLinear<3>,
-    o_proj: candle_nn::Linear,
+    o_proj: LinearLayer,
     num_heads: usize,
     num_kv_heads: usize,
     num_kv_groups: usize,
@@ -42,9 +42,13 @@ struct Ernie4_5Attention {
 }
 
 impl Ernie4_5Attention {
-    fn load(cfg: &PaddleOcrVlConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
+    fn load(
+        cfg: &PaddleOcrVlConfig,
+        vb: candle_nn::VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         let kv_width = cfg.num_key_value_heads * cfg.head_dim;
-        let qkv_proj = ParallelLinear::load_with_bias(
+        let qkv_proj = ParallelLinear::load_with_bias_quantized(
             cfg.hidden_size,
             [
                 ("q_proj", cfg.num_attention_heads * cfg.head_dim),
@@ -52,12 +56,14 @@ impl Ernie4_5Attention {
                 ("v_proj", kv_width),
             ],
             cfg.use_bias,
+            quant,
             vb.clone(),
         )?;
-        let o_proj = candle_nn::linear_b(
+        let o_proj = LinearLayer::load_b(
             cfg.num_attention_heads * cfg.head_dim,
             cfg.hidden_size,
             cfg.use_bias,
+            quant,
             vb.pp("o_proj"),
         )
         .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load o_proj", e))?;
@@ -188,8 +194,8 @@ impl Ernie4_5Attention {
     fn prepare_dynamic_cache(&self, query_len: usize, cache_len: usize) -> Result<(), Error> {
         let template = Tensor::zeros(
             (1, self.num_kv_heads, query_len, self.head_dim),
-            self.qkv_proj.weight().dtype(),
-            self.qkv_proj.weight().device(),
+            self.qkv_proj.graph_weight()?.dtype(),
+            self.qkv_proj.graph_weight()?.device(),
         )
         .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "dynamic KV template", e))?;
         self.kv_cache
@@ -272,12 +278,17 @@ struct Ernie4_5DecoderLayer {
 }
 
 impl Ernie4_5DecoderLayer {
-    fn load(cfg: &PaddleOcrVlConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
-        let self_attn = Ernie4_5Attention::load(cfg, vb.pp("self_attn"))?;
-        let mlp = SwiGluMlp::load_with_bias(
+    fn load(
+        cfg: &PaddleOcrVlConfig,
+        vb: candle_nn::VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
+        let self_attn = Ernie4_5Attention::load(cfg, vb.pp("self_attn"), quant)?;
+        let mlp = SwiGluMlp::load_with_bias_quantized(
             cfg.hidden_size,
             cfg.intermediate_size,
             cfg.use_bias,
+            quant,
             vb.pp("mlp"),
         )
         .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load mlp", e))?;
@@ -361,6 +372,8 @@ pub struct Ernie4_5Model {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
+    quantization: crate::Quantization,
+    #[cfg(feature = "cuda")]
     decode_graph: GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
     #[cfg(feature = "cuda")]
     batch_graphs: GraphMap<usize, DecoderCudaGraph<batch::BatchInputs>>,
@@ -379,7 +392,7 @@ impl Ernie4_5Model {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled;
+            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
             if !enabled {
                 self.invalidate_cuda_graph();
                 self.clear_batch_graphs();
@@ -389,7 +402,11 @@ impl Ernie4_5Model {
         let _ = enabled;
     }
 
-    pub fn load(cfg: &PaddleOcrVlConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
+    pub fn load(
+        cfg: &PaddleOcrVlConfig,
+        vb: candle_nn::VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         let embed_tokens =
             candle_nn::embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("embed_tokens"))
                 .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load embed_tokens", e))?;
@@ -398,6 +415,7 @@ impl Ernie4_5Model {
             layers.push(Ernie4_5DecoderLayer::load(
                 cfg,
                 vb.pp(format!("layers.{i}")),
+                quant,
             )?);
         }
         let norm = candle_nn::rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm"))
@@ -407,7 +425,9 @@ impl Ernie4_5Model {
         let _drain_guard = CudaGraphDrainGuard::new(vb.device());
         Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: true,
+            cuda_graphs: quant == crate::Quantization::None,
+            #[cfg(feature = "cuda")]
+            quantization: quant,
             #[cfg(feature = "cuda")]
             decode_graph: GraphSlot::default(),
             #[cfg(feature = "cuda")]
@@ -482,7 +502,11 @@ impl Ernie4_5Model {
             .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "llm final norm", e))
     }
 
-    fn project_logits(&self, hidden_states: &Tensor, lm_head: &Linear) -> Result<Tensor, Error> {
+    fn project_logits(
+        &self,
+        hidden_states: &Tensor,
+        lm_head: &impl Module,
+    ) -> Result<Tensor, Error> {
         lm_head
             .forward(hidden_states)
             .and_then(|logits| logits.i((0, 0, ..)))
@@ -494,7 +518,7 @@ impl Ernie4_5Model {
         inputs_embeds: &Tensor,
         position_ids: &Tensor,
         causal_mask: Option<&Tensor>,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<Tensor, Error> {
         #[cfg(feature = "cuda")]
         {
@@ -530,7 +554,7 @@ impl Ernie4_5Model {
         &self,
         prompt_len: usize,
         max_new_tokens: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<(), Error> {
         #[cfg(feature = "cuda")]
         if !self.cuda_graphs {
@@ -572,7 +596,7 @@ impl Ernie4_5Model {
     }
 
     #[cfg(feature = "cuda")]
-    fn capture_cuda_graph(&self, cache_len: usize, lm_head: &Linear) -> Result<(), Error> {
+    fn capture_cuda_graph(&self, cache_len: usize, lm_head: &LinearLayer) -> Result<(), Error> {
         if self.decode_graph.is_some() {
             return Ok(());
         }
@@ -599,7 +623,7 @@ impl Ernie4_5Model {
             embeddings.dtype(),
             query_len,
             None,
-            lm_head.clone(),
+            lm_head.graph_linear()?.clone(),
             device,
         )?;
         let graph = capture_decoder_graph(

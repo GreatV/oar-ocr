@@ -70,6 +70,10 @@ impl Task {
 #[command(name = "xiaomi_ocr")]
 #[command(about = "Xiaomi-OCR-0 full-page parsing and text/table/formula/KIE region tasks")]
 struct Args {
+    /// Decoder weight quantization (none, q8 or q4).
+    #[arg(long, default_value = "none")]
+    quantization: oar_ocr_vl::Quantization,
+
     /// Path to the Xiaomi-OCR-0 model directory
     #[arg(short, long)]
     model_dir: PathBuf,
@@ -151,7 +155,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.model_dir.display()
     );
     let load_start = Instant::now();
-    let model = XiaomiOcr::from_dir(&args.model_dir, device)?;
+    let model = XiaomiOcr::from_dir_with_runtime(
+        &args.model_dir,
+        oar_ocr_vl::RuntimeConfig::new(device).with_quantization(args.quantization),
+    )?;
     info!(
         "Model loaded in {:.2}ms",
         load_start.elapsed().as_secs_f64() * 1000.0

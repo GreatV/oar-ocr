@@ -71,6 +71,10 @@ use utils::token_fingerprint;
 #[command(name = "paddleocr_vl")]
 #[command(about = "PaddleOCR-VL Recognition Example - task-specific recognition using Candle")]
 struct Args {
+    /// Decoder weight quantization (none, q8 or q4).
+    #[arg(long, default_value = "none")]
+    quantization: oar_ocr_vl::Quantization,
+
     /// Path to the PaddleOCR-VL model directory
     #[arg(short, long, default_value = "PaddlePaddle/PaddleOCR-VL")]
     model_dir: PathBuf,
@@ -158,7 +162,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.model_dir.display()
     );
     let load_start = Instant::now();
-    let model = PaddleOcrVl::from_dir(&args.model_dir, device)?;
+    let model = PaddleOcrVl::from_dir_with_runtime(
+        &args.model_dir,
+        oar_ocr_vl::RuntimeConfig::new(device).with_quantization(args.quantization),
+    )?;
     let load_duration = load_start.elapsed();
     info!(
         "Model loaded in {:.2}ms",

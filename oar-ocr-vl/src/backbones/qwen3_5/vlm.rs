@@ -16,6 +16,7 @@ use crate::backbones::qwen3_vl::vision::Qwen3VlVisionConfig;
 use crate::error::Error;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
 use crate::runtime::image::torchvision_normalization;
+use crate::runtime::layers::LinearLayer;
 pub(crate) use crate::runtime::sampling::select_greedy_token;
 use crate::runtime::trace::top3;
 use candle_core::{DType, Device, IndexOp, Tensor};
@@ -67,7 +68,7 @@ pub(crate) struct Qwen35Vlm<C = Qwen35VlConfig> {
     tokenizer: Tokenizer,
     text: Qwen35TextModel,
     vision: Qwen3VlVisionModel,
-    lm_head: Linear,
+    lm_head: LinearLayer,
     stop_token_ids: Vec<u32>,
     image_token_id: u32,
     // Must stay the last field: the captured decode graph's input bundle
@@ -128,7 +129,7 @@ impl<C: CheckpointConfig> Qwen35Vlm<C> {
         processor_cfg: Qwen35VlProcessorConfig,
         resize: Qwen35VlResize,
     ) -> Result<Self, Error> {
-        let (device, dtype) = runtime.resolve();
+        let (device, dtype, quant) = runtime.resolve_all();
         let [image_token_id, vision_start, vision_end] = cfg.vision_token_ids();
         let tokenizer =
             Tokenizer::from_file(model_dir.join("tokenizer.json")).map_err(|e| Error::Config {
@@ -147,13 +148,18 @@ impl<C: CheckpointConfig> Qwen35Vlm<C> {
             VarBuilder::from_mmaped_safetensors(&weight_files, dtype, &device)
                 .map_err(|e| candle_to_ocr_inference(model_name, "load safetensors", e))?
         };
-        let text =
-            Qwen35TextModel::load(cfg.text(), model_name, vb.pp("model").pp("language_model"))?;
+        let text = Qwen35TextModel::load(
+            cfg.text(),
+            model_name,
+            vb.pp("model").pp("language_model"),
+            quant,
+        )?;
         let vision = Qwen3VlVisionModel::load(&cfg.vision(), vb.pp("model").pp("visual"))?;
         // The checkpoints tie the language-model output projection to token
         // embeddings (some additionally carry unused MTP weights that this
         // inference path never reads).
         let lm_head = Linear::new(text.token_embedding_weight(), None);
+        let lm_head = LinearLayer::for_lm_head(lm_head, quant)?;
 
         // Stop on both the text tower's EOS (`<|endoftext|>`), the top-level
         // model-config EOS (`<|im_end|>`), and the tokenizer's EOS token.

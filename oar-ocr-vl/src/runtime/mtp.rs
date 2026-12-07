@@ -12,6 +12,7 @@ use crate::runtime::decoder_graph::{
     CudaGraphDrainGuard, DecoderCudaGraph, GraphSlot, MtpGraphInputs, capture_decoder_graph,
 };
 use crate::runtime::errors::candle_to_ocr_inference;
+use crate::runtime::layers::LinearLayer;
 #[cfg(feature = "cuda")]
 use candle_core::DType;
 use candle_core::{D, Device, Tensor};
@@ -75,14 +76,16 @@ pub(crate) struct MtpDraftHead<B: MtpBlock> {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
+    quantization: crate::Quantization,
+    #[cfg(feature = "cuda")]
     graph: GraphSlot<DecoderCudaGraph<MtpGraphInputs>>,
     embed_tokens: Embedding,
     enorm: RmsNorm,
     hnorm: RmsNorm,
-    eh_proj: Linear,
+    eh_proj: LinearLayer,
     block: B,
     shared_norm: RmsNorm,
-    shared_head: Linear,
+    shared_head: LinearLayer,
     // Must stay the last field: drops after `block` and `shared_head` so any
     // CUDA error stashed while freeing graph-referenced buffers is drained.
     #[cfg(feature = "cuda")]
@@ -98,14 +101,18 @@ impl<B: MtpBlock> MtpDraftHead<B> {
         eh_proj: Linear,
         block: B,
         shared_norm: RmsNorm,
-        shared_head: Linear,
+        shared_head: LinearLayer,
         device: &Device,
-    ) -> Self {
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
+        let eh_proj = LinearLayer::from_linear(eh_proj, quant)?;
         #[cfg(not(feature = "cuda"))]
         let _ = device;
-        Self {
+        Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: true,
+            cuda_graphs: quant == crate::Quantization::None,
+            #[cfg(feature = "cuda")]
+            quantization: quant,
             #[cfg(feature = "cuda")]
             graph: GraphSlot::default(),
             embed_tokens,
@@ -117,13 +124,13 @@ impl<B: MtpBlock> MtpDraftHead<B> {
             shared_head,
             #[cfg(feature = "cuda")]
             _drain_guard: CudaGraphDrainGuard::new(device),
-        }
+        })
     }
 
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled;
+            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
             if !enabled {
                 self.invalidate_cuda_graph();
             }

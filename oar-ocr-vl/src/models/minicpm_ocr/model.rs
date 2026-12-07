@@ -4,6 +4,7 @@ use super::processing::{self, MiniCpmOcrImageInputs};
 use super::vision::VisionTower;
 use crate::backbones::qwen3_5::text::Qwen35TextModel;
 use crate::runtime::checkpoint::{collect_safetensors, load_json_config};
+use crate::runtime::layers::LinearLayer;
 use crate::runtime::sampling::select_greedy_token as select_greedy;
 pub use crate::runtime::trace::GenerationTrace;
 use crate::runtime::trace::top3;
@@ -95,7 +96,7 @@ pub struct MiniCpmOcr {
     tokenizer: Tokenizer,
     text: Qwen35TextModel,
     vision: VisionTower,
-    lm_head: Linear,
+    lm_head: LinearLayer,
     stop_token_ids: Vec<u32>,
     pub(super) generation_options: MiniCpmOcrGenerationOptions,
     // Must stay the last field: the captured decode graph holds a clone of
@@ -181,7 +182,7 @@ impl MiniCpmOcr {
             ));
         }
 
-        let (device, dtype) = runtime.resolve();
+        let (device, dtype, quant) = runtime.resolve_all();
         let files = collect_safetensors(dir, MODEL_NAME)?;
         // SAFETY: checkpoint files must remain unchanged while the model is alive.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, &device) }
@@ -190,6 +191,7 @@ impl MiniCpmOcr {
             &config.text_config,
             MODEL_NAME,
             vb.pp("model.language_model"),
+            quant,
         )?;
         let vision = VisionTower::load(
             &config.vision_config,
@@ -197,6 +199,7 @@ impl MiniCpmOcr {
             vb.pp("model"),
         )?;
         let lm_head = Linear::new(text.token_embedding_weight(), None);
+        let lm_head = LinearLayer::for_lm_head(lm_head, quant)?;
         #[cfg(feature = "cuda")]
         let drain_guard = crate::runtime::decoder_graph::CudaGraphDrainGuard::new(&device);
         Ok(Self {

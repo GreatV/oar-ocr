@@ -28,6 +28,10 @@ use oar_ocr_vl::{JinaOcr, JinaOcrLoadOptions, RuntimeConfig};
 #[command(name = "jina_ocr")]
 #[command(about = "jina-ocr-v1 model-native full-page document-to-Markdown parsing")]
 struct Args {
+    /// Decoder weight quantization (none, q8 or q4).
+    #[arg(long, default_value = "none")]
+    quantization: oar_ocr_vl::Quantization,
+
     /// Path to the jina-ocr-v1 model directory
     #[arg(short, long)]
     model_dir: PathBuf,
@@ -90,11 +94,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = if args.mtp {
         JinaOcr::from_dir_with_options(
             &args.model_dir,
-            RuntimeConfig::new(device),
+            RuntimeConfig::new(device).with_quantization(args.quantization),
             JinaOcrLoadOptions::default().with_mtp(true),
         )?
     } else {
-        JinaOcr::from_dir(&args.model_dir, device)?
+        JinaOcr::from_dir_with_runtime(
+            &args.model_dir,
+            RuntimeConfig::new(device).with_quantization(args.quantization),
+        )?
     };
     info!(
         "jina-ocr-v1 loaded in {:.2}ms",

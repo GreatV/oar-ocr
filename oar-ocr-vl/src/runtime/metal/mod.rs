@@ -3,6 +3,7 @@
 pub(crate) mod deep_encoder;
 pub(crate) mod moe;
 pub(crate) mod ops;
+pub(crate) mod quantized;
 
 use candle_core::backend::BackendStorage;
 use candle_core::metal_backend::{DeviceId, MetalError};

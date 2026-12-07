@@ -144,7 +144,7 @@ impl MinerUDiffusion {
         model_dir: impl AsRef<Path>,
         runtime: crate::RuntimeConfig,
     ) -> Result<Self, Error> {
-        let (device, dtype) = runtime.resolve();
+        let (device, dtype, quant) = runtime.resolve_all();
         let model_dir = model_dir.as_ref();
         let cfg = MinerUDiffusionConfig::from_path(model_dir.join("config.json"))?;
         let mut image_cfg =
@@ -194,7 +194,7 @@ impl MinerUDiffusion {
             false,
             "MinerU-Diffusion",
         )?;
-        let text = SdarModel::load(&cfg.text_config, vb.pp("language_model"), dtype)?;
+        let text = SdarModel::load(&cfg.text_config, vb.pp("language_model"), dtype, quant)?;
 
         let mut eos_token_ids = Vec::new();
         if let Some(eos) = cfg.text_config.eos_token_id {

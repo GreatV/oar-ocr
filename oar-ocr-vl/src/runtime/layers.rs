@@ -1,6 +1,7 @@
-//! Shared convolution and evaluation normalization layers.
+//! Shared decoder projections, feed-forward blocks and convolutional layers.
 
-use candle_core::{D, Result, Tensor};
+use crate::Quantization;
+use candle_core::{D, DType, Result, Tensor};
 use candle_nn::{BatchNorm, Conv2d, Conv2dConfig, Linear, Module, ModuleT, VarBuilder};
 
 /// Add a bias along the last dimension of a projection.
@@ -33,6 +34,195 @@ pub(crate) fn linear_forward(layer: &Linear, x: &Tensor) -> Result<Tensor> {
         return add_channel_bias(&product, bias);
     }
     layer.forward(x)
+}
+
+/// Decoder projection. Dense layers preserve Candle's original operator selection.
+#[derive(Clone, Debug)]
+pub(crate) enum LinearLayer {
+    Dense(Linear),
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    MetalQuantized(super::metal::quantized::MetalQuantizedLinear),
+    CandleQuantized {
+        matmul: candle_core::quantized::QMatMul,
+        bias: Option<Tensor>,
+        in_features: usize,
+        out_features: usize,
+    },
+}
+
+impl LinearLayer {
+    fn supports_weight(input: usize, dtype: DType) -> bool {
+        input != 0
+            && input.is_multiple_of(32)
+            && matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
+    }
+
+    pub(crate) fn from_linear(linear: Linear, quant: Quantization) -> Result<Self> {
+        if quant == Quantization::None {
+            return Ok(Self::Dense(linear));
+        }
+        let weight = linear.weight();
+        let (out_features, in_features) = weight.dims2()?;
+        if !Self::supports_weight(in_features, weight.dtype())
+            || linear.bias().is_some_and(|b| {
+                b.dims() != [out_features]
+                    || b.dtype() != weight.dtype()
+                    || !b.device().same_device(weight.device())
+            })
+        {
+            return Ok(Self::Dense(linear));
+        }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if weight.device().is_metal() {
+            return Ok(Self::MetalQuantized(
+                super::metal::quantized::MetalQuantizedLinear::new(linear, quant)?,
+            ));
+        }
+        use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
+        let dtype = match quant {
+            Quantization::Q8 => GgmlDType::Q8_0,
+            Quantization::Q4 if in_features.is_multiple_of(256) => GgmlDType::Q4K,
+            Quantization::Q4 => GgmlDType::Q4_0,
+            Quantization::None => unreachable!(),
+        };
+        // QTensor quantizes the entire underlying storage. Materialize even a
+        // contiguous F32 prefix view, whose backing buffer can have extra rows.
+        let weight = if weight.dtype() == DType::F32 {
+            weight.force_contiguous()?
+        } else {
+            weight.to_dtype(DType::F32)?.contiguous()?
+        };
+        let matmul = QMatMul::QTensor(std::sync::Arc::new(QTensor::quantize(&weight, dtype)?));
+        Ok(Self::CandleQuantized {
+            matmul,
+            bias: linear.bias().cloned(),
+            in_features,
+            out_features,
+        })
+    }
+
+    pub(crate) fn load_b(
+        input: usize,
+        output: usize,
+        bias: bool,
+        quant: Quantization,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        Self::from_linear(candle_nn::linear_b(input, output, bias, vb)?, quant)
+    }
+
+    pub(crate) fn load_no_bias(
+        input: usize,
+        output: usize,
+        quant: Quantization,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        Self::load_b(input, output, false, quant, vb)
+    }
+
+    pub(crate) fn for_lm_head(linear: Linear, quant: Quantization) -> Result<Self> {
+        Self::from_linear(
+            linear,
+            if quant == Quantization::Q4 {
+                Quantization::Q8
+            } else {
+                quant
+            },
+        )
+    }
+
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn is_quantized(&self) -> bool {
+        !matches!(self, Self::Dense(_))
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn graph_linear(&self) -> Result<&Linear> {
+        match self {
+            Self::Dense(l) => Ok(l),
+            _ => candle_core::bail!("CUDA graph capture requires dense weights"),
+        }
+    }
+
+    fn forward_with_channel_bias(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Dense(l) => linear_forward(l, x),
+            _ => self.forward(x),
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn requires_f32(error: &candle_core::Error) -> bool {
+    match error {
+        candle_core::Error::UnexpectedDType {
+            expected: DType::F32,
+            ..
+        } => true,
+        candle_core::Error::WithBacktrace { inner, .. } => requires_f32(inner),
+        _ => false,
+    }
+}
+
+impl Module for LinearLayer {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Dense(l) => l.forward(x),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::MetalQuantized(l) => l.forward(x),
+            Self::CandleQuantized {
+                matmul,
+                bias,
+                in_features,
+                out_features,
+            } => {
+                let (shape, rows) = projection_shape(x, *in_features, *out_features)?;
+                if rows == 0 || *out_features == 0 {
+                    return Tensor::zeros(shape, x.dtype(), x.device());
+                }
+                // CUDA quantized vector loads require an aligned base address.
+                let input = if x.device().is_cuda()
+                    && !(x.layout().start_offset() * x.dtype().size_in_bytes()).is_multiple_of(16)
+                {
+                    x.force_contiguous()?
+                } else {
+                    x.contiguous()?
+                }
+                .reshape((rows, *in_features))?;
+                let product = matmul.forward(&input);
+                // Older CUDA kernels require F32 when the typed MMQ/MMVQ path declines.
+                #[cfg(feature = "cuda")]
+                let product = match product {
+                    Err(err) if input.device().is_cuda() && requires_f32(&err) => matmul
+                        .forward(&input.to_dtype(DType::F32)?)?
+                        .to_dtype(x.dtype()),
+                    other => other,
+                };
+                let product = product?.reshape(shape)?;
+                match bias {
+                    Some(bias) => product.broadcast_add(&bias.to_dtype(x.dtype())?),
+                    None => Ok(product),
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn projection_shape(
+    x: &Tensor,
+    input: usize,
+    output: usize,
+) -> Result<(candle_core::Shape, usize)> {
+    let Some((&k, leading)) = x.dims().split_last() else {
+        candle_core::bail!("linear input must have a feature dimension")
+    };
+    if k != input {
+        candle_core::bail!("linear expects {input} input features, got {k}")
+    }
+    Ok((
+        candle_core::Shape::from(leading).extend(&[output]),
+        leading.iter().product(),
+    ))
 }
 
 #[derive(Debug)]
@@ -75,12 +265,20 @@ impl ConvNormRelu {
 #[derive(Clone, Debug)]
 pub(crate) enum ParallelLinear<const N: usize> {
     Separate([Linear; N]),
-    Packed { linear: Linear, widths: [usize; N] },
+    Packed {
+        linear: LinearLayer,
+        widths: [usize; N],
+    },
 }
 
 impl<const N: usize> ParallelLinear<N> {
-    pub(crate) fn load(input: usize, parts: [(&str, usize); N], vb: VarBuilder) -> Result<Self> {
-        Self::load_with_bias(input, parts, false, vb)
+    pub(crate) fn load_quantized(
+        input: usize,
+        parts: [(&str, usize); N],
+        quant: Quantization,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        Self::load_with_bias_quantized(input, parts, false, quant, vb)
     }
 
     pub(crate) fn load_with_bias(
@@ -89,16 +287,28 @@ impl<const N: usize> ParallelLinear<N> {
         bias: bool,
         vb: VarBuilder,
     ) -> Result<Self> {
+        Self::load_with_bias_quantized(input, parts, bias, Quantization::None, vb)
+    }
+
+    pub(crate) fn load_with_bias_quantized(
+        input: usize,
+        parts: [(&str, usize); N],
+        bias: bool,
+        quant: Quantization,
+        vb: VarBuilder,
+    ) -> Result<Self> {
         let linears = parts
             .iter()
             .map(|(name, width)| candle_nn::linear_b(input, *width, bias, vb.pp(*name)))
             .collect::<Result<Vec<_>>>()?;
         let linears: [Linear; N] = linears.try_into().expect("one linear per projection");
-        if !vb.device().is_cuda() && !vb.device().is_metal() {
+        if !vb.device().is_cuda()
+            && !vb.device().is_metal()
+            && (quant == Quantization::None || !LinearLayer::supports_weight(input, vb.dtype()))
+        {
             return Ok(Self::Separate(linears));
         }
-        // Only this projection group is live while cat copies its logical weights.
-        // The temporary linears drop as soon as the packed layer is returned.
+        // Release the separate projections before quantizing the packed matrix.
         let weights = linears.each_ref().map(Linear::weight);
         let bias = if bias {
             Some(Tensor::cat(
@@ -108,34 +318,50 @@ impl<const N: usize> ParallelLinear<N> {
         } else {
             None
         };
-        Self::pack(&weights, bias, parts.map(|(_, width)| width))
-    }
-
-    fn pack(weights: &[&Tensor; N], bias: Option<Tensor>, widths: [usize; N]) -> Result<Self> {
-        Ok(Self::Packed {
-            linear: Linear::new(Tensor::cat(weights, 0)?, bias),
-            widths,
-        })
+        let linear = Linear::new(Tensor::cat(&weights, 0)?, bias);
+        drop(linears);
+        Self::from_fused_quantized(linear, parts.map(|(_, width)| width), quant)
     }
 
     #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
     pub(crate) fn forward_packed(&self, x: &Tensor) -> Result<Tensor> {
         match self {
-            Self::Packed { linear, .. } => linear_forward(linear, x),
+            Self::Packed { linear, .. } => linear.forward_with_channel_bias(x),
             Self::Separate(_) => candle_core::bail!("expected packed linear projections"),
         }
     }
 
     #[cfg(feature = "cuda")]
-    pub(crate) fn weight(&self) -> &Tensor {
+    pub(crate) fn graph_weight(&self) -> Result<&Tensor> {
         match self {
-            Self::Packed { linear, .. } => linear.weight(),
-            Self::Separate(linears) => linears[0].weight(),
+            Self::Packed { linear, .. } => linear.graph_linear().map(Linear::weight),
+            Self::Separate(linears) => Ok(linears[0].weight()),
         }
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn is_quantized(&self) -> bool {
+        matches!(self, Self::Packed { linear, .. } if linear.is_quantized())
+    }
     pub(crate) fn from_fused(linear: Linear, widths: [usize; N]) -> Self {
-        Self::Packed { linear, widths }
+        Self::Packed {
+            linear: LinearLayer::Dense(linear),
+            widths,
+        }
+    }
+
+    pub(crate) fn from_fused_quantized(
+        linear: Linear,
+        widths: [usize; N],
+        quant: Quantization,
+    ) -> Result<Self> {
+        if quant == Quantization::None {
+            return Ok(Self::from_fused(linear, widths));
+        }
+        Ok(Self::Packed {
+            linear: LinearLayer::from_linear(linear, quant)?,
+            widths,
+        })
     }
 
     pub(crate) fn forward(&self, x: &Tensor) -> Result<[Tensor; N]> {
@@ -148,7 +374,7 @@ impl<const N: usize> ParallelLinear<N> {
                 }
             }
             Self::Packed { linear, widths } => {
-                let packed = linear_forward(linear, x)?;
+                let packed = linear.forward_with_channel_bias(x)?;
                 let mut offset = 0;
                 for (slot, &width) in output.iter_mut().zip(widths) {
                     *slot = Some(packed.narrow(D::Minus1, offset, width)?);
@@ -167,13 +393,22 @@ impl<const N: usize> ParallelLinear<N> {
 #[derive(Clone, Debug)]
 pub(crate) struct SwiGluMlp {
     gate_up: ParallelLinear<2>,
-    down_proj: Linear,
+    down_proj: LinearLayer,
     intermediate_size: usize,
 }
 
 impl SwiGluMlp {
     pub(crate) fn load(hidden: usize, intermediate: usize, vb: VarBuilder) -> Result<Self> {
-        Self::load_with_bias(hidden, intermediate, false, vb)
+        Self::load_quantized(hidden, intermediate, Quantization::None, vb)
+    }
+
+    pub(crate) fn load_quantized(
+        hidden: usize,
+        intermediate: usize,
+        quant: Quantization,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        Self::load_with_bias_quantized(hidden, intermediate, false, quant, vb)
     }
 
     pub(crate) fn load_with_bias(
@@ -182,13 +417,24 @@ impl SwiGluMlp {
         bias: bool,
         vb: VarBuilder,
     ) -> Result<Self> {
-        let gate_up = ParallelLinear::load_with_bias(
+        Self::load_with_bias_quantized(hidden, intermediate, bias, Quantization::None, vb)
+    }
+
+    pub(crate) fn load_with_bias_quantized(
+        hidden: usize,
+        intermediate: usize,
+        bias: bool,
+        quant: Quantization,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        let gate_up = ParallelLinear::load_with_bias_quantized(
             hidden,
             [("gate_proj", intermediate), ("up_proj", intermediate)],
             bias,
+            quant,
             vb.clone(),
         )?;
-        let down_proj = candle_nn::linear_b(intermediate, hidden, bias, vb.pp("down_proj"))?;
+        let down_proj = LinearLayer::load_b(intermediate, hidden, bias, quant, vb.pp("down_proj"))?;
         Ok(Self {
             gate_up,
             down_proj,
@@ -196,11 +442,18 @@ impl SwiGluMlp {
         })
     }
 
-    pub(crate) fn load_fused(hidden: usize, intermediate: usize, vb: VarBuilder) -> Result<Self> {
+    pub(crate) fn load_fused_quantized(
+        hidden: usize,
+        intermediate: usize,
+        quant: Quantization,
+        vb: VarBuilder,
+    ) -> Result<Self> {
         let fused = candle_nn::linear_no_bias(hidden, intermediate * 2, vb.pp("gate_up_proj"))?;
-        let down_proj = candle_nn::linear_no_bias(intermediate, hidden, vb.pp("down_proj"))?;
+        let gate_up =
+            ParallelLinear::from_fused_quantized(fused, [intermediate, intermediate], quant)?;
+        let down_proj = LinearLayer::load_no_bias(intermediate, hidden, quant, vb.pp("down_proj"))?;
         Ok(Self {
-            gate_up: ParallelLinear::from_fused(fused, [intermediate, intermediate]),
+            gate_up,
             down_proj,
             intermediate_size: intermediate,
         })
@@ -208,7 +461,8 @@ impl SwiGluMlp {
 
     pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let [gate, up] = self.gate_up.forward(x)?;
-        linear_forward(&self.down_proj, &silu_mul(&gate, &up)?)
+        self.down_proj
+            .forward_with_channel_bias(&silu_mul(&gate, &up)?)
     }
 
     pub(crate) fn forward_with_activation(
@@ -220,7 +474,8 @@ impl SwiGluMlp {
             return self.forward(x);
         }
         let [gate, up] = self.gate_up.forward(x)?;
-        linear_forward(&self.down_proj, &(gate.apply(&act)? * up)?)
+        self.down_proj
+            .forward_with_channel_bias(&(gate.apply(&act)? * up)?)
     }
 
     /// Runs row-chunked on non-CUDA devices when `(rows, intermediate)` would
@@ -311,6 +566,152 @@ mod tests {
     use super::*;
     use candle_core::{DType, Device};
 
+    fn projection_values(n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i * 11 % 73) as f32 - 36.) / 128.)
+            .collect()
+    }
+
+    fn max_error(a: &Tensor, b: &Tensor) -> Result<f32> {
+        (a.to_dtype(DType::F32)? - b.to_dtype(DType::F32)?)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar()
+    }
+
+    #[test]
+    fn candle_quantized_formats_shapes_and_offsets() -> Result<()> {
+        use candle_core::quantized::{GgmlDType, QMatMul};
+        let d = &Device::Cpu;
+        for k in [32, 256] {
+            let n = 7;
+            for format in [Quantization::None, Quantization::Q8, Quantization::Q4] {
+                for bias in [None, Some(Tensor::from_slice(&projection_values(n), n, d)?)] {
+                    // A contiguous prefix of a larger storage must quantize just its logical rows.
+                    let w = Tensor::from_vec(projection_values((n + 1) * k), (n + 1, k), d)?
+                        .narrow(0, 0, n)?;
+                    let dense = Linear::new(w, bias);
+                    let layer = LinearLayer::from_linear(dense.clone(), format)?;
+                    if let LinearLayer::CandleQuantized {
+                        matmul: QMatMul::QTensor(w),
+                        ..
+                    } = &layer
+                    {
+                        assert_eq!(
+                            w.dtype(),
+                            match (format, k) {
+                                (Quantization::Q4, 256) => GgmlDType::Q4K,
+                                (Quantization::Q4, _) => GgmlDType::Q4_0,
+                                _ => GgmlDType::Q8_0,
+                            }
+                        );
+                    }
+                    assert_eq!(layer.is_quantized(), format != Quantization::None);
+                    let x = Tensor::from_vec(projection_values(6 * (k + 1)), (6, k + 1), d)?
+                        .narrow(1, 1, k)?;
+                    for shape in [vec![6, k], vec![2, 3, k], vec![1, 2, 3, k]] {
+                        let x = x.reshape(shape)?;
+                        let expected = dense.forward(&x)?;
+                        assert!(
+                            max_error(&expected, &layer.forward(&x)?)?
+                                < match format {
+                                    Quantization::None => 1e-6,
+                                    Quantization::Q8 => 0.06,
+                                    _ => 0.35,
+                                }
+                        );
+                    }
+                    if layer.is_quantized() {
+                        for ty in [DType::BF16, DType::F16, DType::F32] {
+                            assert_eq!(layer.forward(&x.to_dtype(ty)?)?.dtype(), ty);
+                            assert_eq!(
+                                layer.forward(&Tensor::zeros((1, 0, 2, k), ty, d)?)?.dims(),
+                                [1, 0, 2, n]
+                            );
+                        }
+                    }
+                    if format == Quantization::Q4 {
+                        let head = LinearLayer::for_lm_head(dense, format)?;
+                        assert!(
+                            matches!(head,LinearLayer::CandleQuantized{matmul:QMatMul::QTensor(w),..} if w.dtype()==GgmlDType::Q8_0)
+                        );
+                    }
+                }
+            }
+        }
+        for format in [Quantization::Q8, Quantization::Q4] {
+            let unsupported = Linear::new(Tensor::zeros((3, 32), DType::F64, d)?, None);
+            assert!(!LinearLayer::from_linear(unsupported, format)?.is_quantized());
+            let broadcast_bias = Linear::new(
+                Tensor::zeros((3, 32), DType::F32, d)?,
+                Some(Tensor::ones(1, DType::F32, d)?),
+            );
+            let layer = LinearLayer::from_linear(broadcast_bias, format)?;
+            assert!(!layer.is_quantized());
+            assert_eq!(
+                layer
+                    .forward(&Tensor::ones((1, 32), DType::F32, d)?)?
+                    .to_vec2::<f32>()?,
+                [vec![1.; 3]]
+            );
+            for k in [0, 31] {
+                let l = LinearLayer::from_linear(
+                    Linear::new(Tensor::zeros((3, k), DType::F32, d)?, None),
+                    format,
+                )?;
+                assert!(!l.is_quantized());
+            }
+            let zero = LinearLayer::from_linear(
+                Linear::new(Tensor::zeros((0, 32), DType::F32, d)?, None),
+                format,
+            )?;
+            assert_eq!(
+                zero.forward(&Tensor::zeros((2, 32), DType::F32, d)?)?
+                    .dims(),
+                [2, 0]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_quantized_projections_and_swiglu() -> Result<()> {
+        let d = &Device::Cpu;
+        let k = 64;
+        let mut params = std::collections::HashMap::new();
+        for name in ["gate_proj", "up_proj", "down_proj"] {
+            params.insert(
+                format!("{name}.weight"),
+                Tensor::from_vec(projection_values(k * k), (k, k), d)?,
+            );
+            params.insert(
+                format!("{name}.bias"),
+                Tensor::from_vec(projection_values(k), k, d)?,
+            );
+        }
+        let vb = VarBuilder::from_tensors(params, DType::F32, d);
+        let x = Tensor::from_vec(projection_values(2 * k), (2, k), d)?;
+        for bias in [false, true] {
+            let parts = [("gate_proj", k), ("up_proj", k)];
+            let dense = SwiGluMlp::load_with_bias(k, k, bias, vb.clone())?.forward(&x)?;
+            let gate = candle_nn::linear_b(k, k, bias, vb.pp("gate_proj"))?.forward(&x)?;
+            for format in [Quantization::None, Quantization::Q8, Quantization::Q4] {
+                let p =
+                    ParallelLinear::load_with_bias_quantized(k, parts, bias, format, vb.clone())?;
+                assert_eq!(
+                    matches!(p, ParallelLinear::Packed { .. }),
+                    format != Quantization::None
+                );
+                assert!(max_error(&gate, &p.forward(&x)?[0])? < 0.15);
+                let y = SwiGluMlp::load_with_bias_quantized(k, k, bias, format, vb.clone())?
+                    .forward(&x)?;
+                assert!(max_error(&dense, &y)? < 0.35);
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(all(feature = "metal", target_os = "macos"))]
     #[test]
     fn metal_channel_bias_and_linear_match_eager() -> Result<()> {
@@ -397,7 +798,11 @@ mod tests {
                 .unwrap()
         });
         let xs = Tensor::arange(0f32, 18f32, dev)?.reshape((2, 3, 3))?;
-        let outputs = ParallelLinear::pack(&weights.each_ref(), None, widths)?.forward(&xs)?;
+        let outputs = ParallelLinear::from_fused(
+            Linear::new(Tensor::cat(&weights.each_ref(), 0)?, None),
+            widths,
+        )
+        .forward(&xs)?;
         for (out, weight) in outputs.iter().zip(weights) {
             let expected = Linear::new(weight, None).forward(&xs)?;
             assert_eq!(out.dims(), expected.dims());

@@ -79,7 +79,7 @@ impl MonkeyOcrV2 {
         model_dir: impl AsRef<Path>,
         runtime: crate::RuntimeConfig,
     ) -> Result<Self, Error> {
-        let (device, dtype) = runtime.resolve();
+        let (device, dtype, quant) = runtime.resolve_all();
         let model_dir = model_dir.as_ref();
         let cfg = MonkeyOcrV2Config::from_path(model_dir.join("config.json"))?;
         let image_cfg =
@@ -103,7 +103,7 @@ impl MonkeyOcrV2 {
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load safetensors", e))?
         };
         let vision = MonkeyOcrV2VisionModel::load(&cfg.vision_config, vb.pp("vision_tower"))?;
-        let text = SdarModel::load(&cfg.text_config, vb, dtype)?;
+        let text = SdarModel::load(&cfg.text_config, vb, dtype, quant)?;
         let mut stop_token_ids = vec![im_end, end_of_text];
         if let Some(eos) = cfg.text_config.eos_token_id {
             stop_token_ids.push(eos);

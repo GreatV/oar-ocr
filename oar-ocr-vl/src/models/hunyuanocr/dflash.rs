@@ -16,7 +16,7 @@ use crate::runtime::decoder_graph::{
     CudaGraphDrainGuard, CudaGraphKvLengths, DecoderCudaGraph, DecoderGraphInputs, GraphSlot,
     capture_decoder_graph, cuda_graph_error, drop_and_drain,
 };
-use crate::runtime::layers::{SwiGluMlp, residual_rms_norm};
+use crate::runtime::layers::{LinearLayer, SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::rope_native;
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
 use candle_core::{D, DType, Device, Tensor};
@@ -806,6 +806,7 @@ pub(crate) struct DFlashModel {
     rope_sin: Tensor,
     context_kv_proj: Linear,
     lm_head_weight_t: Tensor,
+    quantized_head: Option<LinearLayer>,
     caches: RefCell<Vec<ContextKv>>,
     dtype: DType,
     device: Device,
@@ -819,7 +820,7 @@ impl DFlashModel {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled;
+            self.cuda_graphs = enabled && self.quantized_head.is_none();
             if !enabled {
                 self.invalidate_cuda_graph();
             }
@@ -833,6 +834,7 @@ impl DFlashModel {
         dtype: DType,
         device: &Device,
         lm_head_weight: &Tensor,
+        quantized_head: Option<LinearLayer>,
     ) -> Result<Self, Error> {
         let model_dir = model_dir.as_ref();
         let cfg = DFlashConfig::from_path(model_dir.join("config.json"))?;
@@ -892,7 +894,7 @@ impl DFlashModel {
             .collect();
         Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: true,
+            cuda_graphs: quantized_head.is_none(),
             #[cfg(feature = "cuda")]
             decode_graph: GraphSlot::default(),
             cfg,
@@ -905,6 +907,7 @@ impl DFlashModel {
             rope_sin,
             context_kv_proj,
             lm_head_weight_t,
+            quantized_head,
             caches: RefCell::new(caches),
             dtype,
             device: device.clone(),
@@ -1099,9 +1102,11 @@ impl DFlashModel {
             .narrow(1, 1, num_spec)
             .and_then(|tensor| tensor.squeeze(0))
             .map_err(|e| tensor_err("HunyuanOCR DFlash: draft mask rows", e))?;
-        let logits = draft_rows
-            .matmul(&self.lm_head_weight_t)
-            .map_err(|e| tensor_err("HunyuanOCR DFlash: graph draft logits", e))?;
+        let logits = match &self.quantized_head {
+            Some(head) => head.forward(&draft_rows),
+            None => draft_rows.matmul(&self.lm_head_weight_t),
+        }
+        .map_err(|e| tensor_err("HunyuanOCR DFlash: graph draft logits", e))?;
         #[cfg(feature = "cuda")]
         if logits.device().is_cuda() && logits.dtype() == DType::BF16 {
             return logits

@@ -29,6 +29,10 @@ use oar_ocr_vl::wevisdoc::DEFAULT_MAX_NEW_TOKENS;
 #[command(name = "wevisdoc")]
 #[command(about = "WeVisDoc model-native full-page document-to-Markdown parsing")]
 struct Args {
+    /// Decoder weight quantization (none, q8 or q4).
+    #[arg(long, default_value = "none")]
+    quantization: oar_ocr_vl::Quantization,
+
     /// Path to the WeVisDoc model directory
     #[arg(short, long)]
     model_dir: PathBuf,
@@ -84,7 +88,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Loading WeVisDoc model...");
     let load_start = Instant::now();
-    let model = WeVisDoc::from_dir(&args.model_dir, device)?;
+    let model = WeVisDoc::from_dir_with_runtime(
+        &args.model_dir,
+        oar_ocr_vl::RuntimeConfig::new(device).with_quantization(args.quantization),
+    )?;
     info!(
         "WeVisDoc loaded in {:.2}ms",
         load_start.elapsed().as_secs_f64() * 1000.0

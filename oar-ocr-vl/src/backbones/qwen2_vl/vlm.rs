@@ -18,6 +18,7 @@ use crate::runtime::checkpoint::{collect_safetensors, load_optional_json_config}
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::CudaGraphDrainGuard;
 use crate::runtime::errors::candle_to_ocr_inference;
+use crate::runtime::layers::LinearLayer;
 use crate::runtime::sampling::{
     GenerationConfig, RepetitionHistory, SamplingParams, select_next_token,
 };
@@ -93,7 +94,7 @@ pub(crate) struct Qwen2VlVlm<V> {
     tokenizer: Tokenizer,
     pub(super) text: Qwen2VlTextModel,
     vision: V,
-    pub(super) lm_head: Linear,
+    pub(super) lm_head: LinearLayer,
     image_token_id: u32,
     pub(super) eos_token_ids: Vec<u32>,
     skip_token_ids: HashSet<u32>,
@@ -130,7 +131,7 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
         load_vision: impl FnOnce(VarBuilder) -> Result<V, Error>,
     ) -> Result<Self, Error> {
         let model_name = spec.model_name;
-        let (device, dtype) = runtime.resolve();
+        let (device, dtype, quant) = runtime.resolve_all();
         let image_cfg =
             QwenVlImageProcessorConfig::from_path(model_dir.join("preprocessor_config.json"))?;
         if spec.validate_image_cfg {
@@ -205,7 +206,7 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
                 .map_err(|e| candle_to_ocr_inference(model_name, "load safetensors", e))?
         };
 
-        let text = Qwen2VlTextModel::load(&spec.text_cfg, vb.pp("model"))?;
+        let text = Qwen2VlTextModel::load(&spec.text_cfg, vb.pp("model"), quant)?;
         let vision = load_vision(vb.pp("visual"))?;
 
         let mut eos_token_ids = vec![spec.eos_token_id];
@@ -238,6 +239,7 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
             linear_no_bias(spec.hidden_size, spec.vocab_size, vb.pp("lm_head"))
                 .map_err(|e| candle_to_ocr_inference(model_name, "load lm_head", e))?
         };
+        let lm_head = LinearLayer::for_lm_head(lm_head, quant)?;
 
         #[cfg(feature = "cuda")]
         let _drain_guard = CudaGraphDrainGuard::new(&device);

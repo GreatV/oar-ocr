@@ -11,6 +11,7 @@ use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::CudaGraphDrainGuard;
 use crate::runtime::errors::candle_to_ocr_inference;
+use crate::runtime::layers::LinearLayer;
 use candle_core::{DType, Device, Tensor};
 use candle_nn::{Linear, Module, VarBuilder, linear_no_bias};
 use image::RgbImage;
@@ -31,7 +32,7 @@ pub struct VenusOcr {
     text: Qwen2VlTextModel,
     vision: SiglipNavitVision,
     projector: SiglipNavitProjector,
-    lm_head: Linear,
+    lm_head: LinearLayer,
     eos_token_ids: Vec<u32>,
     ptp2: Option<Ptp2Draft>,
     // Must stay the last field: the captured decoder graphs read the LM head owned here, so this guard drops last
@@ -64,7 +65,7 @@ impl VenusOcr {
         model_dir: impl AsRef<Path>,
         runtime: crate::RuntimeConfig,
     ) -> Result<Self, Error> {
-        let (device, dtype) = runtime.resolve();
+        let (device, dtype, quant) = runtime.resolve_all();
         let model_dir = model_dir.as_ref();
         let cfg = VenusOcrConfig::from_path(model_dir.join("config.json"))?;
         let image_cfg = VenusOcrImageConfig::from_path(model_dir.join("preprocessor_config.json"))?;
@@ -101,7 +102,7 @@ impl VenusOcr {
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, &device) }
             .map_err(err("load safetensors"))?;
         let model = vb.pp("model");
-        let text = Qwen2VlTextModel::load(&cfg.text(), model.pp("language_model"))?;
+        let text = Qwen2VlTextModel::load(&cfg.text(), model.pp("language_model"), quant)?;
         let vision_cfg = cfg.vision();
         let vision = SiglipNavitVision::load(&vision_cfg, model.pp("visual"))?;
         let projector = SiglipNavitProjector::load(
@@ -119,6 +120,7 @@ impl VenusOcr {
             )
             .map_err(err("load lm_head"))?
         };
+        let lm_head = LinearLayer::for_lm_head(lm_head, quant)?;
         let eos_token_ids = generation_eos(model_dir, cfg.eos_token_id)?;
         #[cfg(feature = "cuda")]
         let _drain_guard = CudaGraphDrainGuard::new(&device);

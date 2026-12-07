@@ -18,6 +18,7 @@ use crate::error::Error;
 use crate::runtime::attention::{create_generation_mask_if_needed, row_flash_attention_available};
 use crate::runtime::checkpoint::{collect_safetensors, load_optional_json_config};
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
+use crate::runtime::layers::LinearLayer;
 use crate::runtime::sampling::{
     GenerationConfig, select_greedy_rows, select_greedy_token as select_greedy,
 };
@@ -49,7 +50,7 @@ pub struct WeVisDoc {
     tokenizer: Tokenizer,
     text: Qwen3VlTextModel,
     vision: Qwen3VlVisionModel,
-    lm_head: Linear,
+    lm_head: LinearLayer,
     stop_token_ids: Vec<u32>,
     image_token_id: u32,
     // Must stay the last field: drops after `text`, `vision`, and `lm_head` so
@@ -82,7 +83,7 @@ impl WeVisDoc {
         model_dir: impl AsRef<Path>,
         runtime: crate::RuntimeConfig,
     ) -> Result<Self, Error> {
-        let (device, dtype) = runtime.resolve();
+        let (device, dtype, quant) = runtime.resolve_all();
         let model_dir = model_dir.as_ref();
         let cfg = WeVisDocConfig::from_path(model_dir.join("config.json"))?;
         let image_cfg = load_image_processor_config(model_dir.join("preprocessor_config.json"))?;
@@ -107,7 +108,8 @@ impl WeVisDoc {
             VarBuilder::from_mmaped_safetensors(&weight_files, dtype, &device)
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load safetensors", e))?
         };
-        let text = Qwen3VlTextModel::load(&cfg.text_config, vb.pp("model").pp("language_model"))?;
+        let text =
+            Qwen3VlTextModel::load(&cfg.text_config, vb.pp("model").pp("language_model"), quant)?;
         let vision = Qwen3VlVisionModel::load(&cfg.vision_config, vb.pp("model").pp("visual"))?;
         // The output projection reuses the token embeddings when tied
         // (WeVisDoc-2B) and otherwise loads the checkpoint's lm_head
@@ -123,6 +125,8 @@ impl WeVisDoc {
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load lm_head", e))?;
             Linear::new(weight, None)
         };
+
+        let lm_head = LinearLayer::for_lm_head(lm_head, quant)?;
 
         let generation_cfg: Option<GenerationConfig> = load_optional_json_config(
             model_dir.join("generation_config.json"),

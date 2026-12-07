@@ -101,11 +101,11 @@ impl GraniteDocling {
                 require(&format!("<row_{r}_col_{c}>"))?;
             }
         }
-        let (device, dtype) = runtime.resolve();
+        let (device, dtype, quant) = runtime.resolve_all();
         let files = collect_safetensors(dir, NAME)?;
         // SAFETY: As for the other mmap-backed models, checkpoint files must remain unchanged while loaded.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, &device)? };
-        let text = Text::load(&config.text_config, vb.clone())?;
+        let text = Text::load(&config.text_config, vb.clone(), quant)?;
         let vision = Vision::load(&config.vision_config, vb.pp("model.vision_model"))?;
         let mut heads = Vec::new();
         if options.mtp && vb.contains_tensor("mtp.layers.0.eh_proj.weight") {
@@ -125,7 +125,7 @@ impl GraniteDocling {
             device,
             dtype,
             #[cfg(feature = "cuda")]
-            cuda_graphs: options.cuda_graphs,
+            cuda_graphs: options.cuda_graphs && quant == crate::Quantization::None,
         })
     }
     /// Generate native DocLang text, retaining the tokenizer's structural tokens.
