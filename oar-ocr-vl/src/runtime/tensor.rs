@@ -2,7 +2,7 @@
 
 use crate::api::error::{Error, ProcessingStage};
 use crate::runtime::errors::candle_to_ocr_processing;
-use candle_core::{D, DType, Device, Tensor};
+use candle_core::{D, DType, Device, IndexOp, Tensor};
 
 pub fn vision_inv_freq(
     dim: usize,
@@ -27,9 +27,6 @@ pub fn vision_inv_freq(
 /// PyTorch computes it. Candle's BF16/F16 GELU rounds every intermediate step, which compounds
 /// through deep vision towers.
 pub(crate) fn gelu_tanh(xs: &Tensor) -> candle_core::Result<Tensor> {
-    if !matches!(xs.dtype(), DType::BF16 | DType::F16) {
-        return xs.gelu();
-    }
     #[cfg(feature = "cuda")]
     if xs.device().is_cuda()
         && xs.dtype() == DType::BF16
@@ -39,7 +36,18 @@ pub(crate) fn gelu_tanh(xs: &Tensor) -> candle_core::Result<Tensor> {
     {
         return xs.apply_op1_no_bwd(&crate::runtime::cuda::GeluTanhBf16);
     }
-    xs.to_dtype(DType::F32)?.gelu()?.to_dtype(xs.dtype())
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if xs.device().is_metal()
+        && matches!(xs.dtype(), DType::F16 | DType::BF16)
+        && xs.is_contiguous()
+        && u32::try_from(xs.elem_count()).is_ok()
+    {
+        return xs.apply_op1_no_bwd(&super::metal::ops::GeluTanhMetal);
+    }
+    match xs.dtype() {
+        DType::F16 | DType::BF16 => xs.to_dtype(DType::F32)?.gelu()?.to_dtype(xs.dtype()),
+        _ => xs.gelu(),
+    }
 }
 
 pub fn rotate_half(tensor: &Tensor) -> Result<Tensor, Error> {
@@ -104,6 +112,10 @@ pub(crate) fn apply_rotary_f32(
         .to_dtype(DType::F32)
         .map_err(|e| rotary_err(model_name, "sin cast", e))?;
     let apply = |x: &Tensor, name: &str| -> Result<Tensor, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(result) = super::metal::ops::try_rotary_f32(x, &cos, &sin) {
+            return result.map_err(|e| rotary_err(model_name, name, e));
+        }
         let dtype = x.dtype();
         let x = x
             .to_dtype(DType::F32)
@@ -115,6 +127,49 @@ pub(crate) fn apply_rotary_f32(
             .map_err(|e| rotary_err(model_name, &format!("{name} apply"), e))
     };
     Ok((apply(q, "q")?, apply(k, "k")?))
+}
+
+/// Apply vision RoPE to a freshly projected `[sequence, 3, heads, dim]` and
+/// return contiguous Q, K and V in attention's `[1, heads, sequence, dim]` layout.
+pub(crate) fn vision_qkv_rotary(
+    qkv: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    model_name: &str,
+) -> Result<(Tensor, Tensor, Tensor), Error> {
+    let layout_err = |e| rotary_err(model_name, "vision QKV layout", e);
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if qkv.device().is_metal() {
+        // One permutation lays out all three projections for attention. The
+        // Q/K slices are now contiguous inputs to the fused rotary kernel.
+        let packed = qkv
+            .permute((1, 2, 0, 3))
+            .and_then(|x| x.contiguous())
+            .map_err(layout_err)?;
+        let head = |i| {
+            packed
+                .get(i)
+                .and_then(|x| x.unsqueeze(0))
+                .map_err(layout_err)
+        };
+        let (q, k) = apply_rotary_f32(&head(0)?, &head(1)?, cos, sin, model_name)?;
+        return Ok((q, k, head(2)?));
+    }
+
+    let slice = |i: usize| qkv.i((.., i, .., ..)).map_err(layout_err);
+    let (q, k) = apply_rotary_f32(
+        &slice(0)?,
+        &slice(1)?,
+        &cos.unsqueeze(1).map_err(layout_err)?,
+        &sin.unsqueeze(1).map_err(layout_err)?,
+        model_name,
+    )?;
+    let heads = |x: Tensor| x.transpose(0, 1)?.unsqueeze(0)?.contiguous();
+    Ok((
+        heads(q).map_err(layout_err)?,
+        heads(k).map_err(layout_err)?,
+        heads(slice(2)?).map_err(layout_err)?,
+    ))
 }
 
 /// One-axis inverse-frequency table for the 2D vision RoPE

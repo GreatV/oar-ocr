@@ -12,10 +12,10 @@ use crate::backbones::patch_merger::{MergerKeys, SpatialPatchMerger};
 use crate::error::Error;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
 use crate::runtime::tensor::{
-    VisionRotaryEmbedding, apply_rotary_f32, gelu_tanh, merge_grouped_positions,
+    VisionRotaryEmbedding, gelu_tanh, merge_grouped_positions, vision_qkv_rotary,
     vision_rotary_cos_sin,
 };
-use candle_core::{IndexOp, Tensor};
+use candle_core::Tensor;
 use candle_nn::{
     Activation, LayerNorm, LayerNormConfig, Linear, Module, VarBuilder, layer_norm, linear,
 };
@@ -219,38 +219,7 @@ impl VisionAttention {
             .forward(hidden_states)
             .and_then(|qkv| qkv.reshape((sequence_length, 3, self.num_heads, self.head_dim)))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision qkv projection", e))?;
-        let q = qkv
-            .i((.., 0, .., ..))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "slice vision query", e))?;
-        let k = qkv
-            .i((.., 1, .., ..))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "slice vision key", e))?;
-        let v = qkv
-            .i((.., 2, .., ..))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "slice vision value", e))?;
-        let cos = cos
-            .unsqueeze(1)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision cos layout", e))?;
-        let sin = sin
-            .unsqueeze(1)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision sin layout", e))?;
-        let (q, k) = apply_rotary_f32(&q, &k, &cos, &sin, MODEL_NAME)?;
-
-        let q = q
-            .transpose(0, 1)
-            .and_then(|value| value.unsqueeze(0))
-            .and_then(|value| value.contiguous())
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "layout vision query", e))?;
-        let k = k
-            .transpose(0, 1)
-            .and_then(|value| value.unsqueeze(0))
-            .and_then(|value| value.contiguous())
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "layout vision key", e))?;
-        let v = v
-            .transpose(0, 1)
-            .and_then(|value| value.unsqueeze(0))
-            .and_then(|value| value.contiguous())
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "layout vision value", e))?;
+        let (q, k, v) = vision_qkv_rotary(&qkv, cos, sin, MODEL_NAME)?;
 
         let attention = match flash_attention(&q, &k, &v, self.scale, false)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision flash attention", e))?

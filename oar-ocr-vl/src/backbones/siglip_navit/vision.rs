@@ -1,10 +1,12 @@
 use super::SiglipNavitConfig;
 use crate::error::Error;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
-use crate::runtime::tensor::apply_rotary_f32;
+use crate::runtime::layers::ParallelLinear;
+use crate::runtime::tensor::{apply_rotary_f32, gelu_tanh};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::Module;
 use rayon::prelude::*;
+use std::sync::Arc;
 
 /// Above this seq length vision attention runs chunked along the query dim
 /// instead of materializing the full `[seq, seq]` buffer. Kept above v1.5's
@@ -121,9 +123,7 @@ impl SigLIPRotaryEmbedding {
 
 #[derive(Debug, Clone)]
 struct VisionAttention {
-    q_proj: candle_nn::Linear,
-    k_proj: candle_nn::Linear,
-    v_proj: candle_nn::Linear,
+    qkv: ParallelLinear<3>,
     out_proj: candle_nn::Linear,
     num_heads: usize,
     head_dim: usize,
@@ -133,12 +133,13 @@ struct VisionAttention {
 
 impl VisionAttention {
     fn load(cfg: &SiglipNavitConfig, vb: candle_nn::VarBuilder) -> Result<Self, Error> {
-        let q_proj = candle_nn::linear(cfg.hidden_size, cfg.hidden_size, vb.pp("q_proj"))
-            .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load vision q_proj", e))?;
-        let k_proj = candle_nn::linear(cfg.hidden_size, cfg.hidden_size, vb.pp("k_proj"))
-            .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load vision k_proj", e))?;
-        let v_proj = candle_nn::linear(cfg.hidden_size, cfg.hidden_size, vb.pp("v_proj"))
-            .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load vision v_proj", e))?;
+        let qkv = ParallelLinear::load_with_bias(
+            cfg.hidden_size,
+            ["q_proj", "k_proj", "v_proj"].map(|name| (name, cfg.hidden_size)),
+            true,
+            vb.clone(),
+        )
+        .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load vision QKV", e))?;
         let out_proj = candle_nn::linear(cfg.hidden_size, cfg.hidden_size, vb.pp("out_proj"))
             .map_err(|e| candle_to_ocr_inference(cfg.model_name, "load vision out_proj", e))?;
         if !cfg.hidden_size.is_multiple_of(cfg.num_attention_heads) {
@@ -151,9 +152,7 @@ impl VisionAttention {
         }
         let head_dim = cfg.hidden_size / cfg.num_attention_heads;
         Ok(Self {
-            q_proj,
-            k_proj,
-            v_proj,
+            qkv,
             out_proj,
             num_heads: cfg.num_attention_heads,
             head_dim,
@@ -171,26 +170,18 @@ impl VisionAttention {
             .dims3()
             .map_err(|e| candle_to_ocr_inference(self.model_name, "vision attn dims3", e))?;
 
-        let q = self
-            .q_proj
+        let [q, k, v] = self
+            .qkv
             .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision q_proj", e))?
-            .reshape((b, seq, self.num_heads, self.head_dim))
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision q reshape", e))?;
-
-        let k = self
-            .k_proj
-            .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision k_proj", e))?
-            .reshape((b, seq, self.num_heads, self.head_dim))
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision k reshape", e))?;
-
-        let v = self
-            .v_proj
-            .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision v_proj", e))?
-            .reshape((b, seq, self.num_heads, self.head_dim))
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision v reshape", e))?
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision QKV", e))?;
+        let shape = (b, seq, self.num_heads, self.head_dim);
+        let reshape = |x: Tensor| {
+            x.reshape(shape)
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision QKV reshape", e))
+        };
+        let q = reshape(q)?;
+        let k = reshape(k)?;
+        let v = reshape(v)?
             .transpose(1, 2)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "vision v transpose", e))?
             .contiguous()
@@ -382,10 +373,11 @@ impl VisionMlp {
             .fc1
             .forward(xs)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "vision mlp fc1", e))?;
-        let xs = self
-            .act
-            .forward(&xs)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision mlp act", e))?;
+        let xs = match self.act {
+            candle_nn::Activation::GeluPytorchTanh => gelu_tanh(&xs),
+            act => act.forward(&xs),
+        }
+        .map_err(|e| candle_to_ocr_inference(self.model_name, "vision mlp act", e))?;
         self.fc2
             .forward(&xs)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "vision mlp fc2", e))
@@ -448,10 +440,36 @@ impl VisionEncoderLayer {
     }
 }
 
+/// One complete NCHW patch per sample makes the convolution a single GEMM.
+fn project_patches(conv: &candle_nn::Conv2d, pixels: &Tensor) -> candle_core::Result<Tensor> {
+    let (_, channels, h, w) = pixels.dims4()?;
+    let (_, weight_channels, kh, kw) = conv.weight().dims4()?;
+    let cfg = conv.config();
+    if (channels, h, w) == (weight_channels, kh, kw)
+        && kh == kw
+        && cfg.stride == kh
+        && cfg.padding == 0
+        && cfg.dilation == 1
+        && cfg.groups == 1
+    {
+        let projected = pixels
+            .flatten_from(1)?
+            .matmul(&conv.weight().flatten_from(1)?.t()?)?;
+        match conv.bias() {
+            Some(bias) => projected.broadcast_add(bias),
+            None => Ok(projected),
+        }
+    } else {
+        conv.forward(pixels)?.flatten_from(2)?.squeeze(2)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct VisionEmbeddings {
     patch_embedding: candle_nn::Conv2d,
-    position_embedding: candle_nn::Embedding,
+    position_embedding: Arc<[f32]>,
+    position_grid: usize,
+    hidden_size: usize,
     model_name: &'static str,
 }
 
@@ -479,9 +497,19 @@ impl VisionEmbeddings {
                 .map_err(|e| {
                     candle_to_ocr_inference(cfg.model_name, "load vision position_embedding", e)
                 })?;
+        let position_embedding = position_embedding
+            .embeddings()
+            .to_dtype(DType::F32)
+            .and_then(|w| w.flatten_all())
+            .and_then(|w| w.to_vec1::<f32>())
+            .map_err(|e| {
+                candle_to_ocr_inference(cfg.model_name, "cache vision position embedding", e)
+            })?;
         Ok(Self {
             patch_embedding,
-            position_embedding,
+            position_embedding: position_embedding.into(),
+            position_grid: grid,
+            hidden_size: cfg.hidden_size,
             model_name: cfg.model_name,
         })
     }
@@ -502,72 +530,16 @@ impl VisionEmbeddings {
             });
         }
 
-        let pos_w = self.position_embedding.embeddings();
-        let (num_positions, dim) = pos_w.dims2().map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                format!(
-                    "{}: vision position_embedding dims2 failed",
-                    self.model_name
-                ),
-                e,
-            )
-        })?;
-
-        let grid = (num_positions as f64).sqrt() as usize;
-        if grid * grid != num_positions {
-            return Err(Error::Config {
-                message: format!(
-                    "{}: vision position_embedding weight is not a square grid, \
-                     got num_positions={num_positions} (nearest square is {grid}×{grid}={})",
-                    self.model_name,
-                    grid * grid
-                ),
-            });
-        }
-
-        // Match PyTorch's `interpolate(..., mode=\"bilinear\", align_corners=False)`.
-        // Python code:
-        //   patch_pos_embed = position_embedding.weight.unsqueeze(0)
-        //   patch_pos_embed = patch_pos_embed.reshape(1, grid, grid, dim).permute(0, 3, 1, 2)
-        //   patch_pos_embed = F.interpolate(..., size=(height, width), mode=\"bilinear\", align_corners=False)
-        //   patch_pos_embed = patch_pos_embed.permute(0, 2, 3, 1).view(1, -1, dim)
-        let base = pos_w
-            .to_dtype(DType::F32)
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    format!(
-                        "{}: vision position_embedding cast to f32 failed",
-                        self.model_name
-                    ),
-                    e,
-                )
-            })?
-            .flatten_all()
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    format!(
-                        "{}: vision position_embedding flatten failed",
-                        self.model_name
-                    ),
-                    e,
-                )
-            })?
-            .to_vec1::<f32>()
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    format!(
-                        "{}: vision position_embedding to_vec failed",
-                        self.model_name
-                    ),
-                    e,
-                )
-            })?;
-
-        let out = interpolate_bilinear_align_corners_false(&base, grid, grid, height, width, dim);
+        // PyTorch bilinear interpolation with align_corners=false.
+        let dim = self.hidden_size;
+        let out = interpolate_bilinear_align_corners_false(
+            &self.position_embedding,
+            self.position_grid,
+            self.position_grid,
+            height,
+            width,
+            dim,
+        );
         Tensor::from_vec(out, (height * width, dim), device)
             .map_err(|e| {
                 candle_to_ocr_processing(
@@ -705,30 +677,9 @@ impl SiglipNavitVision {
             device,
         )?;
 
-        let patch = self
-            .embeddings
-            .patch_embedding
-            .forward(pixel_values)
-            .map_err(|e| {
+        let patch =
+            project_patches(&self.embeddings.patch_embedding, pixel_values).map_err(|e| {
                 candle_to_ocr_inference(self.model_name, "vision patch_embedding forward", e)
-            })?;
-
-        let patch = patch
-            .flatten_from(2)
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    format!("{}: vision patch flatten failed", self.model_name),
-                    e,
-                )
-            })?
-            .squeeze(2)
-            .map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    format!("{}: vision patch squeeze failed", self.model_name),
-                    e,
-                )
             })?;
 
         // Upstream adds *interpolated* 2D position embeddings (not `packing_position_embedding`)
@@ -884,6 +835,76 @@ fn interpolate_bilinear_align_corners_false(
 #[cfg(test)]
 mod tests {
     use super::interpolate_bilinear_align_corners_false;
+
+    fn check_patch_projection(
+        device: &candle_core::Device,
+        dtype: candle_core::DType,
+    ) -> candle_core::Result<()> {
+        use candle_core::Tensor;
+        use candle_nn::{Conv2d, Conv2dConfig, Module};
+        let values = |n: usize| -> candle_core::Result<Tensor> {
+            Tensor::from_vec(
+                (0..n).map(|i| ((i * 23 % 19) as f32 - 9.) / 16.).collect(),
+                n,
+                device,
+            )?
+            .to_dtype(dtype)
+        };
+        let (patch, channels, hidden) = (14, 3, 32);
+        let weight =
+            values(hidden * channels * patch * patch)?.reshape((hidden, channels, patch, patch))?;
+        for bias in [None, Some(values(hidden)?)] {
+            let conv = Conv2d::new(
+                weight.clone(),
+                bias,
+                Conv2dConfig {
+                    stride: patch,
+                    ..Default::default()
+                },
+            );
+            // A larger input can still have a single convolution window.
+            for edge in [patch, patch + 1] {
+                let n = 5 * channels * edge * edge;
+                let input = values(n + 1)?
+                    .narrow(0, 1, n)?
+                    .reshape((5, channels, edge, edge))?;
+                let direct = super::project_patches(&conv, &input)?;
+                let reference = conv.forward(&input)?.reshape((5, hidden))?;
+                assert_eq!(direct.dims(), reference.dims());
+                let error = (direct - reference)?
+                    .to_dtype(candle_core::DType::F32)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                assert!(
+                    error <= 1e-3,
+                    "patch matmul vs convolution: {error} ({dtype:?})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn patch_projection_matches_conv2d() -> candle_core::Result<()> {
+        check_patch_projection(&candle_core::Device::Cpu, candle_core::DType::F32)
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_patch_projection_matches_conv2d() -> candle_core::Result<()> {
+        let Ok(dev) = candle_core::Device::new_metal(0) else {
+            return Ok(());
+        };
+        for dtype in [
+            candle_core::DType::BF16,
+            candle_core::DType::F16,
+            candle_core::DType::F32,
+        ] {
+            check_patch_projection(&dev, dtype)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn eager_attn_scratch_bytes_estimate_and_overflow() {

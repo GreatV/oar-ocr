@@ -38,8 +38,8 @@ impl ConvNormRelu {
     }
 }
 
-/// Projections with a common input. CUDA consumes the concatenated
-/// matrix in one GEMM. The eager CPU/Metal path keeps its original GEMM shapes.
+/// Projections with a common input. CUDA and Metal consume the concatenated
+/// matrix in one GEMM. The CPU path keeps its original GEMM shapes.
 #[derive(Clone, Debug)]
 pub(crate) enum ParallelLinear<const N: usize> {
     Separate([Linear; N]),
@@ -62,9 +62,11 @@ impl<const N: usize> ParallelLinear<N> {
             .map(|(name, width)| candle_nn::linear_b(input, *width, bias, vb.pp(*name)))
             .collect::<Result<Vec<_>>>()?;
         let linears: [Linear; N] = linears.try_into().expect("one linear per projection");
-        if !vb.device().is_cuda() {
+        if !vb.device().is_cuda() && !vb.device().is_metal() {
             return Ok(Self::Separate(linears));
         }
+        // Only this projection group is live while cat copies its logical weights.
+        // The temporary linears drop as soon as the packed layer is returned.
         let weights = linears.each_ref().map(Linear::weight);
         let bias = if bias {
             Some(Tensor::cat(
@@ -128,8 +130,8 @@ impl<const N: usize> ParallelLinear<N> {
 
 /// Shared SwiGLU feed-forward block (`down_proj(silu(gate(x)) * up(x))`).
 ///
-/// Packs `gate_proj` and `up_proj` into one GEMM on CUDA via [`ParallelLinear`]
-/// and fuses `silu * up` on CUDA BF16 via [`silu_mul`].
+/// Packs `gate_proj` and `up_proj` into one GEMM on CUDA and Metal via [`ParallelLinear`]
+/// and fuses `silu * up` for supported dtypes via [`silu_mul`].
 #[derive(Clone, Debug)]
 pub(crate) struct SwiGluMlp {
     gate_up: ParallelLinear<2>,
@@ -220,6 +222,10 @@ pub(crate) fn silu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
     if gate.device().is_cuda() && gate.dtype() == candle_core::DType::BF16 {
         return gate.apply_op2_no_bwd(up, &super::cuda::dynamic_kv::FusedSiluMulBf16);
     }
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if let Some(result) = super::metal::ops::try_silu_mul(gate, up) {
+        return result;
+    }
     candle_nn::ops::silu(gate)? * up
 }
 
@@ -249,6 +255,10 @@ pub(crate) fn residual_rms_norm(
     #[cfg(feature = "cuda")]
     if let Some(pair) = fused_residual_norm(x, delta, norm.weight(), norm.eps())? {
         return Ok(pair);
+    }
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if let Some(result) = super::metal::ops::try_residual_rms_norm(x, delta, norm) {
+        return result;
     }
     let sum = (x + delta)?;
     let normalized = norm.forward(&sum)?;
@@ -284,6 +294,49 @@ mod tests {
                     .to_scalar::<u32>()? as usize,
                 out.elem_count()
             );
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_load_packs_unequal_projections_with_bias() -> Result<()> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let parts = [("qkv", 13), ("z", 7), ("b", 2), ("a", 2)];
+        let input = 16;
+        let values = |len, seed| -> Result<Tensor> {
+            Tensor::from_vec(
+                (0..len).map(|i| ((i + seed) % 11) as f32 / 8.).collect(),
+                len,
+                &dev,
+            )?
+            .to_dtype(DType::BF16)
+        };
+        let mut tensors = std::collections::HashMap::new();
+        for (i, (name, width)) in parts.iter().enumerate() {
+            tensors.insert(
+                format!("{name}.weight"),
+                values(input * width, i)?.reshape((*width, input))?,
+            );
+            tensors.insert(format!("{name}.bias"), values(*width, i)?);
+        }
+        let vb = VarBuilder::from_tensors(tensors, DType::BF16, &dev);
+        let packed = ParallelLinear::load_with_bias(input, parts, true, vb.clone())?;
+        assert!(matches!(packed, ParallelLinear::Packed { .. }));
+        let x = values(6 * input, 3)?.reshape((2, 3, input))?;
+        for (actual, (name, width)) in packed.forward(&x)?.iter().zip(parts) {
+            let expected = candle_nn::linear(input, width, vb.pp(name))?.forward(&x)?;
+            assert_eq!(actual.dims(), expected.dims());
+            // Compare the full logical view, including odd offsets in the packed output.
+            let flat = |t: &Tensor| {
+                t.to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_dtype(DType::F32)?
+                    .to_vec1::<f32>()
+            };
+            assert_eq!(flat(actual)?, flat(&expected)?);
         }
         Ok(())
     }
