@@ -243,7 +243,23 @@ impl UnlimitedOcr {
         let mut parts = Vec::with_capacity(3);
         if let Some(tiles) = &page.tiles {
             let (columns, tile_rows) = page.grid;
-            let local = self.vision.forward(tiles)?;
+            // A tall page can produce 15 or 16 local views. Bound the vision
+            // activations on unified memory while preserving every tile in order.
+            let count = tiles.dim(0)?;
+            let local = if self.device.is_metal() && count > 4 {
+                let mut parts = Vec::new();
+                for start in (0..count).step_by(4) {
+                    parts.push(self.vision.forward(&tiles.narrow(
+                        0,
+                        start,
+                        4.min(count - start),
+                    )?)?);
+                    self.device.synchronize()?;
+                }
+                Tensor::cat(&parts, 0)?
+            } else {
+                self.vision.forward(tiles)?
+            };
             let (_, per_tile, dim) = local.dims3().map_err(infer)?;
             let q = per_tile.isqrt();
             let mosaic = local

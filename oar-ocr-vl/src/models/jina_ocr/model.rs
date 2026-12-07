@@ -97,8 +97,7 @@ pub struct JinaOcrLoadOptions {
 }
 
 impl JinaOcrLoadOptions {
-    /// Opt in to FastMTP speculative decoding (CUDA only — enabling it for a
-    /// non-CUDA device fails at load with a configuration error).
+    /// Opt in to FastMTP speculative decoding on CUDA or Metal.
     pub fn with_mtp(mut self, mtp: bool) -> Self {
         self.mtp = mtp;
         self
@@ -193,7 +192,7 @@ impl JinaOcr {
         let mtp = if mtp_load_decision(
             cfg.num_nextn_predict_layers.unwrap_or(0) >= 1,
             options.mtp,
-            device.is_cuda(),
+            device.is_cuda() || device.is_metal(),
         )? {
             Some(JinaOcrMtp::load(
                 &cfg.text,
@@ -492,7 +491,7 @@ impl JinaOcr {
     /// decoding in exact arithmetic (near-tie picks can flip on bf16 kernel
     /// noise — see the module documentation).
     fn mtp_enabled(&self, max_new_tokens: usize) -> bool {
-        self.mtp.is_some() && self.device.is_cuda() && max_new_tokens >= MTP_MIN_NEW_TOKENS
+        self.mtp.is_some() && max_new_tokens >= MTP_MIN_NEW_TOKENS
     }
 
     /// Capture the FastMTP draft graph over a fixed-capacity KV bucket. The
@@ -1238,17 +1237,15 @@ impl GreedyEngine<'_> {
     }
 }
 
-/// Whether to load the FastMTP draft head. The head only runs on CUDA
-/// (`mtp_enabled` gates on the device), so an explicit API opt-in on a
-/// non-CUDA device is a configuration error, while the environment variable
-/// alone just skips loading with a warning — it may be set globally and must
-/// not break CPU inference.
-fn mtp_load_decision(draft_available: bool, enabled: bool, cuda: bool) -> Result<bool, Error> {
+/// Load the optional draft head on a supported accelerator.
+fn mtp_load_decision(draft_available: bool, enabled: bool, supported: bool) -> Result<bool, Error> {
     if !draft_available || !enabled {
         return Ok(false);
     }
-    if !cuda {
-        return Err(Error::config("JinaOCR FastMTP requires a CUDA device"));
+    if !supported {
+        return Err(Error::config(
+            "JinaOCR FastMTP requires a CUDA or Metal device",
+        ));
     }
     Ok(true)
 }
