@@ -1,10 +1,14 @@
 //! Generate native DocLang for a page using a local Granite Docling checkpoint.
+mod utils;
+
 use clap::Parser;
 use oar_ocr_vl::{
     GraniteDocling, GraniteDoclingLoadOptions, GraniteDoclingTask, Quantization, RuntimeConfig,
     utils::{image::load_image, parse_device},
 };
 use std::path::PathBuf;
+use std::time::Instant;
+use tracing::info;
 
 #[derive(Parser)]
 struct Args {
@@ -12,6 +16,9 @@ struct Args {
     model_dir: PathBuf,
     #[arg(long, default_value = "auto")]
     device: String,
+    /// Compute dtype for inference.
+    #[arg(long, value_enum, default_value = "auto")]
+    dtype: utils::Dtype,
     /// Decoder weight quantization (none, q8 or q4).
     #[arg(long, default_value = "none")]
     quantization: Quantization,
@@ -29,21 +36,38 @@ struct Args {
     image: PathBuf,
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    utils::init_tracing();
     let args = Args::parse();
+    let load_start = Instant::now();
     let model = GraniteDocling::from_dir_with_options(
         args.model_dir,
-        RuntimeConfig::new(parse_device(&args.device)?).with_quantization(args.quantization),
+        RuntimeConfig::new(parse_device(&args.device)?)
+            .with_dtype_policy(args.dtype.into())
+            .with_quantization(args.quantization),
         GraniteDoclingLoadOptions::default()
             .with_mtp(!args.no_mtp)
             .with_cuda_graphs(!args.no_cuda_graphs),
     )?;
-    println!(
-        "{}",
-        model.generate(
-            &load_image(args.image)?,
-            &GraniteDoclingTask::Custom(args.prompt),
-            args.max_new_tokens
-        )?
+    info!(
+        "Model loaded in {:.2}ms",
+        load_start.elapsed().as_secs_f64() * 1000.0
     );
+    let image = load_image(args.image)?;
+    let start = Instant::now();
+    let tokens = model
+        .generate_tokens(
+            &image,
+            &GraniteDoclingTask::Custom(args.prompt),
+            args.max_new_tokens,
+        )
+        .map_err(|e| oar_ocr_vl::utils::error_chain_message("Granite Docling generation", &e))?;
+    info!(
+        "Inference time: {:.2}ms, tokens: {}, fingerprint: {:016x}",
+        start.elapsed().as_secs_f64() * 1000.0,
+        tokens.len(),
+        utils::token_fingerprint(&tokens)
+    );
+    tracing::debug!(?tokens, "Generated token IDs");
+    println!("{}", model.decode_tokens(&tokens)?);
     Ok(())
 }

@@ -116,16 +116,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let generate_start = Instant::now();
-    let results = model.generate(&images, args.max_tokens);
+    let results = model.generate_tokens(&images, args.max_tokens);
     info!(
-        "Generated in {:.2}s",
-        generate_start.elapsed().as_secs_f64()
+        "Inference time: {:.2}ms",
+        generate_start.elapsed().as_secs_f64() * 1000.0
     );
 
-    // BatchResult is Vec<Result<String>>: one entry per image.
     match results {
-        Ok(markdowns) => {
-            for (image_path, markdown) in loaded_paths.iter().zip(markdowns) {
+        Ok(pages) => {
+            for (image_path, page) in loaded_paths.iter().zip(pages) {
+                let markdown = page.and_then(|tokens| {
+                    tracing::debug!(?tokens, "Generated token IDs");
+                    info!(
+                        "tokens: {}, fingerprint: {:016x}",
+                        tokens.len(),
+                        utils::token_fingerprint(&tokens)
+                    );
+                    model.decode_tokens(&tokens)
+                });
                 match markdown {
                     Ok(markdown) => {
                         println!("=== {} ===\n{markdown}\n", image_path.display());

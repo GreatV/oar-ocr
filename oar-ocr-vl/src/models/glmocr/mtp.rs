@@ -10,7 +10,9 @@ use crate::error::Error;
 use crate::runtime::layers::LinearLayer;
 use crate::runtime::mtp::{MtpBlock, MtpDraftHead, load_mtp_fusion_weights};
 use crate::utils::candle_to_ocr_inference;
-use candle_core::{DType, Tensor};
+#[cfg(feature = "cuda")]
+use candle_core::DType;
+use candle_core::Tensor;
 use candle_nn::{VarBuilder, embedding, linear_no_bias, rms_norm};
 
 #[derive(Debug)]
@@ -22,7 +24,9 @@ pub(super) struct GlmOcrMtpBlock {
 impl MtpBlock for GlmOcrMtpBlock {
     const MODEL_NAME: &'static str = "GLM-OCR";
     const POST_NORM_FEEDBACK: bool = false;
+    #[cfg(feature = "cuda")]
     const POSITION_AXES: usize = 3;
+    #[cfg(feature = "cuda")]
     const POSITION_DTYPE: DType = DType::I64;
 
     fn forward(&self, hidden_states: &Tensor, position_ids: &Tensor) -> Result<Tensor, Error> {
@@ -30,6 +34,7 @@ impl MtpBlock for GlmOcrMtpBlock {
         self.layer.forward(hidden_states, &cos, &sin, None)
     }
 
+    #[cfg(feature = "cuda")]
     fn forward_dynamic(
         &self,
         hidden_states: &Tensor,
@@ -42,14 +47,17 @@ impl MtpBlock for GlmOcrMtpBlock {
             .forward_dynamic(hidden_states, &cos, &sin, query_lengths, kv_lengths)
     }
 
+    #[cfg(feature = "cuda")]
     fn prepare_dynamic_cache(&self, query_len: usize, cache_len: usize) -> Result<(), Error> {
         self.layer.prepare_dynamic_cache(query_len, cache_len)
     }
 
+    #[cfg(feature = "cuda")]
     fn set_kv_cache_len(&self, len: usize) -> Result<(), Error> {
         self.layer.set_kv_cache_len(len)
     }
 
+    #[cfg(feature = "cuda")]
     fn kv_cache_len(&self) -> usize {
         self.layer.kv_cache_len()
     }

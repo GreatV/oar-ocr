@@ -24,9 +24,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 use tracing::{error, info};
 
-use oar_ocr_vl::GlmOcr;
 use oar_ocr_vl::utils::image::load_image;
 use oar_ocr_vl::utils::parse_device;
+use oar_ocr_vl::{GlmOcr, GlmOcrLoadOptions};
 use utils::token_fingerprint;
 
 #[derive(Parser)]
@@ -55,6 +55,10 @@ struct Args {
     /// Maximum number of tokens to generate (default: 4096)
     #[arg(long, default_value = "4096")]
     max_tokens: usize,
+
+    /// Disable the MTP draft head and use autoregressive decoding.
+    #[arg(long)]
+    no_mtp: bool,
 
     /// Instruction prompt (default: Text Recognition)
     #[arg(long, default_value = "Text Recognition:")]
@@ -91,11 +95,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Loading GLM-OCR model from: {}", args.model_dir.display());
     let load_start = Instant::now();
-    let model = GlmOcr::from_dir_with_runtime(
+    let model = GlmOcr::from_dir_with_options(
         &args.model_dir,
         oar_ocr_vl::RuntimeConfig::new(device)
             .with_dtype_policy(args.dtype.into())
             .with_quantization(args.quantization),
+        GlmOcrLoadOptions::default().with_mtp(!args.no_mtp),
     )?;
     info!(
         "Model loaded in {:.2}ms",
@@ -117,6 +122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match model.generate_tokens(&[rgb_img], &[args.prompt.as_str()], args.max_tokens) {
             Ok(mut results) if !results.is_empty() => {
                 let tokens = results.remove(0);
+                tracing::debug!(?tokens, "Generated token IDs");
                 info!(
                     "  Inference time: {:.2}ms, tokens: {}, fingerprint: {:016x}",
                     infer_start.elapsed().as_secs_f64() * 1000.0,

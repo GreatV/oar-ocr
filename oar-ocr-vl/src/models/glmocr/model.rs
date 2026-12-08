@@ -1,11 +1,9 @@
 use super::config::{EosTokenId, GlmOcrConfig, GlmOcrImageProcessorConfig};
-#[cfg(feature = "cuda")]
 use super::mtp::GlmOcrMtpModel;
 use super::processing::{GlmOcrImageInputs, preprocess_image};
 use super::text::GlmOcrTextModel;
 use super::vision::GlmOcrVisionModel;
 use crate::backbones::qwen_vl_processing::build_mrope_position_ids;
-#[cfg(feature = "cuda")]
 use crate::backbones::qwen_vl_processing::text_position_ids;
 use crate::error::Error;
 #[cfg(feature = "cuda")]
@@ -15,7 +13,10 @@ use crate::runtime::layers::LinearLayer;
 use crate::runtime::metal::regions::{self, RegionDecoder};
 #[cfg(feature = "cuda")]
 use crate::runtime::sampling::DeviceRepetitionHistory;
-use crate::runtime::sampling::penalize_logits_tensor;
+use crate::runtime::sampling::{
+    RepetitionHistory, argmax_with_unique_repetition_penalty, dflash_argmax_with_host_proposals,
+    penalize_logits_tensor,
+};
 pub use crate::runtime::trace::GenerationTrace;
 use crate::runtime::trace::top3;
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
@@ -25,19 +26,22 @@ use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
-#[cfg(feature = "cuda")]
-// Four recurrent proposals are fastest on the reference 4090 across text,
-// formula, table, and long document outputs. The upstream-recommended three
-// leaves useful acceptance on the table for Candle's batch-1 path.
-const GLM_MTP_DRAFT_TOKENS: usize = 4;
-#[cfg(feature = "cuda")]
-const GLM_MTP_QUERY_LEN: usize = GLM_MTP_DRAFT_TOKENS + 1;
+// Four proposals on the RTX 4090. Metal uses its measured small-batch width.
+const CUDA_DRAFT_TOKENS: usize = 4;
+const METAL_DRAFT_TOKENS: usize = 4;
+
+enum MtpHistory {
+    Plain,
+    Host(RepetitionHistory),
+    #[cfg(feature = "cuda")]
+    Cuda(DeviceRepetitionHistory),
+}
 
 /// Load-time options for GLM-OCR.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct GlmOcrLoadOptions {
-    /// Load the MTP head on supported CUDA checkpoints. Enabled by default.
+    /// Load the MTP head on supported CUDA and Metal checkpoints. Enabled by default.
     pub mtp: bool,
 }
 
@@ -62,7 +66,6 @@ pub struct GlmOcr {
     image_cfg: GlmOcrImageProcessorConfig,
     tokenizer: Tokenizer,
     text: GlmOcrTextModel,
-    #[cfg(feature = "cuda")]
     mtp: Option<GlmOcrMtpModel>,
     vision: GlmOcrVisionModel,
     lm_head: LinearLayer,
@@ -104,8 +107,6 @@ impl GlmOcr {
         runtime: crate::RuntimeConfig,
         options: GlmOcrLoadOptions,
     ) -> Result<Self, Error> {
-        #[cfg(not(feature = "cuda"))]
-        let _ = options;
         let (device, dtype, quant) = runtime.resolve_all();
         let model_dir = model_dir.as_ref();
         let cfg = GlmOcrConfig::from_path(model_dir.join("config.json"))?;
@@ -138,18 +139,19 @@ impl GlmOcr {
         let image_token_id = cfg.image_token_id;
         let vb_language_model = vb.pp("model").pp("language_model");
         let text = GlmOcrTextModel::load(&cfg.text_config, vb_language_model.clone(), quant)?;
-        #[cfg(feature = "cuda")]
-        let mtp =
-            if device.is_cuda() && cfg.text_config.num_nextn_predict_layers == 1 && options.mtp {
-                Some(GlmOcrMtpModel::load(
-                    &cfg.text_config,
-                    cfg.text_config.num_hidden_layers,
-                    vb_language_model,
-                    quant,
-                )?)
-            } else {
-                None
-            };
+        let mtp = if (device.is_cuda() || device.is_metal())
+            && cfg.text_config.num_nextn_predict_layers == 1
+            && options.mtp
+        {
+            Some(GlmOcrMtpModel::load(
+                &cfg.text_config,
+                cfg.text_config.num_hidden_layers,
+                vb_language_model,
+                quant,
+            )?)
+        } else {
+            None
+        };
         let vision = GlmOcrVisionModel::load(&cfg.vision_config, vb.pp("model").pp("visual"))?;
 
         let lm_head = if cfg.text_config.tie_word_embeddings || cfg.tie_word_embeddings {
@@ -178,7 +180,6 @@ impl GlmOcr {
             image_cfg,
             tokenizer,
             text,
-            #[cfg(feature = "cuda")]
             mtp,
             vision,
             lm_head,
@@ -310,7 +311,10 @@ impl GlmOcr {
         let max_new_tokens = options.max_new_tokens;
         let mut results = Vec::with_capacity(images.len());
         #[cfg(all(feature = "metal", target_os = "macos"))]
-        let metal_regions = images.len() > 1 && step_top.is_none() && self.text.supports_regions();
+        let metal_regions = images.len() > 1
+            && step_top.is_none()
+            && !(options.region_batch_size == Some(1) && self.mtp.is_some())
+            && self.text.supports_regions();
         #[cfg(all(feature = "metal", target_os = "macos"))]
         let mut prompts = Vec::new();
 
@@ -366,31 +370,31 @@ impl GlmOcr {
             }
 
             self.text.clear_kv_cache();
-            #[cfg(feature = "cuda")]
             // Traced calls stay autoregressive so every step's logits are recorded.
             let use_mtp = step_top.is_none()
                 && self.mtp.is_some()
-                && self.dtype == DType::BF16
-                && max_new_tokens >= 8;
-            #[cfg(not(feature = "cuda"))]
-            let use_mtp = false;
+                && max_new_tokens >= 8
+                && ((self.device.is_cuda() && self.dtype == DType::BF16)
+                    || (self.device.is_metal() && matches!(self.dtype, DType::BF16 | DType::F16)));
 
-            #[cfg(feature = "cuda")]
             if use_mtp {
                 let mtp = self.mtp.as_ref().expect("MTP availability checked");
                 mtp.clear_kv_cache();
-                if let Some(cache_len) = self.text.prepare_verification_cuda_graph(
-                    seq_len,
-                    max_new_tokens,
-                    GLM_MTP_QUERY_LEN,
-                    &self.lm_head,
-                )? {
-                    mtp.prepare_cuda_graph(cache_len)?;
-                } else {
-                    // An eager prefill may grow/reallocate MTP storage. Any
-                    // graph captured for an earlier page would then retain
-                    // stale device pointers.
-                    mtp.disable_cuda_graph();
+                #[cfg(feature = "cuda")]
+                if self.device.is_cuda() {
+                    if let Some(cache_len) = self.text.prepare_verification_cuda_graph(
+                        seq_len,
+                        max_new_tokens,
+                        CUDA_DRAFT_TOKENS + 1,
+                        &self.lm_head,
+                    )? {
+                        mtp.prepare_cuda_graph(cache_len)?;
+                    } else {
+                        // An eager prefill may grow/reallocate MTP storage. Any
+                        // graph captured for an earlier page would then retain
+                        // stale device pointers.
+                        mtp.disable_cuda_graph();
+                    }
                 }
             }
             if !use_mtp {
@@ -399,7 +403,6 @@ impl GlmOcr {
             }
 
             let hidden = self.text.forward(&inputs_embeds, &position_ids, None)?;
-            #[cfg(feature = "cuda")]
             if use_mtp {
                 let generated = self.generate_mtp_tokens(
                     &input_ids,
@@ -524,7 +527,6 @@ impl GlmOcr {
         Ok(generated)
     }
 
-    #[cfg(feature = "cuda")]
     fn generate_mtp_tokens(
         &self,
         prompt_ids: &[u32],
@@ -543,16 +545,38 @@ impl GlmOcr {
             )
         })?;
         let logits = self.logits_from_hidden(&last)?;
-        let bitmap = DeviceRepetitionHistory::for_bf16_cuda(
-            "GLM-OCR",
-            &logits,
-            prompt_ids,
-            self.repetition_penalty,
-            true,
-        )?;
-        let mut current_token = match &bitmap {
-            Some(bitmap) => bitmap.select("GLM-OCR", &logits)?,
-            None => logits.argmax(D::Minus1)?.to_scalar()?,
+        let mut history = if self.device.is_metal() && self.repetition_penalty != 1.0 {
+            MtpHistory::Host(RepetitionHistory::from_tokens(
+                logits.elem_count(),
+                prompt_ids,
+            ))
+        } else {
+            #[cfg(feature = "cuda")]
+            {
+                DeviceRepetitionHistory::for_bf16_cuda(
+                    "GLM-OCR",
+                    &logits,
+                    prompt_ids,
+                    self.repetition_penalty,
+                    true,
+                )?
+                .map_or(MtpHistory::Plain, MtpHistory::Cuda)
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                MtpHistory::Plain
+            }
+        };
+        let mut current_token = match &history {
+            MtpHistory::Host(h) => argmax_with_unique_repetition_penalty(
+                "GLM-OCR",
+                &logits,
+                h.ids(),
+                self.repetition_penalty,
+            )?,
+            #[cfg(feature = "cuda")]
+            MtpHistory::Cuda(bitmap) => bitmap.select("GLM-OCR", &logits)?,
+            MtpHistory::Plain => logits.argmax(D::Minus1)?.to_scalar()?,
         };
         if max_new_tokens == 0 || self.eos_token_ids.contains(&current_token) {
             return Ok(Vec::new());
@@ -569,14 +593,20 @@ impl GlmOcr {
         let (mtp_hidden, first_draft) =
             mtp.sync_target_span(&shifted_ids, prompt_hidden, prompt_position_ids, true)?;
 
+        let draft_count = if self.device.is_metal() {
+            METAL_DRAFT_TOKENS
+        } else {
+            CUDA_DRAFT_TOKENS
+        };
+        let query_len = draft_count + 1;
         let mut target_position = prompt_len as i64 + rope_delta;
         let mut drafts =
-            self.complete_mtp_drafts(mtp, &mtp_hidden, &first_draft, target_position)?;
+            self.complete_mtp_drafts(mtp, &mtp_hidden, &first_draft, target_position, draft_count)?;
         let mut target_cache_len = prompt_len;
         let mut generated = Vec::with_capacity(max_new_tokens);
         let mut rounds = 0usize;
         let mut accepted_drafts = 0usize;
-        let mut accepted_by_position = [0usize; GLM_MTP_DRAFT_TOKENS];
+        let mut accepted_by_position = vec![0usize; draft_count];
 
         loop {
             if self.eos_token_ids.contains(&current_token) {
@@ -587,38 +617,50 @@ impl GlmOcr {
                 break;
             }
 
-            let mut query_ids = Vec::with_capacity(GLM_MTP_QUERY_LEN);
+            let mut query_ids = Vec::with_capacity(query_len);
             query_ids.push(current_token);
             query_ids.extend_from_slice(&drafts);
-            let query =
-                Tensor::from_vec(query_ids.clone(), (1, GLM_MTP_QUERY_LEN), &self.device)
-                    .map_err(|e| candle_to_ocr_inference("GLM-OCR", "MTP verification ids", e))?;
+            let query = Tensor::from_vec(query_ids.clone(), (1, query_len), &self.device)
+                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "MTP verification ids", e))?;
             let query_embeds = self.text.embed(&query)?;
             let query_positions =
-                text_position_ids(target_position, GLM_MTP_QUERY_LEN, "GLM-OCR", &self.device)?;
+                text_position_ids(target_position, query_len, "GLM-OCR", &self.device)?;
             let (target_hidden, target_logits) = self.text.forward_verification_logits(
                 &query_embeds,
                 &query_positions,
                 &self.lm_head,
             )?;
+            #[cfg(feature = "cuda")]
             let query_tokens = query.flatten_all()?;
-            let target_tokens = match &bitmap {
-                Some(bitmap) => {
-                    bitmap.mark_tensor("GLM-OCR", &query_tokens.narrow(0, 0, 1)?)?;
-                    bitmap.verify_proposals(
+            let target_tokens = match &mut history {
+                MtpHistory::Host(h) => {
+                    h.insert(current_token);
+                    dflash_argmax_with_host_proposals(
                         "GLM-OCR",
                         &target_logits,
-                        &query_tokens.narrow(0, 1, GLM_MTP_DRAFT_TOKENS)?,
+                        h,
+                        &drafts,
+                        self.repetition_penalty,
                     )?
                 }
-                None => target_logits.argmax(D::Minus1)?,
-            }
-            .to_vec1::<u32>()?;
+                #[cfg(feature = "cuda")]
+                MtpHistory::Cuda(bitmap) => {
+                    bitmap.mark_tensor("GLM-OCR", &query_tokens.narrow(0, 0, 1)?)?;
+                    bitmap
+                        .verify_proposals(
+                            "GLM-OCR",
+                            &target_logits,
+                            &query_tokens.narrow(0, 1, draft_count)?,
+                        )?
+                        .to_vec1::<u32>()?
+                }
+                MtpHistory::Plain => target_logits.argmax(D::Minus1)?.to_vec1::<u32>()?,
+            };
 
             rounds += 1;
             let mut accepted = 0usize;
             let mut stop = false;
-            while accepted < GLM_MTP_DRAFT_TOKENS && drafts[accepted] == target_tokens[accepted] {
+            while accepted < draft_count && drafts[accepted] == target_tokens[accepted] {
                 let token = drafts[accepted];
                 accepted += 1;
                 accepted_drafts += 1;
@@ -638,10 +680,17 @@ impl GlmOcr {
             }
 
             let next_token = target_tokens[accepted];
-            if let Some(bitmap) = &bitmap
-                && accepted > 0
-            {
-                bitmap.mark_tensor("GLM-OCR", &query_tokens.narrow(0, 1, accepted)?)?;
+            match &mut history {
+                MtpHistory::Host(h) => {
+                    for &token in &drafts[..accepted] {
+                        h.insert(token);
+                    }
+                }
+                #[cfg(feature = "cuda")]
+                MtpHistory::Cuda(bitmap) if accepted > 0 => {
+                    bitmap.mark_tensor("GLM-OCR", &query_tokens.narrow(0, 1, accepted)?)?;
+                }
+                _ => {}
             }
             let keep = accepted + 1;
 
@@ -671,7 +720,13 @@ impl GlmOcr {
                 .map_err(|e| candle_to_ocr_inference("GLM-OCR", "MTP sync positions", e))?;
             let (mtp_hidden, first_draft) =
                 mtp.sync_target_span(&shifted_sync_ids, &sync_hidden, &sync_positions, false)?;
-            drafts = self.complete_mtp_drafts(mtp, &mtp_hidden, &first_draft, target_position)?;
+            drafts = self.complete_mtp_drafts(
+                mtp,
+                &mtp_hidden,
+                &first_draft,
+                target_position,
+                draft_count,
+            )?;
         }
 
         if rounds > 0 {
@@ -686,13 +741,13 @@ impl GlmOcr {
         Ok(generated)
     }
 
-    #[cfg(feature = "cuda")]
     fn complete_mtp_drafts(
         &self,
         mtp: &GlmOcrMtpModel,
         first_hidden: &Tensor,
         first_tokens: &Tensor,
         target_position: i64,
+        draft_count: usize,
     ) -> Result<Vec<u32>, Error> {
         let seq_len = first_hidden
             .dim(1)
@@ -707,19 +762,23 @@ impl GlmOcr {
             .narrow(0, token_count - 1, 1)
             .and_then(|token| token.reshape((1, 1)))
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "MTP first proposal", e))?;
-        let mut draft_tensors = Vec::with_capacity(GLM_MTP_DRAFT_TOKENS);
+        let mut draft_tensors = Vec::with_capacity(draft_count);
 
-        while draft_tensors.len() < GLM_MTP_DRAFT_TOKENS {
+        while draft_tensors.len() < draft_count {
             // CUDA-graph replay overwrites its captured output storage. Keep
             // each proposal in independent storage before launching the next
             // recurrent step, otherwise earlier draft handles would silently
             // observe the newest token.
-            draft_tensors.push(
-                token
-                    .copy()
-                    .map_err(|e| candle_to_ocr_inference("GLM-OCR", "save MTP proposal", e))?,
-            );
-            if draft_tensors.len() == GLM_MTP_DRAFT_TOKENS {
+            #[cfg(feature = "cuda")]
+            let saved = if self.device.is_cuda() {
+                token.copy()?
+            } else {
+                token.clone()
+            };
+            #[cfg(not(feature = "cuda"))]
+            let saved = token.clone();
+            draft_tensors.push(saved);
+            if draft_tensors.len() == draft_count {
                 break;
             }
             let p = target_position + draft_tensors.len() as i64 - 1;

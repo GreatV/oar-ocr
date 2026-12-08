@@ -498,7 +498,12 @@ impl SwiGluMlp {
     }
 
     pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        self.forward_with_up_scale(x, 1.0)
+    }
+
+    pub(crate) fn forward_with_up_scale(&self, x: &Tensor, scale: f64) -> Result<Tensor> {
         let [gate, up] = self.gate_up.forward(x)?;
+        let up = if scale == 1.0 { up } else { (up * scale)? };
         self.down_proj
             .forward_with_channel_bias(&silu_mul(&gate, &up)?)
     }
@@ -894,6 +899,42 @@ mod tests {
                     .to_vec1::<f32>()
             };
             assert_eq!(flat(actual)?, flat(&expected)?);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn rescaled_swiglu_preserves_a_granite_f16_outlier() -> Result<()> {
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let width = 8;
+        let eye = Tensor::eye(width, DType::F32, &device)?;
+        let mut tensors = std::collections::HashMap::new();
+        for (name, scale) in [
+            ("gate_proj", 256.),
+            ("up_proj", 512.),
+            ("down_proj", 1. / 256.),
+        ] {
+            tensors.insert(
+                format!("{name}.weight"),
+                (&eye * scale)?.to_dtype(DType::F16)?,
+            );
+        }
+        let mlp = SwiGluMlp::load(
+            width,
+            width,
+            VarBuilder::from_tensors(tensors, DType::F16, &device),
+        )?;
+        for rows in [1, 4] {
+            let x = Tensor::ones((1, rows, width), DType::F16, &device)?;
+            // The F32 intermediate is 131,072. The projected result fits exactly in F16.
+            let out = (mlp.forward_with_up_scale(&x, 1. / 32.)? * 32.)?;
+            assert_eq!(
+                out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+                vec![512.; rows * width]
+            );
         }
         Ok(())
     }

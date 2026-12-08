@@ -133,6 +133,10 @@ struct Args {
     #[arg(long, default_value = "none")]
     quantization: oar_ocr_vl::Quantization,
 
+    /// Disable the GLM-OCR MTP draft head.
+    #[arg(long)]
+    no_mtp: bool,
+
     /// Recognition model to use
     #[arg(short = 'n', long, value_enum, default_value = "paddleocr-vl-1.8")]
     model_name: ModelName,
@@ -257,7 +261,11 @@ fn run_model<L: LayoutSource>(
         ModelName::GlmOcr => {
             info!("Loading GLM-OCR model...");
             let load_start = Instant::now();
-            let model = GlmOcr::from_dir_with_runtime(&args.model_dir, runtime)?;
+            let model = GlmOcr::from_dir_with_options(
+                &args.model_dir,
+                runtime,
+                oar_ocr_vl::GlmOcrLoadOptions::default().with_mtp(!args.no_mtp),
+            )?;
             info!(
                 "GLM-OCR loaded in {:.2}ms",
                 load_start.elapsed().as_secs_f64() * 1000.0

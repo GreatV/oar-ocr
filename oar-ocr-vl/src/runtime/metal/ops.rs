@@ -30,11 +30,12 @@ fn is_metal_half(x: &Tensor) -> bool {
     x.device().is_metal() && matches!(x.dtype(), DType::F16 | DType::BF16)
 }
 
-/// A rank-three one-token batch identifies decoder projections without changing
-/// single-image prefill or the general Candle Linear path.
+/// Compact decoder rows can occupy either the batch or the sequence axis.
 pub(crate) fn try_dense_batch(linear: &candle_nn::Linear, x: &Tensor) -> Option<Result<Tensor>> {
-    let &[m @ 2..=8, 1, k] = x.dims() else {
-        return None;
+    let (batch, seq, k) = x.dims3().ok()?;
+    let m = match (batch, seq) {
+        (m @ 2..=8, 1) | (1, m @ 2..=8) => m,
+        _ => return None,
     };
     let weight = linear.weight();
     let &[n, wk] = weight.dims() else { return None };
@@ -58,6 +59,18 @@ pub(crate) fn try_dense_batch(linear: &candle_nn::Linear, x: &Tensor) -> Option<
     {
         return None;
     }
+    if seq > 1 && (!k.is_multiple_of(128) || k / 16 >= n || n < 4) {
+        // Each verification row must use the one-token target's reduction order.
+        // Zero batch stride shares the weight matrix across native Metal GEMVs.
+        return Some((|| {
+            let w = weight.broadcast_left(seq)?.t()?;
+            let product = x.reshape((seq, 1, k))?.matmul(&w)?.reshape((1, seq, n))?;
+            match linear.bias() {
+                Some(b) => product.broadcast_add(b),
+                None => Ok(product),
+            }
+        })());
+    }
     Some((|| {
         let (xs, xl) = x.storage_and_layout();
         let (ws, wl) = weight.storage_and_layout();
@@ -72,10 +85,17 @@ pub(crate) fn try_dense_batch(linear: &candle_nn::Linear, x: &Tensor) -> Option<
         };
         macro_rules! names {
             ($width:literal) => {
-                (
-                    concat!("dense_batch", $width, "_gemv_bf16"),
-                    concat!("dense_batch", $width, "_gemv_f16"),
-                )
+                if seq > 1 {
+                    (
+                        concat!("dense_sequence", $width, "_gemv_bf16"),
+                        concat!("dense_sequence", $width, "_gemv_f16"),
+                    )
+                } else {
+                    (
+                        concat!("dense_batch", $width, "_gemv_bf16"),
+                        concat!("dense_batch", $width, "_gemv_f16"),
+                    )
+                }
             };
         }
         let (bf, hf) = match m {
@@ -98,9 +118,9 @@ pub(crate) fn try_dense_batch(linear: &candle_nn::Linear, x: &Tensor) -> Option<
                 u32::from(linear.bias().is_some()),
             ],
             x.dtype(),
-            (m, 1, n).into(),
+            (batch, seq, n).into(),
             Grid::Threadgroups {
-                width: n.div_ceil(if m == 2 { 4 } else { 8 }),
+                width: n.div_ceil(if seq == 1 && m == 2 { 4 } else { 8 }),
                 height: 1,
                 threads: 128,
             },
@@ -449,8 +469,16 @@ enum RotaryLayout {
 }
 
 /// GLM rotates adjacent channels in the leading rotary prefix.
+pub(crate) fn try_rotary_interleaved(
+    x: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+) -> Option<Result<Tensor>> {
+    try_rotary(x, cos, sin, true, RotaryLayout::Interleaved)
+}
+
 pub(crate) fn rotary_interleaved(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
-    match try_rotary(x, cos, sin, true, RotaryLayout::Interleaved) {
+    match try_rotary_interleaved(x, cos, sin) {
         Some(result) => result,
         None => candle_core::bail!("unsupported Metal interleaved RoPE shape"),
     }
@@ -644,7 +672,6 @@ mod tests {
                     .to_device(&candle_core::Device::Cpu)?;
                 for m in 2..=8 {
                     let inp = x.narrow(0, 0, m)?;
-                    let actual = try_dense_batch(&layer, &inp).expect("eligible compact batch")?;
                     let reference = inp
                         .reshape((m, k))?
                         .to_dtype(DType::F32)?
@@ -664,16 +691,67 @@ mod tests {
                             }
                         })
                         .collect();
-                    assert_eq!(actual.dims(), [m, 1, n]);
-                    assert_eq!(
-                        actual
-                            .flatten_all()?
-                            .to_dtype(DType::F32)?
-                            .to_vec1::<f32>()?,
-                        reference
-                    );
+                    for (batch, seq) in [(m, 1), (1, m)] {
+                        let inp = inp.reshape((batch, seq, k))?;
+                        assert_ne!(inp.layout().start_offset(), 0);
+                        let actual =
+                            try_dense_batch(&layer, &inp).expect("eligible compact rows")?;
+                        assert_eq!(actual.dims(), [batch, seq, n]);
+                        assert_eq!(
+                            actual
+                                .flatten_all()?
+                                .to_dtype(DType::F32)?
+                                .to_vec1::<f32>()?,
+                            reference
+                        );
+                    }
                 }
                 assert!(try_dense_batch(&layer, &x.narrow(0, 0, 1)?).is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_dense_matches_single_token_rounding() -> Result<()> {
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        if !super::super::supports_apple7(&device) {
+            return Ok(());
+        }
+        for dtype in [DType::BF16, DType::F16] {
+            let values = |len: usize, seed: usize| {
+                let data: Vec<_> = (0..len)
+                    .map(|i| {
+                        let u = (i as u32).wrapping_mul(2654435761).rotate_left(seed as u32);
+                        (u as i32 as f32 / i32::MAX as f32) * 0.33
+                    })
+                    .collect();
+                Tensor::from_vec(data, len, &device)?.to_dtype(dtype)
+            };
+            // Jina's dense MLP reduces 6,848 channels, ending in a partial 128-wide tile.
+            for (n, k) in [(65, 1024), (513, 6848)] {
+                let layer = candle_nn::Linear::new(
+                    values(n * k, 7)?.reshape((n, k))?,
+                    Some(values(n, 17)?),
+                );
+                let input = values(8 * k, 19)?.reshape((1, 8, k))?;
+                for width in 2..=8 {
+                    let seq = input.narrow(1, 0, width)?;
+                    let batch = try_dense_batch(&layer, &seq).expect("sequence batch")?;
+                    for row in 0..width {
+                        let ar = candle_core::Module::forward(&layer, &seq.narrow(1, row, 1)?)?;
+                        assert_eq!(
+                            batch
+                                .narrow(1, row, 1)?
+                                .flatten_all()?
+                                .to_dtype(DType::F32)?
+                                .to_vec1::<f32>()?,
+                            ar.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?
+                        );
+                    }
+                }
             }
         }
         Ok(())

@@ -3,26 +3,31 @@ use super::{
     config::TextConfig,
     text::{Block, Rope, Text, greedy_ids},
 };
-use crate::runtime::cache::TrimmableKvCache;
+use crate::runtime::{cache::TrimmableKvCache, layers::LinearLayer, sampling::device_greedy_rows};
 use candle_core::{D, Result, Tensor};
-use candle_nn::{Linear, Module, RmsNorm, VarBuilder, linear_no_bias, rms_norm};
+use candle_nn::{Module, RmsNorm, VarBuilder, rms_norm};
 
 pub(super) struct Head {
     enorm: RmsNorm,
     hnorm: RmsNorm,
-    project: Linear,
+    project: LinearLayer,
     block: Block,
     post: RmsNorm,
 }
 impl Head {
-    pub fn load(c: &TextConfig, vb: VarBuilder) -> Result<Self> {
+    pub fn load(c: &TextConfig, vb: VarBuilder, quant: crate::Quantization) -> Result<Self> {
         let norm = |name| rms_norm(c.hidden_size, c.rms_norm_eps, vb.pp(name));
         Ok(Self {
             enorm: norm("enorm")?,
             hnorm: norm("hnorm")?,
             post: norm("post_norm")?,
-            project: linear_no_bias(2 * c.hidden_size, c.hidden_size, vb.pp("eh_proj"))?,
-            block: Block::load(c, vb, crate::Quantization::None)?,
+            project: LinearLayer::load_no_bias(
+                2 * c.hidden_size,
+                c.hidden_size,
+                quant,
+                vb.pp("eh_proj"),
+            )?,
+            block: Block::load(c, vb, quant)?,
         })
     }
     fn predict(
@@ -64,13 +69,13 @@ impl Chain {
         ids: &[u32],
         hidden: &Tensor,
         rope: &Rope,
-    ) -> Result<Vec<u32>> {
+    ) -> Result<Tensor> {
         let device = hidden.device();
         let mut embeddings = text
             .embed
             .forward(&Tensor::new(ids, device)?.unsqueeze(0)?)?;
         let mut rows = hidden.clone();
-        let mut draft = Vec::new();
+        let mut draft: Vec<Tensor> = Vec::with_capacity(heads.len());
         let mut previous_suffix = None;
         for (i, head) in heads.iter().enumerate() {
             self.kv[i].trim_to(self.committed[i])?;
@@ -92,9 +97,7 @@ impl Chain {
                 let mut parts = vec![rows.clone(), last];
                 parts.extend(previous_suffix.take());
                 hidden = Tensor::cat(&parts, 1)?;
-                let draft_embed = text
-                    .embed
-                    .forward(&Tensor::new(draft.as_slice(), device)?.unsqueeze(0)?)?;
+                let draft_embed = text.embed.forward(&Tensor::cat(&draft, 0)?.unsqueeze(0)?)?;
                 input = Tensor::cat(&[&embeddings, &draft_embed], 1)?;
             }
             let count = rows.dim(1)?;
@@ -103,8 +106,15 @@ impl Chain {
             rows = out.narrow(1, 0, count)?;
             previous_suffix = (i > 0).then(|| out.narrow(1, count, i)).transpose()?;
             let logits = text.head.forward(&out.narrow(1, out.dim(1)? - 1, 1)?)?;
-            draft.push(greedy_ids(&logits)?[0]);
+            let rows = logits.squeeze(0)?;
+            let token = match device_greedy_rows(&rows, "Granite-Docling")
+                .map_err(|e| candle_core::Error::Msg(e.to_string()))?
+            {
+                Some(ids) => ids,
+                None => Tensor::new(greedy_ids(&rows)?.as_slice(), device)?,
+            };
+            draft.push(token);
         }
-        Ok(draft)
+        Tensor::cat(&draft, 0)
     }
 }

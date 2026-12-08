@@ -1,6 +1,6 @@
 use super::config::GlmOcrTextConfig;
-use crate::attention::{flash_attention, scaled_dot_product_attention_gqa};
 use crate::error::Error;
+use crate::runtime::attention::{flash_attention, speculative_decode_attention};
 use crate::runtime::cache::TrimmableKvCache;
 #[cfg(feature = "cuda")]
 use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
@@ -136,6 +136,25 @@ fn interleave_rotary(cos: &Tensor, sin: &Tensor) -> Result<(Tensor, Tensor), Err
 }
 
 pub(super) fn apply_rotary_pos_emb(
+    q: &Tensor,
+    k: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+) -> Result<(Tensor, Tensor), Error> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        use crate::runtime::metal::ops::try_rotary_interleaved;
+        if let (Some(q), Some(k)) = (
+            try_rotary_interleaved(q, cos, sin),
+            try_rotary_interleaved(k, cos, sin),
+        ) {
+            return Ok((q?, k?));
+        }
+    }
+    eager_rotary_pos_emb(&q.contiguous()?, &k.contiguous()?, cos, sin)
+}
+
+fn eager_rotary_pos_emb(
     q: &Tensor,
     k: &Tensor,
     cos: &Tensor,
@@ -522,6 +541,13 @@ impl GlmOcrTextAttention {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<(Tensor, Tensor, Tensor), Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if hidden_states.device().is_metal() {
+            let [q, k, v] = self.qkv.forward_metal_heads(hidden_states, self.head_dim)?;
+            let (q, k) = apply_rotary_pos_emb(&q, &k, cos, sin)?;
+            // KV slice_set requires a contiguous source for a multi-token span.
+            return Ok((q.contiguous()?, k.contiguous()?, v.contiguous()?));
+        }
         let (b, seq_len, _) = hidden_states.dims3().map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
@@ -657,7 +683,7 @@ impl GlmOcrTextAttention {
         };
         let attn = match flash {
             Some(attn) => attn,
-            None => scaled_dot_product_attention_gqa(
+            None => speculative_decode_attention(
                 &q,
                 &k,
                 &v,
@@ -884,7 +910,6 @@ impl GlmOcrTextDecoderLayer {
         self.self_attn.clear_kv_cache();
     }
 
-    #[cfg(feature = "cuda")]
     pub(super) fn trim_kv_cache(&self, len: usize) -> Result<(), Error> {
         self.self_attn
             .kv_cache
@@ -1067,7 +1092,6 @@ impl GlmOcrTextModel {
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "decode LM head", e))
     }
 
-    #[cfg(feature = "cuda")]
     fn project_all_logits(
         &self,
         hidden_states: &Tensor,
@@ -1100,21 +1124,23 @@ impl GlmOcrTextModel {
     ///
     /// Returned hidden states are the target model's post-final-norm states;
     /// GLM-OCR's MTP layer consumes exactly these states on its next sync pass.
-    #[cfg(feature = "cuda")]
     pub(crate) fn forward_verification_logits(
         &self,
         inputs_embeds: &Tensor,
         position_ids: &Tensor,
         lm_head: &LinearLayer,
     ) -> Result<(Tensor, Tensor), Error> {
-        let query_len = inputs_embeds
-            .dim(1)
-            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "verification query length", e))?;
-        let kv_len = self.kv_cache_len().saturating_add(query_len);
-        if let Some(output) =
-            self.replay_verification_cuda_graph(inputs_embeds, position_ids, kv_len)?
+        #[cfg(feature = "cuda")]
         {
-            return Ok(output);
+            let query_len = inputs_embeds
+                .dim(1)
+                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "verification query length", e))?;
+            let kv_len = self.kv_cache_len().saturating_add(query_len);
+            if let Some(output) =
+                self.replay_verification_cuda_graph(inputs_embeds, position_ids, kv_len)?
+            {
+                return Ok(output);
+            }
         }
 
         let hidden = self.forward(inputs_embeds, position_ids, None)?;
@@ -1411,7 +1437,6 @@ impl GlmOcrTextModel {
         }
     }
 
-    #[cfg(feature = "cuda")]
     pub(crate) fn trim_kv_cache(&self, len: usize) -> Result<(), Error> {
         for layer in &self.layers {
             layer.trim_kv_cache(len)?;
@@ -1436,15 +1461,27 @@ mod tests {
             .flat_map(|i| [-((2 * i + 1) as f32), (2 * i) as f32])
             .collect::<Vec<_>>();
         for dtype in [DType::BF16, DType::F16] {
-            let rotated = super::rotate_half_interleaved(&x.to_dtype(dtype)?.to_device(&dev)?)
+            let heads = x
+                .to_dtype(dtype)?
+                .to_device(&dev)?
+                .transpose(1, 2)?
+                .contiguous()?
+                .transpose(1, 2)?;
+            assert!(!heads.is_contiguous());
+            let cos = Tensor::zeros(6, dtype, &dev)?;
+            // A scalar sine broadcasts in eager RoPE and bypasses the fused kernel.
+            let sin = Tensor::ones((), dtype, &dev)?;
+            let (q, k) = super::apply_rotary_pos_emb(&heads, &heads, &cos, &sin)
                 .map_err(candle_core::Error::wrap)?;
-            assert_eq!(
-                rotated
-                    .flatten_all()?
-                    .to_dtype(DType::F32)?
-                    .to_vec1::<f32>()?,
-                expected
-            );
+            for rotated in [q, k] {
+                assert_eq!(
+                    rotated
+                        .flatten_all()?
+                        .to_dtype(DType::F32)?
+                        .to_vec1::<f32>()?,
+                    expected
+                );
+            }
         }
         Ok(())
     }
@@ -1452,12 +1489,12 @@ mod tests {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     #[test]
     fn compact_interleaved_rotary_matches_glm_on_strided_heads() -> Result<(), crate::Error> {
-        use crate::runtime::metal::{offset_fixture, ops::rotary_interleaved};
+        use crate::runtime::metal::offset_fixture;
         use candle_core::{DType, Device};
         let Ok(device) = Device::new_metal(0) else {
             return Ok(());
         };
-        for (b, seq) in [(1, 17), (3, 1), (8, 1)] {
+        for (b, seq) in [(1, 4), (1, 17), (3, 1), (8, 1)] {
             for dt in [DType::BF16, DType::F16, DType::F32] {
                 let x = offset_fixture((b, seq, 8, 128), dt, |i| {
                     ((i * 17 % 103) as f32 - 51.) / 19.
@@ -1465,27 +1502,31 @@ mod tests {
                 .to_device(&device)?
                 .narrow(2, 2, 4)?
                 .transpose(1, 2)?;
-                let angle = offset_fixture((b, 1, seq, 64), DType::F32, |i| (i / 2) as f32 / 17.)?
-                    .to_device(&device)?;
-                let (cos, sin) = (angle.cos()?.to_dtype(dt)?, angle.sin()?.to_dtype(dt)?);
                 // Reference Candle strided copies require four-byte alignment.
                 // Materialize the same logical input on the CPU for the eager oracle.
                 let aligned = x
                     .to_device(&Device::Cpu)?
                     .contiguous()?
                     .to_device(&device)?;
-                let (expected, _) = super::apply_rotary_pos_emb(&aligned, &aligned, &cos, &sin)?;
-                let actual = rotary_interleaved(&x, &cos, &sin)?;
-                assert_eq!(
-                    actual
-                        .flatten_all()?
-                        .to_dtype(DType::F32)?
-                        .to_vec1::<f32>()?,
-                    expected
-                        .flatten_all()?
-                        .to_dtype(DType::F32)?
-                        .to_vec1::<f32>()?
-                );
+                for rot_dim in [64, 128] {
+                    let angle =
+                        offset_fixture((b, 1, seq, rot_dim), DType::F32, |i| (i / 2) as f32 / 17.)?
+                            .to_device(&device)?;
+                    let (cos, sin) = (angle.cos()?.to_dtype(dt)?, angle.sin()?.to_dtype(dt)?);
+                    let (expected, _) =
+                        super::eager_rotary_pos_emb(&aligned, &aligned, &cos, &sin)?;
+                    let (actual, _) = super::apply_rotary_pos_emb(&x, &x, &cos, &sin)?;
+                    assert_eq!(
+                        actual
+                            .flatten_all()?
+                            .to_dtype(DType::F32)?
+                            .to_vec1::<f32>()?,
+                        expected
+                            .flatten_all()?
+                            .to_dtype(DType::F32)?
+                            .to_vec1::<f32>()?
+                    );
+                }
             }
         }
         Ok(())

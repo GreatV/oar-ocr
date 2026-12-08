@@ -32,6 +32,7 @@ enum Op {
     Gemv,
     WideGemv,
     BatchedGemv(usize),
+    SequenceGemv { batch: usize, wide: bool },
     Dequantize,
 }
 
@@ -41,6 +42,19 @@ fn pipeline(
     dtype: DType,
     op: Op,
 ) -> Result<ComputePipeline> {
+    macro_rules! batch_name {
+        ($q:literal, $t:literal, $kind:literal, $m:expr) => {
+            [
+                concat!($q, $kind, "2_", $t),
+                concat!($q, $kind, "3_", $t),
+                concat!($q, $kind, "4_", $t),
+                concat!($q, $kind, "5_", $t),
+                concat!($q, $kind, "6_", $t),
+                concat!($q, $kind, "7_", $t),
+                concat!($q, $kind, "8_", $t),
+            ][$m - 2]
+        };
+    }
     macro_rules! names {
         ($q:literal, $t:literal) => {
             match op {
@@ -48,15 +62,13 @@ fn pipeline(
                 Op::Gemv => concat!($q, "_gemv_", $t),
                 Op::WideGemv => concat!($q, "_wide_gemv_", $t),
                 Op::Dequantize => concat!("dequantize_", $q, "_", $t),
-                Op::BatchedGemv(m) => [
-                    concat!($q, "_batch_gemv_m2_", $t),
-                    concat!($q, "_batch_gemv_m3_", $t),
-                    concat!($q, "_batch_gemv_m4_", $t),
-                    concat!($q, "_batch_gemv_m5_", $t),
-                    concat!($q, "_batch_gemv_m6_", $t),
-                    concat!($q, "_batch_gemv_m7_", $t),
-                    concat!($q, "_batch_gemv_m8_", $t),
-                ][m - 2],
+                Op::BatchedGemv(m) => batch_name!($q, $t, "_batch_gemv_m", m),
+                Op::SequenceGemv { batch, wide: false } => {
+                    batch_name!($q, $t, "_seq_gemv_m", batch)
+                }
+                Op::SequenceGemv { batch, wide: true } => {
+                    batch_name!($q, $t, "_seq_wide_gemv_m", batch)
+                }
             }
         };
     }
@@ -246,14 +258,19 @@ impl MetalQuantizedLinear {
             Quantization::Q4 => self.k >= 2048 || self.n >= 16384,
             Quantization::None => unreachable!(),
         };
-        let op = if rows > 1 {
+        // A speculative sequence uses the same accumulation (including Q4
+        // scale/offset rounding) as a single autoregressive row.
+        let sequence = matches!(x.dims(), [1, 2..=8, _]);
+        let op = if sequence {
+            Op::SequenceGemv { batch: rows, wide }
+        } else if rows > 1 {
             Op::BatchedGemv(rows)
         } else if wide {
             Op::WideGemv
         } else {
             Op::Gemv
         };
-        let matrix = if rows == 8 {
+        let matrix = if rows == 8 && !sequence {
             self.batch8_pipeline(x)?
         } else {
             None
@@ -262,7 +279,7 @@ impl MetalQuantizedLinear {
             Some(kernel) => kernel,
             None => (
                 pipeline(x.device().as_metal_device()?, self.format, x.dtype(), op)?,
-                OUTPUT_ROWS,
+                if sequence && wide { 2 } else { OUTPUT_ROWS },
             ),
         };
         let simds = SIMD_GROUPS.min(pipe.max_total_threads_per_threadgroup() / GROUP);
@@ -544,6 +561,58 @@ mod tests {
             }
         }
         device.synchronize()
+    }
+
+    #[test]
+    fn speculative_quantized_rows_match_one_token_projections() -> Result<()> {
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let outputs = 13;
+        for dtype in [DType::BF16, DType::F16, DType::F32] {
+            let fixture = |len: usize, seed: u32| {
+                let values = (0..len)
+                    .map(|i| {
+                        let bits = (i as u32).wrapping_mul(2_654_435_761).rotate_left(seed);
+                        bits as i32 as f32 / i32::MAX as f32
+                    })
+                    .collect();
+                Tensor::from_vec(values, len, &device)?.to_dtype(dtype)
+            };
+            // Exercise both reduction widths, including a partially filled last SIMD group.
+            for k in [512, 1536, 4096 + GROUP, 6848] {
+                let weight = fixture(outputs * k, 7)?.reshape((outputs, k))?;
+                let bias = fixture(outputs, 17)?;
+                let inputs = fixture(8 * k, 19)?.reshape((1, 8, k))?;
+                for format in [Quantization::Q8, Quantization::Q4] {
+                    let layer = MetalQuantizedLinear::new(
+                        Linear::new(weight.clone(), Some(bias.clone())),
+                        format,
+                    )?;
+                    let singles = (0..8)
+                        .map(|row| layer.forward(&inputs.narrow(1, row, 1)?))
+                        .collect::<Result<Vec<_>>>()?;
+                    let bits = |t: Tensor| -> Result<Vec<u32>> {
+                        Ok(t.to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?
+                            .into_iter()
+                            .map(f32::to_bits)
+                            .collect())
+                    };
+                    let expected = bits(Tensor::cat(&singles, 1)?)?;
+                    for width in 2..=8 {
+                        let projection = layer.forward(&inputs.narrow(1, 0, width)?)?;
+                        assert_eq!(
+                            bits(projection)?,
+                            expected[..width * outputs],
+                            "{dtype:?} {format} width={width} k={k}",
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

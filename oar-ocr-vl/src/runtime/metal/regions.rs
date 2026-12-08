@@ -5,7 +5,10 @@ use crate::error::Error;
 use crate::runtime::attention::scaled_dot_product_attention_gqa;
 use crate::runtime::cache::TrimmableKvCache;
 use crate::runtime::layers::LinearLayer;
-use crate::runtime::sampling::{RepetitionHistory, no_repeat_ngram_banned_tokens};
+use crate::runtime::sampling::{
+    RepetitionHistory, no_repeat_ngram_banned_tokens, penalize_metal_offsets,
+    private_penalty_logits,
+};
 use candle_core::{D, DType, IndexOp, Tensor};
 use candle_nn::{Embedding, Module};
 
@@ -153,21 +156,8 @@ impl GreedyRegions<'_> {
             return Ok(logits.argmax(D::Minus1)?.to_vec1()?);
         }
         let flat = logits.flatten_all()?;
-        let scores = if flat.dtype() == DType::F32 {
-            flat.copy()?
-        } else {
-            flat.to_dtype(DType::F32)?
-        };
-        if !repeated.is_empty() {
-            let ids = Tensor::new(repeated.as_slice(), scores.device())?;
-            let values = scores.index_select(&ids, 0)?;
-            let factor = Tensor::new(self.penalty, scores.device())?;
-            let adjusted = values.lt(0.)?.where_cond(
-                &values.broadcast_mul(&factor)?,
-                &values.broadcast_div(&factor)?,
-            )?;
-            scores.scatter_set(&ids, &adjusted, 0)?;
-        }
+        let scores = private_penalty_logits(&flat)?;
+        penalize_metal_offsets(&scores, &repeated, self.penalty)?;
         if !banned.is_empty() {
             let ids = Tensor::new(banned.as_slice(), scores.device())?;
             let mask = Tensor::full(f32::NEG_INFINITY, ids.shape(), ids.device())?;

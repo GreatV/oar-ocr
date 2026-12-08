@@ -105,7 +105,7 @@ impl PageParser for GraniteDocling {
     fn parse_page(&self, image: &RgbImage, options: &Self::Options) -> Result<PageDocument, Error> {
         let generated = self.run(image, &options.task, options.max_new_tokens, false)?;
         let mut page = parse_output(
-            &self.decode(&generated.tokens)?,
+            &self.decode_tokens(&generated.tokens)?,
             options.include_headers_footers,
         );
         if !self.finished(&generated.tokens) {
