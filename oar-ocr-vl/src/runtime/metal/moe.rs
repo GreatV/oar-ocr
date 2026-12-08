@@ -1,14 +1,202 @@
 //! Device-resident routing and active-expert projections for DeepSeek-V2.
 use super::load_pipeline;
 pub(crate) use super::supports_apple7 as supported;
+use crate::Quantization;
 use candle_core::{
-    DType, MetalDevice, MetalStorage, Result, Shape, Storage, Tensor, op::BackpropOp,
+    DType, Device, MetalDevice, MetalStorage, Result, Shape, Storage, Tensor, op::BackpropOp,
 };
 use candle_metal_kernels::metal::ComputePipeline;
 use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLSize};
 
 const SOURCE: &str = concat!(include_str!("half.metal"), include_str!("moe.metal"));
 const SIMD_WIDTH: usize = 32;
+
+pub(crate) fn supports_quantization(
+    device: &Device,
+    dtype: DType,
+    format: Quantization,
+    hidden: usize,
+    intermediate: usize,
+) -> bool {
+    format != Quantization::None
+        && supported(device)
+        && matches!(dtype, DType::F16 | DType::BF16)
+        && hidden.is_multiple_of(32)
+        && intermediate.is_multiple_of(32)
+}
+
+#[derive(Debug)]
+pub(crate) struct MetalQuantizedExperts {
+    quants: Tensor,
+    metadata: Tensor,
+    shape: (usize, usize, usize),
+    dtype: DType,
+    format: Quantization,
+}
+
+impl MetalQuantizedExperts {
+    /// Each expert supplies its contiguous row blocks in checkpoint order
+    /// (gate then up, or down alone). Pack directly into their final offsets.
+    pub(crate) fn from_experts<const PARTS: usize>(
+        device: &Device,
+        shape @ (experts, rows, cols): (usize, usize, usize),
+        dtype: DType,
+        format: Quantization,
+        mut load: impl FnMut(usize) -> Result<[Tensor; PARTS]>,
+    ) -> Result<Self> {
+        if experts == 0
+            || rows == 0
+            || cols == 0
+            || PARTS == 0
+            || !rows.is_multiple_of(PARTS)
+            || !cols.is_multiple_of(32)
+            || !matches!(dtype, DType::F16 | DType::BF16)
+            || format == Quantization::None
+        {
+            candle_core::bail!("invalid Metal expert stack {shape:?}, {format}/{dtype:?}")
+        }
+        let dev = device.as_metal_device()?;
+        let pipe = super::quantized::quantize_pipeline(dev, format, dtype)?;
+        let simds = (pipe.max_total_threads_per_threadgroup() / SIMD_WIDTH).clamp(1, 8);
+        let block_rows = rows / PARTS;
+        if experts
+            .checked_mul(rows)
+            .and_then(|n| n.checked_mul(cols))
+            .is_none()
+        {
+            candle_core::bail!("Metal expert stack too large: {shape:?}")
+        }
+        let groups = u32::try_from(block_rows * cols)? / 32;
+        let alloc = |width: usize, dtype: DType| -> Result<Tensor> {
+            let shape = Shape::from((experts, rows, width));
+            let n = shape.elem_count();
+            // Long-lived weight buffers get their exact size. The scratch pool
+            // would round each 140 MiB Q8 gate/up stack to 256 MiB.
+            let buffer = dev
+                .metal_device()
+                .new_buffer(
+                    n * dtype.size_in_bytes(),
+                    objc2_metal::MTLResourceOptions::StorageModePrivate,
+                )
+                .map_err(candle_core::metal_backend::MetalError::from)?;
+            let storage = MetalStorage::new(std::sync::Arc::new(buffer), dev.clone(), n, dtype);
+            Ok(Tensor::from_storage(
+                Storage::Metal(storage),
+                shape,
+                BackpropOp::none(),
+                false,
+            ))
+        };
+        let q4 = format == Quantization::Q4;
+        let quants = alloc(if q4 { cols / 2 } else { cols }, DType::U8)?;
+        let metadata = alloc(if q4 { cols / 16 } else { cols / 32 }, DType::F16)?;
+        for expert in 0..experts {
+            let bytes = quants.get(expert)?;
+            let meta = metadata.get(expert)?;
+            for (part, w) in load(expert)?.into_iter().enumerate() {
+                if w.dims() != [block_rows, cols] || w.dtype() != dtype {
+                    candle_core::bail!("invalid shape or dtype for expert {expert}, part {part}")
+                }
+                let w = super::quantized::contiguous(&w)?;
+                let start = part * block_rows;
+                encode(
+                    &pipe,
+                    &[&w],
+                    &[
+                        &bytes.narrow(0, start, block_rows)?,
+                        &meta.narrow(0, start, block_rows)?,
+                    ],
+                    &groups,
+                    Grid {
+                        groups: size((groups as usize).div_ceil(simds), 1, 1),
+                        threads: simds * SIMD_WIDTH,
+                        scratch: 0,
+                    },
+                )?;
+            }
+            if (expert + 1).is_multiple_of(8) || expert + 1 == experts {
+                dev.flush_and_wait_current()?;
+            }
+        }
+        Ok(Self {
+            quants,
+            metadata,
+            shape,
+            dtype,
+            format,
+        })
+    }
+
+    #[cfg(test)]
+    fn from_dense(w: &Tensor, format: Quantization) -> Result<Self> {
+        Self::from_experts(w.device(), w.dims3()?, w.dtype(), format, |e| {
+            Ok([w.get(e)?])
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ExpertStack<'a> {
+    Dense(&'a Tensor),
+    Quantized(&'a MetalQuantizedExperts),
+}
+
+impl<'a> From<&'a Tensor> for ExpertStack<'a> {
+    fn from(w: &'a Tensor) -> Self {
+        Self::Dense(w)
+    }
+}
+
+impl<'a> ExpertStack<'a> {
+    fn dims(self) -> Result<(usize, usize, usize)> {
+        match self {
+            Self::Dense(w) => w.dims3(),
+            Self::Quantized(w) => Ok(w.shape),
+        }
+    }
+
+    fn dtype(self) -> DType {
+        match self {
+            Self::Dense(w) => w.dtype(),
+            Self::Quantized(w) => w.dtype,
+        }
+    }
+
+    fn buffers(self) -> (&'a Tensor, &'a Tensor) {
+        match self {
+            Self::Dense(w) => (w, w),
+            Self::Quantized(w) => (&w.quants, &w.metadata),
+        }
+    }
+
+    fn format(self) -> Quantization {
+        match self {
+            Self::Dense(_) => Quantization::None,
+            Self::Quantized(w) => w.format,
+        }
+    }
+
+    fn kernels(self) -> Result<[&'static str; 3]> {
+        macro_rules! names {
+            ($s:literal) => {
+                [
+                    concat!("moe_gate_up_silu_", $s),
+                    concat!("moe_down_weighted_sum_", $s),
+                    concat!("moe_grouped_mm_", $s),
+                ]
+            };
+        }
+        Ok(match (self.format(), self.dtype()) {
+            (Quantization::None, DType::F16) => names!("f16"),
+            (Quantization::None, DType::BF16) => names!("bf16"),
+            (Quantization::Q8, DType::F16) => names!("q8_f16"),
+            (Quantization::Q8, DType::BF16) => names!("q8_bf16"),
+            (Quantization::Q4, DType::F16) => names!("q4_f16"),
+            (Quantization::Q4, DType::BF16) => names!("q4_bf16"),
+            _ => candle_core::bail!("Metal MoE projections need F16 or BF16"),
+        })
+    }
+}
 
 fn output(device: &MetalDevice, shape: impl Into<Shape>, dtype: DType) -> Result<Tensor> {
     let shape = shape.into();
@@ -120,17 +308,21 @@ pub(crate) fn topk_softmax(logits: &Tensor, k: usize) -> Result<(Tensor, Tensor)
     Ok((ids, weights))
 }
 
-pub(crate) fn gate_up_silu(x: &Tensor, w: &Tensor, ids: &Tensor) -> Result<Tensor> {
-    projection(x, w, ids, None)
+pub(crate) fn gate_up_silu<'a>(
+    x: &Tensor,
+    w: impl Into<ExpertStack<'a>>,
+    ids: &Tensor,
+) -> Result<Tensor> {
+    projection(x, w.into(), ids, None)
 }
 
-pub(crate) fn down_weighted_sum(
+pub(crate) fn down_weighted_sum<'a>(
     x: &Tensor,
-    w: &Tensor,
+    w: impl Into<ExpertStack<'a>>,
     ids: &Tensor,
     weights: &Tensor,
 ) -> Result<Tensor> {
-    projection(x, w, ids, Some(weights))
+    projection(x, w.into(), ids, Some(weights))
 }
 
 #[repr(C)]
@@ -144,9 +336,14 @@ struct Projection {
     base: u64,
 }
 
-fn projection(x: &Tensor, w: &Tensor, ids: &Tensor, weights: Option<&Tensor>) -> Result<Tensor> {
+fn projection(
+    x: &Tensor,
+    w: ExpertStack<'_>,
+    ids: &Tensor,
+    weights: Option<&Tensor>,
+) -> Result<Tensor> {
     let (tokens, k) = ids.dims2()?;
-    let (experts, rows, cols) = w.dims3()?;
+    let (experts, rows, cols) = w.dims()?;
     if w.dtype() != x.dtype()
         || ids.dtype() != DType::U32
         || !(1..=experts).contains(&k)
@@ -155,13 +352,13 @@ fn projection(x: &Tensor, w: &Tensor, ids: &Tensor, weights: Option<&Tensor>) ->
     {
         candle_core::bail!("invalid Metal MoE expert weights or indices")
     }
-    let name = match (x.dtype(), weights.is_some()) {
-        (DType::F16, false) => "moe_gate_up_silu_f16",
-        (DType::BF16, false) => "moe_gate_up_silu_bf16",
-        (DType::F16, true) => "moe_down_weighted_sum_f16",
-        (DType::BF16, true) => "moe_down_weighted_sum_bf16",
-        _ => candle_core::bail!("Metal MoE projections need F16 or BF16"),
+    let name = w.kernels()?[usize::from(weights.is_some())];
+    let rows_per_simd = if matches!(w, ExpertStack::Dense(_)) {
+        1
+    } else {
+        4
     };
+    let (data, metadata) = w.buffers();
     let (hidden, intermediate, batches, out_rows, shape, cache_bytes) =
         if let Some(weights) = weights {
             if x.dims() != [tokens, k, cols]
@@ -210,7 +407,7 @@ fn projection(x: &Tensor, w: &Tensor, ids: &Tensor, weights: Option<&Tensor>) ->
         .checked_next_multiple_of(16)
         .filter(|&bytes| bytes <= budget);
     let aligned = cols.is_multiple_of(8)
-        && [x, w]
+        && [x, data]
             .iter()
             .all(|t| t.layout().start_offset().is_multiple_of(8));
     let mut params = Projection {
@@ -224,10 +421,10 @@ fn projection(x: &Tensor, w: &Tensor, ids: &Tensor, weights: Option<&Tensor>) ->
     };
     let down_inputs;
     let inputs: &[&Tensor] = if let Some(weights) = weights {
-        down_inputs = [x, w, ids, weights];
+        down_inputs = [x, data, metadata, ids, weights];
         &down_inputs
     } else {
-        &[x, w, ids]
+        &[x, data, metadata, ids]
     };
     for base in (0..batches).step_by(65535) {
         params.base = base as u64;
@@ -237,7 +434,11 @@ fn projection(x: &Tensor, w: &Tensor, ids: &Tensor, weights: Option<&Tensor>) ->
             &[&out],
             &params,
             Grid {
-                groups: size(out_rows.div_ceil(simds), (batches - base).min(65535), 1),
+                groups: size(
+                    out_rows.div_ceil(simds * rows_per_simd),
+                    (batches - base).min(65535),
+                    1,
+                ),
                 threads: simds * SIMD_WIDTH,
                 // The kernel always declares a dynamic threadgroup argument.
                 scratch: scratch.unwrap_or(16),
@@ -249,23 +450,25 @@ fn projection(x: &Tensor, w: &Tensor, ids: &Tensor, weights: Option<&Tensor>) ->
 
 /// Group both matrix products by expert while keeping the permutation on Metal.
 /// Tiles cover complete blocks of 32 input and output channels.
-pub(crate) fn grouped(
+pub(crate) fn grouped<'a>(
     x: &Tensor,
-    gu: &Tensor,
-    down: &Tensor,
+    gu: impl Into<ExpertStack<'a>>,
+    down: impl Into<ExpertStack<'a>>,
     ids: &Tensor,
     weights: &Tensor,
 ) -> Result<Tensor> {
+    let (gu, down) = (gu.into(), down.into());
     let dev = x.device().as_metal_device()?;
     let (tokens, k) = ids.dims2()?;
-    let (experts, hidden, intermediate) = down.dims3()?;
+    let (experts, hidden, intermediate) = down.dims()?;
     if hidden == 0
         || intermediate == 0
         || !hidden.is_multiple_of(32)
         || !intermediate.is_multiple_of(32)
         || !(1..=experts).contains(&k)
         || x.dims() != [tokens, hidden]
-        || gu.dims() != [experts, 2 * intermediate, hidden]
+        || gu.dims()? != (experts, 2 * intermediate, hidden)
+        || gu.format() != down.format()
         || ids.dtype() != DType::U32
         || weights.dims() != ids.dims()
         || weights.dtype() != DType::F32
@@ -274,9 +477,10 @@ pub(crate) fn grouped(
     {
         candle_core::bail!("invalid Metal grouped MoE shapes or dtypes")
     }
-    let (mm, combine) = match x.dtype() {
-        DType::BF16 => ("moe_grouped_mm_bf16", "moe_combine_bf16"),
-        DType::F16 => ("moe_grouped_mm_f16", "moe_combine_f16"),
+    let mm = gu.kernels()?[2];
+    let combine = match x.dtype() {
+        DType::BF16 => "moe_combine_bf16",
+        DType::F16 => "moe_combine_f16",
         _ => candle_core::bail!("Metal grouped MoE needs F16 or BF16"),
     };
     if tokens == 0 {
@@ -299,9 +503,10 @@ pub(crate) fn grouped(
     };
     // Candle's matrix tile loaders read aligned vectors. A narrowed weight
     // stack or a two-byte input offset takes the scalar-capable projection.
-    if [x, gu, down]
-        .iter()
-        .any(|t| !t.layout().start_offset().is_multiple_of(8))
+    if (matches!(gu, ExpertStack::Dense(_)) && !x.layout().start_offset().is_multiple_of(8))
+        || [gu, down].iter().any(
+            |w| matches!(w, ExpertStack::Dense(t) if !t.layout().start_offset().is_multiple_of(8)),
+        )
     {
         return project_slots();
     }
@@ -313,9 +518,13 @@ pub(crate) fn grouped(
         ]
         .join("\n")
     });
-    let Ok(mm) = load_pipeline(dev, "DeepSeek grouped GEMM", source, mm) else {
-        // Older Metal toolchains can omit the native BF16 specialization.
-        return project_slots();
+    let mm = match load_pipeline(dev, "DeepSeek grouped GEMM", source, mm) {
+        Ok(p) => p,
+        // Preserve the dense fallback. Older toolchains can also omit BF16 MMA.
+        Err(_) if matches!(gu, ExpertStack::Dense(_)) || x.dtype() == DType::BF16 => {
+            return project_slots();
+        }
+        Err(err) => return Err(err),
     };
 
     let lists = output(dev, (experts, pairs + 1), DType::U32)?;
@@ -344,12 +553,13 @@ pub(crate) fn grouped(
             scratch: 0,
         },
     )?;
-    let matmul = |lhs: &Tensor, rhs: &Tensor| -> Result<Tensor> {
-        let (_, rows, cols) = rhs.dims3()?;
+    let matmul = |lhs: &Tensor, rhs: ExpertStack<'_>| -> Result<Tensor> {
+        let (_, rows, cols) = rhs.dims()?;
+        let (data, metadata) = rhs.buffers();
         let dest = output(dev, (pairs, rows), x.dtype())?;
         encode(
             &mm,
-            &[lhs, rhs, &tiles],
+            &[lhs, data, metadata, &tiles],
             &[&dest],
             &[u32::try_from(rows)?, cols.try_into()?],
             Grid {
@@ -624,6 +834,128 @@ mod tests {
         };
         projections::<half::f16>(&dev)?;
         projections::<half::bf16>(&dev)
+    }
+
+    // Independent unpacker for the dense reference, including signed Q8,
+    // little-endian Q4 nibbles and the per-group FP16 scale/min layout.
+    fn unpack(w: &MetalQuantizedExperts) -> Result<Tensor> {
+        let q = w.quants.flatten_all()?.to_vec1::<u8>()?;
+        let m = w.metadata.flatten_all()?.to_vec1::<half::f16>()?;
+        let (experts, rows, cols) = w.shape;
+        let values = (0..experts * rows * cols)
+            .map(|i| {
+                let g = i / 32;
+                if w.format == Quantization::Q8 {
+                    (q[i] as i8) as f32 * m[g].to_f32()
+                } else {
+                    let nibble = (q[i / 2] >> (4 * (i % 2))) & 15;
+                    f32::from(nibble) * m[2 * g].to_f32() + m[2 * g + 1].to_f32()
+                }
+            })
+            .collect();
+        Tensor::from_vec(values, w.shape, w.quants.device())?.to_dtype(w.dtype)
+    }
+
+    #[test]
+    fn quantized_experts_match_dense_and_verify_matches_single_rows() -> Result<()> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let (e, h, i, k) = (5, 96, 64, 3);
+        let floats = |t: &Tensor| t.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>();
+        for dtype in [DType::F16, DType::BF16] {
+            let fixture = |shape, seed: usize| {
+                super::super::offset_fixture(shape, dtype, |j| {
+                    (((j * 17 + j / 23 + seed) % 97) as f32 - 42.) / 256.
+                })?
+                .to_device(&dev)
+            };
+            let g = fixture((e, 2 * i, h), 7)?;
+            let d = fixture((e, h, i), 31)?;
+            let x = fixture((1, 37, h), 19)?.squeeze(0)?;
+            let ids = view(
+                (0..37 * k)
+                    .map(|j| [4, 1, u32::MAX, 2, 4, 0, 5][j % 7])
+                    .collect(),
+                (37, k),
+                1,
+                &dev,
+            )?;
+            let p = view(
+                (0..37 * k).map(|j| (1 + j % 5) as f32 / 11.).collect(),
+                (37, k),
+                1,
+                &dev,
+            )?;
+            for format in [Quantization::Q8, Quantization::Q4] {
+                let gu = MetalQuantizedExperts::from_experts(
+                    &dev,
+                    g.dims3()?,
+                    dtype,
+                    format,
+                    |expert| {
+                        let both = g.get(expert)?;
+                        Ok([both.narrow(0, 0, i)?, both.narrow(0, i, i)?])
+                    },
+                )?;
+                let down = MetalQuantizedExperts::from_dense(&d, format)?;
+                let (dg, dd) = (unpack(&gu)?, unpack(&down)?);
+                // The fixture spans 96/256. Allow half a quantization step
+                // plus one BF16 rounding step, including at expert boundaries.
+                let bound = if format == Quantization::Q8 {
+                    0.002
+                } else {
+                    0.014
+                };
+                for (packed, source) in [(&dg, &g), (&dd, &d)] {
+                    assert!(
+                        floats(packed)?
+                            .into_iter()
+                            .zip(floats(source)?)
+                            .all(|(a, b)| (a - b).abs() < bound)
+                    );
+                }
+                let (gu, down) = (ExpertStack::Quantized(&gu), ExpertStack::Quantized(&down));
+                let atol = if dtype == DType::BF16 { 0.003 } else { 0.0004 };
+                let close = |a: &Tensor, b: &Tensor| -> Result<()> {
+                    assert_eq!(a.shape(), b.shape());
+                    for (a, b) in floats(a)?.into_iter().zip(floats(b)?) {
+                        assert!((a - b).abs() <= atol, "{dtype:?}/{format}: {a} vs {b}");
+                    }
+                    Ok(())
+                };
+                for n in [1, 4, 37] {
+                    let (x, ids, p) =
+                        (x.narrow(0, 0, n)?, ids.narrow(0, 0, n)?, p.narrow(0, 0, n)?);
+                    let a = gate_up_silu(&x, gu, &ids)?;
+                    let y = down_weighted_sum(&a, down, &ids, &p)?;
+                    close(&a, &gate_up_silu(&x, &dg, &ids)?)?;
+                    close(&y, &down_weighted_sum(&a, &dd, &ids, &p)?)?;
+                    if n == 37 {
+                        close(
+                            &grouped(&x, gu, down, &ids, &p)?,
+                            &grouped(&x, &dg, &dd, &ids, &p)?,
+                        )?;
+                    }
+                    if n == 4 {
+                        for t in 0..n {
+                            let ids = ids.narrow(0, t, 1)?;
+                            let ar = gate_up_silu(&x.narrow(0, t, 1)?, gu, &ids)?;
+                            let out = down_weighted_sum(&ar, down, &ids, &p.narrow(0, t, 1)?)?;
+                            for (single, batch) in [(&ar, &a), (&out, &y)] {
+                                assert!(
+                                    floats(single)?
+                                        .into_iter()
+                                        .zip(floats(&batch.get(t)?)?)
+                                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

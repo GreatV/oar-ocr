@@ -86,10 +86,61 @@ inline float2 dots(X x, device const T* gate, device const T* up,
     return simd_sum(accum);
 }
 
-template<typename T>
+// Eight adjacent activations per lane, four lanes per quantization group.
+// Reuse both activation vectors across neighboring output rows and gate/up.
+template<uint Bits>
+inline float quant_dot8(float4 a, float4 b, float sum_x, device const uchar* bytes,
+                        device const half* meta, size_t i) {
+    if (Bits == 8) {
+        char4 lo = ((device const char4*)bytes)[i / 4];
+        char4 hi = ((device const char4*)bytes)[i / 4 + 1];
+        return (dot(a, float4(lo)) + dot(b, float4(hi))) * float(meta[i / 32]);
+    }
+    uchar4 q = as_type<uchar4>(((device const uint*)bytes)[i / 8]);
+    float v = dot(float4(a.xz, b.xz), float4(q & uchar4(15)))
+            + dot(float4(a.yw, b.yw), float4(q >> 4));
+    float2 sm = float2(((device const half2*)meta)[i / 32]);
+    return v * sm.x + sum_x * sm.y;
+}
+
+template<uint Bits, bool Pair, uint Rows, typename X, typename T>
+inline void project_rows(X x, device const T* w, device const half* meta,
+                         size_t first, uint plane, uint cols, uint count, uint lane, bool aligned,
+                         thread float2 (&result)[Rows]) {
+    if (Bits == 0) {
+        device const T* row = w + first * cols;
+        result[0] = dots<Pair>(x, row, row + size_t(Pair ? plane : 0) * cols, cols, lane, aligned);
+        return;
+    }
+    device const uchar* bytes = reinterpret_cast<device const uchar*>(w);
+    for (uint col = lane * 8; col < cols; col += 32 * 8) {
+        float4 a, b;
+        if (aligned) {
+            uint4 v = load8(x + col);
+            a = to_float4(as_type<vec<T, 4>>(v.xy));
+            b = to_float4(as_type<vec<T, 4>>(v.zw));
+        } else {
+            for (uint j = 0; j < 4; ++j) {
+                a[j] = to_f32(x[col + j]);
+                b[j] = to_f32(x[col + 4 + j]);
+            }
+        }
+        float sum_x = Bits == 4 ? dot(a + b, float4(1.f)) : 0.f;
+        #pragma unroll
+        for (uint r = 0; r < Rows; ++r) {
+            if (r >= count) break;
+            size_t i = (first + r) * cols + col;
+            result[r].x += quant_dot8<Bits>(a, b, sum_x, bytes, meta, i);
+            if (Pair) result[r].y += quant_dot8<Bits>(a, b, sum_x, bytes, meta, i + size_t(plane) * cols);
+        }
+    }
+    for (uint r = 0; r < Rows; ++r) result[r] = simd_sum(result[r]);
+}
+
+template<typename T, uint Bits, uint Rows>
 kernel void moe_gate_up_silu(device const T* x [[buffer(0)]], device const T* w [[buffer(1)]],
-                             device const uint* ids [[buffer(2)]], device T* out [[buffer(3)]],
-                             constant Projection& p [[buffer(4)]], threadgroup T* cache [[threadgroup(0)]],
+                             device const half* meta [[buffer(2)]], device const uint* ids [[buffer(3)]], device T* out [[buffer(4)]],
+                             constant Projection& p [[buffer(5)]], threadgroup T* cache [[threadgroup(0)]],
                              uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                              uint groups [[simdgroups_per_threadgroup]]) {
@@ -99,24 +150,25 @@ kernel void moe_gate_up_silu(device const T* x [[buffer(0)]], device const T* w 
         for (uint j = tid; j < p.hidden; j += 32 * groups) cache[j] = x[j];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    uint row = group.x * groups + sg;
+    uint row = (group.x * groups + sg) * Rows;
     if (row >= p.intermediate) return;
     uint expert = ids[pair];
-    float2 gu = 0;
+    float2 gu[Rows] = {};
     if (expert < p.experts) {
-        size_t stride = size_t(p.hidden) * p.intermediate;
-        device const T* gate = w + size_t(expert) * 2 * stride + size_t(row) * p.hidden;
-        gu = p.cached ? dots<true>(cache, gate, gate + stride, p.hidden, lane, p.vectorized)
-                      : dots<true>(x, gate, gate + stride, p.hidden, lane, p.vectorized);
+        size_t first = size_t(expert) * 2 * p.intermediate + row;
+        if (p.cached) project_rows<Bits,true,Rows>(cache, w, meta, first, p.intermediate, p.hidden, p.intermediate - row, lane, Bits || p.vectorized, gu);
+        else project_rows<Bits,true,Rows>(x, w, meta, first, p.intermediate, p.hidden, p.intermediate - row, lane, p.vectorized, gu);
     }
-    if (lane == 0) out[pair * p.intermediate + row] =
-        from_f32<T>((gu.x / (1.0f + exp(-gu.x))) * gu.y);
+    if (lane == 0) {
+        for (uint r = 0; r < Rows && row + r < p.intermediate; ++r)
+            out[pair * p.intermediate + row + r] = from_f32<T>((gu[r].x / (1.0f + exp(-gu[r].x))) * gu[r].y);
+    }
 }
 
-template<typename T>
+template<typename T, uint Bits, uint Rows>
 kernel void moe_down_weighted_sum(device const T* x [[buffer(0)]], device const T* w [[buffer(1)]],
-                                  device const uint* ids [[buffer(2)]], device const float* weights [[buffer(3)]],
-                                  device T* out [[buffer(4)]], constant Projection& p [[buffer(5)]],
+                                  device const half* meta [[buffer(2)]], device const uint* ids [[buffer(3)]], device const float* weights [[buffer(4)]],
+                                  device T* out [[buffer(5)]], constant Projection& p [[buffer(6)]],
                                   threadgroup uint4* scratch [[threadgroup(0)]], uint2 group [[threadgroup_position_in_grid]],
                                   uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                                   uint sg [[simdgroup_index_in_threadgroup]], uint groups [[simdgroups_per_threadgroup]]) {
@@ -137,30 +189,34 @@ kernel void moe_down_weighted_sum(device const T* x [[buffer(0)]], device const 
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    uint row = group.x * groups + sg;
+    uint row = (group.x * groups + sg) * Rows;
     if (row >= p.hidden) return;
-    float total = 0;
+    float total[Rows] = {};
     for (uint slot = 0; slot < p.k; ++slot) {
         uint expert = p.cached ? local_ids[slot] : ids[slot];
         if (expert >= p.experts) continue;
         size_t offset = size_t(slot) * p.intermediate;
-        device const T* weight = w + (size_t(expert) * p.hidden + row) * p.intermediate;
-        float dot = p.cached ? dots<false>(acts + offset, weight, weight, p.intermediate, lane, p.vectorized).x
-                             : dots<false>(x + offset, weight, weight, p.intermediate, lane, p.vectorized).x;
-        total = fma(p.cached ? local_weights[slot] : weights[slot], dot, total);
+        size_t first = size_t(expert) * p.hidden + row;
+        float2 dots[Rows] = {};
+        if (p.cached) project_rows<Bits,false,Rows>(acts + offset, w, meta, first, p.hidden, p.intermediate, p.hidden - row, lane, Bits || p.vectorized, dots);
+        else project_rows<Bits,false,Rows>(x + offset, w, meta, first, p.hidden, p.intermediate, p.hidden - row, lane, p.vectorized, dots);
+        float weight = p.cached ? local_weights[slot] : weights[slot];
+        for (uint r = 0; r < Rows; ++r) total[r] = fma(weight, dots[r].x, total[r]);
     }
-    if (lane == 0) out[token * p.hidden + row] = from_f32<T>(total);
+    if (lane == 0) {
+        for (uint r = 0; r < Rows && row + r < p.hidden; ++r) out[token * p.hidden + row + r] = from_f32<T>(total[r]);
+    }
 }
 
-#define PROJECTIONS(T, SUFFIX) \
-template [[host_name("moe_gate_up_silu_" #SUFFIX)]] kernel void moe_gate_up_silu<T>( \
-    device const T*, device const T*, device const uint*, device T*, constant Projection&, \
-    threadgroup T*, uint2, uint, uint, uint, uint); \
-template [[host_name("moe_down_weighted_sum_" #SUFFIX)]] kernel void moe_down_weighted_sum<T>( \
-    device const T*, device const T*, device const uint*, device const float*, device T*, \
-    constant Projection&, threadgroup uint4*, uint2, uint, uint, uint, uint);
-PROJECTIONS(half, f16)
-PROJECTIONS(ushort, bf16)
+#define PROJECTIONS(T, S, B, R) \
+template [[host_name("moe_gate_up_silu_" #S)]] kernel decltype(moe_gate_up_silu<T,B,R>) moe_gate_up_silu<T,B,R>; \
+template [[host_name("moe_down_weighted_sum_" #S)]] kernel decltype(moe_down_weighted_sum<T,B,R>) moe_down_weighted_sum<T,B,R>;
+PROJECTIONS(half, f16, 0, 1)
+PROJECTIONS(ushort, bf16, 0, 1)
+PROJECTIONS(half, q8_f16, 8, 4)
+PROJECTIONS(ushort, q8_bf16, 8, 4)
+PROJECTIONS(half, q4_f16, 4, 4)
+PROJECTIONS(ushort, q4_bf16, 4, 4)
 
 // Compact the flat (token, slot) indices for each expert in input order.
 // The prefix sum needs no atomics or host-visible expert counts.
