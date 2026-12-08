@@ -98,6 +98,23 @@ impl Ernie4_5Attention {
         })
     }
 
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn packed_rotary<'a>(
+        &'a self,
+        cos: &'a Tensor,
+        sin: &'a Tensor,
+    ) -> crate::runtime::metal::packed_qkv::PackedRotary<'a> {
+        crate::runtime::metal::packed_qkv::PackedRotary {
+            heads: self.num_heads,
+            kv_heads: self.num_kv_heads,
+            dim: self.head_dim,
+            cos,
+            sin,
+            norms: None,
+            interleaved: false,
+        }
+    }
+
     fn project_qkv(
         &self,
         hidden_states: &Tensor,
@@ -420,18 +437,30 @@ impl crate::runtime::metal::regions::RegionDecoder for Ernie4_5Model {
                 select_rope_sections(&sin, &self.mrope_section, 3)?,
             )
         };
-        let mut hidden = embeds.clone();
-        for (i, layer) in self.layers.iter().enumerate() {
-            let normed = layer.input_layernorm.forward(&hidden)?;
-            let attn = &layer.self_attn;
-            let [q, k, v] = attn.qkv_proj.forward_metal_heads(&normed, attn.head_dim)?;
-            let q = rope_native(&q, &cos, &sin, "PaddleOCR-VL")?;
-            let k = rope_native(&k, &cos, &sin, "PaddleOCR-VL")?;
-            let output = pass.attend(i, &q, &k, &v, attn.scaling)?;
-            let delta = attn.project_attention_output(&output, batch, seq)?;
-            hidden = layer.finish(&hidden, &delta)?;
-        }
-        Ok(self.norm.forward(&hidden)?)
+        crate::runtime::metal::norm_add::swiglu_layers(
+            embeds,
+            &self.layers,
+            &self.norm,
+            |l| (&l.input_layernorm, &l.post_attention_layernorm, &l.mlp),
+            |i, layer, normed| {
+                let attn = &layer.self_attn;
+                let output = if let Some(output) = pass.packed_decode(
+                    i,
+                    normed,
+                    &attn.qkv_proj,
+                    &attn.packed_rotary(&cos, &sin),
+                    attn.scaling,
+                )? {
+                    output
+                } else {
+                    let [q, k, v] = attn.qkv_proj.forward_metal_heads(normed, attn.head_dim)?;
+                    let q = rope_native(&q, &cos, &sin, "PaddleOCR-VL")?;
+                    let k = rope_native(&k, &cos, &sin, "PaddleOCR-VL")?;
+                    pass.attend(i, &q, &k, &v, attn.scaling)?
+                };
+                attn.project_attention_output(&output, batch, seq)
+            },
+        )
     }
 }
 
@@ -542,6 +571,16 @@ impl Ernie4_5Model {
         sin: &Tensor,
         causal_mask: Option<&Tensor>,
     ) -> Result<Tensor, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if crate::runtime::metal::compact_half_rows(inputs_embeds) {
+            return crate::runtime::metal::norm_add::swiglu_layers(
+                inputs_embeds,
+                &self.layers,
+                &self.norm,
+                |l| (&l.input_layernorm, &l.post_attention_layernorm, &l.mlp),
+                |_, layer, normed| layer.self_attn.forward(normed, cos, sin, causal_mask),
+            );
+        }
         let mut hidden_states = inputs_embeds.clone();
         for layer in &self.layers {
             hidden_states = layer.forward(&hidden_states, cos, sin, causal_mask)?;

@@ -77,12 +77,8 @@ impl<T: Clone> PositionTableCache<T> {
 
 fn quick_gelu(xs: &Tensor) -> Result<Tensor, Error> {
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    if xs.device().is_metal()
-        && matches!(xs.dtype(), DType::F16 | DType::BF16)
-        && xs.is_contiguous()
-        && u32::try_from(xs.elem_count()).is_ok()
-    {
-        return Ok(xs.apply_op1_no_bwd(&crate::runtime::metal::ops::GeluMetal::Quick)?);
+    if let Some(result) = crate::runtime::metal::ops::try_quick_gelu(xs) {
+        return Ok(result?);
     }
     let scaled =
         (xs * 1.702f64).map_err(|e| candle_to_ocr_inference(MODEL_NAME, "quick_gelu scale", e))?;

@@ -202,18 +202,11 @@ pub(crate) fn try_pack_qkv(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{metal::offset_fixture, tensor::rotate_half};
+    use crate::runtime::{
+        metal::{float_bits as bits, offset_fixture},
+        tensor::rotate_half,
+    };
     use candle_core::{D, Device, IndexOp, Module};
-
-    fn bits(x: &Tensor) -> Result<Vec<u32>> {
-        Ok(x.to_device(&Device::Cpu)?
-            .to_dtype(DType::F32)?
-            .flatten_all()?
-            .to_vec1::<f32>()?
-            .into_iter()
-            .map(f32::to_bits)
-            .collect())
-    }
 
     fn eager_native(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
         let rotated = rotate_half(x).map_err(|e| candle_core::Error::Msg(e.to_string()))?;

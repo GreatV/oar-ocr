@@ -535,6 +535,51 @@ impl GlmOcrTextAttention {
         })
     }
 
+    fn project_and_append(
+        &self,
+        hidden_states: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor), Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if crate::runtime::metal::compact_half_rows(hidden_states)
+            && let Some(qkv) = self.packed_rotary(cos, sin).eager(
+                &mut self.kv_cache.borrow_mut(),
+                &self.qkv,
+                hidden_states,
+            )?
+        {
+            return Ok(qkv);
+        }
+        let (q, k, v) = self.project_qkv(hidden_states, cos, sin)?;
+
+        let (k, v) = self.kv_cache.borrow_mut().append(&k, &v).map_err(|e| {
+            candle_to_ocr_processing(
+                crate::error::ProcessingStage::TensorOperation,
+                "GLM-OCR: kv_cache append",
+                e,
+            )
+        })?;
+        Ok((q, k, v))
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn packed_rotary<'a>(
+        &'a self,
+        cos: &'a Tensor,
+        sin: &'a Tensor,
+    ) -> crate::runtime::metal::packed_qkv::PackedRotary<'a> {
+        crate::runtime::metal::packed_qkv::PackedRotary {
+            heads: self.num_heads,
+            kv_heads: self.num_kv_heads,
+            dim: self.head_dim,
+            cos,
+            sin,
+            norms: None,
+            interleaved: true,
+        }
+    }
+
     fn project_qkv(
         &self,
         hidden_states: &Tensor,
@@ -666,15 +711,7 @@ impl GlmOcrTextAttention {
                 e,
             )
         })?;
-        let (q, k, v) = self.project_qkv(hidden_states, cos, sin)?;
-
-        let (k, v) = self.kv_cache.borrow_mut().append(&k, &v).map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "GLM-OCR: kv_cache append",
-                e,
-            )
-        })?;
+        let (q, k, v) = self.project_and_append(hidden_states, cos, sin)?;
         let flash = if b == 1 {
             flash_attention(&q, &k, &v, self.scaling, seq_len > 1)
                 .map_err(|e| candle_to_ocr_inference("GLM-OCR", "text flash attention", e))?
@@ -980,18 +1017,24 @@ impl crate::runtime::metal::regions::RegionDecoder for GlmOcrTextModel {
     ) -> Result<Tensor, Error> {
         let (batch, seq, _) = embeds.dims3()?;
         let (cos, sin) = self.rotary_emb.forward(embeds, positions)?;
-        let mut hidden = embeds.clone();
-        for (i, layer) in self.layers.iter().enumerate() {
-            let normed = layer.input_layernorm.forward(&hidden)?;
+        self.forward_metal_layers(embeds, |i, layer, normed| {
             let attn = &layer.self_attn;
-            let [q, k, v] = attn.qkv.forward_metal_heads(&normed, attn.head_dim)?;
-            let q = crate::runtime::metal::ops::rotary_interleaved(&q, &cos, &sin)?;
-            let k = crate::runtime::metal::ops::rotary_interleaved(&k, &cos, &sin)?;
-            let output = pass.attend(i, &q, &k, &v, attn.scaling)?;
-            let delta = attn.project_attention_output(&output, batch, seq)?;
-            hidden = layer.finish(&hidden, &delta)?;
-        }
-        Ok(self.norm.forward(&hidden)?)
+            let output = if let Some(output) = pass.packed_decode(
+                i,
+                normed,
+                &attn.qkv,
+                &attn.packed_rotary(&cos, &sin),
+                attn.scaling,
+            )? {
+                output
+            } else {
+                let [q, k, v] = attn.qkv.forward_metal_heads(normed, attn.head_dim)?;
+                let q = crate::runtime::metal::ops::rotary_interleaved(&q, &cos, &sin)?;
+                let k = crate::runtime::metal::ops::rotary_interleaved(&k, &cos, &sin)?;
+                pass.attend(i, &q, &k, &v, attn.scaling)?
+            };
+            attn.project_attention_output(&output, batch, seq)
+        })
     }
 }
 
@@ -1065,6 +1108,45 @@ impl GlmOcrTextModel {
         self.forward_prepared(inputs_embeds, &cos, &sin, attention_mask)
     }
 
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn forward_metal_layers(
+        &self,
+        inputs: &Tensor,
+        mut attention: impl FnMut(usize, &GlmOcrTextDecoderLayer, &Tensor) -> Result<Tensor, Error>,
+    ) -> Result<Tensor, Error> {
+        use crate::runtime::metal::norm_add::{NextNorm, norm_add_rms};
+
+        let first = self
+            .layers
+            .first()
+            .map_or(&self.norm, |l| &l.input_layernorm);
+        let mut residual = inputs.clone();
+        let mut normed = first.forward(&residual)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            let delta = attention(i, layer, &normed)?;
+            let (sum, post) = norm_add_rms(
+                &residual,
+                &delta,
+                Some(&layer.post_self_attn_layernorm),
+                &layer.post_attention_layernorm,
+                NextNorm::FusedResidual,
+            )?;
+            let mlp = layer.mlp.forward_with_activation(&post, layer.mlp_act)?;
+            let next = self
+                .layers
+                .get(i + 1)
+                .map_or(&self.norm, |l| &l.input_layernorm);
+            (residual, normed) = norm_add_rms(
+                &sum,
+                &mlp,
+                Some(&layer.post_mlp_layernorm),
+                next,
+                NextNorm::Standalone,
+            )?;
+        }
+        Ok(normed)
+    }
+
     fn forward_prepared(
         &self,
         inputs_embeds: &Tensor,
@@ -1072,6 +1154,12 @@ impl GlmOcrTextModel {
         sin: &Tensor,
         attention_mask: Option<&Tensor>,
     ) -> Result<Tensor, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if crate::runtime::metal::compact_half_rows(inputs_embeds) {
+            return self.forward_metal_layers(inputs_embeds, |_, layer, normed| {
+                layer.self_attn.forward(normed, cos, sin, attention_mask)
+            });
+        }
         let mut hidden_states = inputs_embeds.clone();
         for layer in &self.layers {
             hidden_states = layer.forward(&hidden_states, cos, sin, attention_mask)?;

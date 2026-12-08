@@ -3,7 +3,9 @@
 pub(crate) mod checkpoint;
 pub(crate) mod deep_encoder;
 pub(crate) mod moe;
+pub(crate) mod norm_add;
 pub(crate) mod ops;
+pub(crate) mod packed_qkv;
 pub(crate) mod quantized;
 pub(crate) mod regions;
 pub(crate) mod slot_kv;
@@ -22,6 +24,13 @@ struct CompiledSource {
 }
 
 type Libraries = HashMap<(DeviceId, &'static str), CompiledSource>;
+
+/// Compact decode and speculative verification share the limit of eight active rows.
+pub(crate) fn compact_half_rows(x: &candle_core::Tensor) -> bool {
+    matches!(x.dims(), &[batch,seq,_] if matches!(batch.checked_mul(seq),Some(1..=slot_kv::MAX_SLOTS)))
+        && x.device().is_metal()
+        && matches!(x.dtype(), DType::F16 | DType::BF16)
+}
 
 pub(crate) fn supports_apple7(device: &Device) -> bool {
     matches!(device, Device::Metal(dev) if dev.metal_device().as_ref().supportsFamily(MTLGPUFamily::Apple7))
@@ -139,6 +148,17 @@ pub(crate) fn dispatch<P, const N: usize>(
 
 /// A contiguous CPU view starting one element into its storage. Moving the
 /// tensor to Metal preserves the offset, including for two-byte QKV types.
+#[cfg(test)]
+pub(crate) fn float_bits(x: &candle_core::Tensor) -> Result<Vec<u32>> {
+    Ok(x.to_device(&Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?
+        .into_iter()
+        .map(f32::to_bits)
+        .collect())
+}
+
 #[cfg(test)]
 pub(crate) fn offset_fixture(
     shape: impl Into<Shape>,

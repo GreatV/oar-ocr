@@ -16,6 +16,18 @@ pub(crate) struct SlotRows {
 }
 
 impl SlotRows {
+    pub(super) fn fits(&self, active: usize, slots: usize, capacity: usize, seq: usize) -> bool {
+        (1..=MAX_SLOTS).contains(&active)
+            && (0..active).all(|i| {
+                let slot = self.ids[i];
+                (slot as usize) < slots
+                    && !self.ids[..i].contains(&slot)
+                    && (self.positions[i] as usize)
+                        .checked_add(seq)
+                        .is_some_and(|end| end <= capacity)
+            })
+    }
+
     pub(super) fn set(&mut self, row: usize, slot: usize, position: usize) -> Result<()> {
         self.ids[row] = slot.try_into()?;
         self.positions[row] = position.try_into()?;
@@ -100,6 +112,21 @@ impl SlotKv {
             candle_core::bail!("expected one decode token per active slot")
         }
         self.write_kv(k, v, starts)
+    }
+
+    pub(super) fn packed_decode(
+        &self,
+        projection: &crate::runtime::layers::ParallelLinear<3>,
+        x: &Tensor,
+        rope: &super::packed_qkv::PackedRotary<'_>,
+        starts: &SlotRows,
+        lengths: &SlotRows,
+        scale: f64,
+    ) -> Result<Option<Tensor>> {
+        let Some(q) = rope.slots(projection, x, &self.keys, &self.values, starts)? else {
+            return Ok(None);
+        };
+        self.decode(&q, lengths, scale).map(Some)
     }
 
     fn write_kv(&mut self, k: &Tensor, v: &Tensor, rows: &SlotRows) -> Result<()> {

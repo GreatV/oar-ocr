@@ -50,6 +50,10 @@ impl Qwen2VlVisionConfig {
 }
 
 fn quick_gelu(xs: &Tensor) -> Result<Tensor, Error> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if let Some(result) = crate::runtime::metal::ops::try_quick_gelu(xs) {
+        return Ok(result?);
+    }
     let scaled = (xs * 1.702).map_err(|e| {
         candle_to_ocr_processing(
             crate::error::ProcessingStage::TensorOperation,
@@ -249,6 +253,17 @@ impl VisionMlp {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if matches!(self.act, VisionAct::QuickGelu)
+            && let Some(activated) = crate::runtime::metal::ops::try_linear_gelu(
+                &self.fc1,
+                xs,
+                crate::runtime::metal::ops::GeluMetal::Quick,
+            )
+        {
+            return linear_forward(&self.fc2, &activated?)
+                .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision mlp fc2", e));
+        }
         let x = linear_forward(&self.fc1, xs)
             .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision fc1", e))?;
         let x = self.act.forward(&x)?;
