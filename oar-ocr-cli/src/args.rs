@@ -247,8 +247,11 @@ pub(crate) struct Parse {
     /// Maximum generated tokens per page or region
     #[arg(long, value_parser = positive)]
     pub(crate) max_tokens: Option<usize>,
+    /// Maximum number of regions decoding concurrently. Omit to use the backend recommendation.
+    #[arg(long, value_parser = positive)]
+    pub(crate) region_batch_size: Option<usize>,
     /// Print supported model IDs without loading models
-    #[arg(long, conflicts_with_all = ["model", "images", "model_dir", "layout_dir", "max_tokens", "quantization", "dtype"])]
+    #[arg(long, conflicts_with_all = ["model", "images", "model_dir", "layout_dir", "max_tokens", "region_batch_size", "quantization", "dtype"])]
     pub(crate) list_models: bool,
     #[arg(long, value_enum, default_value = "markdown")]
     pub(crate) format: PageFormat,
@@ -460,6 +463,17 @@ mod tests {
             panic!("expected parsing")
         };
         assert_eq!(args.model, None);
+        assert_eq!(args.region_batch_size, None);
+        let cli =
+            Cli::try_parse_from(["oar", "parse", "--region-batch-size", "1", "page.png"]).unwrap();
+        assert!(matches!(cli.command, Command::Parse(args) if args.region_batch_size == Some(1)));
+        assert!(
+            Cli::try_parse_from(["oar", "parse", "--region-batch-size", "0", "page.png"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["oar", "parse", "--region-batch-size", "1", "--list-models"])
+                .is_err()
+        );
         let cli = Cli::try_parse_from(["oar", "parse", "--list-models"]).unwrap();
         let Command::Parse(args) = cli.command else {
             panic!("expected parsing")

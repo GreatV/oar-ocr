@@ -19,6 +19,8 @@ use crate::runtime::checkpoint::{collect_safetensors, load_optional_json_config}
 use crate::runtime::decoder_graph::CudaGraphDrainGuard;
 use crate::runtime::errors::candle_to_ocr_inference;
 use crate::runtime::layers::LinearLayer;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use crate::runtime::metal::regions::{self, RegionDecoder};
 use crate::runtime::sampling::{
     GenerationConfig, RepetitionHistory, SamplingParams, select_next_token,
 };
@@ -54,6 +56,8 @@ impl Qwen2VlVisionEncoder for Qwen2VlVisionModel {
 
 /// Per-model configuration and protocol knobs for [`Qwen2VlVlm`].
 pub(crate) struct Qwen2VlVlmSpec {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) table_prompt: &'static str,
     pub(crate) model_name: &'static str,
     pub(crate) text_cfg: Qwen2VlTextConfig,
     pub(crate) patch_size: usize,
@@ -85,6 +89,8 @@ pub(crate) struct Qwen2VlVlmSpec {
 }
 
 pub(crate) struct Qwen2VlVlm<V> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    table_prompt: &'static str,
     pub(super) model_name: &'static str,
     pub(super) device: Device,
     pub(super) dtype: DType,
@@ -244,6 +250,8 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
         #[cfg(feature = "cuda")]
         let _drain_guard = CudaGraphDrainGuard::new(&device);
         Ok(Self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            table_prompt: spec.table_prompt,
             model_name,
             device,
             dtype,
@@ -280,9 +288,9 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
         &self,
         images: &[RgbImage],
         instructions: &[impl AsRef<str>],
-        max_new_tokens: usize,
+        options: crate::GenerationOptions,
     ) -> crate::error::BatchResult<String> {
-        let results = self.generate_tokens(images, instructions, max_new_tokens)?;
+        let results = self.generate_tokens(images, instructions, options)?;
         Ok(results
             .into_iter()
             .map(|tokens| self.decode_tokens(&tokens))
@@ -293,7 +301,7 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
         &self,
         images: &[RgbImage],
         instructions: &[impl AsRef<str>],
-        max_new_tokens: usize,
+        options: crate::GenerationOptions,
     ) -> Result<Vec<Vec<u32>>, Error> {
         if images.is_empty() {
             return Ok(Vec::new());
@@ -308,7 +316,7 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
                 ),
             });
         }
-        self.generate_tokens_internal(images, instructions, max_new_tokens, None)
+        self.generate_tokens_internal(images, instructions, options, None)
     }
 
     pub(crate) fn generate_traced(
@@ -322,7 +330,7 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
             .generate_tokens_internal(
                 std::slice::from_ref(image),
                 &[instruction],
-                max_new_tokens,
+                crate::GenerationOptions::new(max_new_tokens),
                 Some(&mut step_top),
             )?
             .into_iter()
@@ -348,7 +356,19 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
         &self.tokenizer
     }
 
+    pub(crate) fn mixed_task_batch_limit(&self, slots: usize) -> Option<usize> {
+        crate::api::recognition::continuous_batch_limit(
+            &self.device,
+            self.preferred_batch_size(),
+            slots,
+        )
+    }
+
     pub(crate) fn preferred_batch_size(&self) -> usize {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if self.text.supports_regions() && self.sampling_params().is_greedy() {
+            return regions::DEFAULT_SLOTS;
+        }
         #[cfg(feature = "cuda")]
         if self.text.supports_batch_graph()
             && self.gpu_greedy_sampling
@@ -392,9 +412,10 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
         &self,
         images: &[RgbImage],
         instructions: &[impl AsRef<str>],
-        max_new_tokens: usize,
+        options: crate::GenerationOptions,
         mut step_top: Option<&mut Vec<[(u32, f32); 3]>>,
     ) -> Result<Vec<Vec<u32>>, Error> {
+        let max_new_tokens = options.max_new_tokens;
         let model_name = self.model_name;
         let batch_size = images.len();
 
@@ -471,6 +492,14 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
         let ragged = graph.is_some();
         #[cfg(not(feature = "cuda"))]
         let ragged = false;
+
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let metal_regions = batch_size > 1
+            && step_top.is_none()
+            && self.text.supports_regions()
+            && self.sampling_params().is_greedy();
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let ragged = ragged || metal_regions;
 
         let mut batch_embeds: Vec<Tensor> = Vec::with_capacity(batch_size);
         let mut rope_deltas: Vec<i64> = Vec::with_capacity(batch_size);
@@ -582,6 +611,43 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
                 })
                 .collect::<Vec<_>>();
             return self.generate_regions(&graph, prompts, max_new_tokens);
+        }
+
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if metal_regions {
+            let prompts = batch_embeds
+                .into_iter()
+                .zip(batch_position_ids)
+                .zip(rope_deltas)
+                .zip(history_tokens)
+                .zip(instructions)
+                .map(
+                    |((((embeddings, positions), delta), history), instruction)| {
+                        regions::RegionPrompt {
+                            is_table: instruction.as_ref().trim() == self.table_prompt.trim(),
+                            next_position: history.len() as i64 + delta,
+                            embeddings,
+                            positions,
+                            history,
+                        }
+                    },
+                )
+                .collect();
+            return regions::generate(
+                &self.text,
+                &self.lm_head,
+                prompts,
+                options,
+                regions::GreedyRegions {
+                    eos: &self.eos_token_ids,
+                    penalty: if self.has_active_repetition_penalty() {
+                        self.repetition_penalty
+                    } else {
+                        1.
+                    },
+                    ngram: self.no_repeat_ngram_size,
+                },
+            );
         }
 
         let sampling_params = self.sampling_params();

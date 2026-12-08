@@ -11,15 +11,14 @@ use image::RgbImage;
 
 /// Per-page overrides for an external-layout parser.
 ///
-/// Defaults retain the parser's configuration and a region batch size of one,
-/// unless changed with the parser's builder. The config override replaces the
-/// whole configuration for this call without changing subsequent calls.
+/// Defaults retain the parser's configuration and its region batch size. A config
+/// override replaces the configuration for this call.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct LayoutPageParserOptions {
     /// Override crop padding, token limit, region filtering, and Markdown settings.
     pub config: Option<DocParserConfig>,
-    /// Override the maximum same-task region batch size. Zero is treated as one.
+    /// Override the maximum concurrent region batch size. Zero is treated as one.
     pub region_batch_size: Option<usize>,
     /// Document overrides applied after the profile and chosen config.
     pub doc_parser: DocParserOptions,
@@ -38,7 +37,7 @@ impl LayoutPageParserOptions {
         self
     }
 
-    /// Override the same-task region batch size. Zero is treated as one.
+    /// Override the concurrent region batch size. Zero is treated as one.
     pub fn with_region_batch_size(mut self, size: usize) -> Self {
         self.region_batch_size = Some(size.max(1));
         self
@@ -108,7 +107,7 @@ impl<L: LayoutSource, B: RecognitionBackend> LayoutPageParser<L, B> {
         self
     }
 
-    /// Set the default same-task region batch size. Zero is treated as one.
+    /// Set the default concurrent region batch size. Zero is treated as one.
     pub fn with_region_batch_size(mut self, size: usize) -> Self {
         self.region_batch_size = size.max(1);
         self

@@ -15,3 +15,7 @@ inline ushort f32_to_bf16(float x) {
 template<typename T> inline T from_f32(float x) { return T(x); }
 template<> inline ushort from_f32<ushort>(float x) { return f32_to_bf16(x); }
 
+
+// Four contiguous channels, including the software BF16 representation on M1.
+template<typename T> inline float4 to_float4(vec<T,4> v) { return float4(v); }
+template<> inline float4 to_float4<ushort>(ushort4 v) { return as_type<float4>(uint4(v) << 16); }

@@ -39,6 +39,8 @@ impl TeleOcr {
         let cfg = TeleOcrConfig::from_path(model_dir.join("config.json"))?;
         cfg.validate()?;
         let spec = Qwen2VlVlmSpec {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            table_prompt: super::TeleOcrTask::Table.prompt(),
             model_name: "TeleOCR",
             text_cfg: cfg.qwen2_vl_text_config()?,
             patch_size: cfg.vision_config.patch_size,
@@ -83,7 +85,11 @@ impl TeleOcr {
         instructions: &[impl AsRef<str>],
         max_new_tokens: usize,
     ) -> crate::error::BatchResult<String> {
-        self.vlm.generate(images, instructions, max_new_tokens)
+        self.vlm.generate(
+            images,
+            instructions,
+            crate::GenerationOptions::new(max_new_tokens),
+        )
     }
 
     /// Generate raw baseline tokens (excluding stop tokens) before skip-token
@@ -94,8 +100,11 @@ impl TeleOcr {
         instructions: &[impl AsRef<str>],
         max_new_tokens: usize,
     ) -> Result<Vec<Vec<u32>>, Error> {
-        self.vlm
-            .generate_tokens(images, instructions, max_new_tokens)
+        self.vlm.generate_tokens(
+            images,
+            instructions,
+            crate::GenerationOptions::new(max_new_tokens),
+        )
     }
 
     /// Greedy generation of one image with per-step top-3 logits, for
@@ -116,6 +125,19 @@ impl TeleOcr {
 
     pub fn tokenizer(&self) -> &Tokenizer {
         self.vlm.tokenizer()
+    }
+
+    pub(super) fn generate_with_options(
+        &self,
+        images: &[RgbImage],
+        instructions: &[impl AsRef<str>],
+        options: crate::GenerationOptions,
+    ) -> crate::error::BatchResult<String> {
+        self.vlm.generate(images, instructions, options)
+    }
+
+    pub(super) fn continuous_batch_limit(&self, slots: usize) -> Option<usize> {
+        self.vlm.mixed_task_batch_limit(slots)
     }
 
     pub(super) fn preferred_batch_size(&self) -> usize {

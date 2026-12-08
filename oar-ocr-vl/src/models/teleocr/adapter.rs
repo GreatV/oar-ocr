@@ -47,7 +47,7 @@ impl TeleOcr {
         images: Vec<RgbImage>,
         tasks: &[RecognitionTask],
         labels: &[&str],
-        max_tokens: usize,
+        options: crate::GenerationOptions,
     ) -> BatchResult<String> {
         if images.len() != tasks.len() || labels.len() != tasks.len() {
             return Err(Error::invalid_input(
@@ -64,7 +64,7 @@ impl TeleOcr {
             .map(|image| resize_for_mineru(image, 28, 50.0))
             .collect();
         Ok(self
-            .generate(&images, &prompts, max_tokens)?
+            .generate_with_options(&images, &prompts, options)?
             .into_iter()
             .zip(tasks.iter().copied())
             .map(|(result, task)| {
@@ -83,9 +83,14 @@ impl RecognitionBackend for TeleOcr {
         task: RecognitionTask,
         max_tokens: usize,
     ) -> Result<String, Error> {
-        self.recognize_regions(vec![image], &[task], &[""], max_tokens)?
-            .pop()
-            .ok_or_else(|| Error::invalid_input("TeleOCR returned no result"))?
+        self.recognize_regions(
+            vec![image],
+            &[task],
+            &[""],
+            crate::GenerationOptions::new(max_tokens),
+        )?
+        .pop()
+        .ok_or_else(|| Error::invalid_input("TeleOCR returned no result"))?
     }
 
     fn recognize_batch(
@@ -94,7 +99,20 @@ impl RecognitionBackend for TeleOcr {
         tasks: &[RecognitionTask],
         max_tokens: usize,
     ) -> BatchResult<String> {
-        self.recognize_regions(images, tasks, &vec![""; tasks.len()], max_tokens)
+        self.recognize_batch_with_options(images, tasks, &crate::GenerationOptions::new(max_tokens))
+    }
+
+    fn recognize_batch_with_options(
+        &self,
+        images: Vec<RgbImage>,
+        tasks: &[RecognitionTask],
+        options: &crate::GenerationOptions,
+    ) -> BatchResult<String> {
+        self.recognize_regions(images, tasks, &vec![""; tasks.len()], *options)
+    }
+
+    fn mixed_task_batch_limit(&self, slots: usize) -> Option<usize> {
+        self.continuous_batch_limit(slots)
     }
 
     fn recommended_region_batch_size(&self) -> usize {
@@ -116,7 +134,7 @@ impl RecognitionBackend for TeleOcr {
         labels: &[&str],
         options: &crate::GenerationOptions,
     ) -> BatchResult<String> {
-        self.recognize_regions(images, tasks, labels, options.max_new_tokens)
+        self.recognize_regions(images, tasks, labels, *options)
     }
 
     fn capabilities(&self) -> BackendCapabilities {

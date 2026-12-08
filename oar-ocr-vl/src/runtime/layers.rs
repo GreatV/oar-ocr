@@ -16,6 +16,10 @@ pub(crate) fn add_channel_bias(x: &Tensor, bias: &Tensor) -> Result<Tensor> {
 /// Preserve the GEMM and its model-dtype rounding before adding the Metal bias.
 pub(crate) fn linear_forward(layer: &Linear, x: &Tensor) -> Result<Tensor> {
     #[cfg(all(feature = "metal", target_os = "macos"))]
+    if let Some(result) = super::metal::ops::try_dense_batch(layer, x) {
+        return result;
+    }
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     if x.device().is_metal()
         && let Some(bias) = layer.bias()
     {
@@ -167,7 +171,13 @@ fn requires_f32(error: &candle_core::Error) -> bool {
 impl Module for LinearLayer {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         match self {
-            Self::Dense(l) => l.forward(x),
+            Self::Dense(l) => {
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                if let Some(result) = super::metal::ops::try_dense_batch(l, x) {
+                    return result;
+                }
+                l.forward(x)
+            }
             #[cfg(all(feature = "metal", target_os = "macos"))]
             Self::MetalQuantized(l) => l.forward(x),
             Self::CandleQuantized {
@@ -383,6 +393,34 @@ impl<const N: usize> ParallelLinear<N> {
             }
         }
         Ok(output.map(Option::unwrap))
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl ParallelLinear<3> {
+    /// Split packed decoder QKV on the head axis. Splitting the output width
+    /// first would force Candle to copy each strided view on reshape.
+    pub(crate) fn forward_metal_heads(&self, x: &Tensor, dim: usize) -> Result<[Tensor; 3]> {
+        let (batch, seq, _) = x.dims3()?;
+        let heads = |p: Tensor| {
+            let width = p.dim(2)?;
+            p.reshape((batch, seq, width / dim, dim))?.transpose(1, 2)
+        };
+        match self {
+            Self::Packed { linear, widths } => {
+                let packed = heads(linear.forward_with_channel_bias(x)?)?;
+                let [q, k, v] = widths.map(|w| w / dim);
+                Ok([
+                    packed.narrow(1, 0, q)?,
+                    packed.narrow(1, q, k)?,
+                    packed.narrow(1, q + k, v)?,
+                ])
+            }
+            Self::Separate(_) => {
+                let [q, k, v] = self.forward(x)?;
+                Ok([heads(q)?, heads(k)?, heads(v)?])
+            }
+        }
     }
 }
 

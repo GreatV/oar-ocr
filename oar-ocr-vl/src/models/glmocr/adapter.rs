@@ -5,7 +5,7 @@ use crate::api::error::{BatchResult, Error};
 use crate::api::recognition::{BackendCapabilities, RecognitionBackend, RecognitionTask};
 use image::RgbImage;
 
-fn prompt(task: RecognitionTask) -> &'static str {
+pub(super) fn prompt(task: RecognitionTask) -> &'static str {
     match task {
         RecognitionTask::Ocr | RecognitionTask::Chart => "Text Recognition:",
         RecognitionTask::Table => "Table Recognition:",
@@ -52,6 +52,14 @@ fn prepare_region(image: &RgbImage) -> Result<RgbImage, Error> {
 }
 
 impl RecognitionBackend for GlmOcr {
+    fn mixed_task_batch_limit(&self, slots: usize) -> Option<usize> {
+        self.continuous_batch_limit(slots)
+    }
+
+    fn recommended_region_batch_size(&self) -> usize {
+        self.preferred_batch_size()
+    }
+
     fn doc_parser_profile(&self) -> crate::DocParserProfile {
         use crate::api::recognition::{
             AuxiliaryLabelAction, AuxiliaryLabelRule, EmptyLayoutBehavior, FormulaNumberComposition,
@@ -152,13 +160,22 @@ impl RecognitionBackend for GlmOcr {
         tasks: &[RecognitionTask],
         max_tokens: usize,
     ) -> BatchResult<String> {
+        self.recognize_batch_with_options(images, tasks, &crate::GenerationOptions::new(max_tokens))
+    }
+
+    fn recognize_batch_with_options(
+        &self,
+        images: Vec<RgbImage>,
+        tasks: &[RecognitionTask],
+        options: &crate::GenerationOptions,
+    ) -> BatchResult<String> {
         let prompts: Vec<_> = tasks.iter().copied().map(prompt).collect();
         let images = images
             .iter()
             .map(prepare_region)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(self
-            .generate(&images, &prompts, max_tokens)?
+            .generate_with_options(&images, &prompts, *options)?
             .into_iter()
             .map(|result| result.map(clean))
             .collect())

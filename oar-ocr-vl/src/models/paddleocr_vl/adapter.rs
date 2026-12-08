@@ -67,7 +67,7 @@ impl RecognitionBackend for PaddleOcrVl {
         max_tokens: usize,
     ) -> Result<String, Error> {
         let task = task(requested);
-        self.generate_pipeline_raw(&[image], &[task], max_tokens)?
+        self.generate_pipeline_raw(&[image], &[task], crate::GenerationOptions::new(max_tokens))?
             .into_iter()
             .next()
             .ok_or_else(|| Error::invalid_input("PaddleOCR-VL: no result returned"))?
@@ -79,8 +79,21 @@ impl RecognitionBackend for PaddleOcrVl {
         tasks: &[RecognitionTask],
         max_tokens: usize,
     ) -> BatchResult<String> {
+        self.recognize_batch_with_options(images, tasks, &crate::GenerationOptions::new(max_tokens))
+    }
+
+    fn recognize_batch_with_options(
+        &self,
+        images: Vec<RgbImage>,
+        tasks: &[RecognitionTask],
+        options: &crate::GenerationOptions,
+    ) -> BatchResult<String> {
         let tasks: Vec<_> = tasks.iter().copied().map(task).collect();
-        self.generate_pipeline_raw(&images, &tasks, max_tokens)
+        self.generate_pipeline_raw(&images, &tasks, *options)
+    }
+
+    fn mixed_task_batch_limit(&self, slots: usize) -> Option<usize> {
+        self.continuous_batch_limit(slots)
     }
 
     fn recommended_region_batch_size(&self) -> usize {

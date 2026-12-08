@@ -5,7 +5,7 @@ mod utils;
 use clap::Parser;
 use oar_ocr_vl::utils::image::load_image;
 use oar_ocr_vl::utils::parse_device;
-use oar_ocr_vl::{MinerU, MinerUParseOptions, PageParser};
+use oar_ocr_vl::{MinerU, MinerUParseOptions, PageParser, RecognitionBackend};
 use std::path::PathBuf;
 use std::time::Instant;
 use tracing::{error, info, warn};
@@ -34,8 +34,8 @@ struct Args {
     #[arg(long, default_value = "4096")]
     max_tokens: usize,
     /// Number of cropped regions per recognition batch.
-    #[arg(long, default_value = "2")]
-    region_batch_size: usize,
+    #[arg(long)]
+    region_batch_size: Option<usize>,
     /// Minimum edge length for cropped blocks.
     #[arg(long, default_value = "28")]
     min_image_edge: u32,
@@ -66,7 +66,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Model loaded in {:.2?}", load_start.elapsed());
     let options = MinerUParseOptions::default()
         .with_max_tokens(args.max_tokens)
-        .with_region_batch_size(args.region_batch_size)
+        .with_region_batch_size(
+            args.region_batch_size
+                .unwrap_or_else(|| model.recommended_region_batch_size()),
+        )
         .with_min_image_edge(args.min_image_edge)
         .with_max_image_edge_ratio(args.max_image_edge_ratio);
 

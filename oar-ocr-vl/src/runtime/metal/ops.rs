@@ -30,6 +30,90 @@ fn is_metal_half(x: &Tensor) -> bool {
     x.device().is_metal() && matches!(x.dtype(), DType::F16 | DType::BF16)
 }
 
+/// A rank-three one-token batch identifies decoder projections without changing
+/// single-image prefill or the general Candle Linear path.
+pub(crate) fn try_dense_batch(linear: &candle_nn::Linear, x: &Tensor) -> Option<Result<Tensor>> {
+    let &[m @ 2..=8, 1, k] = x.dims() else {
+        return None;
+    };
+    let weight = linear.weight();
+    let &[n, wk] = weight.dims() else { return None };
+    if k == 0
+        || k != wk
+        || !k.is_multiple_of(8)
+        || n == 0
+        || !is_metal_half(x)
+        || !super::supports_apple7(x.device())
+        || !weight.device().same_device(x.device())
+        || weight.dtype() != x.dtype()
+        || ![x, weight]
+            .iter()
+            .all(|t| t.is_contiguous() && t.layout().start_offset().is_multiple_of(8))
+        || linear.bias().is_some_and(|b| {
+            b.dims() != [n]
+                || b.dtype() != x.dtype()
+                || !b.device().same_device(x.device())
+                || !b.is_contiguous()
+        })
+    {
+        return None;
+    }
+    Some((|| {
+        let (xs, xl) = x.storage_and_layout();
+        let (ws, wl) = weight.storage_and_layout();
+        let (bs, bl) = linear.bias().unwrap_or(x).storage_and_layout();
+        let (
+            candle_core::Storage::Metal(xs),
+            candle_core::Storage::Metal(ws),
+            candle_core::Storage::Metal(bs),
+        ) = (&*xs, &*ws, &*bs)
+        else {
+            candle_core::bail!("expected Metal projection storage")
+        };
+        macro_rules! names {
+            ($width:literal) => {
+                (
+                    concat!("dense_batch", $width, "_gemv_bf16"),
+                    concat!("dense_batch", $width, "_gemv_f16"),
+                )
+            };
+        }
+        let (bf, hf) = match m {
+            2 => names!("2"),
+            3 => names!("3"),
+            4 => names!("4"),
+            5 => names!("5"),
+            6 => names!("6"),
+            7 => names!("7"),
+            _ => names!("8"),
+        };
+        let pipe = half_pipeline(xs, bf, hf)?;
+        let (out, shape) = dispatch(
+            &pipe,
+            [(xs, xl), (ws, wl), (bs, bl)],
+            &[
+                u32::try_from(k)?,
+                u32::try_from(n)?,
+                m as u32,
+                u32::from(linear.bias().is_some()),
+            ],
+            x.dtype(),
+            (m, 1, n).into(),
+            Grid::Threadgroups {
+                width: n.div_ceil(if m == 2 { 4 } else { 8 }),
+                height: 1,
+                threads: 128,
+            },
+        )?;
+        Ok(Tensor::from_storage(
+            candle_core::Storage::Metal(out),
+            shape,
+            candle_core::op::BackpropOp::none(),
+            false,
+        ))
+    })())
+}
+
 struct ChannelBias {
     kernel: &'static str,
     params: [u32; 4],
@@ -336,7 +420,7 @@ struct Rotary {
 }
 
 pub(crate) fn try_rotary_f32(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Option<Result<Tensor>> {
-    try_rotary(x, cos, sin, false, false)
+    try_rotary(x, cos, sin, false, RotaryLayout::Full)
 }
 
 pub(crate) fn try_rotary_native(
@@ -345,7 +429,31 @@ pub(crate) fn try_rotary_native(
     sin: &Tensor,
     partial: bool,
 ) -> Option<Result<Tensor>> {
-    try_rotary(x, cos, sin, true, partial)
+    try_rotary(
+        x,
+        cos,
+        sin,
+        true,
+        if partial {
+            RotaryLayout::Partial
+        } else {
+            RotaryLayout::Full
+        },
+    )
+}
+
+enum RotaryLayout {
+    Full,
+    Partial,
+    Interleaved,
+}
+
+/// GLM rotates adjacent channels in the leading rotary prefix.
+pub(crate) fn rotary_interleaved(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+    match try_rotary(x, cos, sin, true, RotaryLayout::Interleaved) {
+        Some(result) => result,
+        None => candle_core::bail!("unsupported Metal interleaved RoPE shape"),
+    }
 }
 
 fn try_rotary(
@@ -353,7 +461,7 @@ fn try_rotary(
     cos: &Tensor,
     sin: &Tensor,
     native: bool,
-    partial: bool,
+    layout: RotaryLayout,
 ) -> Option<Result<Tensor>> {
     let (&head_dim, leading) = x.dims().split_last()?;
     let &width = cos.dims().last()?;
@@ -361,7 +469,7 @@ fn try_rotary(
         || leading.len() > MAX_LEADING_DIMS
         || (!native && !x.is_contiguous())
         || width > head_dim
-        || (!partial && width != head_dim)
+        || (matches!(layout, RotaryLayout::Full) && width != head_dim)
         || !width.is_multiple_of(2)
         || [cos, sin].iter().any(|t| {
             t.dtype() != if native { x.dtype() } else { DType::F32 }
@@ -373,6 +481,15 @@ fn try_rotary(
         return None;
     }
     let kernel = match (native, x.dtype()) {
+        (true, DType::BF16) if matches!(layout, RotaryLayout::Interleaved) => {
+            "rotary_interleaved_bf16"
+        }
+        (true, DType::F16) if matches!(layout, RotaryLayout::Interleaved) => {
+            "rotary_interleaved_f16"
+        }
+        (true, DType::F32) if matches!(layout, RotaryLayout::Interleaved) => {
+            "rotary_interleaved_f32"
+        }
         (true, DType::BF16) => "rotary_native_bf16",
         (true, DType::F16) => "rotary_native_f16",
         (true, DType::F32) => "rotary_native_f32",
@@ -487,6 +604,77 @@ mod tests {
                 "element {i}: {a} vs {b} (tolerance {tolerance}, {:?})",
                 actual.dtype()
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_dense_projection_covers_each_width_and_partial_output_tile() -> Result<()> {
+        let Ok(device) = candle_core::Device::new_metal(0) else {
+            return Ok(());
+        };
+        if !super::super::supports_apple7(&device) {
+            return Ok(());
+        }
+        let (n, k) = (13, 72);
+        for dt in [DType::F16, DType::BF16] {
+            let make = |len: usize, seed: usize| -> Result<Tensor> {
+                let v: Vec<f32> = (0..len + 8)
+                    .map(|i| ((i * seed % 43) as f32 - 20.) / 32.)
+                    .collect();
+                Tensor::from_vec(v, len + 8, &device)?
+                    .to_dtype(dt)?
+                    .narrow(0, 8, len)
+            };
+            let w = make(n * k, 7)?.reshape((n, k))?;
+            let b = make(n, 19)?;
+            let bias_values = b.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+            let round = |v: f32| {
+                if dt == DType::F16 {
+                    half::f16::from_f32(v).to_f32()
+                } else {
+                    half::bf16::from_f32(v).to_f32()
+                }
+            };
+            for bias in [false, true] {
+                let layer = candle_nn::Linear::new(w.clone(), bias.then(|| b.clone()));
+                let x = make(8 * k, 11)?.reshape((8, 1, k))?;
+                let cpu_weights = w
+                    .to_dtype(DType::F32)?
+                    .to_device(&candle_core::Device::Cpu)?;
+                for m in 2..=8 {
+                    let inp = x.narrow(0, 0, m)?;
+                    let actual = try_dense_batch(&layer, &inp).expect("eligible compact batch")?;
+                    let reference = inp
+                        .reshape((m, k))?
+                        .to_dtype(DType::F32)?
+                        .to_device(&candle_core::Device::Cpu)?
+                        .matmul(&cpu_weights.t()?)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let reference: Vec<_> = reference
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, x)| {
+                            let product = round(x);
+                            if bias {
+                                round(product + bias_values[i % n])
+                            } else {
+                                product
+                            }
+                        })
+                        .collect();
+                    assert_eq!(actual.dims(), [m, 1, n]);
+                    assert_eq!(
+                        actual
+                            .flatten_all()?
+                            .to_dtype(DType::F32)?
+                            .to_vec1::<f32>()?,
+                        reference
+                    );
+                }
+                assert!(try_dense_batch(&layer, &x.narrow(0, 0, 1)?).is_none());
+            }
         }
         Ok(())
     }

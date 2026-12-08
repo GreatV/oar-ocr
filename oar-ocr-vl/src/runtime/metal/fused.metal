@@ -98,7 +98,7 @@ inline T rotate_value(float x, float partner, Table cosine, Table sine) {
     return from_f32<T>(a + b);
 }
 
-template<typename T, typename Table, bool Native>
+template<typename T, typename Table, bool Native, bool Interleaved = false>
 kernel void rotary(device const T* x, device const Table* cos, device const Table* sin,
                    device T* dst, constant RotaryParams& p, uint index [[thread_position_in_grid]]) {
     if (index >= p.count) return;
@@ -117,7 +117,8 @@ kernel void rotary(device const T* x, device const Table* cos, device const Tabl
         dst[out + col] = x[src + size_t(col) * p.channel_stride[0]];
         return;
     }
-    uint hi = col + p.half_dim;
+    if (Interleaved) col *= 2;
+    uint hi = col + (Interleaved ? 1 : p.half_dim);
     size_t xs = p.channel_stride[0], cs = p.channel_stride[1], ss = p.channel_stride[2];
     float lo_val = to_f32(x[src + col*xs]), hi_val = to_f32(x[src + hi*xs]);
     dst[out + col] = rotate_value<T, Table, Native>(lo_val, -hi_val, cos[c + col*cs], sin[s + col*ss]);
@@ -132,6 +133,12 @@ ROTARY("rotary_f32_f32", float, float, false)
 ROTARY("rotary_native_f16", half, half, true)
 ROTARY("rotary_native_bf16", ushort, ushort, true)
 ROTARY("rotary_native_f32", float, float, true)
+
+#define INTERLEAVED(name, T) \
+    template [[host_name(name)]] [[kernel]] decltype(rotary<T, T, true, true>) rotary<T, T, true, true>;
+INTERLEAVED("rotary_interleaved_bf16", ushort)
+INTERLEAVED("rotary_interleaved_f16", half)
+INTERLEAVED("rotary_interleaved_f32", float)
 
 #define INSTANTIATE(func, type, suffix) \
     template [[host_name(#func "_" #suffix)]] [[kernel]] decltype(func<type>) func<type>;
@@ -282,3 +289,50 @@ kernel void nchw_bias_activation(device const T* x, device const T* bias,
 
 INSTANTIATE(nchw_bias_activation, float, f32)
 INSTANTIATE(nchw_bias_activation, half, f16)
+
+// One SIMD group reduces Rows output channels for the entire compact batch.
+// Both inputs use aligned 16-byte loads, including software BF16 on Apple M1.
+template<typename T> inline void unpack_eight(uint4 bits, thread float4& lo, thread float4& hi) {
+    lo = to_float4(as_type<vec<T,4>>(bits.xy));
+    hi = to_float4(as_type<vec<T,4>>(bits.zw));
+}
+template<typename T, uint Batch, uint Rows>
+kernel void dense_batch_gemv(device const uint4* x, device const uint4* weights,
+                             device const T* bias, device T* out, constant uint4& params,
+                             uint3 group [[threadgroup_position_in_grid]],
+                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                             uint3 threads [[threads_per_threadgroup]]) {
+    uint k8 = params.x / 8, n = params.y;
+    uint row = (group.x * (threads.x / 32) + sg) * Rows;
+    if (row >= n) return;
+    float acc[Rows][Batch] = {};
+    for (uint col = lane; col < k8; col += 32) {
+        float4 lo[Batch], hi[Batch];
+#pragma clang loop unroll(full)
+        for (uint b = 0; b < Batch; ++b) {
+            unpack_eight<T>(x[size_t(b) * k8 + col], lo[b], hi[b]);
+        }
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < Rows; ++r) {
+            float4 wlo, whi;
+            unpack_eight<T>(weights[size_t(min(row + r, n - 1)) * k8 + col], wlo, whi);
+#pragma clang loop unroll(full)
+            for (uint b = 0; b < Batch; ++b) {
+                acc[r][b] += dot(wlo, lo[b]) + dot(whi, hi[b]);
+            }
+        }
+    }
+    for (uint r = 0; r < Rows && row + r < n; ++r) {
+        for (uint b = 0; b < Batch; ++b) {
+            T v = from_f32<T>(simd_sum(acc[r][b]));
+            if (lane == 0) out[size_t(b) * n + row + r] = params.w ? from_f32<T>(to_f32(v) + to_f32(bias[row + r])) : v;
+        }
+    }
+}
+#define DENSE_BATCH(T,S,B,R) \
+template [[host_name("dense_batch" #B "_gemv_" #S)]] kernel decltype(dense_batch_gemv<T,B,R>) dense_batch_gemv<T,B,R>;
+#define DENSE_WIDTHS(T,S) \
+DENSE_BATCH(T,S,2,1) DENSE_BATCH(T,S,3,2) DENSE_BATCH(T,S,4,2) DENSE_BATCH(T,S,5,2) \
+DENSE_BATCH(T,S,6,2) DENSE_BATCH(T,S,7,2) DENSE_BATCH(T,S,8,2)
+DENSE_WIDTHS(half,f16)
+DENSE_WIDTHS(ushort,bf16)
