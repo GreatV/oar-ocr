@@ -155,6 +155,49 @@ impl Qwen2VlAttention {
         })
     }
 
+    fn project_and_append(
+        &self,
+        hidden_states: &Tensor,
+        rope: &RotaryTables,
+    ) -> Result<(Tensor, Tensor, Tensor), Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if crate::runtime::metal::compact_half_rows(hidden_states)
+            && self.q_norm.is_some()
+            && let Some(qkv) = self.packed_rotary(&rope.cos, &rope.sin).eager(
+                &mut self.kv_cache.borrow_mut(),
+                &self.qkv,
+                hidden_states,
+            )?
+        {
+            return Ok(qkv);
+        }
+        let (q, k, v) = self.project_qkv(hidden_states, rope)?;
+
+        let (k, v) = self
+            .kv_cache
+            .borrow_mut()
+            .append(&k, &v)
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "attn kv_cache append", e))?;
+        Ok((q, k, v))
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn packed_rotary<'a>(
+        &'a self,
+        cos: &'a Tensor,
+        sin: &'a Tensor,
+    ) -> crate::runtime::metal::packed_qkv::PackedRotary<'a> {
+        crate::runtime::metal::packed_qkv::PackedRotary {
+            heads: self.num_heads,
+            kv_heads: self.num_kv_heads,
+            dim: self.head_dim,
+            cos,
+            sin,
+            norms: self.q_norm.as_ref().zip(self.k_norm.as_ref()),
+            interleaved: false,
+        }
+    }
+
     fn project_qkv(
         &self,
         hidden_states: &Tensor,
@@ -203,13 +246,7 @@ impl Qwen2VlAttention {
         let (b, seq_len, _) = hidden_states
             .dims3()
             .map_err(|e| candle_to_ocr_inference(self.model_name, "attn hidden_states dims3", e))?;
-        let (q, k, v) = self.project_qkv(hidden_states, rope)?;
-
-        let (k, v) = self
-            .kv_cache
-            .borrow_mut()
-            .append(&k, &v)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attn kv_cache append", e))?;
+        let (q, k, v) = self.project_and_append(hidden_states, rope)?;
         let is_causal = attention_mask.is_none();
         let flash = if b == 1 {
             flash_attention(&q, &k, &v, self.scaling, seq_len > 1)
@@ -475,25 +512,37 @@ impl crate::runtime::metal::regions::RegionDecoder for Qwen2VlTextModel {
     ) -> Result<Tensor, Error> {
         let (batch, seq, _) = embeds.dims3()?;
         let rope = self.rotary_tables(positions, embeds.dtype())?;
-        let mut hidden = embeds.clone();
-        for (i, layer) in self.layers.iter().enumerate() {
-            let normed = layer.input_layernorm.forward(&hidden)?;
-            let attn = &layer.self_attn;
-            let [q, k, v] = attn.qkv.forward_metal_heads(&normed, attn.head_dim)?;
-            let rotate = |x: Tensor, norm: &Option<candle_nn::RmsNorm>| {
-                let x = match norm {
-                    Some(n) => n.forward(&x.contiguous()?)?,
-                    None => x,
+        crate::runtime::metal::norm_add::swiglu_layers(
+            embeds,
+            &self.layers,
+            &self.norm,
+            |l| (&l.input_layernorm, &l.post_attention_layernorm, &l.mlp),
+            |i, layer, normed| {
+                let attn = &layer.self_attn;
+                let output = if let Some(output) = pass.packed_decode(
+                    i,
+                    normed,
+                    &attn.qkv,
+                    &attn.packed_rotary(&rope.cos, &rope.sin),
+                    attn.scaling,
+                )? {
+                    output
+                } else {
+                    let [q, k, v] = attn.qkv.forward_metal_heads(normed, attn.head_dim)?;
+                    let rotate = |x: Tensor, norm: &Option<candle_nn::RmsNorm>| {
+                        let x = match norm {
+                            Some(n) => n.forward(&x.contiguous()?)?,
+                            None => x,
+                        };
+                        rope_native(&x, &rope.cos, &rope.sin, self.model_name)
+                    };
+                    let q = rotate(q, &attn.q_norm)?;
+                    let k = rotate(k, &attn.k_norm)?;
+                    pass.attend(i, &q, &k, &v, attn.scaling)?
                 };
-                rope_native(&x, &rope.cos, &rope.sin, self.model_name)
-            };
-            let q = rotate(q, &attn.q_norm)?;
-            let k = rotate(k, &attn.k_norm)?;
-            let output = pass.attend(i, &q, &k, &v, attn.scaling)?;
-            let delta = attn.project_attention_output(&output, batch, seq)?;
-            hidden = layer.finish(&hidden, &delta)?;
-        }
-        Ok(self.norm.forward(&hidden)?)
+                attn.project_attention_output(&output, batch, seq)
+            },
+        )
     }
 }
 

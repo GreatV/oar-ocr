@@ -502,6 +502,12 @@ impl SwiGluMlp {
     }
 
     pub(crate) fn forward_with_up_scale(&self, x: &Tensor, scale: f64) -> Result<Tensor> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(activated) =
+            super::metal::quantized::swiglu::try_gate_up_silu(&self.gate_up, x, scale)?
+        {
+            return self.down_proj.forward_with_channel_bias(&activated);
+        }
         let [gate, up] = self.gate_up.forward(x)?;
         let up = if scale == 1.0 { up } else { (up * scale)? };
         self.down_proj

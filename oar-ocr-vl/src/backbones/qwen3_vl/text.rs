@@ -288,14 +288,53 @@ impl Qwen3Attention {
         let (batch, seq_len, _) = hidden_states
             .dims3()
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "attention input", e))?;
+        let (q, k, v) = self.project_and_append(hidden_states, cos, sin)?;
+        let output = self.attend(&q, &k, &v, attention_mask, row_spans)?;
+        self.project_output(&output, batch, seq_len)
+    }
+
+    fn project_and_append(
+        &self,
+        hidden_states: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor), Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if crate::runtime::metal::compact_half_rows(hidden_states)
+            && let Some(qkv) = self
+                .packed_rotary(&cos.unsqueeze(1)?, &sin.unsqueeze(1)?)
+                .eager(
+                    &mut self.kv_cache.borrow_mut(),
+                    &self.qkv_proj,
+                    hidden_states,
+                )?
+        {
+            return Ok(qkv);
+        }
         let (q, k, v) = self.project_qkv(hidden_states, cos, sin)?;
         let (k, v) = self
             .kv_cache
             .borrow_mut()
             .append(&k, &v)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "KV cache", e))?;
-        let output = self.attend(&q, &k, &v, attention_mask, row_spans)?;
-        self.project_output(&output, batch, seq_len)
+        Ok((q, k, v))
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn packed_rotary<'a>(
+        &'a self,
+        cos: &'a Tensor,
+        sin: &'a Tensor,
+    ) -> crate::runtime::metal::packed_qkv::PackedRotary<'a> {
+        crate::runtime::metal::packed_qkv::PackedRotary {
+            heads: self.num_heads,
+            kv_heads: self.num_kv_heads,
+            dim: self.head_dim,
+            cos,
+            sin,
+            norms: Some((&self.q_norm, &self.k_norm)),
+            interleaved: false,
+        }
     }
 
     fn project_qkv(

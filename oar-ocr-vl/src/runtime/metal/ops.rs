@@ -11,7 +11,11 @@ mod vision;
 pub(crate) use vision::{try_merge_heads, try_pack_qkv};
 
 const SOURCE_KEY: &str = file!();
-const SOURCE: &str = concat!(include_str!("half.metal"), include_str!("fused.metal"));
+const SOURCE: &str = concat!(
+    include_str!("half.metal"),
+    include_str!("silu.metal"),
+    include_str!("fused.metal")
+);
 
 fn half_pipeline(
     input: &MetalStorage,
@@ -222,6 +226,56 @@ pub(crate) fn try_channel_bias_activation(
 pub(crate) enum GeluMetal {
     Tanh,
     Quick,
+}
+
+/// Keep the original matmul rounding and combine its channel bias with GELU.
+/// Compact rows retain the dense batched projection's reduction order.
+pub(crate) fn try_linear_gelu(
+    layer: &candle_nn::Linear,
+    x: &Tensor,
+    activation: GeluMetal,
+) -> Option<Result<Tensor>> {
+    use candle_nn::Module;
+    let bias = layer.bias()?;
+    let (&k, leading) = x.dims().split_last()?;
+    let &[width, input] = layer.weight().dims() else {
+        return None;
+    };
+    let rows = leading.iter().product::<usize>();
+    if input != k
+        || width == 0
+        || rows <= 8
+        || !is_metal_half(x)
+        || layer.weight().dtype() != x.dtype()
+        || bias.dtype() != x.dtype()
+        || bias.dims() != [width]
+        || !bias.is_contiguous()
+        || ![bias, layer.weight()]
+            .iter()
+            .all(|t| t.device().same_device(x.device()))
+    {
+        return None;
+    }
+    let params = [
+        rows.checked_mul(width)?.try_into().ok()?,
+        width.try_into().ok()?,
+        1,
+        u32::from(matches!(activation, GeluMetal::Quick)),
+    ];
+    let kernel = if x.dtype() == DType::F16 {
+        "bias_gelu_f16"
+    } else {
+        "bias_gelu_bf16"
+    };
+    Some((|| {
+        let product = candle_nn::Linear::new(layer.weight().clone(), None).forward(x)?;
+        product.apply_op2_no_bwd(bias, &ChannelBias { kernel, params })
+    })())
+}
+
+pub(crate) fn try_quick_gelu(x: &Tensor) -> Option<Result<Tensor>> {
+    (is_metal_half(x) && x.is_contiguous() && u32::try_from(x.elem_count()).is_ok())
+        .then(|| x.apply_op1_no_bwd(&GeluMetal::Quick))
 }
 
 impl CustomOp1 for GeluMetal {
@@ -632,6 +686,39 @@ mod tests {
                 "element {i}: {a} vs {b} (tolerance {tolerance}, {:?})",
                 actual.dtype()
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vision_bias_gelu_matches_rounded_projection() -> Result<()> {
+        use crate::runtime::{layers::linear_forward, metal::float_bits};
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        for dtype in [DType::F16, DType::BF16] {
+            let fixture = |len: usize, step: usize| {
+                let v = (0..=len)
+                    .map(|i| ((i * step % 509) as f32 - 254.) / 257.)
+                    .collect();
+                Tensor::from_vec(v, len + 1, &dev)?
+                    .to_dtype(dtype)?
+                    .narrow(0, 1, len)
+            };
+            for (b, s, k, n) in [(1, 17, 96, 131), (2, 63, 256, 515)] {
+                let x = fixture(b * s * k, 83)?.reshape((b, s, k))?;
+                let layer = candle_nn::Linear::new(
+                    fixture(k * n, 17)?.reshape((n, k))?,
+                    Some(fixture(n, 47)?),
+                );
+                let product = linear_forward(&layer, &x)?;
+                for activation in [GeluMetal::Tanh, GeluMetal::Quick] {
+                    let expected = product.apply_op1_no_bwd(&activation)?;
+                    let actual = try_linear_gelu(&layer, &x, activation)
+                        .expect("eligible vision projection")?;
+                    assert_eq!(float_bits(&actual)?, float_bits(&expected)?);
+                }
+            }
         }
         Ok(())
     }

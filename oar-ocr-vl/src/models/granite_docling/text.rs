@@ -94,9 +94,8 @@ impl Block {
             residual: c.residual_multiplier,
         })
     }
-    fn qkv(&self, x: &Tensor, cs: &(Tensor, Tensor)) -> Result<(Tensor, Tensor, Tensor)> {
-        let norm = self.norm.forward(x)?;
-        let (b, s, _) = x.dims3()?;
+    fn qkv(&self, norm: &Tensor, cs: &(Tensor, Tensor)) -> Result<(Tensor, Tensor, Tensor)> {
+        let (b, s, _) = norm.dims3()?;
         let project = |p: &Tensor, h| {
             p.reshape((b, s, h, self.head_dim))?
                 .transpose(1, 2)?
@@ -104,8 +103,8 @@ impl Block {
         };
         let rotate = |p| candle_nn::rotary_emb::rope(&p, &cs.0.contiguous()?, &cs.1.contiguous()?);
         #[cfg(all(feature = "metal", target_os = "macos"))]
-        if x.device().is_metal() {
-            let [q, k, v] = self.qkv.forward_metal_heads(&norm, self.head_dim)?;
+        if norm.device().is_metal() {
+            let [q, k, v] = self.qkv.forward_metal_heads(norm, self.head_dim)?;
             return Ok((
                 rotate(q.contiguous()?)?,
                 rotate(k.contiguous()?)?,
@@ -115,39 +114,56 @@ impl Block {
         if let ParallelLinear::Separate([q, k, v]) = &self.qkv {
             // Dense graph capture and eager inference both interleave projection with RoPE.
             return Ok((
-                rotate(project(&q.forward(&norm)?, self.heads)?)?,
-                rotate(project(&k.forward(&norm)?, self.kv_heads)?)?,
-                project(&v.forward(&norm)?, self.kv_heads)?,
+                rotate(project(&q.forward(norm)?, self.heads)?)?,
+                rotate(project(&k.forward(norm)?, self.kv_heads)?)?,
+                project(&v.forward(norm)?, self.kv_heads)?,
             ));
         }
-        let [q, k, v] = self.qkv.forward(&norm)?;
+        let [q, k, v] = self.qkv.forward(norm)?;
         Ok((
             rotate(project(&q, self.heads)?)?,
             rotate(project(&k, self.kv_heads)?)?,
             project(&v, self.kv_heads)?,
         ))
     }
-    fn finish(&self, x: &Tensor, attn: Tensor) -> Result<Tensor> {
+    fn project_attention(&self, x: &Tensor, attn: Tensor) -> Result<Tensor> {
         let attn = attn.transpose(1, 2)?.reshape(x.shape())?;
-        let x = (x + (self.out.forward(&attn)? * self.residual)?)?;
-        let norm = self.post.forward(&x)?;
+        self.out.forward(&attn)? * self.residual
+    }
+
+    fn scaled_mlp(&self, norm: &Tensor) -> Result<Tensor> {
         // Granite's BOS can exceed the F16 range in the intermediate SwiGLU
         // product. Move a power of two across its bias-free down projection.
-        let up_scale = if x.device().is_metal() && x.dtype() == DType::F16 {
+        let up_scale = if norm.device().is_metal() && norm.dtype() == DType::F16 {
             1.0 / 32.0
         } else {
             1.0
         };
-        let projected = self.mlp.forward_with_up_scale(&norm, up_scale)?;
-        x + (projected * (self.residual / up_scale))?
+        let projected = self.mlp.forward_with_up_scale(norm, up_scale)?;
+        projected * (self.residual / up_scale)
     }
+    fn finish(&self, x: &Tensor, attn: Tensor) -> Result<Tensor> {
+        let sum = (x + self.project_attention(x, attn)?)?;
+        let mlp = self.scaled_mlp(&self.post.forward(&sum)?)?;
+        sum + mlp
+    }
+
     pub fn forward(
         &self,
         x: &Tensor,
         cs: &(Tensor, Tensor),
         cache: &mut TrimmableKvCache,
     ) -> Result<Tensor> {
-        let (q, k, v) = self.qkv(x, cs)?;
+        self.finish(x, self.attention(&self.norm.forward(x)?, cs, cache)?)
+    }
+
+    fn attention(
+        &self,
+        norm: &Tensor,
+        cs: &(Tensor, Tensor),
+        cache: &mut TrimmableKvCache,
+    ) -> Result<Tensor> {
+        let (q, k, v) = self.qkv(norm, cs)?;
         let past = cache.current_seq_len();
         let (k, v) = cache.append(&k, &v)?;
         let len = q.dim(2)?;
@@ -172,7 +188,7 @@ impl Block {
             }
             Tensor::cat(&chunks, 2)?
         };
-        self.finish(x, attn)
+        Ok(attn)
     }
     #[cfg(feature = "cuda")]
     pub fn graph_forward(
@@ -184,7 +200,7 @@ impl Block {
         query_lengths: &Tensor,
     ) -> Result<Tensor> {
         use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
-        let (q, k, v) = self.qkv(x, cs)?;
+        let (q, k, v) = self.qkv(&self.norm.forward(x)?, cs)?;
         let append = DynamicKvAppend {
             query_len: q.dim(2)?,
             cache_len: kv.0.dim(2)?,
@@ -248,6 +264,25 @@ impl Text {
     ) -> Result<Tensor> {
         let cs = rope.at(kv[0].current_seq_len(), emb.dim(1)?)?;
         let mut x = (emb * self.multiplier)?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if deep.is_empty()
+            && kv.len() >= self.blocks.len()
+            && crate::runtime::metal::compact_half_rows(&x)
+            && let Some(first) = self.blocks.first()
+        {
+            use crate::runtime::metal::norm_add::{NextNorm, norm_add_rms};
+            let mut normed = first.norm.forward(&x)?;
+            for (i, (block, cache)) in self.blocks.iter().zip(kv.iter_mut()).enumerate() {
+                let attn = block.attention(&normed, &cs, cache)?;
+                let delta = block.project_attention(&x, attn)?;
+                let (sum, post) =
+                    norm_add_rms(&x, &delta, None, &block.post, NextNorm::Standalone)?;
+                let mlp = block.scaled_mlp(&post)?;
+                let next = self.blocks.get(i + 1).map_or(&self.norm, |b| &b.norm);
+                (x, normed) = norm_add_rms(&sum, &mlp, None, next, NextNorm::Standalone)?;
+            }
+            return Ok(normed);
+        }
         for (i, (block, cache)) in self.blocks.iter().zip(kv).enumerate() {
             x = block.forward(&x, &cs, cache)?;
             if let Some(tap) = deep.get(i) {

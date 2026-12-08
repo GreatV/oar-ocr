@@ -361,6 +361,17 @@ impl VisionMlp {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if matches!(self.act, candle_nn::Activation::GeluPytorchTanh)
+            && let Some(activated) = crate::runtime::metal::ops::try_linear_gelu(
+                &self.fc1,
+                xs,
+                crate::runtime::metal::ops::GeluMetal::Tanh,
+            )
+        {
+            return linear_forward(&self.fc2, &activated?)
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision mlp fc2", e));
+        }
         let xs = linear_forward(&self.fc1, xs)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "vision mlp fc1", e))?;
         let xs = match self.act {

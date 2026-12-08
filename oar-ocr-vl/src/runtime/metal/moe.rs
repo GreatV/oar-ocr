@@ -514,6 +514,7 @@ pub(crate) fn grouped<'a>(
     let source = GEMM_SOURCE.get_or_init(|| {
         [
             candle_metal_kernels::source::MLX_GEMM,
+            include_str!("unpack.metal"),
             include_str!("moe_gemm.metal"),
         ]
         .join("\n")

@@ -1,23 +1,14 @@
+template<typename T> inline T gelu_tanh_value(T value) {
+    float x = to_f32(value);
+    float t = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+    return from_f32<T>(0.5f * x * (1.0f + precise::tanh(t)));
+}
+
 template<typename T>
 kernel void gelu_tanh(device const T* src [[buffer(0)]], device T* dst [[buffer(1)]],
                       constant uint& count [[buffer(2)]], uint index [[thread_position_in_grid]]) {
     if (index >= count) return;
-    float x = to_f32(src[index]);
-    float t = 0.7978845608028654f * (x + 0.044715f * x * x * x);
-    dst[index] = from_f32<T>(0.5f * x * (1.0f + precise::tanh(t)));
-}
-
-inline ushort silu(ushort gate) {
-    float g = to_f32(gate);
-    return f32_to_bf16(g / (1.0f + exp(-g)));
-}
-
-inline half silu(half gate) {
-    #pragma clang fp reassociate(off) contract(off)
-    // Keep the half rounding points of Candle's Metal SiLU.
-    half exponential = half(exp(-float(gate)));
-    half denominator = half(1.0f + float(exponential));
-    return half(precise::divide(float(gate), float(denominator)));
+    dst[index] = gelu_tanh_value(src[index]);
 }
 
 struct SiluParams {
@@ -159,6 +150,17 @@ inline ushort quick_gelu_value(ushort raw) {
     float sigmoid = fast::divide(1.0f, 1.0f + fast::exp(-scaled));
     return f32_to_bf16(x * to_f32(f32_to_bf16(sigmoid)));
 }
+
+// Bias is stored in model precision before activation, as in a separate add.
+template<typename T>
+kernel void bias_gelu(device const T* product, device const T* bias, device T* out,
+                      constant uint4& p, uint i [[thread_position_in_grid]]) {
+    if (i >= p.x) return;
+    volatile T sum = from_f32<T>(to_f32(product[i]) + to_f32(bias[i % p.y]));
+    out[i] = p.w ? quick_gelu_value(T(sum)) : gelu_tanh_value(T(sum));
+}
+INSTANTIATE(bias_gelu, half, f16)
+INSTANTIATE(bias_gelu, ushort, bf16)
 
 template<typename T>
 kernel void quick_gelu(device const T* src, device T* dst, constant uint& count,

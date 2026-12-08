@@ -43,6 +43,22 @@ pub(crate) enum RegionAttention<'a> {
 }
 
 impl RegionAttention<'_> {
+    pub(crate) fn packed_decode(
+        &mut self,
+        layer: usize,
+        x: &Tensor,
+        projection: &crate::runtime::layers::ParallelLinear<3>,
+        rope: &super::packed_qkv::PackedRotary<'_>,
+        scale: f64,
+    ) -> Result<Option<Tensor>, Error> {
+        match self {
+            Self::Decode(caches, starts, lengths) => {
+                Ok(caches[layer].packed_decode(projection, x, rope, starts, lengths, scale)?)
+            }
+            Self::Prefill(..) | Self::Eager(..) => Ok(None),
+        }
+    }
+
     pub(crate) fn attend(
         &mut self,
         layer: usize,
