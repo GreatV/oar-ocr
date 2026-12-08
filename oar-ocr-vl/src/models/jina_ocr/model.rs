@@ -34,7 +34,9 @@ use crate::runtime::attention::{
 use crate::runtime::checkpoint::collect_safetensors;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
 use crate::runtime::layers::LinearLayer;
-use crate::runtime::sampling::{argmax_token, select_greedy_token_masked, top3};
+use crate::runtime::sampling::{
+    argmax_token, device_greedy_rows, select_greedy_token_masked, top3,
+};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Module, VarBuilder, linear_no_bias};
 use image::RgbImage;
@@ -1350,27 +1352,28 @@ fn block_greedy_tokens(
 ) -> Result<[u32; MTP_QUERY_LEN], Error> {
     debug_assert_eq!(query_ids.len(), MTP_QUERY_LEN);
     debug_assert_eq!(history.last(), query_ids.first());
-    let mut tokens = [0u32; MTP_QUERY_LEN];
     let mut block_history = history.to_vec();
-    for (slot, token) in tokens.iter_mut().enumerate() {
-        if slot > 0 {
-            block_history.push(query_ids[slot]);
-        }
-        let row = block_logits.i(slot)?;
-        *token = select_greedy_token(&row, &block_history)?;
+    block_history.extend_from_slice(&query_ids[1..]);
+    let bans: [_; MTP_QUERY_LEN] =
+        std::array::from_fn(|slot| ngram_banned_tokens(&block_history[..history.len() + slot]));
+    if block_logits.device().is_metal()
+        && bans.iter().all(Vec::is_empty)
+        && let Some(winners) = device_greedy_rows(block_logits, MODEL_NAME)?
+    {
+        return winners
+            .to_vec1::<u32>()?
+            .try_into()
+            .map_err(|_| Error::config("JinaOCR verification block has the wrong row count"));
+    }
+    let mut tokens = [0u32; MTP_QUERY_LEN];
+    for (slot, banned) in bans.iter().enumerate() {
+        tokens[slot] = select_greedy_token_masked(&block_logits.i(slot)?, banned, MODEL_NAME)?;
     }
     Ok(tokens)
 }
 
 fn select_greedy_token(logits: &Tensor, history: &[u32]) -> Result<u32, Error> {
     let banned = ngram_banned_tokens(history);
-    if !logits.device().is_cuda() && banned.is_empty() {
-        let scores = logits
-            .to_dtype(DType::F32)
-            .and_then(|l| l.to_vec1::<f32>())
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "read greedy scores", e))?;
-        return Ok(argmax_token(&scores));
-    }
     select_greedy_token_masked(logits, &banned, MODEL_NAME)
 }
 
@@ -1474,6 +1477,7 @@ mod tests {
 
         let vocab = 200usize;
         let mut rows = vec![0.0f32; MTP_QUERY_LEN * vocab];
+        rows[0] = f32::NAN;
         // Slot 0: free winner 70.
         rows[70] = 10.0;
         // Slot 1: raw winner 99 is banned once draft 51 enters the history;
@@ -1503,6 +1507,21 @@ mod tests {
         assert_eq!(ngram_banned_tokens(&history_plus_first_draft), vec![99]);
         assert_eq!(tokens, [70, 71, 72, 73]);
         assert_eq!(tokens, expected);
+
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Ok(device) = Device::new_metal(0) {
+            for dtype in [DType::BF16, DType::F16, DType::F32] {
+                let logits = logits.to_device(&device).unwrap().to_dtype(dtype).unwrap();
+                assert_eq!(
+                    block_greedy_tokens(&logits, &query_ids, &history).unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    block_greedy_tokens(&logits, &query_ids, &[current]).unwrap(),
+                    [70, 99, 72, 73]
+                );
+            }
+        }
     }
 
     // Random-weight equivalence tests for the batch and speculative paths.

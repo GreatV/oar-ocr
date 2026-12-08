@@ -387,6 +387,49 @@ mod tests {
     use super::*;
     use candle_core::{Device, WithDType};
 
+    /// M1 Pro direct active-expert GEMV versus grouped GEMM at FastMTP widths.
+    #[test]
+    #[ignore = "hardware crossover benchmark; run in release mode on an idle GPU"]
+    fn jina_moe_crossover() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        let (hidden, intermediate, experts, top_k) = (1280, 896, 64, 6);
+        for dtype in [DType::BF16, DType::F16] {
+            let weights = |shape| Tensor::randn(0f32, 0.02, shape, &dev)?.to_dtype(dtype);
+            let gu = weights((experts, 2 * intermediate, hidden))?;
+            let down = weights((experts, hidden, intermediate))?;
+            for tokens in [2, 3, 4, 6, 8, 12, 16] {
+                let x = Tensor::randn(0f32, 1., (tokens, hidden), &dev)?.to_dtype(dtype)?;
+                let routing = Tensor::randn(0f32, 1., (tokens, experts), &dev)?;
+                let (ids, probabilities) = topk_softmax(&routing, top_k)?;
+                dev.synchronize()?;
+                let mut samples = [Vec::new(), Vec::new()];
+                for round in 0..15 {
+                    for order in 0..2 {
+                        let variant = (round + order) % 2;
+                        let start = std::time::Instant::now();
+                        let result = if variant == 0 {
+                            let act = gate_up_silu(&x, &gu, &ids)?;
+                            down_weighted_sum(&act, &down, &ids, &probabilities)?
+                        } else {
+                            grouped(&x, &gu, &down, &ids, &probabilities)?
+                        };
+                        dev.synchronize()?;
+                        if round >= 2 {
+                            samples[variant].push(start.elapsed());
+                        }
+                        std::hint::black_box(result);
+                    }
+                }
+                let [direct, grouped] = samples.map(|mut times| {
+                    times.sort_unstable();
+                    times[times.len() / 2].as_secs_f64() * 1e3
+                });
+                println!("{dtype:?} tokens={tokens} direct_ms={direct:.4} grouped_ms={grouped:.4}");
+            }
+        }
+        Ok(())
+    }
+
     fn view<T: WithDType>(
         mut data: Vec<T>,
         shape: impl Into<Shape>,

@@ -110,8 +110,16 @@ impl GraniteDocling {
         let mut heads = Vec::new();
         if options.mtp && vb.contains_tensor("mtp.layers.0.eh_proj.weight") {
             for i in 0..config.text_config.num_mtp_layers {
-                heads.push(Head::load(&config.text_config, vb.pp("mtp.layers").pp(i))?);
+                heads.push(Head::load(
+                    &config.text_config,
+                    vb.pp("mtp.layers").pp(i),
+                    quant,
+                )?);
             }
+        }
+        if device.is_metal() && dtype == DType::F16 {
+            // Release the BF16 upload and cast buffers before vision prefill.
+            device.synchronize()?;
         }
         Ok(Self {
             config,
@@ -135,7 +143,16 @@ impl GraniteDocling {
         task: &GraniteDoclingTask,
         max_new_tokens: usize,
     ) -> Result<String, Error> {
-        self.decode(&self.run(image, task, max_new_tokens, false)?.tokens)
+        self.decode_tokens(&self.generate_tokens(image, task, max_new_tokens)?)
+    }
+    /// Generate raw target token IDs, including the terminal token when emitted.
+    pub fn generate_tokens(
+        &self,
+        image: &RgbImage,
+        task: &GraniteDoclingTask,
+        max_new_tokens: usize,
+    ) -> Result<Vec<u32>, Error> {
+        Ok(self.run(image, task, max_new_tokens, false)?.tokens)
     }
     /// Return the target model's greedy tokens and per-step top-three logits.
     pub fn generate_traced(
@@ -149,7 +166,8 @@ impl GraniteDocling {
     pub(super) fn finished(&self, ids: &[u32]) -> bool {
         ids.last() == Some(&self.config.text_config.eos_token_id)
     }
-    pub(super) fn decode(&self, ids: &[u32]) -> Result<String, Error> {
+    /// Decode raw IDs into native DocLang.
+    pub fn decode_tokens(&self, ids: &[u32]) -> Result<String, Error> {
         let raw = self
             .tokenizer
             .decode(ids, false)
@@ -209,9 +227,12 @@ impl GraniteDocling {
         let positions = Tensor::new(indices.as_slice(), &self.device)?;
         let embeds = self.text.embed.forward(&Tensor::new(ids, &self.device)?)?;
         let mut taps = vec![Vec::new(); self.config.vision_config.deepstack_visual_indexes.len()];
-        const TILE_BATCH: usize = 8;
+        // The converted checkpoint and all three draft heads share unified
+        // memory with vision prefill. Two tiles bound the F16 working set.
+        let bounded_vision = self.device.is_metal() && self.dtype == DType::F16;
+        let tile_batch = if bounded_vision { 2 } else { 8 };
         let mut slots = indices.as_chunks::<{ processing::SEQ }>().0.iter();
-        for batch in pixels.chunks(TILE_BATCH * tile_elements) {
+        for batch in pixels.chunks(tile_batch * tile_elements) {
             let count = batch.len() / tile_elements;
             let batch = Tensor::from_slice(batch, (count, 3, height, width), &self.device)?
                 .to_dtype(self.dtype)?;
@@ -234,6 +255,9 @@ impl GraniteDocling {
             }
         }
         drop(pixels);
+        if bounded_vision {
+            self.device.synchronize()?;
+        }
         let deep = taps
             .into_iter()
             .map(|t| Tensor::cat(&t, 0))
@@ -265,19 +289,21 @@ impl GraniteDocling {
         let mut chain = Chain::new(self.heads.len(), capacity);
         #[cfg(feature = "cuda")]
         let mut graph = super::graph::Graph::default();
+        let mut rounds = 0;
+        let mut accepted_drafts = 0;
         while trace.tokens.len() < budget && !self.finished(&trace.tokens) {
             let remaining = budget - trace.tokens.len();
-            let mut input = vec![*verified.last().unwrap()];
-            if !self.heads.is_empty() && remaining > 1 {
+            let current = Tensor::new(&[*verified.last().unwrap()], &self.device)?;
+            let input = if !self.heads.is_empty() && remaining > 1 {
                 let draft = chain.draft(&self.heads, &self.text, &verified, &hidden, &rope)?;
-                input.extend(draft.into_iter().take(remaining - 1));
-            }
+                let count = draft.dim(0)?.min(remaining - 1);
+                Tensor::cat(&[current, draft.narrow(0, 0, count)?], 0)?
+            } else {
+                current
+            };
             drop(hidden);
             let start = cache[0].current_seq_len();
-            let emb = self
-                .text
-                .embed
-                .forward(&Tensor::new(input.as_slice(), &self.device)?.unsqueeze(0)?)?;
+            let emb = self.text.embed.forward(&input.unsqueeze(0)?)?;
             #[cfg(feature = "cuda")]
             let captured = if self.cuda_graphs {
                 graph.forward(&self.text, &emb, &rope, &mut cache, capacity)?
@@ -295,13 +321,34 @@ impl GraniteDocling {
             let logits = self.text.logits(&hidden)?.squeeze(0)?;
             verified.clear();
             // The target contributes each matched draft and the first correction (or the bonus after a full match).
-            for (i, token) in greedy_ids(&logits)?.into_iter().enumerate() {
+            // Read predictions and their proposals in a single synchronization.
+            let count = input.dim(0)?;
+            let decisions = if count == 1 {
+                greedy_ids(&logits)?
+            } else {
+                let draft = input.narrow(0, 1, count - 1)?;
+                if let Some(winners) = crate::runtime::sampling::device_greedy_rows(&logits, NAME)?
+                {
+                    Tensor::cat(&[&winners, &draft], 0)?.to_vec1::<u32>()?
+                } else {
+                    let mut winners = greedy_ids(&logits)?;
+                    winners.extend(draft.to_vec1::<u32>()?);
+                    winners
+                }
+            };
+            let (winners, draft) = decisions.split_at(count);
+            if count > 1 {
+                rounds += 1;
+            }
+            for (i, &token) in winners.iter().enumerate() {
                 trace.tokens.push(token);
                 if traced {
                     trace.step_top.push(top3(&logits.i(i)?)?);
                 }
                 verified.push(token);
-                if token == cfg.eos_token_id || Some(&token) != input.get(i + 1) {
+                let matched = Some(&token) == draft.get(i);
+                accepted_drafts += usize::from(matched);
+                if token == cfg.eos_token_id || !matched {
                     break;
                 }
             }
@@ -309,6 +356,14 @@ impl GraniteDocling {
                 layer.trim_to(start + verified.len())?;
             }
             hidden = hidden.narrow(1, 0, verified.len())?;
+        }
+        if rounds > 0 {
+            tracing::debug!(
+                rounds,
+                accepted_drafts,
+                mean_acceptance_length = 1.0 + accepted_drafts as f64 / rounds as f64,
+                "Granite-Docling MTP acceptance"
+            );
         }
         Ok(trace)
     }

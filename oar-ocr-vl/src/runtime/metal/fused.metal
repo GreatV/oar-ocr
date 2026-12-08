@@ -336,3 +336,50 @@ DENSE_BATCH(T,S,2,1) DENSE_BATCH(T,S,3,2) DENSE_BATCH(T,S,4,2) DENSE_BATCH(T,S,5
 DENSE_BATCH(T,S,6,2) DENSE_BATCH(T,S,7,2) DENSE_BATCH(T,S,8,2)
 DENSE_WIDTHS(half,f16)
 DENSE_WIDTHS(ushort,bf16)
+
+// Share a weight tile across speculative positions while using the same four
+// consecutive products per lane and shuffle tree as the one-token MLX GEMV.
+template<typename T, uint Batch>
+kernel void dense_sequence_gemv(device const vec<T, 4>* x, device const vec<T, 4>* weights,
+                                device const T* bias, device T* out, constant uint4& params,
+                                uint group [[threadgroup_position_in_grid]],
+                                uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint Rows = 2;
+    const uint k4 = params.x / 4, n = params.y;
+    const uint first = (group * 4 + sg) * Rows;
+    if (first >= n) return;
+    float acc[Rows][Batch] = {};
+    for (uint col = lane; col < k4; col += 32) {
+        float4 inputs[Batch];
+        for (uint b = 0; b < Batch; ++b)
+            inputs[b] = to_float4(x[size_t(b) * k4 + col]);
+        for (uint r = 0; r < Rows; ++r) {
+            float4 w = to_float4(weights[size_t(min(first + r, n - 1)) * k4 + col]);
+            for (uint b = 0; b < Batch; ++b) {
+                for (uint c = 0; c < 4; ++c) {
+                    acc[r][b] += w[c] * inputs[b][c];
+                }
+            }
+        }
+    }
+    for (uint r = 0; r < Rows && first + r < n; ++r) {
+        for (uint b = 0; b < Batch; ++b) {
+            float v = acc[r][b];
+            for (uint offset = 16; offset != 0; offset >>= 1)
+                v += simd_shuffle_down(v, offset);
+            T rounded = from_f32<T>(v);
+            if (lane == 0) {
+                const uint output_row = first + r;
+                out[size_t(b) * n + output_row] = params.w
+                    ? from_f32<T>(to_f32(rounded) + to_f32(bias[output_row]))
+                    : rounded;
+            }
+        }
+    }
+}
+#define SEQUENCE(B,T,S) \
+template [[host_name("dense_sequence" #B "_gemv_" #S)]] kernel decltype(dense_sequence_gemv<T,B>) dense_sequence_gemv<T,B>;
+#define SEQUENCE_WIDTHS(T,S) SEQUENCE(2,T,S) SEQUENCE(3,T,S) SEQUENCE(4,T,S) SEQUENCE(5,T,S) SEQUENCE(6,T,S) SEQUENCE(7,T,S) SEQUENCE(8,T,S)
+SEQUENCE_WIDTHS(half,f16)
+SEQUENCE_WIDTHS(ushort,bf16)

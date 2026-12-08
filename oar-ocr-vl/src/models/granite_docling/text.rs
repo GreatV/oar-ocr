@@ -3,7 +3,7 @@ use crate::Quantization;
 use crate::runtime::{
     attention::{
         ATTENTION_CHUNK_SCRATCH_BUDGET, attention_query_chunk, flash_attention,
-        scaled_dot_product_attention_gqa,
+        speculative_decode_attention,
     },
     cache::TrimmableKvCache,
     layers::{LinearLayer, ParallelLinear, SwiGluMlp},
@@ -67,7 +67,7 @@ impl Block {
         let norm = rms_norm(d, c.rms_norm_eps, vb.pp("input_layernorm"))?;
         let post = rms_norm(d, c.rms_norm_eps, vb.pp("post_attention_layernorm"))?;
         let kv = hd * c.num_key_value_heads;
-        let qkv = if quant == Quantization::None {
+        let qkv = if quant == Quantization::None && !vb.device().is_metal() {
             ParallelLinear::Separate([
                 linear_no_bias(d, d, attn.pp("q_proj"))?,
                 linear_no_bias(d, kv, attn.pp("k_proj"))?,
@@ -103,6 +103,15 @@ impl Block {
                 .contiguous()
         };
         let rotate = |p| candle_nn::rotary_emb::rope(&p, &cs.0.contiguous()?, &cs.1.contiguous()?);
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if x.device().is_metal() {
+            let [q, k, v] = self.qkv.forward_metal_heads(&norm, self.head_dim)?;
+            return Ok((
+                rotate(q.contiguous()?)?,
+                rotate(k.contiguous()?)?,
+                v.contiguous()?,
+            ));
+        }
         if let ParallelLinear::Separate([q, k, v]) = &self.qkv {
             // Dense graph capture and eager inference both interleave projection with RoPE.
             return Ok((
@@ -122,7 +131,15 @@ impl Block {
         let attn = attn.transpose(1, 2)?.reshape(x.shape())?;
         let x = (x + (self.out.forward(&attn)? * self.residual)?)?;
         let norm = self.post.forward(&x)?;
-        x + (self.mlp.forward(&norm)? * self.residual)?
+        // Granite's BOS can exceed the F16 range in the intermediate SwiGLU
+        // product. Move a power of two across its bias-free down projection.
+        let up_scale = if x.device().is_metal() && x.dtype() == DType::F16 {
+            1.0 / 32.0
+        } else {
+            1.0
+        };
+        let projected = self.mlp.forward_with_up_scale(&norm, up_scale)?;
+        x + (projected * (self.residual / up_scale))?
     }
     pub fn forward(
         &self,
@@ -143,7 +160,7 @@ impl Block {
             for offset in (0..len).step_by(chunk) {
                 let count = chunk.min(len - offset);
                 let keys = past + offset + count;
-                chunks.push(scaled_dot_product_attention_gqa(
+                chunks.push(speculative_decode_attention(
                     &q.narrow(2, offset, count)?,
                     &k.narrow(2, 0, keys)?,
                     &v.narrow(2, 0, keys)?,

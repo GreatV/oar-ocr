@@ -13,7 +13,7 @@
 //! CUDA and Metal half-precision routing and expert evaluation stay on the device.
 
 use crate::error::Error;
-use crate::runtime::attention::{RotaryEmbedding, flash_attention, scaled_dot_product_attention};
+use crate::runtime::attention::{RotaryEmbedding, flash_attention, speculative_decode_attention};
 use crate::runtime::cache::TrimmableKvCache;
 use crate::runtime::errors::candle_to_ocr_inference;
 use crate::runtime::layers::{LinearLayer, ParallelLinear, SwiGluMlp, residual_rms_norm, silu_mul};
@@ -385,13 +385,14 @@ impl DeepSeekV2Attention {
         };
         let output = match flash {
             Some(output) => output,
-            None => scaled_dot_product_attention(
+            None => speculative_decode_attention(
                 &q,
                 &k,
                 &v,
                 attention_mask,
                 self.scaling,
                 attention_mask.is_none(),
+                1,
             )
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "attention", e))?,
         };
@@ -585,10 +586,16 @@ impl MoeFeedForward {
     /// Router scores and the on-device greedy top-k (descending, unnormalized
     /// — `norm_topk_prob` is false and `routed_scaling_factor` is 1).
     fn route(&self, flat: &Tensor) -> Result<(Tensor, Tensor), Error> {
-        let logits = flat
-            .to_dtype(DType::F32)
-            .and_then(|x| x.matmul(&self.gate_f32_t))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE router matmul", e))?;
+        let input = flat.to_dtype(DType::F32)?;
+        let (rows, hidden) = input.dims2()?;
+        let logits = if input.device().is_metal() && (2..=8).contains(&rows) {
+            input
+                .reshape((rows, 1, hidden))?
+                .matmul(&self.gate_f32_t.broadcast_left(rows)?)?
+                .squeeze(1)?
+        } else {
+            input.matmul(&self.gate_f32_t)?
+        };
         #[cfg(feature = "cuda")]
         if flat.device().is_cuda()
             && matches!(flat.dtype(), DType::BF16 | DType::F16)
@@ -768,12 +775,15 @@ impl MoeFeedForward {
         flat: &Tensor,
         ids: &Tensor,
         weights: &Tensor,
+        verify: bool,
     ) -> Result<Tensor, Error> {
         use crate::runtime::metal::moe;
         let (tokens, hidden) = flat.dims2()?;
-        // On M1 Pro the single-token projection is bandwidth-bound. Packing
-        // shared expert rows into GEMM tiles pays off from two tokens onward.
-        if tokens > 1
+        // Grouped GEMM reaches its crossover earlier in F16 on M1 Pro. During
+        // target verification each expert must accumulate as in one-token GEMV.
+        let direct_limit = if flat.dtype() == DType::BF16 { 2 } else { 1 };
+        if !verify
+            && tokens > direct_limit
             && hidden.is_multiple_of(32)
             && self.intermediate.is_multiple_of(32)
             && self.n_experts <= 256
@@ -851,6 +861,10 @@ impl MoeFeedForward {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
+        self.forward_routed(xs, false)
+    }
+
+    fn forward_routed(&self, xs: &Tensor, verify: bool) -> Result<Tensor, Error> {
         let (batch, seq, hidden) = xs
             .dims3()
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE input shape", e))?;
@@ -866,12 +880,16 @@ impl MoeFeedForward {
             }
             #[cfg(all(feature = "metal", target_os = "macos"))]
             (device, DType::BF16 | DType::F16) if crate::runtime::metal::moe::supported(device) => {
-                self.forward_metal(&flat, &topk_ids, &topk_weights)?
+                self.forward_metal(&flat, &topk_ids, &topk_weights, verify)?
             }
             _ => self.forward_indexed(&flat, &topk_ids, &topk_weights)?,
         };
 
-        let shared = self.shared_experts.forward(&flat)?;
+        let shared = if verify && xs.device().is_metal() {
+            self.shared_experts.forward(xs)?.reshape((tokens, hidden))?
+        } else {
+            self.shared_experts.forward(&flat)?
+        };
         let combined = routed
             .to_dtype(xs.dtype())
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE routed cast", e))?;
@@ -961,12 +979,19 @@ impl DecoderLayer {
         let mixed = self
             .attention
             .forward(&normalized, cos, sin, attention_mask)?;
-        self.finish(hidden_states, &mixed)
+        let verify = hidden_states.device().is_metal()
+            && matches!(hidden_states.dims(), [1, 2..=8, _])
+            && self.attention.kv_cache.borrow().current_seq_len() > hidden_states.dim(1)?;
+        self.finish(hidden_states, &mixed, verify)
     }
 
-    fn finish(&self, residual: &Tensor, mixed: &Tensor) -> Result<Tensor, Error> {
+    fn finish(&self, residual: &Tensor, mixed: &Tensor, verify: bool) -> Result<Tensor, Error> {
         let (sum, normalized) = residual_rms_norm(residual, mixed, &self.post_attention_layernorm)?;
-        Ok((sum + self.mlp.forward(&normalized)?)?)
+        let output = match &self.mlp {
+            FeedForward::Moe(moe) if verify => moe.forward_routed(&normalized, true)?,
+            mlp => mlp.forward(&normalized)?,
+        };
+        Ok((sum + output)?)
     }
 
     #[cfg(feature = "cuda")]
@@ -982,7 +1007,7 @@ impl DecoderLayer {
         let mixed =
             self.attention
                 .forward_dynamic(&normalized, cos, sin, query_lengths, kv_lengths)?;
-        self.finish(hidden_states, &mixed)
+        self.finish(hidden_states, &mixed, false)
     }
 
     fn clear_cache(&self) {
@@ -1815,7 +1840,9 @@ mod metal_tests {
                     assert!(delta <= tol, "{dtype:?}, {t} tokens: max error {delta}");
                     Ok(())
                 };
-                close(moe.forward_metal(&x, &ids, &weights)?, &reference)?;
+                for verify in [false, true] {
+                    close(moe.forward_metal(&x, &ids, &weights, verify)?, &reference)?;
+                }
                 let combined = (&reference + moe.shared_experts.forward(&x)?)?;
                 close(moe.forward(&x.unsqueeze(0)?)?.squeeze(0)?, &combined)?;
                 if t == 37 {

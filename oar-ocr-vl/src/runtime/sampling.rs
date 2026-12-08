@@ -235,6 +235,35 @@ pub(crate) fn apply_unique_repetition_penalty(logits: &mut [f32], unique: &[u32]
     }
 }
 
+/// Adjust unique flat offsets in privately owned F32 logits on Metal.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(super) fn penalize_metal_offsets(
+    scores: &Tensor,
+    offsets: &[u32],
+    penalty: f32,
+) -> candle_core::Result<()> {
+    if !offsets.is_empty() {
+        let ids = Tensor::new(offsets, scores.device())?;
+        let values = scores.index_select(&ids, 0)?;
+        let factor = Tensor::new(penalty, scores.device())?;
+        let adjusted = values.lt(0.)?.where_cond(
+            &values.broadcast_mul(&factor)?,
+            &values.broadcast_div(&factor)?,
+        )?;
+        scores.scatter_set(&ids, &adjusted, 0)?;
+    }
+    Ok(())
+}
+
+pub(super) fn private_penalty_logits(logits: &Tensor) -> candle_core::Result<Tensor> {
+    match logits.dtype() {
+        // Candle's MetalStorage::try_clone shares its underlying MTLBuffer.
+        DType::F32 if logits.device().is_metal() => logits.force_contiguous(),
+        DType::F32 => logits.copy()?.contiguous(),
+        _ => logits.to_dtype(DType::F32)?.contiguous(),
+    }
+}
+
 /// Apply presence-based repetition penalty to a 1D logits tensor and return a
 /// fresh penalized F32 tensor (or a cheap clone when `penalty == 1.0`).
 pub(crate) fn penalize_logits_tensor(
@@ -250,13 +279,8 @@ pub(crate) fn penalize_logits_tensor(
     let mut unique = history.to_vec();
     unique.sort_unstable();
     unique.dedup();
-    let adjusted = if logits.dtype() == DType::F32 {
-        logits.copy()
-    } else {
-        logits.to_dtype(DType::F32)
-    }
-    .and_then(|t| t.contiguous())
-    .map_err(|e| candle_to_ocr_inference(model, "copy penalty logits", e))?;
+    let adjusted = private_penalty_logits(logits)
+        .map_err(|e| candle_to_ocr_inference(model, "copy penalty logits", e))?;
     #[cfg(feature = "cuda")]
     if adjusted.device().is_cuda() {
         use crate::runtime::cuda::dynamic_kv::RepetitionPenaltyF32;
@@ -276,6 +300,12 @@ pub(crate) fn penalize_logits_tensor(
             .flatten_all()
             .map_err(|e| candle_to_ocr_inference(model, "flatten penalty logits", e));
     }
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if adjusted.device().is_metal() {
+        unique.retain(|&id| (id as usize) < adjusted.elem_count());
+        penalize_metal_offsets(&adjusted, &unique, penalty)?;
+        return Ok(adjusted);
+    }
     let mut values = adjusted
         .to_vec1::<f32>()
         .map_err(|e| candle_to_ocr_inference(model, "read penalty logits", e))?;
@@ -294,9 +324,15 @@ pub(crate) fn batched_argmax_with_unique_repetition_parts(
     row_extras: &[&[u32]],
     penalty: f32,
 ) -> Result<Vec<u32>, Error> {
+    validate_repetition_penalty(model, penalty)?;
     let vocab_size = logits
         .dim(D::Minus1)
         .map_err(|e| candle_to_ocr_inference(model, "repetition penalty vocab", e))?;
+    if vocab_size == 0 {
+        return Err(Error::invalid_input(format!(
+            "{model}: empty repetition penalty vocabulary"
+        )));
+    }
     let rows = logits.elem_count() / vocab_size;
     if row_extras.len() != rows {
         return Err(Error::Config {
@@ -310,6 +346,50 @@ pub(crate) fn batched_argmax_with_unique_repetition_parts(
         .reshape((rows, vocab_size))
         .map_err(|e| candle_to_ocr_inference(model, "reshape penalty logits", e))?;
 
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if logits.device().is_metal()
+        && (penalty == 1.0 || (common.is_empty() && row_extras.iter().all(|r| r.is_empty())))
+    {
+        return Ok(logits.argmax(D::Minus1)?.to_vec1()?);
+    }
+
+    let mut common = common.to_vec();
+    common.retain(|&id| (id as usize) < vocab_size);
+    common.sort_unstable();
+    common.dedup();
+    let row_extras: Vec<_> = row_extras
+        .iter()
+        .map(|extra| {
+            let mut extra = extra.to_vec();
+            extra.retain(|id| (*id as usize) < vocab_size && common.binary_search(id).is_err());
+            extra.sort_unstable();
+            extra.dedup();
+            extra
+        })
+        .collect();
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if logits.device().is_metal() {
+        let mut offsets = Vec::new();
+        for (row, extra) in row_extras.iter().enumerate() {
+            for &id in common.iter().chain(extra) {
+                offsets.push(u32::try_from(row * vocab_size + id as usize).map_err(|_| {
+                    Error::invalid_input("Metal repetition penalty offset exceeds u32")
+                })?);
+            }
+        }
+        if offsets.is_empty() {
+            return Ok(logits.argmax(D::Minus1)?.to_vec1()?);
+        }
+        let flat = logits.flatten_all()?;
+        let scores = private_penalty_logits(&flat)?;
+        penalize_metal_offsets(&scores, &offsets, penalty)?;
+        return Ok(scores
+            .reshape((rows, vocab_size))?
+            .argmax(D::Minus1)?
+            .to_vec1()?);
+    }
+
     #[cfg(feature = "cuda")]
     if logits.device().is_cuda() {
         use crate::runtime::cuda::{ArgmaxFirstF32, dynamic_kv::RepetitionPenaltyF32};
@@ -322,11 +402,6 @@ pub(crate) fn batched_argmax_with_unique_repetition_parts(
         }
         .and_then(|t| t.contiguous())
         .map_err(|e| candle_to_ocr_inference(model, "cast repetition logits", e))?;
-        let common: Vec<u32> = common
-            .iter()
-            .copied()
-            .filter(|&token| (token as usize) < vocab_size)
-            .collect();
         if !common.is_empty() {
             let common_len = common.len();
             let token_ids = Tensor::from_vec(common, (1, common_len), logits.device())
@@ -345,13 +420,7 @@ pub(crate) fn batched_argmax_with_unique_repetition_parts(
             let mut token_ids = vec![u32::MAX; rows * token_stride];
             for (row, extra) in row_extras.iter().enumerate() {
                 let start = row * token_stride;
-                let mut write = start;
-                for &token in *extra {
-                    if (token as usize) < vocab_size {
-                        token_ids[write] = token;
-                        write += 1;
-                    }
-                }
+                token_ids[start..start + extra.len()].copy_from_slice(extra);
             }
             let token_ids = Tensor::from_vec(token_ids, (rows, token_stride), logits.device())
                 .map_err(|e| candle_to_ocr_inference(model, "upload row repetition ids", e))?;
@@ -372,7 +441,7 @@ pub(crate) fn batched_argmax_with_unique_repetition_parts(
         .map_err(|e| candle_to_ocr_inference(model, "rep penalty to_vec2", e))?;
     let mut tokens = Vec::with_capacity(rows);
     for (mut row_logits, extra) in host_rows.into_iter().zip(row_extras.iter()) {
-        apply_unique_repetition_penalty(&mut row_logits, common, penalty);
+        apply_unique_repetition_penalty(&mut row_logits, &common, penalty);
         apply_unique_repetition_penalty(&mut row_logits, extra, penalty);
         tokens.push(argmax_token(&row_logits));
     }
@@ -764,14 +833,8 @@ pub(crate) fn select_greedy_token_masked(
     Ok(argmax_token(&scores))
 }
 
-/// Lowest-index greedy token for every row of `(..., vocab)` logits.
-pub(crate) fn select_greedy_rows(logits: &Tensor, model: &str) -> Result<Vec<u32>, Error> {
-    let vocab = logits
-        .dim(D::Minus1)
-        .map_err(|e| candle_to_ocr_inference(model, "greedy logits shape", e))?;
-    let rows = logits
-        .reshape(((), vocab))
-        .map_err(|e| candle_to_ocr_inference(model, "reshape greedy rows", e))?;
+/// Stable device-resident row winners. Callers can feed them straight into embeddings.
+pub(crate) fn device_greedy_rows(rows: &Tensor, model: &str) -> Result<Option<Tensor>, Error> {
     #[cfg(feature = "cuda")]
     if rows.device().is_cuda() && matches!(rows.dtype(), DType::BF16 | DType::F16 | DType::F32) {
         use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32};
@@ -790,9 +853,29 @@ pub(crate) fn select_greedy_rows(logits: &Tensor, model: &str) -> Result<Vec<u32
             rows.apply_op1_no_bwd(&ArgmaxFirstF32)
         }
         .map_err(|e| candle_to_ocr_inference(model, "GPU row argmax", e))?;
-        return tokens
-            .to_vec1::<u32>()
-            .map_err(|e| candle_to_ocr_inference(model, "copy greedy rows", e));
+        return Ok(Some(tokens));
+    }
+    if rows.device().is_metal() && matches!(rows.dtype(), DType::BF16 | DType::F16 | DType::F32) {
+        let neg_inf = Tensor::new(f32::NEG_INFINITY, rows.device())?.to_dtype(rows.dtype())?;
+        let scores = rows
+            .eq(rows)?
+            .where_cond(rows, &neg_inf.broadcast_as(rows.shape())?)?;
+        return Ok(Some(scores.argmax(D::Minus1)?));
+    }
+    let _ = model;
+    Ok(None)
+}
+
+/// Lowest-index greedy token for every row of `(..., vocab)` logits.
+pub(crate) fn select_greedy_rows(logits: &Tensor, model: &str) -> Result<Vec<u32>, Error> {
+    let vocab = logits
+        .dim(D::Minus1)
+        .map_err(|e| candle_to_ocr_inference(model, "greedy logits shape", e))?;
+    let rows = logits
+        .reshape(((), vocab))
+        .map_err(|e| candle_to_ocr_inference(model, "reshape greedy rows", e))?;
+    if let Some(ids) = device_greedy_rows(&rows, model)? {
+        return Ok(ids.to_vec1()?);
     }
     let host_rows = rows
         .to_dtype(DType::F32)
@@ -1067,6 +1150,82 @@ pub(crate) fn top3(scores: &[f32]) -> [(u32, f32); 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn sparse_metal_repetition_matches_cpu_for_every_proposal_prefix() -> Result<(), Error> {
+        let device = Device::new_metal(0)?;
+        let common = [0, 0, 4, 42];
+        let proposals = [1, 1, 0, u32::MAX];
+        let extras: [&[u32]; 5] = [&[], &[1], &[1, 1], &[1, 1, 0], &[1, 0, u32::MAX]];
+        let history = RepetitionHistory::from_tokens(6, &common);
+        let scores = [
+            [8., 7., -3., -4., 6., -9.],
+            [-2., -2.1, -2.25, -5., -6., -3.],
+            [6., 8., 7., -9., -6., -2.],
+            [6., 6., 7., -9., -6., -2.],
+            [-3., -2., -2.3, -5., -6., -3.],
+        ];
+        for dtype in [DType::BF16, DType::F16, DType::F32] {
+            let cpu = Tensor::new(&scores, &Device::Cpu)?.to_dtype(dtype)?;
+            let logits = cpu.to_device(&device)?;
+            for penalty in [0.75, 1., 1.1, 1.25] {
+                let mut expected = Vec::new();
+                for (i, extra) in extras.iter().enumerate() {
+                    let mut ids = common.to_vec();
+                    ids.extend_from_slice(extra);
+                    let mut row = cpu.get(i)?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+                    apply_repetition_penalty(&mut row, &ids, penalty);
+                    expected.push(argmax_token(&row));
+                    let adjusted = penalize_logits_tensor("test", &logits.get(i)?, &ids, penalty)?;
+                    let actual = adjusted.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+                    assert!(
+                        actual.iter().zip(&row).all(|(a, b)| (a - b).abs() <= 1e-6),
+                        "{dtype:?} row={i} penalty={penalty} actual={actual:?} expected={row:?}"
+                    );
+                }
+                for tensor in [&cpu, &logits] {
+                    assert_eq!(
+                        batched_argmax_with_unique_repetition_parts(
+                            "test", tensor, &common, &extras, penalty
+                        )?,
+                        expected
+                    );
+                    assert_eq!(
+                        dflash_argmax_with_host_proposals(
+                            "test", tensor, &history, &proposals, penalty
+                        )?,
+                        expected
+                    );
+                }
+                assert_eq!(
+                    batched_argmax_with_unique_repetition_parts(
+                        "test",
+                        &logits,
+                        &[],
+                        &[&[][..]; 5],
+                        penalty
+                    )?,
+                    cpu.argmax(D::Minus1)?.to_vec1::<u32>()?
+                );
+                assert_eq!(
+                    logits.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+                    cpu.to_dtype(DType::F32)?.to_vec2::<f32>()?
+                );
+            }
+            assert!(
+                batched_argmax_with_unique_repetition_parts(
+                    "test",
+                    &logits,
+                    &[],
+                    &[&[][..]; 5],
+                    f32::NAN
+                )
+                .is_err()
+            );
+        }
+        Ok(())
+    }
 
     fn assert_greedy_matches_processors(device: &Device) -> Result<(), Error> {
         let mut tied = vec![0.0; 1030];

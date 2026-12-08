@@ -100,7 +100,7 @@ fn try_metal_sdpa(
     }
 
     // Full Metal SDPA takes strides for batch, heads and rows only.
-    if query_len > 1 && [q, k, v].iter().any(|t| t.stride()[3] != 1) {
+    if [q, k, v].iter().any(|t| t.stride()[3] != 1) || (query_len == 1 && !q.is_contiguous()) {
         return Ok(None);
     }
 
@@ -362,6 +362,42 @@ pub(crate) fn global_vision_attention(
     }
 }
 
+/// A speculative target row attends to the same prefix with the same Metal
+/// vector reduction as an autoregressive step (including the two-pass cutoff).
+pub(crate) fn speculative_decode_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    scale: f64,
+    causal: bool,
+    groups: usize,
+) -> Result<Tensor> {
+    if q.device().is_metal()
+        && mask.is_none()
+        && causal
+        && let &[1, _, len @ 2..=8, _] = q.dims()
+        && let Some(past) = k.dim(2)?.checked_sub(len)
+        && past > 0
+    {
+        let mut context = Vec::with_capacity(len);
+        for i in 0..len {
+            let end = past + i + 1;
+            context.push(scaled_dot_product_attention_gqa(
+                &q.narrow(2, i, 1)?.contiguous()?,
+                &k.narrow(2, 0, end)?,
+                &v.narrow(2, 0, end)?,
+                None,
+                scale,
+                false,
+                groups,
+            )?);
+        }
+        return Tensor::cat(&context, 2);
+    }
+    scaled_dot_product_attention_gqa(q, k, v, mask, scale, causal, groups)
+}
+
 /// Scaled dot-product attention for grouped-query attention without expanding
 /// K/V heads. Query heads that share one KV head are folded into the matrix row
 /// dimension, preserving the usual head order in the returned tensor.
@@ -375,6 +411,15 @@ pub fn scaled_dot_product_attention_gqa(
     num_kv_groups: usize,
 ) -> Result<Tensor> {
     if num_kv_groups == 1 {
+        // The plain attention API keeps decode eager. An equal-head GQA
+        // decoder can use vector SDPA under the same contract as grouped heads.
+        if q.device().is_metal()
+            && matches!(q.dims(), [_, _, 1, _])
+            && q.dims().get(1) == k.dims().get(1)
+            && let Some(output) = try_metal_sdpa(q, k, v, mask, scale, is_causal, true)?
+        {
+            return Ok(output);
+        }
         return scaled_dot_product_attention(q, k, v, mask, scale, is_causal);
     }
 
@@ -1404,6 +1449,35 @@ mod tests {
             .abs()?
             .max_all()?
             .to_scalar::<f32>()
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn deepseek_equal_head_vector_and_two_pass_match_eager() -> Result<()> {
+        let device = Device::new_metal(0)?;
+        for dtype in [DType::BF16, DType::F16] {
+            for len in [83, 1025] {
+                let tensor = |seq, offset| {
+                    let values: Vec<f32> = (0..4 * seq * 128)
+                        .map(|i| (((i * 17 + offset) % 131) as f32 - 65.) / 59.)
+                        .collect();
+                    Tensor::from_vec(values, (1, 4, seq, 128), &device)?.to_dtype(dtype)
+                };
+                let (q, k, v) = (tensor(1, 7)?, tensor(len, 29)?, tensor(len, 3)?);
+                let scale = 1. / 128f64.sqrt();
+                let fused = try_metal_sdpa(&q, &k, &v, None, scale, true, true)?
+                    .expect("Metal decode SDPA");
+                let actual = scaled_dot_product_attention_gqa(&q, &k, &v, None, scale, true, 1)?;
+                let eager = scaled_dot_product_attention(&q, &k, &v, None, scale, true)?;
+                assert_eq!(max_abs_diff(&fused, &actual)?, 0.);
+                let error = max_abs_diff(&eager, &actual)?;
+                assert!(
+                    error <= if dtype == DType::BF16 { 0.008 } else { 0.001 },
+                    "DeepSeek decode {dtype:?} kv={len} max_abs={error}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
