@@ -90,11 +90,20 @@ fn metal(storage: &Storage) -> Result<&MetalStorage> {
         _ => candle_core::bail!("expected Metal linear storage"),
     }
 }
+
+pub(super) fn quantize_pipeline(
+    device: &MetalDevice,
+    format: Quantization,
+    dtype: DType,
+) -> Result<ComputePipeline> {
+    pipeline(device, format, dtype, Op::Quantize)
+}
+
 fn tensor(storage: MetalStorage, shape: Shape) -> Tensor {
     Tensor::from_storage(Storage::Metal(storage), shape, BackpropOp::none(), false)
 }
 
-fn contiguous(x: &Tensor) -> Result<Tensor> {
+pub(super) fn contiguous(x: &Tensor) -> Result<Tensor> {
     if x.is_contiguous() {
         return Ok(x.clone());
     }
@@ -151,7 +160,7 @@ impl MetalQuantizedLinear {
         let q = alloc(&qshape, qtype)?;
         let m = alloc(&mshape, DType::F16)?;
         if groups > 0 {
-            let pipe = pipeline(&device, format, weight.dtype(), Op::Quantize)?;
+            let pipe = quantize_pipeline(&device, format, weight.dtype())?;
             if pipe.as_ref().threadExecutionWidth() != GROUP {
                 candle_core::bail!("weight quantization requires 32-lane SIMD groups")
             }

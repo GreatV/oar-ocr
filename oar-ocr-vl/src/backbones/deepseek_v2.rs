@@ -17,6 +17,8 @@ use crate::runtime::attention::{RotaryEmbedding, flash_attention, speculative_de
 use crate::runtime::cache::TrimmableKvCache;
 use crate::runtime::errors::candle_to_ocr_inference;
 use crate::runtime::layers::{LinearLayer, ParallelLinear, SwiGluMlp, residual_rms_norm, silu_mul};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use crate::runtime::metal::moe::{self, ExpertStack, MetalQuantizedExperts};
 use crate::runtime::tensor::rope_native;
 use candle_core::{DType, IndexOp, Tensor};
 use candle_nn::{Embedding, Module, RmsNorm, VarBuilder, embedding, rms_norm};
@@ -503,14 +505,32 @@ impl DeepSeekV2Attention {
     }
 }
 
+#[derive(Debug)]
+enum ExpertWeights {
+    /// Gate and up share an `(E, 2I, H)` stack. Down uses `(E, H, I)`.
+    Dense { gate_up_w: Tensor, down_w: Tensor },
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    MetalQuantized {
+        gate_up: MetalQuantizedExperts,
+        down: MetalQuantizedExperts,
+    },
+}
+
+impl ExpertWeights {
+    fn dense(&self) -> candle_core::Result<(&Tensor, &Tensor)> {
+        match self {
+            Self::Dense { gate_up_w, down_w } => Ok((gate_up_w, down_w)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::MetalQuantized { .. } => candle_core::bail!("dense expert storage required"),
+        }
+    }
+}
+
 /// Greedy FP32 routing over the stacked experts plus the always-on shared MLP.
 #[derive(Debug)]
 pub(crate) struct MoeFeedForward {
     gate_f32_t: Tensor,
-    /// Stacked `[gate; up]` expert weights, `(E, 2I, H)`.
-    gate_up_w: Tensor,
-    /// Stacked down-projection weights, `(E, H, I)`.
-    down_w: Tensor,
+    experts: ExpertWeights,
     shared_experts: SwiGluMlp,
     top_k: usize,
     n_experts: usize,
@@ -527,11 +547,12 @@ impl MoeFeedForward {
             .pp("gate")
             .get((cfg.n_routed_experts, cfg.hidden_size), "weight")
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load MoE gate", e))?;
-        let (gate_up_w, down_w) = Self::load_expert_weights(
+        let experts = Self::load_expert_weights(
             vb.pp("experts"),
             cfg.n_routed_experts,
             cfg.hidden_size,
             cfg.moe_intermediate_size,
+            quant,
         )
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load MoE expert weights", e))?;
         let shared_experts = SwiGluMlp::load_quantized(
@@ -542,8 +563,7 @@ impl MoeFeedForward {
         )?;
         Ok(Self {
             gate_f32_t: gate.to_dtype(DType::F32)?.t()?,
-            gate_up_w,
-            down_w,
+            experts,
             shared_experts,
             top_k: cfg.num_experts_per_tok,
             n_experts: cfg.n_routed_experts,
@@ -556,8 +576,37 @@ impl MoeFeedForward {
         experts: usize,
         hidden: usize,
         intermediate: usize,
-    ) -> candle_core::Result<(Tensor, Tensor)> {
+        _quant: crate::Quantization,
+    ) -> candle_core::Result<ExpertWeights> {
         let device = vb.device().clone();
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if moe::supports_quantization(&device, vb.dtype(), _quant, hidden, intermediate) {
+            let gate_up = MetalQuantizedExperts::from_experts(
+                &device,
+                (experts, 2 * intermediate, hidden),
+                vb.dtype(),
+                _quant,
+                |index| {
+                    let expert = vb.pp(index);
+                    Ok([
+                        expert.get((intermediate, hidden), "gate_proj.weight")?,
+                        expert.get((intermediate, hidden), "up_proj.weight")?,
+                    ])
+                },
+            )?;
+            let down = MetalQuantizedExperts::from_experts(
+                &device,
+                (experts, hidden, intermediate),
+                vb.dtype(),
+                _quant,
+                |index| {
+                    Ok([vb
+                        .pp(index)
+                        .get((hidden, intermediate), "down_proj.weight")?])
+                },
+            )?;
+            return Ok(ExpertWeights::MetalQuantized { gate_up, down });
+        }
         // On Metal, cat/stack would queue thousands of blits and keep their
         // source buffers resident alongside power-of-two-sized destinations.
         // Upload just the two finished, exact-sized stacks per layer instead.
@@ -580,7 +629,10 @@ impl MoeFeedForward {
             drop(parts);
             stacked.to_device(&device)
         };
-        Ok((stack_and_transfer(gate_up)?, stack_and_transfer(down)?))
+        Ok(ExpertWeights::Dense {
+            gate_up_w: stack_and_transfer(gate_up)?,
+            down_w: stack_and_transfer(down)?,
+        })
     }
 
     /// Router scores and the on-device greedy top-k (descending, unnormalized
@@ -640,6 +692,8 @@ impl MoeFeedForward {
     ) -> Result<Tensor, Error> {
         use candle_nn::moe::moe_gemm;
 
+        let (gate_up_w, down_w) = self.experts.dense()?;
+
         let (tokens, hidden) = flat.dims2()?;
         let (expert_ids, sorted_token_ids) = topk_ids
             .flatten_all()
@@ -650,7 +704,7 @@ impl MoeFeedForward {
         // builds offsets in a single device block for up to 1024 experts.
         let gate_up = moe_gemm(
             flat,
-            &self.gate_up_w,
+            gate_up_w,
             &None,
             &sorted_token_ids,
             &expert_ids,
@@ -663,7 +717,7 @@ impl MoeFeedForward {
         let down_inputs = silu_mul(&gate, &up)?;
         let routed = moe_gemm(
             &down_inputs,
-            &self.down_w,
+            down_w,
             &Some(topk_weights.clone()),
             &sorted_token_ids,
             &expert_ids,
@@ -689,6 +743,7 @@ impl MoeFeedForward {
         topk_ids: &Tensor,
         topk_weights: &Tensor,
     ) -> Result<Tensor, Error> {
+        let (gate_up_stack, down_stack) = self.experts.dense()?;
         let (tokens, hidden) = flat
             .dims2()
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE input shape", e))?;
@@ -721,15 +776,13 @@ impl MoeFeedForward {
             let routed = flat
                 .index_select(&row_index, 0)
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE gather rows", e))?;
-            let gate_up_w = self
-                .gate_up_w
+            let gate_up_w = gate_up_stack
                 .i((expert, ..))
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE expert weights", e))?;
             let act = self
                 .indexed_activation(&routed, &gate_up_w)
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE expert gate/up", e))?;
-            let down_w = self
-                .down_w
+            let down_w = down_stack
                 .i((expert, ..))
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE expert down weight", e))?;
             let expert_out = act
@@ -777,11 +830,21 @@ impl MoeFeedForward {
         weights: &Tensor,
         verify: bool,
     ) -> Result<Tensor, Error> {
-        use crate::runtime::metal::moe;
         let (tokens, hidden) = flat.dims2()?;
         // Grouped GEMM reaches its crossover earlier in F16 on M1 Pro. During
         // target verification each expert must accumulate as in one-token GEMV.
-        let direct_limit = if flat.dtype() == DType::BF16 { 2 } else { 1 };
+        let (gate_up_w, down_w, direct_limit) = match &self.experts {
+            ExpertWeights::Dense { gate_up_w, down_w } => (
+                ExpertStack::Dense(gate_up_w),
+                ExpertStack::Dense(down_w),
+                if flat.dtype() == DType::BF16 { 2 } else { 1 },
+            ),
+            ExpertWeights::MetalQuantized { gate_up, down } => (
+                ExpertStack::Quantized(gate_up),
+                ExpertStack::Quantized(down),
+                8,
+            ),
+        };
         if !verify
             && tokens > direct_limit
             && hidden.is_multiple_of(32)
@@ -792,7 +855,7 @@ impl MoeFeedForward {
             // Bound the scratch space for packed projections and expert slot lists.
             let chunk = 2048;
             let grouped = |x: &Tensor, ids: &Tensor, weights: &Tensor| {
-                moe::grouped(x, &self.gate_up_w, &self.down_w, ids, weights)
+                moe::grouped(x, gate_up_w, down_w, ids, weights)
             };
             if tokens <= chunk {
                 return Ok(grouped(flat, ids, weights)?);
@@ -808,8 +871,8 @@ impl MoeFeedForward {
             }
             return Ok(Tensor::cat(&out, 0)?);
         }
-        let act = moe::gate_up_silu(flat, &self.gate_up_w, ids)?;
-        Ok(moe::down_weighted_sum(&act, &self.down_w, ids, weights)?)
+        let act = moe::gate_up_silu(flat, gate_up_w, ids)?;
+        Ok(moe::down_weighted_sum(&act, down_w, ids, weights)?)
     }
 
     #[cfg(feature = "cuda")]
@@ -820,9 +883,10 @@ impl MoeFeedForward {
         topk_weights: &Tensor,
     ) -> Result<Tensor, Error> {
         let (tokens, hidden) = flat.dims2()?;
+        let (gate_up_w, down_w) = self.experts.dense()?;
         let active = |x: &Tensor, ids: &Tensor, weights: &Tensor| {
-            let act = crate::runtime::cuda::moe::gate_up_silu(x, &self.gate_up_w, ids)?;
-            crate::runtime::cuda::moe::down_weighted_sum(&act, &self.down_w, ids, weights)
+            let act = crate::runtime::cuda::moe::gate_up_silu(x, gate_up_w, ids)?;
+            crate::runtime::cuda::moe::down_weighted_sum(&act, down_w, ids, weights)
         };
         if tokens <= 8 {
             return Ok(active(flat, topk_ids, topk_weights)?);
@@ -1748,8 +1812,10 @@ mod indexed_tests {
         };
         let moe = MoeFeedForward {
             gate_f32_t: values(&[h, e], 1usize)?,
-            gate_up_w: values(&[e, 2 * i, h], 3)?,
-            down_w: values(&[e, h, i], 11)?,
+            experts: ExpertWeights::Dense {
+                gate_up_w: values(&[e, 2 * i, h], 3)?,
+                down_w: values(&[e, h, i], 11)?,
+            },
             shared_experts: SwiGluMlp::load(h, i, VarBuilder::zeros(DType::F32, dev))?,
             top_k: k,
             n_experts: e,
@@ -1760,15 +1826,16 @@ mod indexed_tests {
         let routed = moe.forward_indexed(&x, &ids, &weights)?.to_vec2::<f32>()?;
         let ids = ids.to_vec2::<u32>()?;
         let weights = weights.to_vec2::<f32>()?;
+        let (gate_up_w, down_w) = moe.experts.dense()?;
         for (t, row) in routed.iter().enumerate() {
             let x = x.narrow(0, t, 1)?;
             let mut sum = vec![0.; h];
             for (&id, &weight) in ids[t].iter().zip(&weights[t]) {
-                let gu = moe.gate_up_w.get(id as usize)?;
+                let gu = gate_up_w.get(id as usize)?;
                 let gate = x.matmul(&gu.narrow(0, 0, i)?.t()?)?.silu()?;
                 let up = x.matmul(&gu.narrow(0, i, i)?.t()?)?;
                 let y = (gate * up)?
-                    .matmul(&moe.down_w.get(id as usize)?.t()?)?
+                    .matmul(&down_w.get(id as usize)?.t()?)?
                     .get(0)?
                     .to_vec1::<f32>()?;
                 for (v, y) in sum.iter_mut().zip(y) {
@@ -1814,8 +1881,10 @@ mod metal_tests {
             }
             let moe = MoeFeedForward {
                 gate_f32_t: values(&[h, e], 9, 0.5)?.to_dtype(DType::F32)?,
-                gate_up_w: values(&[e, 2 * i, h], 17, 0.2)?,
-                down_w: values(&[e, h, i], 71, 0.2)?,
+                experts: ExpertWeights::Dense {
+                    gate_up_w: values(&[e, 2 * i, h], 17, 0.2)?,
+                    down_w: values(&[e, h, i], 71, 0.2)?,
+                },
                 shared_experts: SwiGluMlp::load(
                     h,
                     i,
@@ -1849,14 +1918,9 @@ mod metal_tests {
                     // All rows use the same experts, leaving empty lists and an
                     // uneven final tile for the active experts.
                     let ids = Tensor::from_vec([6u32, 2, 3].repeat(t), (t, k), &dev)?;
+                    let (gate_up_w, down_w) = moe.experts.dense()?;
                     close(
-                        crate::runtime::metal::moe::grouped(
-                            &x,
-                            &moe.gate_up_w,
-                            &moe.down_w,
-                            &ids,
-                            &weights,
-                        )?,
+                        crate::runtime::metal::moe::grouped(&x, gate_up_w, down_w, &ids, &weights)?,
                         &moe.forward_indexed(&x, &ids, &weights)?.to_dtype(dtype)?,
                     )?;
                 }
@@ -1892,13 +1956,21 @@ mod metal_tests {
             }
         }
         let vb = VarBuilder::from_tensors(weights, DType::BF16, &Device::Cpu);
-        let cpu = MoeFeedForward::load_expert_weights(vb.clone(), experts, hidden, intermediate)?;
+        let cpu = MoeFeedForward::load_expert_weights(
+            vb.clone(),
+            experts,
+            hidden,
+            intermediate,
+            crate::Quantization::None,
+        )?;
         let gpu = MoeFeedForward::load_expert_weights(
             vb.set_device(metal.clone()),
             experts,
             hidden,
             intermediate,
+            crate::Quantization::None,
         )?;
+        let (gpu, cpu) = (gpu.dense()?, cpu.dense()?);
         for (actual, expected) in [(gpu.0, cpu.0), (gpu.1, cpu.1)] {
             assert!(actual.device().same_device(&metal));
             assert_eq!(actual.dims(), expected.dims());
@@ -1939,8 +2011,10 @@ mod tests {
         };
         let moe = MoeFeedForward {
             gate_f32_t: Tensor::zeros((h, experts), DType::F32, &dev)?,
-            gate_up_w: values(&[experts, 2 * i, h], 3)?,
-            down_w: values(&[experts, h, i], 9)?,
+            experts: ExpertWeights::Dense {
+                gate_up_w: values(&[experts, 2 * i, h], 3)?,
+                down_w: values(&[experts, h, i], 9)?,
+            },
             shared_experts: SwiGluMlp::load(h, i, VarBuilder::zeros(DType::BF16, &dev)).unwrap(),
             top_k: k,
             n_experts: experts,

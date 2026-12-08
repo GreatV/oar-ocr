@@ -1,5 +1,6 @@
 //! Runtime compilation and dispatch for the VL Metal custom ops.
 
+pub(crate) mod checkpoint;
 pub(crate) mod deep_encoder;
 pub(crate) mod moe;
 pub(crate) mod ops;
