@@ -99,12 +99,16 @@ impl RecognitionBackend for TeleOcr {
         tasks: &[RecognitionTask],
         max_tokens: usize,
     ) -> BatchResult<String> {
-        self.recognize_regions(
-            images,
-            tasks,
-            &vec![""; tasks.len()],
-            crate::GenerationOptions::new(max_tokens),
-        )
+        self.recognize_batch_with_options(images, tasks, &crate::GenerationOptions::new(max_tokens))
+    }
+
+    fn recognize_batch_with_options(
+        &self,
+        images: Vec<RgbImage>,
+        tasks: &[RecognitionTask],
+        options: &crate::GenerationOptions,
+    ) -> BatchResult<String> {
+        self.recognize_regions(images, tasks, &vec![""; tasks.len()], *options)
     }
 
     fn mixed_task_batch_limit(&self, slots: usize) -> Option<usize> {
