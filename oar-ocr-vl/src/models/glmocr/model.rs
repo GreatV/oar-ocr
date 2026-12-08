@@ -11,6 +11,8 @@ use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::CudaGraphDrainGuard;
 use crate::runtime::layers::LinearLayer;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use crate::runtime::metal::regions::{self, RegionDecoder};
 #[cfg(feature = "cuda")]
 use crate::runtime::sampling::DeviceRepetitionHistory;
 use crate::runtime::sampling::penalize_logits_tensor;
@@ -210,6 +212,19 @@ impl GlmOcr {
         instructions: &[impl AsRef<str>],
         max_new_tokens: usize,
     ) -> crate::error::BatchResult<String> {
+        self.generate_with_options(
+            images,
+            instructions,
+            crate::GenerationOptions::new(max_new_tokens),
+        )
+    }
+
+    pub(super) fn generate_with_options(
+        &self,
+        images: &[RgbImage],
+        instructions: &[impl AsRef<str>],
+        options: crate::GenerationOptions,
+    ) -> crate::error::BatchResult<String> {
         if images.is_empty() {
             return Ok(Vec::new());
         }
@@ -223,7 +238,7 @@ impl GlmOcr {
             });
         }
 
-        let results = self.generate_tokens_internal(images, instructions, max_new_tokens, None)?;
+        let results = self.generate_tokens_internal(images, instructions, options, None)?;
         Ok(results
             .into_iter()
             .map(|tokens| self.decode_generated_tokens(&tokens))
@@ -247,7 +262,7 @@ impl GlmOcr {
         let tokens = self.generate_tokens_internal(
             std::slice::from_ref(image),
             &instructions,
-            max_new_tokens,
+            crate::GenerationOptions::new(max_new_tokens),
             Some(&mut step_top),
         )?;
         let tokens = tokens
@@ -277,17 +292,27 @@ impl GlmOcr {
                 ),
             });
         }
-        self.generate_tokens_internal(images, instructions, max_new_tokens, None)
+        self.generate_tokens_internal(
+            images,
+            instructions,
+            crate::GenerationOptions::new(max_new_tokens),
+            None,
+        )
     }
 
     fn generate_tokens_internal(
         &self,
         images: &[RgbImage],
         instructions: &[impl AsRef<str>],
-        max_new_tokens: usize,
+        options: crate::GenerationOptions,
         mut step_top: Option<&mut Vec<[(u32, f32); 3]>>,
     ) -> Result<Vec<Vec<u32>>, Error> {
+        let max_new_tokens = options.max_new_tokens;
         let mut results = Vec::with_capacity(images.len());
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let metal_regions = images.len() > 1 && step_top.is_none() && self.text.supports_regions();
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let mut prompts = Vec::new();
 
         for (image, instruction) in images.iter().zip(instructions.iter()) {
             let image_inputs = preprocess_image(
@@ -326,6 +351,19 @@ impl GlmOcr {
                 "GLM-OCR",
                 &self.device,
             )?;
+
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if metal_regions {
+                prompts.push(regions::RegionPrompt {
+                    is_table: instruction.as_ref()
+                        == super::adapter::prompt(crate::RecognitionTask::Table),
+                    embeddings: inputs_embeds,
+                    positions: position_ids,
+                    next_position: seq_len as i64 + rope_delta,
+                    history: input_ids,
+                });
+                continue;
+            }
 
             self.text.clear_kv_cache();
             #[cfg(feature = "cuda")]
@@ -386,7 +424,38 @@ impl GlmOcr {
             results.push(generated);
         }
 
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if metal_regions {
+            return regions::generate(
+                &self.text,
+                &self.lm_head,
+                prompts,
+                options,
+                regions::GreedyRegions {
+                    eos: &self.eos_token_ids,
+                    penalty: self.repetition_penalty,
+                    ngram: 0,
+                },
+            );
+        }
         Ok(results)
+    }
+
+    pub(super) fn continuous_batch_limit(&self, slots: usize) -> Option<usize> {
+        crate::api::recognition::continuous_batch_limit(
+            &self.device,
+            self.preferred_batch_size(),
+            slots,
+        )
+    }
+
+    pub(super) fn preferred_batch_size(&self) -> usize {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if self.text.supports_regions() {
+            // Four live regions gave the lowest median page time across precisions on M1 Pro.
+            return 4;
+        }
+        1
     }
 
     fn generate_ar_tokens(

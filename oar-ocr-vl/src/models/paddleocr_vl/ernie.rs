@@ -390,6 +390,51 @@ pub struct Ernie4_5Model {
     _drain_guard: CudaGraphDrainGuard,
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl crate::runtime::metal::regions::RegionDecoder for Ernie4_5Model {
+    fn embedding(&self) -> &candle_nn::Embedding {
+        &self.embed_tokens
+    }
+    fn kv_shape(&self) -> (usize, usize, usize) {
+        self.layers.first().map_or((0, 0, 0), |layer| {
+            (
+                self.layers.len(),
+                layer.self_attn.num_kv_heads,
+                layer.self_attn.head_dim,
+            )
+        })
+    }
+    fn forward_regions(
+        &self,
+        embeds: &Tensor,
+        positions: &Tensor,
+        pass: &mut crate::runtime::metal::regions::RegionAttention<'_>,
+    ) -> Result<Tensor, Error> {
+        let (batch, seq, _) = embeds.dims3()?;
+        let (cos, sin) = if seq == 1 {
+            self.text_angles(&positions.get(0)?, embeds.dtype())?
+        } else {
+            let (cos, sin) = self.rotary.forward_multi_axis(positions, embeds.dtype())?;
+            (
+                select_rope_sections(&cos, &self.mrope_section, 3)?,
+                select_rope_sections(&sin, &self.mrope_section, 3)?,
+            )
+        };
+        let mut hidden = embeds.clone();
+        for (i, layer) in self.layers.iter().enumerate() {
+            let normed = layer.input_layernorm.forward(&hidden)?;
+            let attn = &layer.self_attn;
+            let [q, k, v] = attn.qkv_proj.forward_metal_heads(&normed, attn.head_dim)?;
+            let q = rope_native(&q, &cos, &sin, "PaddleOCR-VL")?;
+            let k = rope_native(&k, &cos, &sin, "PaddleOCR-VL")?;
+            let output = pass.attend(i, &q, &k, &v, attn.scaling)?;
+            let delta = attn.project_attention_output(&output, batch, seq)?;
+            hidden = layer.finish(&hidden, &delta)?;
+        }
+        Ok(self.norm.forward(&hidden)?)
+    }
+}
+
 impl Ernie4_5Model {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]

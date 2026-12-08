@@ -51,7 +51,7 @@ use std::str::FromStr;
 ///   model-native `*ParseOptions`, `MinerUParseOptions::max_tokens`, the
 ///   block-diffusion analog `MinerUDiffusionParseOptions::generation.gen_length`,
 ///   and `DocParserOptions::max_tokens` for the layout-composed models.
-/// - `region_batch_size` overrides same-task region batching where the parser
+/// - `region_batch_size` overrides region batching where the parser
 ///   has it (`MinerUParseOptions::region_batch_size` and
 ///   [`LayoutPageParserOptions::region_batch_size`], zero treated as one) and
 ///   is ignored by parsers without region batching.
@@ -61,7 +61,7 @@ pub struct AnyPageParserOptions {
     /// Maximum number of tokens generated per page or region. `None` keeps the
     /// model default.
     pub max_new_tokens: Option<usize>,
-    /// Maximum same-task region batch size. `None` keeps the model default;
+    /// Maximum concurrent region batch size. `None` keeps the model default;
     /// parsers without region batching ignore this knob.
     pub region_batch_size: Option<usize>,
     /// Document overrides for layout-composed parsers. `max_new_tokens` takes
@@ -82,7 +82,7 @@ impl AnyPageParserOptions {
         self
     }
 
-    /// Override the same-task region batch size. Zero is treated as one.
+    /// Override the concurrent region batch size. Zero is treated as one.
     pub fn with_region_batch_size(mut self, size: usize) -> Self {
         self.region_batch_size = Some(size);
         self

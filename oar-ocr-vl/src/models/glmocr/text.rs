@@ -933,6 +933,43 @@ pub struct GlmOcrTextModel {
     _drain_guard: CudaGraphDrainGuard,
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl crate::runtime::metal::regions::RegionDecoder for GlmOcrTextModel {
+    fn embedding(&self) -> &candle_nn::Embedding {
+        &self.embed_tokens
+    }
+    fn kv_shape(&self) -> (usize, usize, usize) {
+        self.layers.first().map_or((0, 0, 0), |layer| {
+            (
+                self.layers.len(),
+                layer.self_attn.num_kv_heads,
+                layer.self_attn.head_dim,
+            )
+        })
+    }
+    fn forward_regions(
+        &self,
+        embeds: &Tensor,
+        positions: &Tensor,
+        pass: &mut crate::runtime::metal::regions::RegionAttention<'_>,
+    ) -> Result<Tensor, Error> {
+        let (batch, seq, _) = embeds.dims3()?;
+        let (cos, sin) = self.rotary_emb.forward(embeds, positions)?;
+        let mut hidden = embeds.clone();
+        for (i, layer) in self.layers.iter().enumerate() {
+            let normed = layer.input_layernorm.forward(&hidden)?;
+            let attn = &layer.self_attn;
+            let [q, k, v] = attn.qkv.forward_metal_heads(&normed, attn.head_dim)?;
+            let q = crate::runtime::metal::ops::rotary_interleaved(&q, &cos, &sin)?;
+            let k = crate::runtime::metal::ops::rotary_interleaved(&k, &cos, &sin)?;
+            let output = pass.attend(i, &q, &k, &v, attn.scaling)?;
+            let delta = attn.project_attention_output(&output, batch, seq)?;
+            hidden = layer.finish(&hidden, &delta)?;
+        }
+        Ok(self.norm.forward(&hidden)?)
+    }
+}
+
 impl GlmOcrTextModel {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
@@ -1408,6 +1445,48 @@ mod tests {
                     .to_vec1::<f32>()?,
                 expected
             );
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn compact_interleaved_rotary_matches_glm_on_strided_heads() -> Result<(), crate::Error> {
+        use crate::runtime::metal::{offset_fixture, ops::rotary_interleaved};
+        use candle_core::{DType, Device};
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        for (b, seq) in [(1, 17), (3, 1), (8, 1)] {
+            for dt in [DType::BF16, DType::F16, DType::F32] {
+                let x = offset_fixture((b, seq, 8, 128), dt, |i| {
+                    ((i * 17 % 103) as f32 - 51.) / 19.
+                })?
+                .to_device(&device)?
+                .narrow(2, 2, 4)?
+                .transpose(1, 2)?;
+                let angle = offset_fixture((b, 1, seq, 64), DType::F32, |i| (i / 2) as f32 / 17.)?
+                    .to_device(&device)?;
+                let (cos, sin) = (angle.cos()?.to_dtype(dt)?, angle.sin()?.to_dtype(dt)?);
+                // Reference Candle strided copies require four-byte alignment.
+                // Materialize the same logical input on the CPU for the eager oracle.
+                let aligned = x
+                    .to_device(&Device::Cpu)?
+                    .contiguous()?
+                    .to_device(&device)?;
+                let (expected, _) = super::apply_rotary_pos_emb(&aligned, &aligned, &cos, &sin)?;
+                let actual = rotary_interleaved(&x, &cos, &sin)?;
+                assert_eq!(
+                    actual
+                        .flatten_all()?
+                        .to_dtype(DType::F32)?
+                        .to_vec1::<f32>()?,
+                    expected
+                        .flatten_all()?
+                        .to_dtype(DType::F32)?
+                        .to_vec1::<f32>()?
+                );
+            }
         }
         Ok(())
     }

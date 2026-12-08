@@ -72,70 +72,67 @@ kernel void gemv(device const T* x, device const uchar* bytes, device const half
     }
 }
 
-// Each SIMD group reduces Rows output channels. In batched decode it reuses
-// each weight vector and its scale across up to four activation rows.
-template <typename T, bool Q4, uint Rows>
-kernel void
-batched_gemv(device const T* x, device const uchar* bytes, device const half* meta, device const T* bias,
-             device T* out, constant MatParams& p, uint3 group [[threadgroup_position_in_grid]],
-             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-             uint3 threads [[threads_per_threadgroup]]) {
-    constexpr uint Batch = 4;
-    constexpr uint width = Q4 ? 8 : 4;
-    uint row = (group.x * (threads.x / 32) + sg) * Rows;
+// A SIMD group owns its output rows for all Batch tokens, sharing each
+// quantized weight vector and its group-32 scale across live inputs.
+template <typename T, bool Q4, uint Rows, uint Batch, uint Span>
+kernel void batched_gemv(device const T* x, device const uchar* bytes, device const half* meta,
+                         device const T* bias, device T* out, constant MatParams& p,
+                         uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint3 threads [[threads_per_threadgroup]]) {
+    const uint row = (group.x * (threads.x / 32) + sg) * Rows;
     if (row >= p.n) return;
-    uint first = group.y * Batch;
     float accum[Rows][Batch] = {};
-    for (uint col = lane * width; col < p.k; col += 32 * width) {
-        float4 low[Batch], high[Batch];
-        float sum[Batch];
+    for (uint col = lane * Span; col < p.k; col += 32 * Span) {
+        float4 activations[Batch][Span / 4];
+        float sums[Batch];
 #pragma clang loop unroll(full)
         for (uint b = 0; b < Batch; ++b) {
-            if (first + b >= p.m) break;
-            device const T* input = x + size_t(first + b) * p.k + col;
-            float4 a = load_four(input);
-            if (Q4) {
-                float4 c = load_four(input + 4);
-                low[b] = float4(a.xz, c.xz);
-                high[b] = float4(a.yw, c.yw);
-                sum[b] = dot(a + c, float4(1.f));
-            } else {
-                low[b] = a;
+            device const T* input = x + size_t(b) * p.k + col;
+            float4 sum = 0;
+            for (uint j = 0; j < Span / 4; ++j) {
+                float4 a = load_four(input + j * 4);
+                activations[b][j] = a;
+                if (Q4 && Batch <= 4) sum += a;
             }
+            if (Q4 && Batch <= 4) sums[b] = dot(sum, float4(1.f));
         }
 #pragma clang loop unroll(full)
         for (uint r = 0; r < Rows; ++r) {
-            if (row + r >= p.n) break;
-            size_t i = size_t(row + r) * p.k + col;
+            size_t i = size_t(min(row + r, p.n - 1)) * p.k + col;
+            float4 w[Span / 4];
             float scale, offset;
-            float4 qlo, qhi;
             if (Q4) {
-                uchar4 q = as_type<uchar4>(((device const uint*)bytes)[i / 8]);
-                float2 meta2 = float2(((device const half2*)meta)[i / 32]);
-                qlo = float4(q & uchar4(15));
-                qhi = float4(q >> 4);
-                scale = meta2.x;
-                offset = meta2.y;
+                for (uint j = 0; j < Span / 8; ++j) {
+                    uint4 word = uint4(((device const uint*)bytes)[i / 8 + j]);
+                    w[2 * j] = float4((word >> uint4(0, 4, 8, 12)) & 15);
+                    w[2 * j + 1] = float4((word >> uint4(16, 20, 24, 28)) & 15);
+                }
+                float2 sm = float2(((device const half2*)meta)[i / 32]);
+                scale = sm.x;
+                offset = sm.y;
             } else {
-                qlo = float4(((device const char4*)bytes)[i / 4]);
+                for (uint j = 0; j < Span / 4; ++j)
+                    w[j] = float4(((device const char4*)bytes)[i / 4 + j]);
                 scale = float(meta[i / 32]);
+            }
+            // For wide Q4 batches, dequantize each four-weight vector once.
+            if (Q4 && Batch > 4) {
+                for (uint j = 0; j < Span / 4; ++j) w[j] = fma(w[j], float4(scale), float4(offset));
             }
 #pragma clang loop unroll(full)
             for (uint b = 0; b < Batch; ++b) {
-                if (first + b >= p.m) break;
-                if (Q4)
-                    accum[r][b] += scale * (dot(low[b], qlo) + dot(high[b], qhi)) + offset * sum[b];
-                else
-                    accum[r][b] += scale * dot(low[b], qlo);
+                float v = 0;
+                for (uint j = 0; j < Span / 4; ++j) v += dot(activations[b][j], w[j]);
+                if (Q4 && Batch > 4) accum[r][b] += v;
+                else if (Q4) accum[r][b] += scale * v + offset * sums[b];
+                else accum[r][b] += scale * v;
             }
         }
     }
     for (uint r = 0; r < Rows && row + r < p.n; ++r) {
-        for (uint b = 0; b < Batch && first + b < p.m; ++b) {
+        for (uint b = 0; b < Batch; ++b) {
             float v = simd_sum(accum[r][b]);
-            if (lane == 0)
-                out[size_t(first + b) * p.n + row + r] =
-                    from_f32<T>(v + (p.bias ? to_f32(bias[row + r]) : 0.f));
+            if (lane == 0) out[size_t(b) * p.n + row + r] = from_f32<T>(v + (p.bias ? to_f32(bias[row+r]) : 0.f));
         }
     }
 }
@@ -169,11 +166,14 @@ kernel void dequantize(device const uchar* bytes, device const half* meta, devic
     output[1] = round_four<T>(hi);
 }
 
+#define BATCH_GEMV(T,S,Q,B,M,W) \
+template [[host_name(#Q "_batch_gemv_m" #M "_" #S)]] kernel decltype(batched_gemv<T,B,4,M,W>) batched_gemv<T,B,4,M,W>;
 #define WEIGHT_KERNELS(T,S,Q,B,W) \
 template [[host_name("quantize_" #Q "_" #S)]] [[kernel]] decltype(quantize<T,B>) quantize<T,B>; \
 template [[host_name(#Q "_gemv_" #S)]] [[kernel]] decltype(gemv<T,B,4,8>) gemv<T,B,4,8>; \
 template [[host_name(#Q "_wide_gemv_" #S)]] [[kernel]] decltype(gemv<T,B,4,W>) gemv<T,B,4,W>; \
-template [[host_name(#Q "_batch_gemv_" #S)]] [[kernel]] decltype(batched_gemv<T,B,4>) batched_gemv<T,B,4>; \
+BATCH_GEMV(T,S,Q,B,2,(B ? 16 : 8)) BATCH_GEMV(T,S,Q,B,3,(B ? 16 : 8)) BATCH_GEMV(T,S,Q,B,4,(B ? 16 : 8)) \
+BATCH_GEMV(T,S,Q,B,5,8) BATCH_GEMV(T,S,Q,B,6,8) BATCH_GEMV(T,S,Q,B,7,8) BATCH_GEMV(T,S,Q,B,8,8) \
 template [[host_name("dequantize_" #Q "_" #S)]] [[kernel]] decltype(dequantize<T,B>) dequantize<T,B>;
 WEIGHT_KERNELS(ushort,bf16,q8,false,16)
 WEIGHT_KERNELS(half,f16,q8,false,16)

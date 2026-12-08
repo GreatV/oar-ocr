@@ -174,6 +174,12 @@ pub trait RecognitionBackend {
         1
     }
 
+    /// Maximum compatible crops in one mixed-task call with the given live-slot cap.
+    /// Returning `None` keeps same-task, fixed-size batches.
+    fn mixed_task_batch_limit(&self, _slots: usize) -> Option<usize> {
+        None
+    }
+
     /// Stable grouping key for requests with compatible prepared shapes.
     fn recognition_batch_key(&self, _image: &RgbImage, _task: RecognitionTask) -> u64 {
         0
@@ -188,6 +194,10 @@ pub trait RecognitionBackend {
 impl<T: RecognitionBackend + ?Sized> RecognitionBackend for &T {
     fn recommended_region_batch_size(&self) -> usize {
         (**self).recommended_region_batch_size()
+    }
+
+    fn mixed_task_batch_limit(&self, slots: usize) -> Option<usize> {
+        (**self).mixed_task_batch_limit(slots)
     }
 
     fn page_preprocessor(&self) -> Option<&dyn crate::PagePreprocessor> {
@@ -285,4 +295,20 @@ impl<T: RecognitionBackend + ?Sized> RecognitionBackend for &T {
     fn capabilities(&self) -> BackendCapabilities {
         (**self).capabilities()
     }
+}
+
+/// Metal can compact any live width. CUDA graphs use the incoming batch size
+/// to choose a fixed bucket, so respect a smaller override before graph capture.
+pub(crate) fn continuous_batch_limit(
+    device: &candle_core::Device,
+    preferred: usize,
+    slots: usize,
+) -> Option<usize> {
+    (preferred > 1 && slots > 1).then(|| {
+        if device.is_cuda() && slots < preferred {
+            slots
+        } else {
+            slots.min(8) * 8
+        }
+    })
 }

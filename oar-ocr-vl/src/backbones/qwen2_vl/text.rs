@@ -453,6 +453,50 @@ pub struct Qwen2VlTextModel {
     _drain_guard: CudaGraphDrainGuard,
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl crate::runtime::metal::regions::RegionDecoder for Qwen2VlTextModel {
+    fn embedding(&self) -> &candle_nn::Embedding {
+        &self.embed_tokens
+    }
+    fn kv_shape(&self) -> (usize, usize, usize) {
+        self.layers.first().map_or((0, 0, 0), |layer| {
+            (
+                self.layers.len(),
+                layer.self_attn.num_kv_heads,
+                layer.self_attn.head_dim,
+            )
+        })
+    }
+    fn forward_regions(
+        &self,
+        embeds: &Tensor,
+        positions: &Tensor,
+        pass: &mut crate::runtime::metal::regions::RegionAttention<'_>,
+    ) -> Result<Tensor, Error> {
+        let (batch, seq, _) = embeds.dims3()?;
+        let rope = self.rotary_tables(positions, embeds.dtype())?;
+        let mut hidden = embeds.clone();
+        for (i, layer) in self.layers.iter().enumerate() {
+            let normed = layer.input_layernorm.forward(&hidden)?;
+            let attn = &layer.self_attn;
+            let [q, k, v] = attn.qkv.forward_metal_heads(&normed, attn.head_dim)?;
+            let rotate = |x: Tensor, norm: &Option<candle_nn::RmsNorm>| {
+                let x = match norm {
+                    Some(n) => n.forward(&x.contiguous()?)?,
+                    None => x,
+                };
+                rope_native(&x, &rope.cos, &rope.sin, self.model_name)
+            };
+            let q = rotate(q, &attn.q_norm)?;
+            let k = rotate(k, &attn.k_norm)?;
+            let output = pass.attend(i, &q, &k, &v, attn.scaling)?;
+            let delta = attn.project_attention_output(&output, batch, seq)?;
+            hidden = layer.finish(&hidden, &delta)?;
+        }
+        Ok(self.norm.forward(&hidden)?)
+    }
+}
+
 impl Qwen2VlTextModel {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]

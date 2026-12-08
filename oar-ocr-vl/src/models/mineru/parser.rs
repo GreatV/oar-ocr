@@ -85,13 +85,18 @@ impl PageParser for MinerU {
             self.image_analysis,
         );
         let batch_size = options.region_batch_size.max(1);
-        for start in (0..images.len()).step_by(batch_size) {
-            let end = (start + batch_size).min(images.len());
+        let window = self
+            .continuous_batch_limit(batch_size)
+            .unwrap_or(batch_size);
+        let generation =
+            crate::GenerationOptions::new(options.max_tokens).with_region_batch_size(batch_size);
+        for start in (0..images.len()).step_by(window) {
+            let end = start.saturating_add(window).min(images.len());
             let expected = end - start;
-            let batch = self.generate_tokens(
+            let batch = self.generate_tokens_with_options(
                 &images[start..end],
                 &prompts[start..end],
-                options.max_tokens,
+                generation,
             );
             let results: Vec<Result<Vec<u32>, Error>> = match batch {
                 Ok(tokens) if tokens.len() == expected => tokens.into_iter().map(Ok).collect(),

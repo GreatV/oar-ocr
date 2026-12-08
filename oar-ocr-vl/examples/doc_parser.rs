@@ -161,11 +161,9 @@ struct Args {
     #[arg(long)]
     max_tokens: Option<usize>,
 
-    /// Maximum same-task crops per region batch. Increase cautiously;
-    /// VLM batches trade more memory for throughput; equal-token batches also
-    /// enable Metal's fused decode path.
-    #[arg(long, default_value = "1")]
-    region_batch_size: usize,
+    /// Maximum number of regions decoding concurrently. Omit to use the backend recommendation.
+    #[arg(long)]
+    region_batch_size: Option<usize>,
 
     /// Rectify region crops with the page deformation PP-DocLayoutV4
     /// predicts (roll, shear, keystone); other layout models ignore it.
@@ -253,9 +251,7 @@ fn run_model<L: LayoutSource>(
                 load_start.elapsed().as_secs_f64() * 1000.0
             );
 
-            let parser = LayoutPageParser::new(layout, vl)
-                .with_options(options)
-                .with_region_batch_size(args.region_batch_size);
+            let parser = LayoutPageParser::new(layout, vl).with_options(options);
             process_images(&parser, existing_images, args)?;
         }
         ModelName::GlmOcr => {
@@ -267,9 +263,7 @@ fn run_model<L: LayoutSource>(
                 load_start.elapsed().as_secs_f64() * 1000.0
             );
 
-            let parser = LayoutPageParser::new(layout, model)
-                .with_options(options)
-                .with_region_batch_size(args.region_batch_size);
+            let parser = LayoutPageParser::new(layout, model).with_options(options);
             process_images(&parser, existing_images, args)?;
         }
         ModelName::TeleOcr => {
@@ -281,9 +275,7 @@ fn run_model<L: LayoutSource>(
                 load_start.elapsed().as_secs_f64() * 1000.0
             );
 
-            let parser = LayoutPageParser::new(layout, model)
-                .with_options(options)
-                .with_region_batch_size(args.region_batch_size);
+            let parser = LayoutPageParser::new(layout, model).with_options(options);
             process_images(&parser, existing_images, args)?;
         }
         ModelName::JinaOcr => {
@@ -295,9 +287,7 @@ fn run_model<L: LayoutSource>(
                 load_start.elapsed().as_secs_f64() * 1000.0
             );
 
-            let parser = LayoutPageParser::new(layout, model)
-                .with_options(options)
-                .with_region_batch_size(args.region_batch_size);
+            let parser = LayoutPageParser::new(layout, model).with_options(options);
             process_images(&parser, existing_images, args)?;
         }
         ModelName::WeVisDoc => {
@@ -309,9 +299,7 @@ fn run_model<L: LayoutSource>(
                 load_start.elapsed().as_secs_f64() * 1000.0
             );
 
-            let parser = LayoutPageParser::new(layout, model)
-                .with_options(options)
-                .with_region_batch_size(args.region_batch_size);
+            let parser = LayoutPageParser::new(layout, model).with_options(options);
             process_images(&parser, existing_images, args)?;
         }
         ModelName::VenusOcr => {
@@ -323,9 +311,7 @@ fn run_model<L: LayoutSource>(
                 load_start.elapsed().as_secs_f64() * 1000.0
             );
 
-            let parser = LayoutPageParser::new(layout, model)
-                .with_options(options)
-                .with_region_batch_size(args.region_batch_size);
+            let parser = LayoutPageParser::new(layout, model).with_options(options);
             process_images(&parser, existing_images, args)?;
         }
     }
@@ -356,7 +342,11 @@ fn process_images<L: LayoutSource, B: RecognitionBackend>(
         };
 
         let start = Instant::now();
-        let result = parser.parse_page(&rgb_img, &Default::default());
+        let mut options = oar_ocr_vl::LayoutPageParserOptions::default();
+        if let Some(size) = args.region_batch_size {
+            options = options.with_region_batch_size(size);
+        }
+        let result = parser.parse_page(&rgb_img, &options);
         match result {
             Ok(result) => {
                 info!("  Parsed in {:.2}s", start.elapsed().as_secs_f64());

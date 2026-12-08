@@ -348,6 +348,9 @@ fn run(cli: Cli) -> Result<()> {
             let model = args.model.unwrap_or(AnyPageParserModel::PaddleOcrVl1_8);
             let batch_size = model.pages_per_request();
             let mut options = AnyPageParserOptions::default();
+            if let Some(size) = args.region_batch_size {
+                options = options.with_region_batch_size(size);
+            }
             if let Some(tokens) = args.max_tokens {
                 options = options.with_max_new_tokens(tokens);
             }

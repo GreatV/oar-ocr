@@ -341,15 +341,11 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
         )
     }
 
-    /// Set the maximum number of same-task regions sent to the recognition
-    /// backend at once. A value of zero is treated as one.
+    /// Set the maximum number of regions decoded concurrently. A value of zero
+    /// is treated as one. Compatible jobs may wait in a larger mixed-task queue.
     ///
-    /// The default is one so existing callers retain their memory use and
-    /// output behavior. PaddleOCR-VL, HunyuanOCR, and MinerU perform native
-    /// batched inference; the other backends use a correct sequential path.
-    /// PaddleOCR-VL and HunyuanOCR additionally group equal image-token counts,
-    /// which keeps the common Metal decode path padding-free. Any padded native
-    /// batch remains correct but uses the slower masked attention path.
+    /// The backend recommends the initial batch size. Supported Metal region
+    /// decoders share decoder projections across active crops of different sizes.
     pub fn with_region_batch_size(mut self, size: usize) -> Self {
         self.region_batch_size = size.max(1);
         self
@@ -578,20 +574,35 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
             .collect();
         let mut merged = vec![false; sorted_elements.len()];
 
-        // A queue contains only crops with the same task, budget and backend batch key.
-        type Job<'a> = (usize, RgbImage, &'a str);
+        type Job<'a> = (usize, RgbImage, RecognitionTask, &'a str);
+        let mixed_limit = (self.region_batch_size > 1)
+            .then(|| self.backend.mixed_task_batch_limit(self.region_batch_size))
+            .flatten();
+        let queue_limit = mixed_limit.unwrap_or(self.region_batch_size);
         let mut queues = std::collections::BTreeMap::new();
-        let max_pending_jobs = self.region_batch_size.saturating_mul(8).max(8);
+        let max_pending_jobs =
+            mixed_limit.unwrap_or_else(|| self.region_batch_size.saturating_mul(8).max(8));
         let mut pending = 0;
         let mut generated_by_element: Vec<_> = (0..sorted_elements.len()).map(|_| None).collect();
-        let mut flush = |(task, budget, _), jobs: Vec<Job<'_>>| -> Result<(), Error> {
-            let (indices, images, labels): (Vec<_>, Vec<_>, Vec<_>) = jobs.into_iter().collect();
-            let results = self.backend.recognize_labeled_batch_with_options(
-                images,
-                &vec![task; indices.len()],
-                &labels,
-                &GenerationOptions::new(budget),
-            )?;
+        let mut flush = |(_, budget, _), mut jobs: Vec<Job<'_>>| -> Result<(), Error> {
+            if mixed_limit.is_some() {
+                // Start expensive tables first, including on fixed CUDA graphs.
+                jobs.sort_by_key(|(_, img, task, _)| {
+                    std::cmp::Reverse((
+                        *task == RecognitionTask::Table,
+                        u64::from(img.width()) * u64::from(img.height()),
+                    ))
+                });
+            }
+            let (indices, images, tasks, labels): (Vec<_>, Vec<_>, Vec<_>, Vec<_>) =
+                jobs.into_iter().collect();
+            let mut options = GenerationOptions::new(budget);
+            if mixed_limit.is_some() {
+                options = options.with_region_batch_size(self.region_batch_size);
+            }
+            let results = self
+                .backend
+                .recognize_labeled_batch_with_options(images, &tasks, &labels, &options)?;
             if results.len() != indices.len() {
                 return Err(Error::invalid_input(format!(
                     "recognition backend returned {} results for {} inputs",
@@ -599,7 +610,7 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
                     indices.len()
                 )));
             }
-            for (index, result) in indices.into_iter().zip(results) {
+            for ((index, task), result) in indices.into_iter().zip(tasks).zip(results) {
                 generated_by_element[index] = Some((task, result));
             }
             Ok(())
@@ -708,16 +719,16 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
                     budget.min(self.config.max_tokens)
                 });
             let key = (
-                task,
+                mixed_limit.is_none().then_some(task),
                 max_tokens,
                 self.backend.recognition_batch_key(&cropped, task),
             );
             let queue: &mut Vec<_> = queues.entry(key).or_default();
-            queue.push((idx, cropped, label));
+            queue.push((idx, cropped, task, label));
             pending += 1;
             // Keep only nonempty queues. At the global crop cap, drain the fullest
             // queue, using the ordered batch key to break ties as before.
-            let ready = if queue.len() == self.region_batch_size {
+            let ready = if queue.len() == queue_limit {
                 Some(key)
             } else if pending >= max_pending_jobs {
                 queues
@@ -1712,6 +1723,66 @@ mod tests {
                 parser.config().markdown_pretty,
             )
         );
+    }
+
+    #[test]
+    fn mixed_tasks_share_the_queue_but_preserve_labels_and_reading_order() {
+        struct Mixed;
+        impl RecognitionBackend for Mixed {
+            fn recognize(
+                &self,
+                _: RgbImage,
+                _: RecognitionTask,
+                _: usize,
+            ) -> Result<String, Error> {
+                unreachable!("mixed batch expected")
+            }
+            fn mixed_task_batch_limit(&self, slots: usize) -> Option<usize> {
+                Some(slots * 8)
+            }
+            fn recognize_labeled_batch_with_options(
+                &self,
+                images: Vec<RgbImage>,
+                tasks: &[RecognitionTask],
+                labels: &[&str],
+                options: &GenerationOptions,
+            ) -> crate::BatchResult<String> {
+                assert_eq!(options.region_batch_size, Some(2));
+                assert_eq!(images.len(), 4);
+                assert_eq!(
+                    tasks,
+                    &[
+                        RecognitionTask::Table,
+                        RecognitionTask::Ocr,
+                        RecognitionTask::Ocr,
+                        RecognitionTask::Ocr
+                    ]
+                );
+                assert_eq!(labels[0], "table");
+                Ok(labels
+                    .iter()
+                    .map(|label| Ok(format!("read {label}")))
+                    .collect())
+            }
+        }
+        let regions = ["doc_title", "table", "abstract", "paragraph_title"];
+        let layout = StaticLayout::new(
+            regions
+                .iter()
+                .enumerate()
+                .map(|(i, label)| element(label, 0., i as f32 * 32., 140., i as f32 * 32. + 24.))
+                .collect(),
+        );
+        let output = DocParser::new(&Mixed)
+            .with_region_batch_size(2)
+            .parse(&layout, RgbImage::new(140, 128))
+            .unwrap();
+        let items: Vec<_> = output
+            .layout_elements
+            .iter()
+            .map(|e| e.text.as_deref().unwrap())
+            .collect();
+        assert_eq!(items, regions.map(|label| format!("read {label}")));
     }
 
     #[test]

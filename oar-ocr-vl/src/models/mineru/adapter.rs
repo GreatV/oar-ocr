@@ -59,16 +59,29 @@ impl RecognitionBackend for MinerU {
         tasks: &[RecognitionTask],
         max_tokens: usize,
     ) -> BatchResult<String> {
+        self.recognize_batch_with_options(images, tasks, &crate::GenerationOptions::new(max_tokens))
+    }
+
+    fn recognize_batch_with_options(
+        &self,
+        images: Vec<RgbImage>,
+        tasks: &[RecognitionTask],
+        options: &crate::GenerationOptions,
+    ) -> BatchResult<String> {
         let images: Vec<_> = images
             .iter()
             .map(|image| resize_for_mineru(image, 28, 50.0))
             .collect();
         let prompts: Vec<_> = tasks.iter().copied().map(prompt).collect();
         Ok(self
-            .generate(&images, &prompts, max_tokens)?
+            .generate_tokens_with_options(&images, &prompts, *options)?
             .into_iter()
-            .map(|result| result.map(clean))
+            .map(|tokens| self.decode_tokens(&tokens).map(clean))
             .collect())
+    }
+
+    fn mixed_task_batch_limit(&self, slots: usize) -> Option<usize> {
+        self.continuous_batch_limit(slots)
     }
 
     fn recommended_region_batch_size(&self) -> usize {

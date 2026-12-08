@@ -31,7 +31,7 @@ enum Op {
     Quantize,
     Gemv,
     WideGemv,
-    BatchedGemv,
+    BatchedGemv(usize),
     Dequantize,
 }
 
@@ -43,16 +43,24 @@ fn pipeline(
 ) -> Result<ComputePipeline> {
     macro_rules! names {
         ($q:literal, $t:literal) => {
-            [
-                concat!("quantize_", $q, "_", $t),
-                concat!($q, "_gemv_", $t),
-                concat!($q, "_wide_gemv_", $t),
-                concat!($q, "_batch_gemv_", $t),
-                concat!("dequantize_", $q, "_", $t),
-            ]
+            match op {
+                Op::Quantize => concat!("quantize_", $q, "_", $t),
+                Op::Gemv => concat!($q, "_gemv_", $t),
+                Op::WideGemv => concat!($q, "_wide_gemv_", $t),
+                Op::Dequantize => concat!("dequantize_", $q, "_", $t),
+                Op::BatchedGemv(m) => [
+                    concat!($q, "_batch_gemv_m2_", $t),
+                    concat!($q, "_batch_gemv_m3_", $t),
+                    concat!($q, "_batch_gemv_m4_", $t),
+                    concat!($q, "_batch_gemv_m5_", $t),
+                    concat!($q, "_batch_gemv_m6_", $t),
+                    concat!($q, "_batch_gemv_m7_", $t),
+                    concat!($q, "_batch_gemv_m8_", $t),
+                ][m - 2],
+            }
         };
     }
-    let names = match (format, dtype) {
+    let name = match (format, dtype) {
         (Quantization::Q4, DType::BF16) => names!("q4", "bf16"),
         (Quantization::Q4, DType::F16) => names!("q4", "f16"),
         (Quantization::Q4, DType::F32) => names!("q4", "f32"),
@@ -61,7 +69,7 @@ fn pipeline(
         (Quantization::Q8, DType::F32) => names!("q8", "f32"),
         _ => candle_core::bail!("unsupported Metal linear format {format} / {dtype:?}"),
     };
-    load_pipeline(device, file!(), SOURCE, names[op as usize])
+    load_pipeline(device, file!(), SOURCE, name)
 }
 
 fn metal(storage: &Storage) -> Result<&MetalStorage> {
@@ -197,6 +205,39 @@ impl MetalQuantizedLinear {
         Ok(tensor(out, shape))
     }
 
+    // Short reduction axes and sufficiently many output channels favor
+    // native 8x8 matrix fragments. Narrow down-projections keep SIMD GEMV.
+    fn batch8_pipeline(&self, x: &Tensor) -> Result<Option<(ComputePipeline, usize)>> {
+        if x.dtype() != DType::F16
+            || !(512..=1024).contains(&self.k)
+            || !self.k.is_multiple_of(GROUP)
+            || self.n < self.k
+            || !x.layout().start_offset().is_multiple_of(8)
+            || !super::supports_apple7(x.device())
+        {
+            return Ok(None);
+        }
+        let (function, channels) = match (self.format, self.n >= 16384) {
+            (Quantization::Q8, true) => ("q8_batch_gemv_m8_tiled_f16", 8),
+            (Quantization::Q4, true) => ("q4_batch_gemv_m8_tiled_f16", 8),
+            (Quantization::Q8, false) if self.n >= 6 * self.k => ("q8_batch_gemv_m8_reg4_f16", 32),
+            (Quantization::Q8, false) => ("q8_batch_gemv_m8_reg1_f16", 8),
+            (Quantization::Q4, false) => ("q4_batch_gemv_m8_reg1_f16", 8),
+            _ => return Ok(None),
+        };
+        const MATRIX_SOURCE: &str = concat!(
+            include_str!("half.metal"),
+            include_str!("quantized_batch8.metal")
+        );
+        let pipe = load_pipeline(
+            x.device().as_metal_device()?,
+            concat!(file!(), "/batch8"),
+            MATRIX_SOURCE,
+            function,
+        )?;
+        Ok((pipe.max_total_threads_per_threadgroup() >= 128).then_some((pipe, channels)))
+    }
+
     fn gemv(&self, x: &Tensor, shape: Shape, rows: usize, bias: Option<&Tensor>) -> Result<Tensor> {
         // Longer reductions amortize each metadata load. Q4 also benefits
         // when a large output matrix streams from unified memory.
@@ -206,13 +247,24 @@ impl MetalQuantizedLinear {
             Quantization::None => unreachable!(),
         };
         let op = if rows > 1 {
-            Op::BatchedGemv
+            Op::BatchedGemv(rows)
         } else if wide {
             Op::WideGemv
         } else {
             Op::Gemv
         };
-        let pipe = pipeline(x.device().as_metal_device()?, self.format, x.dtype(), op)?;
+        let matrix = if rows == 8 {
+            self.batch8_pipeline(x)?
+        } else {
+            None
+        };
+        let (pipe, channels) = match matrix {
+            Some(kernel) => kernel,
+            None => (
+                pipeline(x.device().as_metal_device()?, self.format, x.dtype(), op)?,
+                OUTPUT_ROWS,
+            ),
+        };
         let simds = SIMD_GROUPS.min(pipe.max_total_threads_per_threadgroup() / GROUP);
         if simds == 0 || pipe.as_ref().threadExecutionWidth() != GROUP {
             candle_core::bail!("quantized GEMV requires 32-lane SIMD groups")
@@ -239,8 +291,8 @@ impl MetalQuantizedLinear {
             x.dtype(),
             shape,
             Grid::Threadgroups {
-                width: self.n.div_ceil(simds * OUTPUT_ROWS),
-                height: rows.div_ceil(4),
+                width: self.n.div_ceil(simds * channels),
+                height: 1,
                 threads: simds * GROUP,
             },
         )?;
@@ -492,6 +544,52 @@ mod tests {
             }
         }
         device.synchronize()
+    }
+
+    #[test]
+    fn eight_row_matrix_kernels_match_independent_quantized_vectors() -> Result<()> {
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        if !crate::runtime::metal::supports_apple7(&device) {
+            return Ok(());
+        }
+        let k = 512;
+        let fixture = |i: usize, a: usize| ((i * a % 127) as f32 - 63.) / 512.;
+        let x = Tensor::from_vec(
+            (0..8 * k).map(|i| fixture(i, 11)).collect(),
+            (8, k),
+            &device,
+        )?
+        .to_dtype(DType::F16)?;
+        for n in [513, 3073, 16385] {
+            let w = Tensor::from_vec(
+                (0..n * k).map(|i| fixture(i + i / 37, 17)).collect(),
+                (n, k),
+                &device,
+            )?
+            .to_dtype(DType::F16)?;
+            let b = Tensor::from_vec((0..n).map(|i| fixture(i, 31)).collect(), n, &device)?
+                .to_dtype(DType::F16)?;
+            for format in [Quantization::Q8, Quantization::Q4] {
+                let layer =
+                    MetalQuantizedLinear::new(Linear::new(w.clone(), Some(b.clone())), format)?;
+                assert!(layer.batch8_pipeline(&x)?.is_some());
+                let result = layer.forward(&x)?.to_dtype(DType::F32)?;
+                for row in 0..8 {
+                    let single = layer.forward(&x.narrow(0, row, 1)?)?.to_dtype(DType::F32)?;
+                    let error = result
+                        .narrow(0, row, 1)?
+                        .sub(&single)?
+                        .abs()?
+                        .flatten_all()?
+                        .max(0)?
+                        .to_scalar::<f32>()?;
+                    assert!(error <= 0.001, "{format} n={n} row={row} delta={error}");
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

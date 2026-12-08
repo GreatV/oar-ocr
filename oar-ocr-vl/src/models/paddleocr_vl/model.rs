@@ -11,6 +11,8 @@ use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::CudaGraphDrainGuard;
 use crate::runtime::layers::LinearLayer;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use crate::runtime::metal::regions::{self, RegionDecoder};
 pub use crate::runtime::trace::GenerationTrace;
 use crate::runtime::trace::top3;
 use crate::utils::candle_to_ocr_inference;
@@ -227,7 +229,7 @@ impl PaddleOcrVl {
         &self,
         images: &[RgbImage],
         tasks: &[PaddleOcrVlTask],
-        max_new_tokens: usize,
+        options: crate::GenerationOptions,
     ) -> crate::error::BatchResult<String> {
         if images.len() != tasks.len() {
             return Err(Error::invalid_input(
@@ -241,13 +243,25 @@ impl PaddleOcrVl {
         config.min_pixels = 112_896;
         config.max_pixels = 1_003_520;
         Ok(self
-            .generate_tokens_internal(images, tasks, max_new_tokens, None, Some(&config))?
+            .generate_tokens_internal(images, tasks, options, None, Some(&config))?
             .into_iter()
             .map(|tokens| self.decode_tokens_raw(&tokens))
             .collect())
     }
 
+    pub(super) fn continuous_batch_limit(&self, slots: usize) -> Option<usize> {
+        crate::api::recognition::continuous_batch_limit(
+            &self.device,
+            self.preferred_batch_size(),
+            slots,
+        )
+    }
+
     pub(super) fn preferred_batch_size(&self) -> usize {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if self.llm.supports_regions() {
+            return regions::DEFAULT_SLOTS;
+        }
         #[cfg(feature = "cuda")]
         if self.llm.supports_batch_graph() {
             return super::ernie::MAX_CONTINUOUS_SLOTS;
@@ -257,6 +271,10 @@ impl PaddleOcrVl {
 
     /// Image-token count used to form padding-free document-parser batches.
     pub(crate) fn recognition_batch_key(&self, image: &RgbImage) -> Option<u64> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if self.llm.supports_regions() {
+            return Some(0);
+        }
         #[cfg(feature = "cuda")]
         if self.llm.supports_batch_graph() {
             return Some(0);
@@ -328,7 +346,13 @@ impl PaddleOcrVl {
             });
         }
 
-        let results = self.generate_tokens_internal(images, tasks, max_new_tokens, None, None)?;
+        let results = self.generate_tokens_internal(
+            images,
+            tasks,
+            crate::GenerationOptions::new(max_new_tokens),
+            None,
+            None,
+        )?;
         Ok(results
             .into_iter()
             .enumerate()
@@ -358,7 +382,13 @@ impl PaddleOcrVl {
                 ),
             });
         }
-        self.generate_tokens_internal(images, tasks, max_new_tokens, None, None)
+        self.generate_tokens_internal(
+            images,
+            tasks,
+            crate::GenerationOptions::new(max_new_tokens),
+            None,
+            None,
+        )
     }
 
     /// Internal generation implementation supporting batched inference.
@@ -376,7 +406,7 @@ impl PaddleOcrVl {
             .generate_tokens_internal(
                 std::slice::from_ref(image),
                 &[task],
-                max_new_tokens,
+                crate::GenerationOptions::new(max_new_tokens),
                 Some(&mut step_top),
                 None,
             )?
@@ -390,10 +420,11 @@ impl PaddleOcrVl {
         &self,
         images: &[RgbImage],
         tasks: &[PaddleOcrVlTask],
-        max_new_tokens: usize,
+        options: crate::GenerationOptions,
         mut step_top: Option<&mut Vec<[(u32, f32); 3]>>,
         image_config: Option<&PaddleOcrVlImageProcessorConfig>,
     ) -> Result<Vec<Vec<u32>>, Error> {
+        let max_new_tokens = options.max_new_tokens;
         let batch_size = images.len();
 
         let image_inputs = processing::preprocess_tasks(
@@ -445,6 +476,35 @@ impl PaddleOcrVl {
                 capacity,
                 &self.lm_head,
                 |token| token == self.eos_token_id || Some(token) == self.sep_token_id,
+            );
+        }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if batch_size > 1 && step_top.is_none() && self.llm.supports_regions() {
+            let prompts = prompts
+                .into_iter()
+                .zip(tasks)
+                .map(|(p, task)| regions::RegionPrompt {
+                    is_table: matches!(task, PaddleOcrVlTask::Table),
+                    embeddings: p.embeddings,
+                    positions: p.positions,
+                    next_position: p.next_position,
+                    history: Vec::new(),
+                })
+                .collect();
+            let eos = [
+                self.eos_token_id,
+                self.sep_token_id.unwrap_or(self.eos_token_id),
+            ];
+            return regions::generate(
+                &self.llm,
+                &self.lm_head,
+                prompts,
+                options,
+                regions::GreedyRegions {
+                    eos: &eos,
+                    penalty: 1.,
+                    ngram: 0,
+                },
             );
         }
         let mut embeddings = Vec::with_capacity(batch_size);
