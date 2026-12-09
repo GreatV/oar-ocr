@@ -854,11 +854,8 @@ impl DFlashModel {
             .transpose(0, 1)
             .map_err(|e| tensor_err("HunyuanOCR DFlash: transpose target LM head", e))?;
         let files = crate::utils::collect_safetensors(model_dir, "HunyuanOCR DFlash")?;
-        // SAFETY: the checkpoint files remain mapped for the lifetime of the tensors.
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(&files, dtype, device)
-                .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "load safetensors", e))?
-        };
+        let vb = crate::runtime::checkpoint::load_safetensors(&files, dtype, device)
+            .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "load safetensors", e))?;
         let fc = linear_no_bias(
             cfg.hidden_size * cfg.dflash_config.target_layer_ids.len(),
             cfg.hidden_size,

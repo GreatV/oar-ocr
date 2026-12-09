@@ -8,7 +8,7 @@ use crate::runtime::errors::candle_to_ocr_inference;
 use crate::runtime::layers::LinearLayer;
 use crate::{BatchResult, Error, RuntimeConfig};
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{Linear, Module, VarBuilder, linear_no_bias};
+use candle_nn::{Linear, Module, linear_no_bias};
 use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -94,8 +94,7 @@ impl YoutuParsingOmni {
             }
         }
         let files = collect_safetensors(dir, "Youtu-Parsing-Omni")?;
-        // SAFETY: Checkpoint files must remain unchanged while the model is loaded.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, &device) }
+        let vb = crate::runtime::checkpoint::load_safetensors(&files, dtype, &device)
             .map_err(|e| candle_to_ocr_inference("Youtu-Parsing-Omni", "load weights", e))?;
         let text = TextModel::load(&cfg.text_config, vb.pp("model.language_model"), quant)?;
         let vision = VisionModel::load(&cfg.omni_config, vb.pp("model.omni_model"))?;

@@ -94,11 +94,21 @@ impl TrimmableKvCache {
             // graph (which instead pins a fixed buffer up front via
             // `initialize_storage`), so a short document should not reserve
             // e.g. 16K tokens of K/V per layer on its first token.
+            let capacity = required;
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            let capacity = if new_len > 1 && k_new.device().is_metal() {
+                // Let the first decode append directly to the prefill storage.
+                required
+                    .saturating_add(128)
+                    .min(self.configured_capacity.max(required))
+            } else {
+                capacity
+            };
             let mut shape = k_new.dims().to_vec();
-            shape[self.cat_dim] = required;
+            shape[self.cat_dim] = capacity;
             let mut v_shape = v_new.dims().to_vec();
-            v_shape[self.cat_dim] = required;
-            self.capacity = required;
+            v_shape[self.cat_dim] = capacity;
+            self.capacity = capacity;
             self.storage = Some((
                 Tensor::zeros(shape.as_slice(), k_new.dtype(), k_new.device())?,
                 Tensor::zeros(v_shape.as_slice(), v_new.dtype(), v_new.device())?,

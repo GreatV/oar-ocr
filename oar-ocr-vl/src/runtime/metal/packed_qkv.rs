@@ -513,4 +513,57 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn prefill_headroom_supports_first_decode_trim_gather_and_reset() -> Result<()> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        if !supports_apple7(&dev) {
+            return Ok(());
+        }
+        let dim = 64;
+        let prompt = Tensor::arange(0u32, (4 * dim) as u32, &dev)?
+            .reshape((1, 1, 4, dim))?
+            .to_dtype(DType::F16)?;
+        let mut cache = TrimmableKvCache::new(2, 6);
+        cache.append(&prompt, &prompt)?;
+        assert_eq!(cache.current_seq_len(), 4);
+        assert_eq!(cache.storage_capacity(), 6);
+        let (k, v) = cache.storage().unwrap();
+        let cos = Tensor::ones((1, 1, 1, dim), DType::F16, &dev)?;
+        let sin = cos.zeros_like()?;
+        let rotary = PackedRotary {
+            heads: 1,
+            kv_heads: 1,
+            dim,
+            cos: &cos,
+            sin: &sin,
+            norms: None,
+            interleaved: false,
+        };
+        let w = Tensor::zeros((3 * dim, dim), DType::F16, &dev)?;
+        let projection = ParallelLinear::from_fused(candle_nn::Linear::new(w, None), [dim; 3]);
+        let x = cos.reshape((1, 1, dim))?;
+        let (_, keys, _) = rotary
+            .eager(&mut cache, &projection, &x)?
+            .expect("decode should append in place");
+        assert_eq!(float_bits(&keys.narrow(2, 0, 4)?)?, float_bits(&prompt)?);
+        cache.trim_to(4)?;
+        cache.keep_indices(&[3, 1])?;
+        assert_eq!(
+            float_bits(&cache.k().unwrap().narrow(2, 0, 1)?)?,
+            float_bits(&prompt.narrow(2, 3, 1)?)?
+        );
+        cache.reset();
+        assert_eq!(cache.current_seq_len(), 0);
+        let (after_k, after_v) = cache.storage().unwrap();
+        assert_eq!((k.id(), v.id()), (after_k.id(), after_v.id()));
+        for (limit, length, expected) in [(2, 4, 4), (256, 1, 1)] {
+            let mut capped = TrimmableKvCache::new(2, limit);
+            let t = prompt.narrow(2, 0, length)?.contiguous()?;
+            capped.append(&t, &t)?;
+            assert_eq!(capped.storage_capacity(), expected);
+        }
+        Ok(())
+    }
 }

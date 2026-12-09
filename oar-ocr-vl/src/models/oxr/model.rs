@@ -169,9 +169,8 @@ impl Oxr {
         }
         let (device, dtype, quant) = runtime.resolve_all();
         let files = collect_safetensors(dir, "OXR")?;
-        // SAFETY: checkpoint files must remain unchanged while the model is alive.
-        let vb = unsafe { candle_nn::VarBuilder::from_mmaped_safetensors(&files, dtype, &device) }
-            .map_err(infer)?;
+        let vb =
+            crate::runtime::checkpoint::load_safetensors(&files, dtype, &device).map_err(infer)?;
         let vision = ImageEncoder::load(&config, vb.clone())?;
         let text = SdarModel::load(&config.llm_config.decoder, vb.pp("llm"), dtype, quant)?;
         #[cfg(feature = "cuda")]

@@ -236,8 +236,7 @@ impl Ptp2Draft {
     ) -> Result<Self, Error> {
         let c = &cfg.transformer_layer_config;
         let files = crate::runtime::checkpoint::collect_safetensors(dir, MODEL_NAME)?;
-        // SAFETY: the memory-mapped weight files must not change while the model is alive.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, device) }
+        let vb = crate::runtime::checkpoint::load_safetensors(&files, dtype, device)
             .map_err(err("load safetensors"))?;
         let aux = cfg.aux_hidden_state_layer_ids.len();
         let target_hidden = cfg.target_hidden_size.unwrap_or(c.hidden_size);

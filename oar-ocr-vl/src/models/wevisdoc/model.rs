@@ -23,7 +23,7 @@ use crate::runtime::sampling::{
     GenerationConfig, select_greedy_rows, select_greedy_token as select_greedy,
 };
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{Linear, Module, VarBuilder};
+use candle_nn::{Linear, Module};
 use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -103,11 +103,8 @@ impl WeVisDoc {
         let tokenizer_eos = require_token_id(&tokenizer, "<|im_end|>", None)?;
 
         let weight_files = collect_safetensors(model_dir, MODEL_NAME)?;
-        // SAFETY: The model files must remain unchanged while their mmap is in use.
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(&weight_files, dtype, &device)
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load safetensors", e))?
-        };
+        let vb = crate::runtime::checkpoint::load_safetensors(&weight_files, dtype, &device)
+            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load safetensors", e))?;
         let text =
             Qwen3VlTextModel::load(&cfg.text_config, vb.pp("model").pp("language_model"), quant)?;
         let vision = Qwen3VlVisionModel::load(&cfg.vision_config, vb.pp("model").pp("visual"))?;

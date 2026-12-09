@@ -20,7 +20,7 @@ use crate::runtime::layers::LinearLayer;
 pub(crate) use crate::runtime::sampling::select_greedy_token;
 use crate::runtime::trace::top3;
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{Linear, Module, VarBuilder};
+use candle_nn::{Linear, Module};
 use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -143,11 +143,8 @@ impl<C: CheckpointConfig> Qwen35Vlm<C> {
         let tokenizer_eos = token("<|im_end|>", None)?;
 
         let weight_files = crate::runtime::checkpoint::collect_safetensors(model_dir, model_name)?;
-        // SAFETY: The model files must remain unchanged while their mmap is in use.
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(&weight_files, dtype, &device)
-                .map_err(|e| candle_to_ocr_inference(model_name, "load safetensors", e))?
-        };
+        let vb = crate::runtime::checkpoint::load_safetensors(&weight_files, dtype, &device)
+            .map_err(|e| candle_to_ocr_inference(model_name, "load safetensors", e))?;
         let text = Qwen35TextModel::load(
             cfg.text(),
             model_name,

@@ -72,9 +72,7 @@ pub(super) fn load_weights(
             dir.display()
         )));
     }
-    // SAFETY: the checkpoint files must remain unchanged while the model uses the mapping.
-    unsafe { VarBuilder::from_mmaped_safetensors(&[weights], dtype, device) }
-        .infer("map safetensors")
+    crate::runtime::checkpoint::load_safetensors(&[weights], dtype, device).infer("map safetensors")
 }
 
 pub(super) fn clip_bbox(bbox: &mut [f32; 4], image: &RgbImage) {

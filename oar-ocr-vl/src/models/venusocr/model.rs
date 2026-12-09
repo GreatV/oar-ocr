@@ -13,7 +13,7 @@ use crate::runtime::decoder_graph::CudaGraphDrainGuard;
 use crate::runtime::errors::candle_to_ocr_inference;
 use crate::runtime::layers::LinearLayer;
 use candle_core::{DType, Device, Tensor};
-use candle_nn::{Linear, Module, VarBuilder, linear_no_bias};
+use candle_nn::{Linear, Module, linear_no_bias};
 use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -98,8 +98,7 @@ impl VenusOcr {
             }
         }
         let files = crate::runtime::checkpoint::collect_safetensors(model_dir, MODEL_NAME)?;
-        // SAFETY: the memory-mapped weight files must not change while the model is alive.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, &device) }
+        let vb = crate::runtime::checkpoint::load_safetensors(&files, dtype, &device)
             .map_err(err("load safetensors"))?;
         let model = vb.pp("model");
         let text = Qwen2VlTextModel::load(&cfg.text(), model.pp("language_model"), quant)?;

@@ -437,8 +437,7 @@ impl Draft {
         cfg.validate(vocab, hidden, target.num_layers())
             .map_err(|message| Error::config(format!("{NAME}: {message}")))?;
         let paths = collect_safetensors(dir, NAME)?;
-        // SAFETY: The draft files must remain unchanged while the parser is alive.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&paths, dtype, device)? };
+        let vb = crate::runtime::checkpoint::load_safetensors(&paths, dtype, device)?;
         let selector = vb.pp("candidate_selector");
         let (rank, targets) = (
             cfg.dflash_config.selector_rank,
