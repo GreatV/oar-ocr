@@ -87,9 +87,9 @@ Enables the NVIDIA CUDA execution provider. It is intended for supported Linux a
 cargo add oar-ocr --features cuda
 ```
 
-The CUDA provider supports device selection, a GPU memory limit, arena growth strategy, cuDNN convolution algorithm selection, and maximum-workspace control through `OrtExecutionProvider::CUDA`. `OrtSessionConfig::with_cuda_config` (`OrtCudaConfig`) exposes additional options—TF32 (`use_tf32`), NHWC layout preference (`prefer_nhwc`), conv+bias fusion (`fuse_conv_bias`), CUDA graphs (`cuda_graph`), 1D convolution padding (`conv1d_pad_to_nc1d`), and strict `SkipLayerNorm` mode—without changing that provider variant's shape.
+The CUDA provider supports device selection, a GPU memory limit, arena growth strategy, cuDNN convolution algorithm selection, and maximum-workspace control through `OrtExecutionProvider::CUDA`. `OrtSessionConfig::with_cuda_config` (`OrtCudaConfig`) exposes additional options—TF32 (`use_tf32`), NHWC layout preference (`prefer_nhwc`), conv+bias fusion (`fuse_conv_bias`), 1D convolution padding (`conv1d_pad_to_nc1d`), and strict `SkipLayerNorm` mode—without changing that provider variant's shape.
 
-Every ONNX Runtime session keeps its own CUDA memory arena, and arenas do not return memory to the device on their own. `OrtSessionConfig::with_arena_shrinkage(true)` releases idle arena memory after each run, at a small per-run cost. `OARStructureBuilder` enables it by default on CUDA (unless `cuda_graph` is enabled) because its many resident models would otherwise reach about 19 GB on a multi-page PDF (about 9 GB with shrinkage). Pass `with_arena_shrinkage(false)` to opt out.
+Every ONNX Runtime session keeps its own CUDA memory arena, and arenas do not return memory to the device on their own. `OrtSessionConfig::with_arena_shrinkage(true)` releases idle arena memory after each run, at a small per-run cost. `OARStructureBuilder` enables it by default on CUDA because its many resident models would otherwise reach about 19 GB on a multi-page PDF (about 9 GB with shrinkage). Pass `with_arena_shrinkage(false)` to opt out.
 
 ### `tensorrt`
 
@@ -101,7 +101,7 @@ TensorRT can fall back directly to CPU. For the usual TensorRT to CUDA to CPU pr
 cargo add oar-ocr --features tensorrt,cuda
 ```
 
-`OrtExecutionProvider::TensorRT` exposes workspace, FP16, timing-cache, engine-cache, and embedded-engine context options. `OrtSessionConfig::with_tensorrt_config` (`OrtTensorRTConfig`) adds BF16/INT8 precision, CUDA graphs, context memory sharing, FP32 `LayerNormalization` fallback, builder heuristics and optimization level, sparsity, auxiliary streams, dynamic optimization profile shapes (`profile_min_shapes`/`profile_opt_shapes`/`profile_max_shapes`), hardware-compatible engines, and EP-context embed mode without changing that provider variant's shape.
+`OrtExecutionProvider::TensorRT` exposes workspace, FP16, timing-cache, engine-cache, and embedded-engine context options. `OrtSessionConfig::with_tensorrt_config` (`OrtTensorRTConfig`) adds BF16/INT8 precision, context memory sharing, FP32 `LayerNormalization` fallback, builder heuristics and optimization level, sparsity, auxiliary streams, dynamic optimization profile shapes (`profile_min_shapes`/`profile_opt_shapes`/`profile_max_shapes`), hardware-compatible engines, and EP-context embed mode without changing that provider variant's shape.
 
 ### `directml`
 

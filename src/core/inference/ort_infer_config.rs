@@ -192,9 +192,6 @@ impl OrtInfer {
                         if let Some(enable) = cuda_cfg.fuse_conv_bias {
                             cuda_provider = cuda_provider.with_fuse_conv_bias(enable);
                         }
-                        if let Some(enable) = cuda_cfg.cuda_graph {
-                            cuda_provider = cuda_provider.with_cuda_graph(enable);
-                        }
                         if let Some(enable) = cuda_cfg.conv1d_pad_to_nc1d {
                             cuda_provider = cuda_provider.with_conv1d_pad_to_nc1d(enable);
                         }
@@ -259,9 +256,6 @@ impl OrtInfer {
                         }
                         if let Some(enable) = trt_cfg.int8_enable {
                             trt_provider = trt_provider.with_int8(enable);
-                        }
-                        if let Some(enable) = trt_cfg.cuda_graph {
-                            trt_provider = trt_provider.with_cuda_graph(enable);
                         }
                         if let Some(enable) = trt_cfg.context_memory_sharing {
                             trt_provider = trt_provider.with_context_memory_sharing(enable);
@@ -451,7 +445,6 @@ mod tests {
             .with_tf32(true)
             .with_prefer_nhwc(true)
             .with_fuse_conv_bias(true)
-            .with_cuda_graph(false)
             .with_conv1d_pad_to_nc1d(true)
             .with_skip_layer_norm_strict_mode(false);
         let ep = OrtExecutionProvider::CUDA {
@@ -489,7 +482,6 @@ mod tests {
             .with_tf32(true)
             .with_prefer_nhwc(true)
             .with_fuse_conv_bias(true)
-            .with_cuda_graph(false)
             .with_conv1d_pad_to_nc1d(true)
             .with_skip_layer_norm_strict_mode(false);
         OrtInfer::probe_execution_provider_with_configs(&ep, Some(&cuda_cfg), None, None)
@@ -502,7 +494,6 @@ mod tests {
         let trt_cfg = OrtTensorRTConfig::default()
             .with_bf16(true)
             .with_int8(false)
-            .with_cuda_graph(true)
             .with_context_memory_sharing(true)
             .with_layer_norm_fp32_fallback(true)
             .with_build_heuristics(true)

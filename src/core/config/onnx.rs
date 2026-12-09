@@ -111,9 +111,6 @@ pub struct OrtCudaConfig {
     pub prefer_nhwc: Option<bool>,
     /// Fuse convolution and bias addition where supported.
     pub fuse_conv_bias: Option<bool>,
-    /// Enable ONNX Runtime CUDA Graph capture and replay for fixed-shape
-    /// sessions.
-    pub cuda_graph: Option<bool>,
     /// Pad 1D convolutions to `[N, C, 1, D]` for cuDNN compatibility.
     pub conv1d_pad_to_nc1d: Option<bool>,
     /// Enable strict mode for fused `SkipLayerNorm` nodes (trades performance
@@ -137,12 +134,6 @@ impl OrtCudaConfig {
     /// Enables or disables convolution+bias fusion.
     pub fn with_fuse_conv_bias(mut self, enable: bool) -> Self {
         self.fuse_conv_bias = Some(enable);
-        self
-    }
-
-    /// Enables or disables ONNX Runtime CUDA Graph capture and replay.
-    pub fn with_cuda_graph(mut self, enable: bool) -> Self {
-        self.cuda_graph = Some(enable);
         self
     }
 
@@ -171,8 +162,6 @@ pub struct OrtTensorRTConfig {
     pub bf16_enable: Option<bool>,
     /// Enable INT8 precision in TensorRT engines.
     pub int8_enable: Option<bool>,
-    /// Enable TensorRT CUDA Graph capture and replay.
-    pub cuda_graph: Option<bool>,
     /// Share execution-context memory across TensorRT subgraphs.
     pub context_memory_sharing: Option<bool>,
     /// Keep `LayerNormalization` nodes in FP32 when FP16/BF16 is enabled.
@@ -210,12 +199,6 @@ impl OrtTensorRTConfig {
     /// Enables or disables INT8 precision in TensorRT engines.
     pub fn with_int8(mut self, enable: bool) -> Self {
         self.int8_enable = Some(enable);
-        self
-    }
-
-    /// Enables or disables TensorRT CUDA Graph capture and replay.
-    pub fn with_cuda_graph(mut self, enable: bool) -> Self {
-        self.cuda_graph = Some(enable);
         self
     }
 
@@ -1058,13 +1041,11 @@ mod tests {
             .with_tf32(true)
             .with_prefer_nhwc(true)
             .with_fuse_conv_bias(true)
-            .with_cuda_graph(false)
             .with_conv1d_pad_to_nc1d(true)
             .with_skip_layer_norm_strict_mode(false);
         let trt = OrtTensorRTConfig::default()
             .with_bf16(true)
             .with_int8(false)
-            .with_cuda_graph(true)
             .with_context_memory_sharing(true)
             .with_layer_norm_fp32_fallback(true)
             .with_build_heuristics(true)
