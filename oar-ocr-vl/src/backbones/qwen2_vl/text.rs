@@ -516,6 +516,7 @@ impl crate::runtime::metal::regions::RegionDecoder for Qwen2VlTextModel {
             embeds,
             &self.layers,
             &self.norm,
+            crate::runtime::metal::norm_add::NextNorm::Standalone,
             |l| (&l.input_layernorm, &l.post_attention_layernorm, &l.mlp),
             |i, layer, normed| {
                 let attn = &layer.self_attn;

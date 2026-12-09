@@ -303,6 +303,16 @@ impl AdditiveRmsNorm {
         })
     }
 
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn residual(&self, x: &Tensor, delta: &Tensor) -> Result<(Tensor, Tensor), Error> {
+        if let Some(pair) = super::metal::additive_norm(x, Some(delta), &self.scale, self.eps)? {
+            return Ok(pair);
+        }
+        let sum = (x + delta)?;
+        let out = self.forward(&sum)?;
+        Ok((sum, out))
+    }
+
     fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
         #[cfg(feature = "cuda")]
         if xs.device().is_cuda() {
@@ -314,6 +324,14 @@ impl AdditiveRmsNorm {
                 },
             )?);
         }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some((_, out)) = super::metal::additive_norm(xs, None, &self.scale, self.eps)? {
+            return Ok(out);
+        }
+        self.forward_reference(xs)
+    }
+
+    fn forward_reference(&self, xs: &Tensor) -> Result<Tensor, Error> {
         let dtype = xs.dtype();
         let xs = xs
             .to_dtype(DType::F32)
@@ -342,7 +360,7 @@ struct GatedDeltaNet {
     decode_conv_weight: Tensor,
     dt_bias: Tensor,
     neg_a: Tensor,
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
     gate_params: Tensor,
     norm: RmsNorm,
     out_proj: LinearLayer,
@@ -531,7 +549,7 @@ impl GatedDeltaNet {
         Ok(Self {
             in_proj,
             decode_conv_weight,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
             gate_params: Tensor::stack(&[&dt_bias, &neg_a], 0)?,
             dt_bias,
             neg_a,
@@ -609,8 +627,7 @@ impl GatedDeltaNet {
                 let joined = Tensor::cat(&[state, mixed], 2).map_err(|e| {
                     candle_to_ocr_inference(self.model_name, "join GDN convolution context", e)
                 })?;
-                let output = joined
-                    .narrow(2, 1, self.conv_kernel_size - 1 + seq_len)
+                let output = conv_state_tail(&joined, self.conv_kernel_size - 1 + seq_len)
                     .and_then(|context| {
                         depthwise_causal_conv(
                             &context,
@@ -706,6 +723,39 @@ impl GatedDeltaNet {
         self.out_proj.forward(&out)
     }
 
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn forward_metal(&self, hidden: &Tensor) -> Result<Tensor, Error> {
+        use super::gated_delta::metal;
+        let proj = self.in_proj.forward_packed(hidden)?;
+        let (batch, seq, _) = proj.dims3()?;
+        let channels = self.decode_conv_weight.dim(1)?;
+        let previous = self.conv_state.borrow().clone();
+        let mixed = if seq == 1
+            && let Some(state) = previous
+            && state.dims3()? == (batch, channels, self.conv_kernel_size)
+        {
+            metal::conv_step(&state, &proj, &self.decode_conv_weight)?
+        } else {
+            let mixed = proj.narrow(2, 0, channels)?.transpose(1, 2)?.contiguous()?;
+            self.causal_conv(&mixed)?.transpose(1, 2)?.contiguous()?
+        };
+        let shape = (batch, self.num_value_heads, 128, 128);
+        let mut slot = self.recurrent_state.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(Tensor::zeros(shape, DType::F32, hidden.device())?);
+        }
+        let state = slot.as_ref().expect("initialized recurrent state");
+        if state.dims4()? != shape {
+            return Err(Error::invalid_input(
+                "GDN batch size changed with active cache",
+            ));
+        }
+        let core = metal::tiled(state, &mixed, &proj, &self.gate_params, self.num_key_heads)?;
+        Ok(self
+            .out_proj
+            .forward(&metal::norm_gate(&core, &proj, &self.norm)?)?)
+    }
+
     fn forward(&self, hidden_states: &Tensor) -> Result<Tensor, Error> {
         #[cfg(feature = "cuda")]
         if hidden_states.device().is_cuda()
@@ -716,6 +766,14 @@ impl GatedDeltaNet {
             return self
                 .forward_tiled(hidden_states)
                 .map_err(|e| candle_to_ocr_inference(self.model_name, "tiled Gated DeltaNet", e));
+        }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if super::metal::supports(hidden_states)
+            && self.key_head_dim == 128
+            && self.value_head_dim == 128
+            && (1..=8).contains(&self.conv_kernel_size)
+        {
+            return self.forward_metal(hidden_states);
         }
         self.forward_general(hidden_states)
     }
@@ -1014,6 +1072,38 @@ impl FullAttention {
         let (_, seq_len, _) = hidden_states
             .dims3()
             .map_err(|e| candle_to_ocr_inference(self.model_name, "attention input", e))?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if hidden_states.device().is_metal() && seq_len == 1 {
+            let rotary = super::metal::GatedRotary {
+                heads: self.num_heads,
+                kv_heads: self.num_kv_heads,
+                dim: self.head_dim,
+                scales: [&self.q_norm.scale, &self.k_norm.scale],
+                eps: self.q_norm.eps as f32,
+            };
+            if let Some((q, k, v, packed)) = rotary.append(
+                hidden_states,
+                &self.qkv_proj,
+                &mut self.kv_cache.borrow_mut(),
+                cos,
+                sin,
+            )? {
+                let ctx = self.attend(&q, &k, &v, 1)?;
+                return Ok(self
+                    .o_proj
+                    .forward(&super::metal::output_gate(&ctx, &packed)?)?);
+            }
+        }
+        self.forward_eager(hidden_states, cos, sin, seq_len)
+    }
+
+    fn forward_eager(
+        &self,
+        hidden_states: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        seq_len: usize,
+    ) -> Result<Tensor, Error> {
         let (q, k, v, gate) = self.project_qkv_gate(hidden_states, cos, sin)?;
         let (k, v) = self
             .kv_cache
@@ -1021,22 +1111,29 @@ impl FullAttention {
             .append(&k, &v)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "attention KV cache", e))?;
 
-        let output = match flash_attention(&q, &k, &v, self.scaling, seq_len > 1)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "flash attention", e))?
-        {
-            Some(output) => output,
-            None => scaled_dot_product_attention_gqa(
-                &q,
-                &k,
-                &v,
-                None,
-                self.scaling,
-                true,
-                self.num_kv_groups,
-            )
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "grouped-query attention", e))?,
-        };
-        self.project_output(&output, &gate)
+        self.project_output(&self.attend(&q, &k, &v, seq_len)?, &gate)
+    }
+
+    fn attend(&self, q: &Tensor, k: &Tensor, v: &Tensor, seq_len: usize) -> Result<Tensor, Error> {
+        Ok(
+            match flash_attention(q, k, v, self.scaling, seq_len > 1)
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "flash attention", e))?
+            {
+                Some(output) => output,
+                None => scaled_dot_product_attention_gqa(
+                    q,
+                    k,
+                    v,
+                    None,
+                    self.scaling,
+                    true,
+                    self.num_kv_groups,
+                )
+                .map_err(|e| {
+                    candle_to_ocr_inference(self.model_name, "grouped-query attention", e)
+                })?,
+            },
+        )
     }
 
     fn clear_cache(&self) {
@@ -1256,6 +1353,10 @@ impl DecoderLayer {
         {
             return Ok(pair);
         }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if x.device().is_metal() {
+            return norm.residual(x, delta);
+        }
         let residual = (x + delta)?;
         let normalized = norm.forward(&residual)?;
         Ok((residual, normalized))
@@ -1264,14 +1365,25 @@ impl DecoderLayer {
     fn forward(&self, hidden_states: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, Error> {
         let residual = hidden_states.clone();
         let normalized = self.input_layernorm.forward(hidden_states)?;
-        let mixed = match &self.mixer {
-            TokenMixer::Linear(layer) => layer.forward(&normalized)?,
-            TokenMixer::Full(layer) => layer.forward(&normalized, cos, sin)?,
-        };
-        let (residual, hidden_states) = self.residual_norm(&residual, &mixed)?;
-        let hidden_states = self.mlp.forward(&hidden_states)?;
-        (&residual + &hidden_states)
+        let (sum, delta) = self.forward_normalized(&residual, &normalized, cos, sin)?;
+        (&sum + &delta)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "decoder MLP residual", e))
+    }
+
+    fn forward_normalized(
+        &self,
+        residual: &Tensor,
+        normalized: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<(Tensor, Tensor), Error> {
+        let mixed = match &self.mixer {
+            TokenMixer::Linear(layer) => layer.forward(normalized)?,
+            TokenMixer::Full(layer) => layer.forward(normalized, cos, sin)?,
+        };
+        let (residual, hidden_states) = self.residual_norm(residual, &mixed)?;
+        let hidden_states = self.mlp.forward(&hidden_states)?;
+        Ok((residual, hidden_states))
     }
 
     fn clear_cache(&self) {
@@ -1501,6 +1613,21 @@ impl Qwen35TextModel {
         let (cos, sin) = self
             .rotary_emb
             .forward(position_ids, inputs_embeds.dtype())?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if crate::runtime::metal::compact_half_rows(inputs_embeds) {
+            let mut residual = inputs_embeds.clone();
+            let norm = |i| {
+                self.layers
+                    .get(i)
+                    .map_or(&self.norm, |l: &DecoderLayer| &l.input_layernorm)
+            };
+            let mut normalized = norm(0).forward(&residual)?;
+            for (i, layer) in self.layers.iter().enumerate() {
+                let (sum, delta) = layer.forward_normalized(&residual, &normalized, &cos, &sin)?;
+                (residual, normalized) = norm(i + 1).residual(&sum, &delta)?;
+            }
+            return Ok(normalized);
+        }
         let mut hidden_states = inputs_embeds.clone();
         for layer in &self.layers {
             hidden_states = layer.forward(&hidden_states, &cos, &sin)?;
@@ -2050,6 +2177,56 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_additive_norm_matches_eager_rounding() -> Result<(), Error> {
+        use crate::runtime::metal::float_bits;
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        for dtype in [DType::F16, DType::BF16] {
+            for dim in [64, 128, 1024, 2048, 4096] {
+                let fixture = |n, step| {
+                    let values = (0..n)
+                        .map(|i| ((i * step % 1009) as f32 - 504.) / 137.)
+                        .collect();
+                    Tensor::from_vec(values, n, &device)?.to_dtype(dtype)
+                };
+                let scale = (fixture(dim, 313)?.to_dtype(DType::F32)?.affine(0.003, 1.))?;
+                let norm = AdditiveRmsNorm {
+                    scale,
+                    eps: 1e-6,
+                    model_name: "test",
+                };
+                let x = fixture(64 * dim, 83)?.reshape((64, dim))?;
+                let d = fixture(64 * dim, 127)?.reshape((64, dim))?;
+                for rows in (1..=8).chain([64]) {
+                    let x = x.narrow(0, 0, rows)?;
+                    let d = d.narrow(0, 0, rows)?;
+                    let exact = |a: &Tensor, b: &Tensor| -> Result<(), Error> {
+                        assert_eq!(
+                            float_bits(a)?
+                                .iter()
+                                .zip(float_bits(b)?)
+                                .position(|(a, b)| *a != b),
+                            None,
+                            "{dtype:?} dim={dim} rows={rows}"
+                        );
+                        Ok(())
+                    };
+                    exact(&norm.forward(&x)?, &norm.forward_reference(&x)?)?;
+                    if rows <= 8 {
+                        let (sum, out) = norm.residual(&x, &d)?;
+                        let eager = (&x + &d)?;
+                        exact(&sum, &eager)?;
+                        exact(&out, &norm.forward_reference(&eager)?)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn additive_norm_preserves_f32_offset() -> Result<(), Error> {
         let dev = &Device::Cpu;
@@ -2164,6 +2341,125 @@ mod tests {
                     state_delta <= tol,
                     "GDN state {seq}/{dtype:?}: delta {state_delta} > {tol}"
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn packed_metal_gdn_matches_general_across_state_updates() -> Result<(), Error> {
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let mut cfg = tiny_graph_config();
+        cfg.linear_num_key_heads = 1;
+        cfg.linear_key_head_dim = 128;
+        cfg.linear_value_head_dim = 128;
+        cfg.linear_conv_kernel_dim = 4;
+        let weights = tiny_graph_tensors(&cfg, &device);
+        for dtype in [DType::F16, DType::BF16] {
+            let vb = VarBuilder::from_tensors(weights.clone(), dtype, &device)
+                .pp("layers.0.linear_attn");
+            for quant in [
+                crate::Quantization::None,
+                crate::Quantization::Q8,
+                crate::Quantization::Q4,
+            ] {
+                let fast = GatedDeltaNet::load(&cfg, "test", vb.clone(), quant)?;
+                let general = GatedDeltaNet::load(&cfg, "test", vb.clone(), quant)?;
+                for seq in [8, 1, 1, 3, 1] {
+                    let x = Tensor::arange(0u32, (2 * seq * cfg.hidden_size) as u32, &device)?
+                        .to_dtype(DType::F32)?
+                        .affine(0.001, -0.2)?
+                        .to_dtype(dtype)?
+                        .reshape((2, seq, cfg.hidden_size))?;
+                    let out = fast.forward(&x)?;
+                    let expected = general.forward_general(&x)?;
+                    for (name, a, b) in [
+                        ("output", out, expected),
+                        (
+                            "recurrence",
+                            fast.recurrent_state.borrow().clone().unwrap(),
+                            general.recurrent_state.borrow().clone().unwrap(),
+                        ),
+                        (
+                            "conv",
+                            fast.conv_state.borrow().clone().unwrap(),
+                            general.conv_state.borrow().clone().unwrap(),
+                        ),
+                    ] {
+                        let diff = (a.to_dtype(DType::F32)? - b.to_dtype(DType::F32)?)?
+                            .abs()?
+                            .max_all()?
+                            .to_scalar::<f32>()?;
+                        assert!(
+                            diff <= if name == "conv" { 0. } else { 1e-3 },
+                            "{dtype:?}/{quant} seq={seq} {name} error {diff}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn packed_metal_full_attention_matches_eager_decode() -> Result<(), Error> {
+        use crate::runtime::metal::float_bits;
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        for dim in [64, 128] {
+            let mut cfg = tiny_graph_config();
+            cfg.head_dim = dim;
+            let weights = tiny_graph_tensors(&cfg, &device);
+            for dtype in [DType::F16, DType::BF16] {
+                let vb = VarBuilder::from_tensors(weights.clone(), dtype, &device)
+                    .pp("layers.1.self_attn");
+                for quant in [
+                    crate::Quantization::None,
+                    crate::Quantization::Q8,
+                    crate::Quantization::Q4,
+                ] {
+                    let fast = FullAttention::load(&cfg, "test", vb.clone(), quant)?;
+                    let eager = FullAttention::load(&cfg, "test", vb.clone(), quant)?;
+                    for seq in [3, 1, 1] {
+                        let fixture = |width| {
+                            Tensor::arange(0u32, (seq * width) as u32, &device)?
+                                .to_dtype(DType::F32)?
+                                .affine(0.013, -0.6)?
+                                .reshape((1, seq, width))
+                        };
+                        let angles = fixture(dim / 2)?;
+                        let cos = angles.cos()?.to_dtype(dtype)?;
+                        let sin = angles.sin()?.to_dtype(dtype)?;
+                        let x = fixture(cfg.hidden_size)?.to_dtype(dtype)?;
+                        let out = fast.forward(&x, &cos, &sin)?;
+                        let expected = eager.forward_eager(&x, &cos, &sin, seq)?;
+                        for (a, b) in [
+                            (out, expected),
+                            (
+                                fast.kv_cache.borrow().k().unwrap().clone(),
+                                eager.kv_cache.borrow().k().unwrap().clone(),
+                            ),
+                            (
+                                fast.kv_cache.borrow().v().unwrap().clone(),
+                                eager.kv_cache.borrow().v().unwrap().clone(),
+                            ),
+                        ] {
+                            assert_eq!(
+                                float_bits(&a)?
+                                    .iter()
+                                    .zip(float_bits(&b)?)
+                                    .position(|(a, b)| *a != b),
+                                None,
+                                "{dim}/{dtype:?}/{quant} seq={seq}"
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(())

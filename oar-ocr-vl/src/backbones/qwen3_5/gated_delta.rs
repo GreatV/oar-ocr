@@ -8,6 +8,8 @@
 
 #[cfg(feature = "cuda")]
 pub(super) mod cuda;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(super) mod metal;
 
 #[cfg(feature = "cuda")]
 use crate::runtime::cuda::CUDA_KERNEL_MODULE;
@@ -263,12 +265,7 @@ impl CustomOp3 for GatedDeltaRule {
             (false, DType::BF16) => "gd_general_bf16",
             (_, dtype) => candle_core::bail!("gated delta rule does not support {dtype:?} QKV"),
         };
-        let pipeline = load_pipeline(
-            qkv.device(),
-            file!(),
-            include_str!("gated_delta.metal"),
-            name,
-        )?;
+        let pipeline = load_pipeline(qkv.device(), metal::LIBRARY.0, metal::LIBRARY.1, name)?;
         let params: [u32; 4] = [
             self.batch.try_into()?,
             self.sequence.try_into()?,
