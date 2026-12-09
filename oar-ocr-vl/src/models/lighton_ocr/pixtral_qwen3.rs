@@ -576,19 +576,12 @@ impl PixtralQwen3 {
         let image_tokens = (rows / self.merge) * (cols / self.merge);
         let ids = self
             .tokenizer
-            .encode(Self::prompt(instruction, image_tokens), false)
+            .encode(Self::prompt(instruction, 1), false)
             .map_err(|e| {
                 Error::invalid_input(format!("{MODEL_NAME}: tokenizer encode failed: {e}"))
             })?
             .get_ids()
             .to_vec();
-        let len = ids.len();
-        if len.saturating_add(max_new_tokens) > self.max_positions {
-            return Err(Error::invalid_input(format!(
-                "{MODEL_NAME}: prompt ({len}) plus max_new_tokens ({max_new_tokens}) exceeds the context of {}",
-                self.max_positions
-            )));
-        }
         let start = ids
             .iter()
             .position(|&id| id == self.image_token_id)
@@ -597,14 +590,25 @@ impl PixtralQwen3 {
                     .iter()
                     .take_while(|&&id| id == self.image_token_id)
                     .count()
-                    == image_tokens
+                    == 1
             })
             .ok_or_else(|| {
                 Error::invalid_input(format!(
                     "{MODEL_NAME}: prompt does not hold {image_tokens} image tokens"
                 ))
             })?;
-        let token_ids = Tensor::new(ids.as_slice(), &self.device)
+        let suffix_len = ids.len() - start - 1;
+        let len = start + image_tokens + suffix_len;
+        if len.saturating_add(max_new_tokens) > self.max_positions {
+            return Err(Error::invalid_input(format!(
+                "{MODEL_NAME}: prompt ({len}) plus max_new_tokens ({max_new_tokens}) exceeds the context of {}",
+                self.max_positions
+            )));
+        }
+        let mut text_ids = Vec::with_capacity(start + suffix_len);
+        text_ids.extend_from_slice(&ids[..start]);
+        text_ids.extend_from_slice(&ids[start + 1..]);
+        let token_ids = Tensor::new(text_ids.as_slice(), &self.device)
             .and_then(|t| t.unsqueeze(0))
             .map_err(err("prompt ids"))?;
         let embeds = self.text.embed(&token_ids)?;
@@ -616,9 +620,7 @@ impl PixtralQwen3 {
             &[
                 &embeds.narrow(1, 0, start).map_err(err("prefix"))?,
                 &image_embeds,
-                &embeds
-                    .narrow(1, start + image_tokens, len - start - image_tokens)
-                    .map_err(err("suffix"))?,
+                &embeds.narrow(1, start, suffix_len).map_err(err("suffix"))?,
             ],
             1,
         )

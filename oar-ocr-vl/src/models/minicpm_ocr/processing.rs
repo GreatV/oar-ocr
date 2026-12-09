@@ -43,7 +43,30 @@ impl MiniCpmOcrImageInputs {
     /// The text that replaces the image placeholder, including the
     /// `<image_id>0</image_id>` prefix the processor adds by default.
     pub fn placeholder(&self, use_image_id: bool) -> String {
-        let pads = |count: usize| "<|image_pad|>".repeat(count);
+        self.format_placeholder(use_image_id, false)
+    }
+
+    /// Compact placeholder with one `<|image_pad|>` per slice for token-ID
+    /// expansion after tokenization.
+    pub(super) fn compact_placeholder(&self, use_image_id: bool) -> String {
+        self.format_placeholder(use_image_id, true)
+    }
+
+    pub(super) fn slice_token_counts(&self) -> Vec<usize> {
+        self.slices
+            .iter()
+            .map(MiniCpmOcrSlice::num_tokens)
+            .collect()
+    }
+
+    fn format_placeholder(&self, use_image_id: bool, single_pad: bool) -> String {
+        let pads = |count: usize| {
+            if single_pad {
+                "<|image_pad|>".to_string()
+            } else {
+                "<|image_pad|>".repeat(count)
+            }
+        };
         let mut text = String::new();
         if use_image_id {
             text.push_str("<image_id>0</image_id>");

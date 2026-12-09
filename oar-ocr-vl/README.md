@@ -48,6 +48,8 @@ cargo add oar-ocr-vl --features auto-download
 | `auto-download` | Download a named parser and its layout detector on first use. |
 | `cuda` | NVIDIA GPU inference. Custom kernels require compute capability 8.0 or newer. |
 | `metal` | Apple GPU inference with fused SDPA for supported shapes, including grouped-query attention without expanding K/V heads. |
+| `mkl` | Intel MKL BLAS acceleration for CPU inference on x86_64. |
+| `accelerate` | Apple Accelerate BLAS acceleration for CPU inference on macOS. |
 
 CUDA builds target the oldest GPU reported by `nvidia-smi`. Set the build target explicitly for a headless or cross-machine build, e.g. `CUDA_COMPUTE_CAP=89 cargo build -p oar-ocr-vl --features cuda`.
 

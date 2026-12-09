@@ -24,6 +24,8 @@ cuda = ["oar-ocr/cuda", "oar-ocr-vl/cuda"]
 metal = ["oar-ocr/coreml", "oar-ocr-vl/metal"]
 directml = ["oar-ocr/directml"]
 coreml = ["oar-ocr/coreml"]
+mkl = ["oar-ocr-vl/mkl"]
+accelerate = ["oar-ocr-vl/accelerate"]
 
 [dependencies]
 anyhow = "1"

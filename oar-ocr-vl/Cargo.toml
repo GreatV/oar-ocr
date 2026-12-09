@@ -39,6 +39,10 @@ metal = [
     "dep:objc2-metal",
     "dep:safetensors",
 ]
+# When enabled, accelerates CPU tensor ops with Intel MKL (x86_64).
+mkl = ["candle-core/mkl", "candle-nn/mkl"]
+# When enabled, accelerates CPU tensor ops with Apple Accelerate (macOS).
+accelerate = ["candle-core/accelerate", "candle-nn/accelerate"]
 
 [dependencies]
 candle-core = "0.11.1"

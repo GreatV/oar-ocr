@@ -576,20 +576,18 @@ impl PpDocLayout {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        let masks = output
-            .masks
-            .map(|masks| -> candle_core::Result<_> {
-                let indices = candidates
-                    .iter()
-                    .map(|c| c.query as u32)
-                    .collect::<Vec<_>>();
-                let indices = Tensor::new(indices, masks.device())?;
-                let masks = masks.squeeze(0)?.index_select(&indices, 0)?.gt(0.0f32)?;
-                let (_, height, width) = masks.dims3()?;
-                Ok((masks.flatten_all()?.to_vec1::<u8>()?, width, height))
-            })
-            .transpose()
-            .infer("gather binary instance masks")?;
+        let masks = match (&self.v3_order, output.mask_features) {
+            (Some(order), Some(features)) => {
+                let indices: Vec<u32> = candidates.iter().map(|c| c.query as u32).collect();
+                Some(project_candidate_masks(
+                    order,
+                    &output.hidden,
+                    &features,
+                    &indices,
+                )?)
+            }
+            _ => None,
+        };
         // PaddleX uses xmax - ymin to select its custom-vertex distance.
         let max_box_width = candidates
             .iter()
@@ -647,9 +645,14 @@ impl PpDocLayout {
             queries,
             reference_points,
         } = detector.forward_trunk(&prepared.pixel_values)?;
-        let mask_features = match &x4 {
-            Some(x4) => detector.encoder.mask_features(&encoded, x4)?,
-            None => None,
+        let need_mask_features = with_masks
+            || self
+                .v3_order
+                .as_ref()
+                .is_some_and(|order| order.mask_enhanced);
+        let mask_features = match (&x4, need_mask_features) {
+            (Some(x4), true) => detector.encoder.mask_features(&encoded, x4)?,
+            _ => None,
         };
 
         // PP-DocLayoutV3 replaces the encoder's initial boxes with tight boxes
@@ -685,35 +688,15 @@ impl PpDocLayout {
             detector
                 .decoder
                 .forward(&queries, &source, &reference_points, &shapes, shared)?;
-        let masks = if with_masks {
-            match (&self.v3_order, mask_features) {
-                (Some(order), Some(features)) => {
-                    let query = order
-                        .norm
-                        .forward(&output.last_hidden_state)
-                        .infer("final mask norm")?;
-                    let query = order.mask_query_head.forward(&query)?;
-                    let (batch, _, height, width) =
-                        features.dims4().infer("mask features shape")?;
-                    Some(
-                        query
-                            .matmul(&features.flatten_from(2).infer("flatten final masks")?)
-                            .and_then(|t| {
-                                t.reshape((batch, self.config.num_queries, height, width))
-                            })
-                            .infer("final instance masks")?,
-                    )
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
         Ok(DetectorOutput {
             logits: output.logits,
             boxes: output.reference_points,
             hidden: output.last_hidden_state,
-            masks,
+            mask_features: if with_masks && self.v3_order.is_some() {
+                mask_features
+            } else {
+                None
+            },
         })
     }
 
@@ -1017,7 +1000,52 @@ struct DetectorOutput {
     logits: Tensor,
     boxes: Tensor,
     hidden: Tensor,
-    masks: Option<Tensor>,
+    mask_features: Option<Tensor>,
+}
+
+/// Projects only the surviving decoder queries onto the V3 mask prototypes and
+/// thresholds them to binary masks, avoiding full `num_queries` mask matmuls.
+fn project_candidate_masks(
+    order: &V3OrderHead,
+    hidden: &Tensor,
+    features: &Tensor,
+    indices: &[u32],
+) -> Result<(Vec<u8>, usize, usize), Error> {
+    project_selected_masks(
+        &order.norm,
+        &order.mask_query_head,
+        hidden,
+        features,
+        indices,
+    )
+}
+
+fn project_selected_masks(
+    norm: &LayerNorm,
+    mask_query_head: &MlpPredictionHead,
+    hidden: &Tensor,
+    features: &Tensor,
+    indices: &[u32],
+) -> Result<(Vec<u8>, usize, usize), Error> {
+    let indices = Tensor::new(indices, hidden.device()).infer("mask candidate indices")?;
+    let selected = hidden
+        .squeeze(0)
+        .and_then(|t| t.index_select(&indices, 0))
+        .and_then(|t| t.unsqueeze(0))
+        .infer("select mask queries")?;
+    let query = norm.forward(&selected).infer("final mask norm")?;
+    let query = mask_query_head.forward(&query)?;
+    let (_, _, height, width) = features.dims4().infer("mask features shape")?;
+    let masks = query
+        .matmul(&features.flatten_from(2).infer("flatten final masks")?)
+        .and_then(|t| t.squeeze(0))
+        .and_then(|t| t.gt(0.0f32))
+        .infer("final instance masks")?;
+    let bytes = masks
+        .flatten_all()
+        .and_then(|t| t.to_vec1::<u8>())
+        .infer("gather binary instance masks")?;
+    Ok((bytes, width, height))
 }
 
 impl LayoutSource for PpDocLayout {
@@ -1051,5 +1079,84 @@ fn layout_prediction(detected: Vec<(LayoutCandidate, Option<BoundingBox>)>) -> L
         detections: LayoutDetections::new(elements),
         polygons,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod mask_projection_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn deferred_mask_projection_matches_full_query_projection() -> Result<(), Error> {
+        let device = Device::Cpu;
+        let (num_queries, d_model, prototypes, h, w) = (12usize, 8usize, 4usize, 5usize, 6usize);
+        let fill = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 37 + seed * 13) % 29) as f32 - 14.0) * 0.05)
+                .collect()
+        };
+
+        let mut weights = HashMap::new();
+        weights.insert(
+            "norm.weight".to_string(),
+            Tensor::ones(d_model, DType::F32, &device).infer("norm weight")?,
+        );
+        weights.insert(
+            "norm.bias".to_string(),
+            Tensor::zeros(d_model, DType::F32, &device).infer("norm bias")?,
+        );
+        for (idx, (out_dim, in_dim)) in [
+            (d_model, d_model),
+            (d_model, d_model),
+            (prototypes, d_model),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            weights.insert(
+                format!("head.layers.{idx}.weight"),
+                Tensor::from_vec(fill(out_dim * in_dim, idx + 1), (out_dim, in_dim), &device)
+                    .infer("head weight")?,
+            );
+            weights.insert(
+                format!("head.layers.{idx}.bias"),
+                Tensor::from_vec(fill(out_dim, idx + 10), out_dim, &device).infer("head bias")?,
+            );
+        }
+        let vb = VarBuilder::from_tensors(weights, DType::F32, &device);
+        let norm = layer_norm(d_model, 1e-5, vb.pp("norm")).infer("load norm")?;
+        let head = MlpPredictionHead::load(d_model, d_model, prototypes, 3, vb.pp("head"))?;
+
+        let hidden = Tensor::from_vec(
+            fill(num_queries * d_model, 100),
+            (1, num_queries, d_model),
+            &device,
+        )
+        .infer("hidden")?;
+        let features = Tensor::from_vec(
+            fill(prototypes * h * w, 200),
+            (1, prototypes, h, w),
+            &device,
+        )
+        .infer("features")?;
+        let selected_indices = [9u32, 2, 11, 0];
+
+        let (deferred, width, height) =
+            project_selected_masks(&norm, &head, &hidden, &features, &selected_indices)?;
+        assert_eq!((width, height), (w, h));
+
+        let full_query = head.forward(&norm.forward(&hidden).infer("full norm")?)?;
+        let full_masks = full_query
+            .matmul(&features.flatten_from(2).infer("full flatten")?)
+            .and_then(|t| t.reshape((1, num_queries, h, w)))
+            .and_then(|t| {
+                let idx = Tensor::new(&selected_indices[..], &device)?;
+                t.squeeze(0)?.index_select(&idx, 0)?.gt(0.0f32)
+            })
+            .and_then(|t| t.flatten_all()?.to_vec1::<u8>())
+            .infer("full masks")?;
+        assert_eq!(deferred, full_masks);
+        Ok(())
     }
 }
