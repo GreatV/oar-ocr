@@ -9,7 +9,6 @@ pub use crate::runtime::trace::GenerationTrace;
 use crate::runtime::trace::top3;
 use crate::{Error, RuntimeConfig};
 use candle_core::{DType, Device, Tensor};
-use candle_nn::VarBuilder;
 use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -115,9 +114,8 @@ impl UnlimitedOcr {
         }
         let (device, dtype, quant) = runtime.resolve_all();
         let files = collect_safetensors(dir, MODEL_NAME)?;
-        // SAFETY: checkpoint files must remain unchanged while the model is alive.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, &device) }
-            .map_err(infer)?;
+        let vb =
+            crate::runtime::checkpoint::load_safetensors(&files, dtype, &device).map_err(infer)?;
         let (sam, clip) = config.vision_configs()?;
         let hidden = config.text.hidden_size;
         let vision = DeepEncoder::load(&sam, &clip, hidden, vb.pp("model"))?;

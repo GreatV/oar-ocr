@@ -97,11 +97,8 @@ impl MonkeyOcrV2 {
         let end_of_text = require_token(&tokenizer, "<|endoftext|>", None)?;
 
         let weight_files = crate::utils::collect_safetensors(model_dir, MODEL_NAME)?;
-        // SAFETY: the mapped checkpoint files must not be modified while this model is alive.
-        let vb = unsafe {
-            candle_nn::VarBuilder::from_mmaped_safetensors(&weight_files, dtype, &device)
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load safetensors", e))?
-        };
+        let vb = crate::runtime::checkpoint::load_safetensors(&weight_files, dtype, &device)
+            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load safetensors", e))?;
         let vision = MonkeyOcrV2VisionModel::load(&cfg.vision_config, vb.pp("vision_tower"))?;
         let text = SdarModel::load(&cfg.text_config, vb, dtype, quant)?;
         let mut stop_token_ids = vec![im_end, end_of_text];

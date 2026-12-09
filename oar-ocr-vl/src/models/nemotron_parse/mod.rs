@@ -16,7 +16,6 @@ use crate::{
     },
 };
 use candle_core::{DType, Device, Tensor};
-use candle_nn::VarBuilder;
 use image::RgbImage;
 use serde::Deserialize;
 use std::path::Path;
@@ -139,8 +138,7 @@ impl NemotronParse {
             "preprocessor_config.json",
         )?;
         let paths = collect_safetensors(dir, "Nemotron Parse")?;
-        // SAFETY: The checkpoint files must remain unchanged while the parser is alive.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&paths, dtype, &device)? };
+        let vb = crate::runtime::checkpoint::load_safetensors(&paths, dtype, &device)?;
         let tokenizer = NemotronTokenizer::from_bytes(&std::fs::read(dir.join("tokenizer.json"))?)
             .map_err(|e| Error::config(e.to_string()))?;
         let prompt = tokenizer.encode(PROMPT)?;

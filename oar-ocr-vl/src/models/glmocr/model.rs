@@ -21,7 +21,7 @@ pub use crate::runtime::trace::GenerationTrace;
 use crate::runtime::trace::top3;
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
 use candle_core::{D, DType, Device, IndexOp, Tensor};
-use candle_nn::{Linear, Module, VarBuilder, linear_no_bias};
+use candle_nn::{Linear, Module, linear_no_bias};
 use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -130,11 +130,8 @@ impl GlmOcr {
         }
 
         let weight_files = crate::utils::collect_safetensors(model_dir, "GLM-OCR")?;
-        // SAFETY: The mmap'd files must not be modified or deleted while in use.
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(&weight_files, dtype, &device)
-                .map_err(|e| candle_to_ocr_inference("GLM-OCR", "load safetensors", e))?
-        };
+        let vb = crate::runtime::checkpoint::load_safetensors(&weight_files, dtype, &device)
+            .map_err(|e| candle_to_ocr_inference("GLM-OCR", "load safetensors", e))?;
 
         let image_token_id = cfg.image_token_id;
         let vb_language_model = vb.pp("model").pp("language_model");

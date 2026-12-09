@@ -176,12 +176,8 @@ impl HunyuanOcr {
         stop_token_ids.dedup();
 
         let weight_files = crate::utils::collect_safetensors(model_dir, "HunyuanOCR")?;
-        // SAFETY: from_mmaped_safetensors is unsafe because it memory-maps weight files
-        // directly. The caller must ensure the safetensors files are valid and not corrupted.
-        let vb = unsafe {
-            candle_nn::VarBuilder::from_mmaped_safetensors(&weight_files, dtype, &device)
-                .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "load safetensors shards", e))?
-        };
+        let vb = crate::runtime::checkpoint::load_safetensors(&weight_files, dtype, &device)
+            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "load safetensors shards", e))?;
 
         let llm = HunyuanLlm::load(&cfg, vb.pp("model"), quant)?;
         let quantized_head = if quant == crate::Quantization::None {

@@ -17,7 +17,7 @@ use crate::{
     },
 };
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{Module, VarBuilder};
+use candle_nn::Module;
 use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -103,8 +103,7 @@ impl GraniteDocling {
         }
         let (device, dtype, quant) = runtime.resolve_all();
         let files = collect_safetensors(dir, NAME)?;
-        // SAFETY: As for the other mmap-backed models, checkpoint files must remain unchanged while loaded.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, &device)? };
+        let vb = crate::runtime::checkpoint::load_safetensors(&files, dtype, &device)?;
         let text = Text::load(&config.text_config, vb.clone(), quant)?;
         let vision = Vision::load(&config.vision_config, vb.pp("model.vision_model"))?;
         let mut heads = Vec::new();

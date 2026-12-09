@@ -10,7 +10,7 @@ pub use crate::runtime::trace::GenerationTrace;
 use crate::runtime::trace::top3;
 use crate::{BatchResult, Error, RuntimeConfig};
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{Linear, Module, VarBuilder};
+use candle_nn::{Linear, Module};
 use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -184,9 +184,8 @@ impl MiniCpmOcr {
 
         let (device, dtype, quant) = runtime.resolve_all();
         let files = collect_safetensors(dir, MODEL_NAME)?;
-        // SAFETY: checkpoint files must remain unchanged while the model is alive.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, &device) }
-            .map_err(infer)?;
+        let vb =
+            crate::runtime::checkpoint::load_safetensors(&files, dtype, &device).map_err(infer)?;
         let text = Qwen35TextModel::load(
             &config.text_config,
             MODEL_NAME,

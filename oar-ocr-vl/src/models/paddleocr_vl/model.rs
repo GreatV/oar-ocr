@@ -154,12 +154,8 @@ impl PaddleOcrVl {
         };
 
         let weight_files = crate::utils::collect_safetensors(model_dir, "PaddleOCR-VL")?;
-        // SAFETY: from_mmaped_safetensors memory-maps the weight files directly;
-        // the caller must ensure they are valid and not modified while in use.
-        let vb = unsafe {
-            candle_nn::VarBuilder::from_mmaped_safetensors(&weight_files, dtype, &device)
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load safetensors", e))?
-        };
+        let vb = crate::runtime::checkpoint::load_safetensors(&weight_files, dtype, &device)
+            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load safetensors", e))?;
 
         let llm = Ernie4_5Model::load(&cfg, vb.pp("model"), quant, qkv_quant)?;
         let encode = |prompt: &str| {

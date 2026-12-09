@@ -10,7 +10,7 @@ use candle_core::{
 };
 use candle_metal_kernels::metal::ComputePipeline;
 use candle_nn::{Linear, Module};
-use objc2_metal::{MTLComputePipelineState, MTLSize};
+use objc2_metal::{MTLComputePipelineState, MTLResourceOptions, MTLSize};
 
 const SOURCE: &str = concat!(include_str!("half.metal"), include_str!("quantized.metal"));
 const GROUP: usize = 32;
@@ -152,9 +152,16 @@ impl MetalQuantizedLinear {
         } else {
             (DType::U8, Shape::from((n, k)), Shape::from((n, k / GROUP)))
         };
-        let alloc = |shape: &Shape, dtype| -> Result<MetalStorage> {
+        let alloc = |shape: &Shape, dtype: DType| -> Result<MetalStorage> {
+            // These buffers live with the model. Reusing an oversized compute
+            // temporary here pins its entire allocation for the model lifetime.
+            let bytes = shape.elem_count() * dtype.size_in_bytes();
+            let buffer = device
+                .metal_device()
+                .new_buffer(bytes.max(1), MTLResourceOptions::StorageModePrivate)
+                .map_err(candle_core::metal_backend::MetalError::from)?;
             Ok(MetalStorage::new(
-                device.new_buffer(shape.elem_count(), dtype, "quantized linear weight")?,
+                buffer.into(),
                 device.clone(),
                 shape.elem_count(),
                 dtype,
@@ -199,12 +206,10 @@ impl MetalQuantizedLinear {
             n,
             format,
         };
-        // A checkpoint upload and a packed QKV/gate temporary can otherwise
-        // remain resident until the first token readback. Bound load-time
-        // memory to the current projection, including its GPU source buffers.
+        let bytes = weight.elem_count() * weight.dtype().size_in_bytes();
         drop(weight);
         drop(linear);
-        device.flush_and_wait_current()?;
+        super::checkpoint::stage_bytes(&device, bytes)?;
         Ok(layer)
     }
 

@@ -18,7 +18,7 @@ use crate::runtime::image::{torch_bicubic_aa_resize, torchvision_normalization};
 use crate::runtime::layers::LinearLayer;
 use crate::runtime::sampling::argmax_token;
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{Activation, Linear, Module, RmsNorm, VarBuilder, linear_no_bias, rms_norm};
+use candle_nn::{Activation, Linear, Module, RmsNorm, linear_no_bias, rms_norm};
 use image::RgbImage;
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -397,8 +397,7 @@ impl PixtralQwen3 {
         stop_token_ids.dedup();
 
         let files = collect_safetensors(model_dir, MODEL_NAME)?;
-        // SAFETY: the model files must stay unchanged while they are memory-mapped.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, &device) }
+        let vb = crate::runtime::checkpoint::load_safetensors(&files, dtype, &device)
             .map_err(err("load safetensors"))?;
         let vision_cfg = cfg.vision();
         let vision = PixtralVision::load(&vision_cfg, vb.pp("model").pp("vision_encoder"))?;

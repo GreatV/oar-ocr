@@ -205,12 +205,8 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
         }
 
         let weight_files = collect_safetensors(model_dir, model_name)?;
-        // SAFETY: from_mmaped_safetensors memory-maps the weight files directly;
-        // the caller must ensure they are valid and not modified while in use.
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(&weight_files, dtype, &device)
-                .map_err(|e| candle_to_ocr_inference(model_name, "load safetensors", e))?
-        };
+        let vb = crate::runtime::checkpoint::load_safetensors(&weight_files, dtype, &device)
+            .map_err(|e| candle_to_ocr_inference(model_name, "load safetensors", e))?;
 
         let text = Qwen2VlTextModel::load(&spec.text_cfg, vb.pp("model"), quant)?;
         let vision = load_vision(vb.pp("visual"))?;

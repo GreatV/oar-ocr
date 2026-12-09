@@ -5,6 +5,20 @@ use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+/// Open immutable checkpoint shards for model construction.
+pub(crate) fn load_safetensors(
+    paths: &[PathBuf],
+    dtype: candle_core::DType,
+    device: &candle_core::Device,
+) -> candle_core::Result<candle_nn::VarBuilder<'static>> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if device.is_metal() {
+        return super::metal::checkpoint::stream_weights(paths, dtype, device);
+    }
+    // SAFETY: Model checkpoint files must remain unchanged while mapped.
+    unsafe { candle_nn::VarBuilder::from_mmaped_safetensors(paths, dtype, device) }
+}
+
 #[derive(Deserialize)]
 struct SafetensorsIndex {
     weight_map: HashMap<String, String>,

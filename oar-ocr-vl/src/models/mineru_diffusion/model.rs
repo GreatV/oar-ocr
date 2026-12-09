@@ -176,10 +176,8 @@ impl MinerUDiffusion {
         }
 
         let weight_files = crate::utils::collect_safetensors(model_dir, "MinerU-Diffusion")?;
-        let vb = unsafe {
-            candle_nn::VarBuilder::from_mmaped_safetensors(&weight_files, dtype, &device)
-                .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load safetensors", e))?
-        };
+        let vb = crate::runtime::checkpoint::load_safetensors(&weight_files, dtype, &device)
+            .map_err(|e| candle_to_ocr_inference("MinerU-Diffusion", "load safetensors", e))?;
 
         let merge_size = cfg.projector_merge_size()?;
         let vision = Qwen2VlVisionModel::load_backbone(&cfg.vision_config, vb.pp("vision_model"))?;

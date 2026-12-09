@@ -268,11 +268,8 @@ impl HpdParsing {
         require_token(&tokenizer, "<CHILD>", Some(cfg.child_token_id))?;
 
         let weight_files = crate::utils::collect_safetensors(model_dir, MODEL_NAME)?;
-        // SAFETY: the checkpoint files must not be mutated while this model is alive.
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(&weight_files, dtype, &device)
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load safetensors", e))?
-        };
+        let vb = crate::runtime::checkpoint::load_safetensors(&weight_files, dtype, &device)
+            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load safetensors", e))?;
         let vision = HpdVisionModel::load(&cfg, vb.clone())?;
         let text = SdarModel::load(&cfg.llm_config, vb.pp("language_model"), dtype, quant)?;
         let mtp = MtpHead::load(&cfg.llm_config, vb.pp("language_model.mtp"))?;
