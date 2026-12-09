@@ -661,6 +661,8 @@ impl GlmOcr {
             let plain = self.device.is_metal() && matches!(history, MtpHistory::Plain);
             #[cfg(not(all(feature = "metal", target_os = "macos")))]
             let plain = false;
+            #[cfg(feature = "cuda")]
+            let query_tokens = query.flatten_all()?;
             let (target_hidden, target_tokens) = if plain {
                 let hidden = self.text.forward(&query_embeds, &query_positions, None)?;
                 let ids = match HeadOutput::project(&self.lm_head, &hidden, true)? {
@@ -675,8 +677,6 @@ impl GlmOcr {
                     &query_positions,
                     &self.lm_head,
                 )?;
-                #[cfg(feature = "cuda")]
-                let query_tokens = query.flatten_all()?;
                 let target_tokens = match &mut history {
                     MtpHistory::Host(h) => {
                         h.insert(current_token);
