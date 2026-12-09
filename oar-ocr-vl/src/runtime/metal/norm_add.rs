@@ -116,12 +116,13 @@ pub(crate) fn norm_add_rms(
     Ok((out.get(0)?, out.get(1)?))
 }
 
-/// Carry the next block's standalone input norm alongside the residual stream.
+/// Carry the next block's input norm alongside the residual stream.
 /// Attention uses the caller's ordinary cache or region scheduler.
 pub(crate) fn swiglu_layers<L>(
     inputs: &Tensor,
     layers: &[L],
     final_norm: &RmsNorm,
+    order: NextNorm,
     parts: impl Fn(&L) -> (&RmsNorm, &RmsNorm, &crate::runtime::layers::SwiGluMlp),
     mut attention: impl FnMut(usize, &L, &Tensor) -> std::result::Result<Tensor, crate::error::Error>,
 ) -> std::result::Result<Tensor, crate::error::Error> {
@@ -136,7 +137,7 @@ pub(crate) fn swiglu_layers<L>(
         let (sum, post) = residual_rms_norm(&residual, &attn, post)?;
         let delta = mlp.forward(&post)?;
         let next = layers.get(i + 1).map_or(final_norm, |l| parts(l).0);
-        (residual, normed) = norm_add_rms(&sum, &delta, None, next, NextNorm::Standalone)?;
+        (residual, normed) = norm_add_rms(&sum, &delta, None, next, order)?;
     }
     Ok(normed)
 }

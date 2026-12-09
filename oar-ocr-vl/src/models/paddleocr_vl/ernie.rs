@@ -441,6 +441,7 @@ impl crate::runtime::metal::regions::RegionDecoder for Ernie4_5Model {
             embeds,
             &self.layers,
             &self.norm,
+            crate::runtime::metal::norm_add::NextNorm::Standalone,
             |l| (&l.input_layernorm, &l.post_attention_layernorm, &l.mlp),
             |i, layer, normed| {
                 let attn = &layer.self_attn;
@@ -577,6 +578,7 @@ impl Ernie4_5Model {
                 inputs_embeds,
                 &self.layers,
                 &self.norm,
+                crate::runtime::metal::norm_add::NextNorm::Standalone,
                 |l| (&l.input_layernorm, &l.post_attention_layernorm, &l.mlp),
                 |_, layer, normed| layer.self_attn.forward(normed, cos, sin, causal_mask),
             );

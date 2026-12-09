@@ -10,6 +10,8 @@
 //! their prompts, page sizes and post-processing.
 
 pub(crate) mod gated_delta;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal;
 pub(crate) mod text;
 pub(crate) mod vlm;
 pub(crate) mod vlm_config;

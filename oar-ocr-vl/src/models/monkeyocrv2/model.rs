@@ -54,6 +54,8 @@ impl MonkeyOcrV2Task {
 pub struct MonkeyOcrV2 {
     #[cfg(feature = "cuda")]
     ar_graph: Option<std::sync::Mutex<crate::runtime::decoder_graph::slots::SyncSlotGraph>>,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    speculate: bool,
     device: Device,
     dtype: DType,
     cfg: MonkeyOcrV2Config,
@@ -130,6 +132,8 @@ impl MonkeyOcrV2 {
             _drain_guard: crate::runtime::decoder_graph::CudaGraphDrainGuard::new(&device),
             dewarp,
             dewarp_dir: model_dir.to_path_buf(),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            speculate: crate::runtime::ngram_spec::supported(&device, dtype, quant),
             device,
             dtype,
             cfg,
@@ -329,6 +333,38 @@ impl MonkeyOcrV2 {
             generated.push(token);
             if step + 1 == max_new_tokens {
                 break;
+            }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if self.speculate && crate::runtime::ngram_spec::ready(&generated) {
+                use crate::runtime::ngram_spec;
+                let cache = std::cell::RefCell::new(&mut cache);
+                let (ids, _) = ngram_spec::resume(
+                    generated,
+                    max_new_tokens,
+                    prompt_len,
+                    |block, offset| {
+                        let tokens = Tensor::new(block, &self.device)?.unsqueeze(0)?;
+                        let start = (prompt_len + offset) as i64;
+                        let positions = (start..start + block.len() as i64).collect::<Vec<_>>();
+                        let hidden = self.text.forward_causal(
+                            &self.text.embed(&tokens)?,
+                            &positions,
+                            &mut cache.borrow_mut(),
+                            true,
+                        )?;
+                        let ids = match self.text.greedy_ids(&hidden)? {
+                            Some(ids) => ids,
+                            None => self
+                                .text
+                                .lm_logits(&hidden)?
+                                .argmax(candle_core::D::Minus1)?,
+                        };
+                        Ok(ids.flatten_all()?.to_vec1()?)
+                    },
+                    |len| cache.borrow_mut().trim_to(len),
+                    |ids, token| ngram_spec::emit_until_stop(ids, token, &self.stop_token_ids),
+                )?;
+                return Ok(ids);
             }
             let token_ids = Tensor::new(&[[token]], &self.device)
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "create decode token", e))?;

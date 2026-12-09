@@ -1462,6 +1462,7 @@ impl Qwen3VlTextModel {
                 inputs_embeds,
                 &self.layers,
                 &self.norm,
+                crate::runtime::metal::norm_add::NextNorm::Standalone,
                 |layer| {
                     (
                         &layer.input_layernorm,

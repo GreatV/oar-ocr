@@ -15,8 +15,7 @@
 //! committed once (`store_kv = true`).
 
 use crate::attention::{
-    RotaryEmbedding, flash_attention, scaled_dot_product_attention_gqa,
-    segmented_scaled_dot_product_attention_gqa,
+    RotaryEmbedding, flash_attention, segmented_scaled_dot_product_attention_gqa,
 };
 use crate::error::Error;
 use crate::runtime::attention::CausalMaskCache;
@@ -468,6 +467,31 @@ impl SdarAttention {
             .dims3()
             .map_err(|e| candle_to_ocr_inference("SDAR", "attn dims", e))?;
 
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if mode.store_kv && cache.shared_prefix.is_none() && hidden.device().is_metal() {
+            let rotary = crate::runtime::metal::packed_qkv::PackedRotary {
+                heads: self.num_heads,
+                kv_heads: self.num_kv_heads,
+                dim: self.head_dim,
+                cos: &rope.cos,
+                sin: &rope.sin,
+                norms: Some((&self.q_norm, &self.k_norm)),
+                interleaved: false,
+            };
+            if let Some((q, k, v)) = rotary.eager(&mut cache.committed, &self.qkv, hidden)? {
+                cache.transient = None;
+                let attn = crate::runtime::attention::speculative_decode_attention(
+                    &q,
+                    &k,
+                    &v,
+                    mask,
+                    self.scale,
+                    mode.is_causal,
+                    self.num_heads / self.num_kv_heads,
+                )?;
+                return self.project_attention_output(&attn, b, s);
+            }
+        }
         let (q, k, v) = self.project_qkv(hidden, rope)?;
 
         // Committed causal/decode KV uses appendable backing storage. SDAR's
@@ -492,7 +516,7 @@ impl SdarAttention {
         };
         let attn = match flash {
             Some(attn) => attn,
-            None if segments.len() == 1 => scaled_dot_product_attention_gqa(
+            None if segments.len() == 1 => crate::runtime::attention::speculative_decode_attention(
                 &q,
                 &segments[0].0,
                 &segments[0].1,
@@ -954,6 +978,18 @@ impl SdarModel {
         embeds: &Tensor,
         mut attention: impl FnMut(usize, &SdarAttention, &Tensor) -> Result<Tensor, Error>,
     ) -> Result<Tensor, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if crate::runtime::metal::compact_half_rows(embeds) {
+            use crate::runtime::metal::norm_add::{NextNorm, swiglu_layers};
+            return swiglu_layers(
+                embeds,
+                &self.layers,
+                &self.norm,
+                NextNorm::FusedResidual,
+                |l| (&l.input_layernorm, &l.post_attention_layernorm, &l.mlp),
+                |i, layer, x| attention(i, &layer.self_attn, x),
+            );
+        }
         let input_norm = |i| {
             self.layers
                 .get(i)
