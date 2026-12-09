@@ -480,13 +480,17 @@ fn ort_device(device: &str, verbose: bool) -> Result<OrtSessionConfig> {
                 )),
                 "CoreML requires macOS and a build with --features coreml or --features metal"
             );
-            OrtSessionConfig::new().with_execution_providers(vec![
-                OrtExecutionProvider::CoreML {
-                    ane_only: None,
-                    subgraphs: None,
-                },
-                OrtExecutionProvider::CPU,
-            ])
+            OrtSessionConfig::new()
+                .with_execution_providers(vec![
+                    OrtExecutionProvider::CoreML {
+                        ane_only: None,
+                        subgraphs: None,
+                    },
+                    OrtExecutionProvider::CPU,
+                ])
+                .with_coreml_config(
+                    oar_ocr::core::config::OrtCoreMLConfig::default().with_persistent_model_cache(),
+                )
         }
         cuda if cuda.starts_with("cuda:") => {
             ensure!(

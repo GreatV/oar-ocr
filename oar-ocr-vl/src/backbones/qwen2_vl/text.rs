@@ -246,6 +246,23 @@ impl Qwen2VlAttention {
         let (b, seq_len, _) = hidden_states
             .dims3()
             .map_err(|e| candle_to_ocr_inference(self.model_name, "attn hidden_states dims3", e))?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let (q, k, v) = if attention_mask.is_none()
+            && self.kv_cache.borrow().uses_q8(hidden_states, self.head_dim)
+        {
+            let (q, k, v) = self.project_qkv(hidden_states, rope)?;
+            if let Some(out) = self
+                .kv_cache
+                .borrow_mut()
+                .append_q8(&q, &k, &v, self.scaling)?
+            {
+                return self.project_attention_output(&out, b, seq_len);
+            }
+            (q, k, v)
+        } else {
+            self.project_and_append(hidden_states, rope)?
+        };
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
         let (q, k, v) = self.project_and_append(hidden_states, rope)?;
         let is_causal = attention_mask.is_none();
         let flash = if b == 1 {
@@ -548,6 +565,16 @@ impl crate::runtime::metal::regions::RegionDecoder for Qwen2VlTextModel {
 }
 
 impl Qwen2VlTextModel {
+    pub(crate) fn configure_kv_quantization(&mut self, mode: crate::KvCacheQuantization) {
+        for layer in &mut self.layers {
+            layer
+                .self_attn
+                .kv_cache
+                .get_mut()
+                .configure_quantization(mode);
+        }
+    }
+
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {

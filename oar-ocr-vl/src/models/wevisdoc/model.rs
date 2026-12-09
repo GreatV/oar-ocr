@@ -91,6 +91,7 @@ impl WeVisDoc {
         model_dir: impl AsRef<Path>,
         runtime: crate::RuntimeConfig,
     ) -> Result<Self, Error> {
+        let kv_quant = runtime.kv_cache_quantization;
         let (device, dtype, quant) = runtime.resolve_all();
         let model_dir = model_dir.as_ref();
         let cfg = WeVisDocConfig::from_path(model_dir.join("config.json"))?;
@@ -113,8 +114,9 @@ impl WeVisDoc {
         let weight_files = collect_safetensors(model_dir, MODEL_NAME)?;
         let vb = crate::runtime::checkpoint::load_safetensors(&weight_files, dtype, &device)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load safetensors", e))?;
-        let text =
+        let mut text =
             Qwen3VlTextModel::load(&cfg.text_config, vb.pp("model").pp("language_model"), quant)?;
+        text.configure_kv_quantization(kv_quant);
         let vision = Qwen3VlVisionModel::load(&cfg.vision_config, vb.pp("model").pp("visual"))?;
         // The output projection reuses the token embeddings when tied
         // (WeVisDoc-2B) and otherwise loads the checkpoint's lm_head

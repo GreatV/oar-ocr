@@ -373,6 +373,21 @@ impl DeepSeekV2Attention {
             .dims3()
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "attention input", e))?;
         let (q, k, v) = self.project_qkv(hidden_states, cos, sin)?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let (k, v) =
+            if attention_mask.is_none() && self.kv_cache.borrow().uses_q8(&q, self.head_dim) {
+                if let Some(out) = self
+                    .kv_cache
+                    .borrow_mut()
+                    .append_q8(&q, &k, &v, self.scaling)?
+                {
+                    return self.project_attention_output(&out, batch, seq_len);
+                }
+                (k, v)
+            } else {
+                self.kv_cache.borrow_mut().append(&k, &v)?
+            };
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
         let (k, v) = self
             .kv_cache
             .borrow_mut()
@@ -1171,6 +1186,16 @@ pub(crate) struct DeepSeekV2TextModel {
 }
 
 impl DeepSeekV2TextModel {
+    pub(crate) fn configure_kv_quantization(&mut self, mode: crate::KvCacheQuantization) {
+        for layer in &mut self.layers {
+            layer
+                .attention
+                .kv_cache
+                .get_mut()
+                .configure_quantization(mode);
+        }
+    }
+
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
@@ -1735,6 +1760,14 @@ impl DeepSeekV2TextModel {
 pub(crate) struct DeepSeekV2MtpBlock(DecoderLayer);
 
 impl DeepSeekV2MtpBlock {
+    pub(crate) fn configure_kv_quantization(&mut self, mode: crate::KvCacheQuantization) {
+        self.0
+            .attention
+            .kv_cache
+            .get_mut()
+            .configure_quantization(mode);
+    }
+
     pub(crate) fn load(
         cfg: &DeepSeekV2TextConfig,
         vb: VarBuilder,

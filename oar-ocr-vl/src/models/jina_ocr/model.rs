@@ -156,6 +156,7 @@ impl JinaOcr {
         runtime: crate::RuntimeConfig,
         options: JinaOcrLoadOptions,
     ) -> Result<Self, Error> {
+        let kv_quant = runtime.kv_cache_quantization;
         let (device, dtype, quant) = runtime.resolve_all();
         let model_dir = model_dir.as_ref();
         let cfg = JinaOcrConfig::from_path(model_dir.join("config.json"))?;
@@ -175,7 +176,8 @@ impl JinaOcr {
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load safetensors", e))?;
         let (sam_cfg, clip_cfg) = cfg.vision_configs()?;
         let vision = DeepEncoder::load(&sam_cfg, &clip_cfg, cfg.text.hidden_size, vb.pp("model"))?;
-        let text = DeepSeekV2TextModel::load(&cfg.text, vb.pp("model"), quant)?;
+        let mut text = DeepSeekV2TextModel::load(&cfg.text, vb.pp("model"), quant)?;
+        text.configure_kv_quantization(kv_quant);
         let lm_head = linear_no_bias(cfg.text.hidden_size, cfg.text.vocab_size, vb.pp("lm_head"))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load lm_head", e))?;
         let lm_head = LinearLayer::for_lm_head(lm_head, quant)?;
@@ -195,14 +197,17 @@ impl JinaOcr {
             options.mtp,
             device.is_cuda() || device.is_metal(),
         )? {
-            Some(JinaOcrMtp::load(
-                &cfg.text,
-                text.token_embedding_weight(),
-                text.final_norm_weight(),
-                lm_head.clone(),
-                vb,
-                quant,
-            )?)
+            Some(
+                JinaOcrMtp::load(
+                    &cfg.text,
+                    text.token_embedding_weight(),
+                    text.final_norm_weight(),
+                    lm_head.clone(),
+                    vb,
+                    quant,
+                )?
+                .with_kv_quantization(kv_quant),
+            )
         } else {
             None
         };

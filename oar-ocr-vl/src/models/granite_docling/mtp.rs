@@ -52,10 +52,10 @@ pub(super) struct Chain {
     committed: Vec<usize>,
 }
 impl Chain {
-    pub fn new(count: usize, capacity: usize) -> Self {
+    pub fn new(count: usize, capacity: usize, kv_quant: crate::KvCacheQuantization) -> Self {
         Self {
             kv: (0..count)
-                .map(|_| TrimmableKvCache::new(2, capacity))
+                .map(|_| TrimmableKvCache::new_with_quant(2, capacity, kv_quant))
                 .collect(),
             pending: vec![None; count],
             committed: vec![0; count],

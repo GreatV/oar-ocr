@@ -199,7 +199,7 @@ pub use api::download::{
 pub use api::generation::GenerationOptions;
 pub use api::page_parser::PageParser;
 pub use api::recognition::{BackendCapabilities, RecognitionBackend, RecognitionTask};
-pub use api::runtime::{DTypePolicy, Quantization, RuntimeConfig};
+pub use api::runtime::{DTypePolicy, KvCacheQuantization, Quantization, RuntimeConfig};
 pub use candle_core::DType;
 pub use doc_parser::{DocParser, DocParserConfig, DocParserOptions, DocParserProfile};
 pub use document::dpp::{DppBlockOptions, DppOptions, DppOutput, DppPageContext};

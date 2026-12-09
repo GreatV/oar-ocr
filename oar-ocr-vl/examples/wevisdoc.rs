@@ -35,6 +35,9 @@ struct Args {
     /// Decoder weight quantization (none, q8 or q4).
     #[arg(long, default_value = "none")]
     quantization: oar_ocr_vl::Quantization,
+    /// Metal decoder KV cache storage (none or q8).
+    #[arg(long, default_value = "none")]
+    kv_quant: oar_ocr_vl::KvCacheQuantization,
 
     /// Path to the WeVisDoc model directory
     #[arg(short, long)]
@@ -95,6 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &args.model_dir,
         oar_ocr_vl::RuntimeConfig::new(device)
             .with_dtype_policy(args.dtype.into())
+            .with_kv_cache_quantization(args.kv_quant)
             .with_quantization(args.quantization),
     )?;
     info!(

@@ -179,7 +179,8 @@ pub fn parse_device_config(
             allow_low_precision_accumulation_on_gpu: Some(true),
             profile_compute_plan: None,
             model_cache_dir: None,
-        };
+        }
+        .with_persistent_model_cache();
         return Ok(Some(
             OrtSessionConfig::new()
                 .with_execution_providers(vec![provider])

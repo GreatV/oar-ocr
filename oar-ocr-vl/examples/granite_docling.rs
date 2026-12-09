@@ -22,6 +22,9 @@ struct Args {
     /// Decoder weight quantization (none, q8 or q4).
     #[arg(long, default_value = "none")]
     quantization: Quantization,
+    /// Metal decoder KV cache storage (none or q8).
+    #[arg(long, default_value = "none")]
+    kv_quant: oar_ocr_vl::KvCacheQuantization,
     /// Full model-card task prompt, e.g. "<doclang> [<table>, <formula>]".
     #[arg(long, default_value = "<doclang>")]
     prompt: String,
@@ -43,6 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.model_dir,
         RuntimeConfig::new(parse_device(&args.device)?)
             .with_dtype_policy(args.dtype.into())
+            .with_kv_cache_quantization(args.kv_quant)
             .with_quantization(args.quantization),
         GraniteDoclingLoadOptions::default()
             .with_mtp(!args.no_mtp)

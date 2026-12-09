@@ -33,6 +33,7 @@ pub struct GraniteDocling {
     text: Text,
     heads: Vec<Head>,
     tile_batch: usize,
+    kv_quant: crate::KvCacheQuantization,
     tokenizer: Tokenizer,
     device: Device,
     dtype: DType,
@@ -103,6 +104,7 @@ impl GraniteDocling {
                 require(&format!("<row_{r}_col_{c}>"))?;
             }
         }
+        let kv_quant = runtime.kv_cache_quantization;
         let (device, dtype, quant) = runtime.resolve_all();
         let files = collect_safetensors(dir, NAME)?;
         let vb = crate::runtime::checkpoint::load_safetensors(&files, dtype, &device)?;
@@ -125,6 +127,7 @@ impl GraniteDocling {
         Ok(Self {
             config,
             processor,
+            kv_quant,
             vision,
             text,
             heads,
@@ -275,7 +278,7 @@ impl GraniteDocling {
         let _drain = (self.cuda_graphs && self.device.is_cuda())
             .then(|| CudaGraphDrainGuard::new(&self.device));
         let mut cache = (0..cfg.num_hidden_layers)
-            .map(|_| TrimmableKvCache::new(2, capacity))
+            .map(|_| TrimmableKvCache::new_with_quant(2, capacity, self.kv_quant))
             .collect::<Vec<_>>();
         let mut hidden =
             self.text
@@ -299,7 +302,7 @@ impl GraniteDocling {
             verified.extend_from_slice(&ids[1..]);
         }
         verified.push(first);
-        let mut chain = Chain::new(self.heads.len(), capacity);
+        let mut chain = Chain::new(self.heads.len(), capacity, self.kv_quant);
         #[cfg(feature = "cuda")]
         let mut graph = super::graph::Graph::default();
         let mut rounds = 0;

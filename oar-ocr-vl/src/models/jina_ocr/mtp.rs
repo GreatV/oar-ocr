@@ -106,6 +106,11 @@ impl MtpBlock for JinaOcrMtpBlock {
 pub(crate) type JinaOcrMtp = MtpDraftHead<JinaOcrMtpBlock>;
 
 impl JinaOcrMtp {
+    pub(crate) fn with_kv_quantization(mut self, mode: crate::KvCacheQuantization) -> Self {
+        self.block.block.configure_kv_quantization(mode);
+        self
+    }
+
     /// Load the FastMTP head. The embedding table, final norm, and LM head
     /// tensors are shared with the target model (zero-copy clones).
     pub(crate) fn load(
