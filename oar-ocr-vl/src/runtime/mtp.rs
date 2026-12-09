@@ -207,6 +207,10 @@ impl<B: MtpBlock> MtpDraftHead<B> {
                 .forward(hidden_states)
                 .map_err(|e| candle_to_ocr_inference(B::MODEL_NAME, "MTP shared norm", e))?
         };
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(ids) = self.shared_head.try_metal_greedy_argmax(&normed, 1.)? {
+            return Ok(ids);
+        }
         self.shared_head
             .forward(&normed)
             .and_then(|logits| logits.squeeze(0))

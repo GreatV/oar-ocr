@@ -105,7 +105,13 @@ impl Chain {
             self.committed[i] += count;
             rows = out.narrow(1, 0, count)?;
             previous_suffix = (i > 0).then(|| out.narrow(1, count, i)).transpose()?;
-            let logits = text.head.forward(&out.narrow(1, out.dim(1)? - 1, 1)?)?;
+            let last = out.narrow(1, out.dim(1)? - 1, 1)?;
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if let Some(ids) = text.head.try_metal_greedy_argmax(&last, 1.)? {
+                draft.push(ids);
+                continue;
+            }
+            let logits = text.head.forward(&last)?;
             let rows = logits.squeeze(0)?;
             let token = match device_greedy_rows(&rows, "Granite-Docling")
                 .map_err(|e| candle_core::Error::Msg(e.to_string()))?

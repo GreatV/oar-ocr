@@ -778,6 +778,33 @@ pub(crate) struct GreedyEngine<'a> {
 }
 
 impl GreedyEngine<'_> {
+    fn predict_hidden(
+        &self,
+        hidden: &Tensor,
+        history: &[u32],
+        trace: Option<&mut Vec<[(u32, f32); 3]>>,
+    ) -> Result<u32, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if hidden.device().is_metal() && trace.is_none() {
+            let banned = ngram_banned_tokens(history);
+            if banned.is_empty()
+                && let Some(ids) = self.lm_head.try_metal_greedy_argmax(hidden, 1.)?
+            {
+                return Ok(ids.reshape(())?.to_scalar()?);
+            }
+            return select_greedy_token_masked(
+                &self.lm_head.forward(hidden)?.flatten_all()?,
+                &banned,
+                MODEL_NAME,
+            );
+        }
+        select_with_trace(
+            &self.lm_head.forward(hidden)?.flatten_all()?,
+            history,
+            trace,
+        )
+    }
+
     /// Plain autoregressive greedy decoding over a prefilled prompt;
     /// `want_trace` attaches the raw top-3 logits of every step.
     pub(crate) fn ar_tokens(
@@ -791,34 +818,22 @@ impl GreedyEngine<'_> {
         let last_hidden = prompt_hidden
             .i((0, prompt_len - 1, ..))
             .map_err(|e| candle_to_ocr_inference(self.model_name, "select prompt hidden", e))?;
-        let mut logits = self
-            .lm_head
-            .forward(&last_hidden.unsqueeze(0)?)
-            .and_then(|l| l.squeeze(0))
-            .map_err(|e| {
-                candle_to_ocr_inference(self.model_name, "prompt language model head", e)
-            })?;
         let mut trace = GenerationTrace {
             tokens: Vec::with_capacity(max_new_tokens),
             hit_eos: false,
             step_top: Vec::with_capacity(if want_trace { max_new_tokens } else { 0 }),
         };
+        if max_new_tokens == 0 {
+            return Ok(trace);
+        }
         let mut history = prompt_ids.to_vec();
 
+        let mut token = self.predict_hidden(
+            &last_hidden.unsqueeze(0)?,
+            &history,
+            want_trace.then_some(&mut trace.step_top),
+        )?;
         for step in 0..max_new_tokens {
-            let token = if want_trace {
-                let mut scores = logits
-                    .to_dtype(DType::F32)
-                    .and_then(|l| l.to_vec1::<f32>())
-                    .map_err(|e| {
-                        candle_to_ocr_inference(self.model_name, "read decode scores", e)
-                    })?;
-                trace.step_top.push(top3(&scores));
-                apply_no_repeat_ngram(&history, &mut scores);
-                argmax_token(&scores)
-            } else {
-                select_greedy_token(&logits, &history)?
-            };
             if self.eos_token_ids.contains(&token) {
                 trace.hit_eos = true;
                 return Ok(trace);
@@ -843,9 +858,21 @@ impl GreedyEngine<'_> {
                 self.device,
             )?
             .reshape((1, 1, 1))?;
-            logits = self
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if self.device.is_metal() {
+                let hidden = self.text.forward(&embeds, &position, None)?;
+                token = self.predict_hidden(
+                    &hidden,
+                    &history,
+                    want_trace.then_some(&mut trace.step_top),
+                )?;
+                continue;
+            }
+            let logits = self
                 .text
                 .forward_decode_logits(&embeds, &position, None, self.lm_head)?;
+            token =
+                select_with_trace(&logits, &history, want_trace.then_some(&mut trace.step_top))?;
         }
         Ok(trace)
     }
@@ -876,12 +903,7 @@ impl GreedyEngine<'_> {
         let last_hidden = prompt_hidden
             .i((0, prompt_len - 1, ..))
             .map_err(|e| candle_to_ocr_inference(name, "MTP prompt hidden", e))?;
-        let prompt_logits = self
-            .lm_head
-            .forward(&last_hidden.unsqueeze(0)?)
-            .and_then(|l| l.squeeze(0))
-            .map_err(|e| candle_to_ocr_inference(name, "MTP prompt logits", e))?;
-        let mut current = select_greedy_token(&prompt_logits, prompt_ids)?;
+        let mut current = self.predict_hidden(&last_hidden.unsqueeze(0)?, prompt_ids, None)?;
         if self.eos_token_ids.contains(&current) {
             return Ok((Vec::new(), true));
         }
@@ -948,11 +970,21 @@ impl GreedyEngine<'_> {
                 let embeds = self.text.embed(&token_ids)?;
                 let pos =
                     Tensor::arange(position, position + 1, self.device)?.reshape((1, 1, 1))?;
-                let (logits, hidden) =
-                    self.text
-                        .forward_decode_logits_and_hidden(&embeds, &pos, self.lm_head)?;
-                committed_hiddens.push(hidden.unsqueeze(0)?.unsqueeze(0)?);
-                current = select_greedy_token(&logits, &history)?;
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                let eager = self.device.is_metal();
+                #[cfg(not(all(feature = "metal", target_os = "macos")))]
+                let eager = false;
+                if eager {
+                    let hidden = self.text.forward(&embeds, &pos, None)?;
+                    current = self.predict_hidden(&hidden, &history, None)?;
+                    committed_hiddens.push(hidden);
+                } else {
+                    let (logits, hidden) =
+                        self.text
+                            .forward_decode_logits_and_hidden(&embeds, &pos, self.lm_head)?;
+                    committed_hiddens.push(hidden.unsqueeze(0)?.unsqueeze(0)?);
+                    current = select_greedy_token(&logits, &history)?;
+                }
                 base += 1;
                 position += 1;
                 cooldown_remaining -= 1;
@@ -990,11 +1022,37 @@ impl GreedyEngine<'_> {
             let query_positions =
                 Tensor::arange(position, position + MTP_QUERY_LEN as u32, self.device)?
                     .reshape((1, 1, MTP_QUERY_LEN))?;
-            let (block_hidden, block_logits) =
-                self.text
-                    .forward_verification_tokens(&embeds, &query_positions, self.lm_head)?;
-            // Greedy verification, ban applied sequentially over the block.
-            let block_tokens = block_greedy_tokens(&block_logits, &query_ids, &history)?;
+            let bans = block_bans(&query_ids, &history);
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            let plain = self.device.is_metal() && bans.iter().all(Vec::is_empty);
+            #[cfg(not(all(feature = "metal", target_os = "macos")))]
+            let plain = false;
+            let (block_hidden, block_tokens) = if plain {
+                let hidden = self.text.forward(&embeds, &query_positions, None)?;
+                let ids = match crate::runtime::sampling::HeadOutput::project(
+                    self.lm_head,
+                    &hidden,
+                    true,
+                )? {
+                    #[cfg(all(feature = "metal", target_os = "macos"))]
+                    crate::runtime::sampling::HeadOutput::Greedy(ids) => {
+                        ids.to_vec1::<u32>()?.try_into().map_err(|_| {
+                            Error::config("JinaOCR verification block has the wrong row count")
+                        })?
+                    }
+                    crate::runtime::sampling::HeadOutput::Logits(logits) => {
+                        select_block(&logits.squeeze(0)?, &bans)?
+                    }
+                };
+                (hidden, ids)
+            } else {
+                let (hidden, logits) = self.text.forward_verification_tokens(
+                    &embeds,
+                    &query_positions,
+                    self.lm_head,
+                )?;
+                (hidden, select_block(&logits, &bans)?)
+            };
 
             let mut accepted = 0usize;
             let mut stop = false;
@@ -1342,17 +1400,18 @@ pub(crate) fn validate_prompt_budget(
 /// draft prefix `query_ids[..=s]`, so its ban history is `history` plus the
 /// drafts `query_ids[1..=s]` — pushing `query_ids[0]` again would leave every
 /// later row one token behind.
-fn block_greedy_tokens(
-    block_logits: &Tensor,
-    query_ids: &[u32],
-    history: &[u32],
-) -> Result<[u32; MTP_QUERY_LEN], Error> {
+fn block_bans(query_ids: &[u32], history: &[u32]) -> [Vec<u32>; MTP_QUERY_LEN] {
     debug_assert_eq!(query_ids.len(), MTP_QUERY_LEN);
     debug_assert_eq!(history.last(), query_ids.first());
     let mut block_history = history.to_vec();
     block_history.extend_from_slice(&query_ids[1..]);
-    let bans: [_; MTP_QUERY_LEN] =
-        std::array::from_fn(|slot| ngram_banned_tokens(&block_history[..history.len() + slot]));
+    std::array::from_fn(|slot| ngram_banned_tokens(&block_history[..history.len() + slot]))
+}
+
+fn select_block(
+    block_logits: &Tensor,
+    bans: &[Vec<u32>; MTP_QUERY_LEN],
+) -> Result<[u32; MTP_QUERY_LEN], Error> {
     if block_logits.device().is_metal()
         && bans.iter().all(Vec::is_empty)
         && let Some(winners) = device_greedy_rows(block_logits, MODEL_NAME)?
@@ -1369,9 +1428,33 @@ fn block_greedy_tokens(
     Ok(tokens)
 }
 
+fn select_with_trace(
+    logits: &Tensor,
+    history: &[u32],
+    trace: Option<&mut Vec<[(u32, f32); 3]>>,
+) -> Result<u32, Error> {
+    if let Some(trace) = trace {
+        let mut scores = logits.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+        trace.push(top3(&scores));
+        apply_no_repeat_ngram(history, &mut scores);
+        Ok(argmax_token(&scores))
+    } else {
+        select_greedy_token(logits, history)
+    }
+}
+
 fn select_greedy_token(logits: &Tensor, history: &[u32]) -> Result<u32, Error> {
     let banned = ngram_banned_tokens(history);
     select_greedy_token_masked(logits, &banned, MODEL_NAME)
+}
+
+#[cfg(test)]
+fn block_greedy_tokens(
+    logits: &Tensor,
+    query: &[u32],
+    history: &[u32],
+) -> Result<[u32; MTP_QUERY_LEN], Error> {
+    select_block(logits, &block_bans(query, history))
 }
 
 #[cfg(test)]

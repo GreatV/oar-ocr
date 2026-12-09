@@ -308,7 +308,12 @@ impl WeVisDoc {
         let last_hidden = hidden
             .i((0, prompt_len - 1, ..))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "select prompt hidden", e))?;
-        let mut logits = self.logits_from_hidden(&last_hidden)?;
+        let mut token = crate::runtime::sampling::greedy_from_hidden(
+            &self.lm_head,
+            &last_hidden.unsqueeze(0)?,
+            None,
+            MODEL_NAME,
+        )?;
         let mut generated = Vec::new();
         generated
             .try_reserve_exact(max_new_tokens)
@@ -317,7 +322,6 @@ impl WeVisDoc {
             })?;
 
         for step in 0..max_new_tokens {
-            let token = select_greedy_token(&logits)?;
             if self.stop_token_ids.contains(&token) {
                 return Ok((generated, true));
             }
@@ -348,12 +352,25 @@ impl WeVisDoc {
             let token_embed = self.text.embed(&token_ids)?;
             let position = prompt_len as i64 + step as i64 + rope_delta;
             let position_ids = text_position_ids(position, 1, MODEL_NAME, &self.device)?;
-            logits = self.text.forward_decode_logits(
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if self.device.is_metal() {
+                let hidden = self
+                    .text
+                    .forward(&token_embed, &position_ids, None, None, None)?;
+                token = crate::runtime::sampling::greedy_from_hidden(
+                    &self.lm_head,
+                    &hidden,
+                    None,
+                    MODEL_NAME,
+                )?;
+                continue;
+            }
+            token = select_greedy_token(&self.text.forward_decode_logits(
                 &token_embed,
                 &position_ids,
                 None,
                 &self.lm_head,
-            )?;
+            )?)?;
         }
         Ok((generated, false))
     }
@@ -552,14 +569,14 @@ impl WeVisDoc {
             .i((.., max_seq_len - 1, ..))
             .and_then(|h| h.contiguous())
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "select last hidden", e))?;
-        let mut logits = self
-            .lm_head
-            .forward(&last_hidden)
-            .and_then(|l| l.squeeze(1))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "batch lm_head", e))?;
-        // Per-row greedy pick on the device: only the chosen token ids
-        // cross back to the host each step, never the vocab-wide logits.
-        let mut tokens = argmax_rows(&logits)?;
+        let predict = |hidden: &Tensor| -> Result<Vec<u32>, Error> {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if let Some(ids) = self.lm_head.try_metal_greedy_argmax(hidden, 1.)? {
+                return Ok(ids.to_vec1()?);
+            }
+            argmax_rows(&self.lm_head.forward(hidden)?.squeeze(1)?)
+        };
+        let mut tokens = predict(&last_hidden)?;
 
         let mut generated: Vec<Vec<u32>> = vec![Vec::new(); batch_size];
         let mut finished = vec![false; batch_size];
@@ -628,29 +645,26 @@ impl WeVisDoc {
                 create_generation_mask_if_needed(&pad_lens, kv_len, self.dtype, &self.device)
                     .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "create decode mask", e))?;
             #[cfg(feature = "cuda")]
-            let next_logits = self.text.forward_decode_logits_batch(
-                &embeds,
-                &pos,
-                crate::runtime::decoder_graph::BatchDecodeRows {
-                    row_starts: &row_starts,
-                    pad_lens: &pad_starts,
-                },
-                kv_len,
-                gen_mask.as_ref(),
-                &self.lm_head,
-            )?;
+            {
+                tokens = argmax_rows(&self.text.forward_decode_logits_batch(
+                    &embeds,
+                    &pos,
+                    crate::runtime::decoder_graph::BatchDecodeRows {
+                        row_starts: &row_starts,
+                        pad_lens: &pad_starts,
+                    },
+                    kv_len,
+                    gen_mask.as_ref(),
+                    &self.lm_head,
+                )?)?;
+            }
             #[cfg(not(feature = "cuda"))]
-            let next_logits = {
+            {
                 let hidden = self
                     .text
                     .forward(&embeds, &pos, None, gen_mask.as_ref(), None)?;
-                self.lm_head
-                    .forward(&hidden)
-                    .and_then(|l| l.squeeze(1))
-                    .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "batch decode lm_head", e))?
-            };
-            logits = next_logits;
-            tokens = argmax_rows(&logits)?;
+                tokens = predict(&hidden)?;
+            }
             for (row, position) in positions.iter_mut().enumerate() {
                 if !finished[row] {
                     *position += 1;
@@ -730,17 +744,6 @@ impl WeVisDoc {
             embeds: deepstack_features,
         };
         Ok((inputs_embeds, deepstack))
-    }
-
-    fn logits_from_hidden(&self, hidden: &Tensor) -> Result<Tensor, Error> {
-        self.lm_head
-            .forward(
-                &hidden
-                    .unsqueeze(0)
-                    .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "LM head input", e))?,
-            )
-            .and_then(|logits| logits.squeeze(0))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "language model head", e))
     }
 
     /// Decode generated token ids.

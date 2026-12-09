@@ -303,16 +303,17 @@ impl MonkeyOcrV2 {
             .text
             .forward_causal(&inputs_embeds, &positions, &mut cache, true)?;
         let prompt_len = input_ids.len();
-        let mut logits = self
-            .text
-            .lm_logits(
-                &hidden
-                    .i((.., prompt_len - 1..prompt_len, ..))
-                    .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "select prompt hidden", e))?,
-            )?
-            .i((0, 0, ..))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "select prompt logits", e))?;
-
+        let select = |hidden: &Tensor| -> Result<u32, Error> {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if let Some(ids) = self.text.greedy_ids(hidden)? {
+                return Ok(ids.reshape(())?.to_scalar()?);
+            }
+            select_greedy_token(&self.text.lm_logits(hidden)?.i((0, 0, ..))?)
+        };
+        if max_new_tokens == 0 {
+            return Ok(Vec::new());
+        }
+        let mut token = select(&hidden.narrow(1, prompt_len - 1, 1)?)?;
         let mut generated = Vec::new();
         generated
             .try_reserve_exact(max_new_tokens)
@@ -322,7 +323,6 @@ impl MonkeyOcrV2 {
                 ),
             })?;
         for step in 0..max_new_tokens {
-            let token = select_greedy_token(&logits)?;
             if self.stop_token_ids.contains(&token) {
                 break;
             }
@@ -339,11 +339,7 @@ impl MonkeyOcrV2 {
                 &mut cache,
                 true,
             )?;
-            logits = self
-                .text
-                .lm_logits(&hidden)?
-                .i((0, 0, ..))
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "select decode logits", e))?;
+            token = select(&hidden)?;
         }
         Ok(generated)
     }

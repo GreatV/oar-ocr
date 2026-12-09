@@ -291,6 +291,23 @@ impl Text {
         }
         self.norm.forward(&x)
     }
+    pub fn predictions(
+        &self,
+        hidden: &Tensor,
+        trace: bool,
+    ) -> Result<crate::runtime::sampling::HeadOutput> {
+        use crate::runtime::sampling::HeadOutput;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if !trace
+            && let Some(ids) = self
+                .head
+                .try_metal_greedy_argmax(hidden, self.logits_scaling)?
+        {
+            return Ok(HeadOutput::Greedy(ids));
+        }
+        let _ = trace;
+        Ok(HeadOutput::Logits(self.logits(hidden)?))
+    }
     pub fn logits(&self, hidden: &Tensor) -> Result<Tensor> {
         self.head.forward(hidden)? / self.logits_scaling
     }

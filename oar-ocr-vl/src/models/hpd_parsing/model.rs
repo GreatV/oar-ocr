@@ -484,7 +484,7 @@ impl HpdParsing {
     ) -> Result<BranchState, Error> {
         let hidden = self.lm_forward(first_embeddings, &mut cache)?;
         let producer_hidden = last_hidden(&hidden)?;
-        let pending_token = select_last_greedy(&self.text.lm_logits(&hidden)?)?;
+        let pending_token = self.last_tokens(&hidden)?[0];
         let mut tokens = Vec::new();
         tokens
             .try_reserve_exact(max_new_tokens)
@@ -501,6 +501,32 @@ impl HpdParsing {
             allow_fork,
             finished: false,
         })
+    }
+
+    fn verify_tokens(&self, hidden: &Tensor) -> Result<Vec<Vec<u32>>, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(ids) = self.text.greedy_ids(hidden)? {
+            return Ok(ids.reshape((hidden.dim(0)?, hidden.dim(1)?))?.to_vec2()?);
+        }
+        greedy_batch_rows(&self.text.lm_logits(hidden)?)
+    }
+
+    fn last_tokens(&self, hidden: &Tensor) -> Result<Vec<u32>, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(ids) = self.text.greedy_ids(hidden)? {
+            let (batch, seq, _) = hidden.dims3()?;
+            return Ok(ids
+                .reshape((batch, seq))?
+                .narrow(1, seq - 1, 1)?
+                .flatten_all()?
+                .to_vec1()?);
+        }
+        let logits = self.text.lm_logits(hidden)?;
+        if hidden.dim(0)? == 1 {
+            Ok(vec![select_last_greedy(&logits)?])
+        } else {
+            greedy_batch_last(&logits)
+        }
     }
 
     fn run_scheduler(
@@ -630,7 +656,7 @@ impl HpdParsing {
             .text
             .forward_causal_batch(&embeddings, &positions, &mut caches, masks)?;
         drop(caches);
-        let next = greedy_batch_last(&self.text.lm_logits(&hidden)?)?;
+        let next = self.last_tokens(&hidden)?;
         let mut events = Vec::new();
         for (index, branch) in branches.iter_mut().enumerate() {
             branch.producer_hidden = hidden
@@ -679,7 +705,7 @@ impl HpdParsing {
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "batch P-MTP input", e))?;
             let embedding = self.text.embed(&ids)?;
             draft_hidden = self.mtp.step(&draft_hidden, &embedding)?;
-            previous = greedy_batch_last(&self.text.lm_logits(&draft_hidden)?)?;
+            previous = self.last_tokens(&draft_hidden)?;
             for (row, &token) in previous.iter().enumerate() {
                 drafts[row].push(token);
             }
@@ -710,7 +736,7 @@ impl HpdParsing {
             .text
             .forward_causal_batch(&embeddings, &positions, &mut caches, masks)?;
         drop(caches);
-        let targets = greedy_batch_rows(&self.text.lm_logits(&hidden)?)?;
+        let targets = self.verify_tokens(&hidden)?;
         let mut events = Vec::new();
         for index in 0..batch {
             let mut matched = 0;

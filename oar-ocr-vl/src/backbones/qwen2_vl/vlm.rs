@@ -22,11 +22,11 @@ use crate::runtime::layers::LinearLayer;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use crate::runtime::metal::regions::{self, RegionDecoder};
 use crate::runtime::sampling::{
-    GenerationConfig, RepetitionHistory, SamplingParams, select_next_token,
+    GenerationConfig, HeadOutput, RepetitionHistory, SamplingParams, select_next_token,
 };
 use crate::runtime::trace::{GenerationTrace, top3};
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{Linear, Module, VarBuilder, linear_no_bias};
+use candle_nn::{Linear, VarBuilder, linear_no_bias};
 use image::RgbImage;
 use std::collections::HashSet;
 use std::path::Path;
@@ -696,19 +696,24 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
             .i((.., max_seq_len - 1, ..))
             .and_then(|hidden| hidden.contiguous())
             .map_err(|e| candle_to_ocr_inference(model_name, "get last hidden", e))?;
-        let batched_logits = self
-            .lm_head
-            .forward(&last_hidden)
-            .map_err(|e| candle_to_ocr_inference(model_name, "lm_head", e))?;
-        let mut logits_list: Vec<Tensor> = Vec::with_capacity(batch_size);
-        for i in 0..batch_size {
-            logits_list.push(
-                batched_logits
-                    .i(i)
-                    .map_err(|e| candle_to_ocr_inference(model_name, "select logits", e))?,
-            );
-        }
-
+        let greedy = sampling_params.is_greedy() && step_top.is_none();
+        let can_reduce = |histories: &[Vec<u32>]| {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if self.device.is_metal() && greedy {
+                return histories.iter().all(|h| {
+                    (!self.has_active_repetition_penalty() || h.is_empty())
+                        && crate::runtime::sampling::no_repeat_ngram_banned_tokens(
+                            h,
+                            self.no_repeat_ngram_size,
+                        )
+                        .is_empty()
+                });
+            }
+            let _ = (greedy, histories);
+            false
+        };
+        let mut scores =
+            HeadOutput::project(&self.lm_head, &last_hidden, can_reduce(&history_tokens))?;
         let mut generated: Vec<Vec<u32>> = vec![Vec::new(); batch_size];
         let mut finished: Vec<bool> = vec![false; batch_size];
         let mut positions: Vec<i64> = seq_lens
@@ -726,35 +731,41 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
             if finished.iter().all(|&f| f) {
                 break;
             }
-            if let Some(step_top) = step_top.as_deref_mut() {
-                step_top.push(
-                    top3(&logits_list[0])
-                        .map_err(|e| candle_to_ocr_inference(model_name, "trace logits", e))?,
-                );
-            }
-            let mut next_tokens: Vec<u32> = Vec::with_capacity(batch_size);
-            for (i, logits) in logits_list.iter().enumerate() {
-                if finished[i] {
-                    next_tokens.push(0);
-                } else {
-                    let unique = repetition_histories.get(i).map(RepetitionHistory::ids);
-                    let tok = select_next_token(
-                        model_name,
-                        logits,
-                        &history_tokens[i],
-                        unique,
-                        &sampling_params,
-                    )?;
-                    if self.eos_token_ids.contains(&tok) {
-                        finished[i] = true;
-                    } else {
-                        generated[i].push(tok);
-                        history_tokens[i].push(tok);
-                        if let Some(history) = repetition_histories.get_mut(i) {
-                            history.insert(tok);
-                        }
+            let mut next_tokens = match &scores {
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                HeadOutput::Greedy(ids) => ids.to_vec1::<u32>()?,
+                HeadOutput::Logits(logits) => {
+                    let rows = logits.reshape((batch_size, ()))?;
+                    if let Some(trace) = step_top.as_deref_mut() {
+                        trace.push(top3(&rows.i(0)?)?);
                     }
-                    next_tokens.push(tok);
+                    (0..batch_size)
+                        .map(|i| {
+                            if finished[i] {
+                                return Ok(0);
+                            }
+                            select_next_token(
+                                model_name,
+                                &rows.i(i)?,
+                                &history_tokens[i],
+                                repetition_histories.get(i).map(RepetitionHistory::ids),
+                                &sampling_params,
+                            )
+                        })
+                        .collect::<Result<Vec<_>, Error>>()?
+                }
+            };
+            for (i, tok) in next_tokens.iter_mut().enumerate() {
+                if finished[i] {
+                    *tok = 0;
+                } else if self.eos_token_ids.contains(tok) {
+                    finished[i] = true;
+                } else {
+                    generated[i].push(*tok);
+                    history_tokens[i].push(*tok);
+                    if let Some(history) = repetition_histories.get_mut(i) {
+                        history.insert(*tok);
+                    }
                 }
             }
 
@@ -780,27 +791,19 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
                     .map_err(|e| candle_to_ocr_inference(model_name, "create gen mask", e))?
             };
 
-            logits_list.clear();
-            if batch_size == 1 {
-                logits_list.push(self.text.forward_decode_logits(
+            let plain_greedy = can_reduce(&history_tokens);
+            let eager = batch_size > 1 || plain_greedy;
+            scores = if eager {
+                let hs = self.text.forward(&embeds, &pos, gen_mask.as_ref())?;
+                HeadOutput::project(&self.lm_head, &hs, plain_greedy)?
+            } else {
+                HeadOutput::Logits(self.text.forward_decode_logits(
                     &embeds,
                     &pos,
                     gen_mask.as_ref(),
                     &self.lm_head,
-                )?);
-            } else {
-                let hs = self.text.forward(&embeds, &pos, gen_mask.as_ref())?;
-                let batched_logits = self
-                    .lm_head
-                    .forward(&hs)
-                    .and_then(|t| t.squeeze(1))
-                    .map_err(|e| candle_to_ocr_inference(model_name, "lm_head step", e))?;
-                for i in 0..batch_size {
-                    logits_list.push(batched_logits.i(i).map_err(|e| {
-                        candle_to_ocr_inference(model_name, "select step logits", e)
-                    })?);
-                }
-            }
+                )?)
+            };
 
             for (i, p) in positions.iter_mut().enumerate() {
                 if !finished[i] {

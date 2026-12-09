@@ -17,10 +17,11 @@ use crate::error::Error;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
 use crate::runtime::image::torchvision_normalization;
 use crate::runtime::layers::LinearLayer;
+#[cfg(test)]
 pub(crate) use crate::runtime::sampling::select_greedy_token;
-use crate::runtime::trace::top3;
+use crate::runtime::sampling::{greedy_from_hidden, greedy_from_logits};
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{Linear, Module};
+use candle_nn::Linear;
 use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -287,7 +288,12 @@ impl<C: CheckpointConfig> Qwen35Vlm<C> {
         let last_hidden = hidden
             .i((0, prompt_len - 1, ..))
             .map_err(|e| candle_to_ocr_inference(self.model_name, "select prompt hidden", e))?;
-        let mut logits = self.logits_from_hidden(&last_hidden)?;
+        let mut token = greedy_from_hidden(
+            &self.lm_head,
+            &last_hidden.unsqueeze(0)?,
+            step_top.as_deref_mut(),
+            self.model_name,
+        )?;
         let mut generated = Vec::new();
         generated
             .try_reserve_exact(max_new_tokens)
@@ -305,13 +311,6 @@ impl<C: CheckpointConfig> Qwen35Vlm<C> {
         self.text.prepare_decode_graph(prompt_len, max_new_tokens)?;
 
         for step in 0..max_new_tokens {
-            if let Some(step_top) = step_top.as_deref_mut() {
-                step_top
-                    .push(top3(&logits).map_err(|e| {
-                        candle_to_ocr_inference(self.model_name, "trace logits", e)
-                    })?);
-            }
-            let token = select_greedy_token(&logits, self.model_name)?;
             if self.stop_token_ids.contains(&token) {
                 break;
             }
@@ -330,19 +329,23 @@ impl<C: CheckpointConfig> Qwen35Vlm<C> {
             let token_embed = self.text.embed(&token_ids)?;
             let position = prompt_len as i64 + step as i64 + rope_delta;
             let position_ids = text_position_ids(position, 1, self.model_name, &self.device)?;
-            logits =
-                match self
-                    .text
-                    .decode_step_graph(&token_embed, &position_ids, &self.lm_head)?
-                {
-                    Some(logits) => logits,
-                    None => {
-                        let hidden = self.text.forward(&token_embed, &position_ids)?;
-                        self.logits_from_hidden(&hidden.i((0, 0, ..)).map_err(|e| {
-                            candle_to_ocr_inference(self.model_name, "select decode hidden", e)
-                        })?)?
-                    }
-                };
+            token = match self
+                .text
+                .decode_step_graph(&token_embed, &position_ids, &self.lm_head)?
+            {
+                Some(logits) => {
+                    greedy_from_logits(&logits, step_top.as_deref_mut(), self.model_name)?
+                }
+                None => {
+                    let hidden = self.text.forward(&token_embed, &position_ids)?;
+                    greedy_from_hidden(
+                        &self.lm_head,
+                        &hidden,
+                        step_top.as_deref_mut(),
+                        self.model_name,
+                    )?
+                }
+            };
         }
         Ok(generated)
     }
@@ -400,17 +403,6 @@ impl<C: CheckpointConfig> Qwen35Vlm<C> {
         }
         Tensor::cat(&parts, 1)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "multimodal embeddings", e))
-    }
-
-    fn logits_from_hidden(&self, hidden: &Tensor) -> Result<Tensor, Error> {
-        self.lm_head
-            .forward(
-                &hidden
-                    .unsqueeze(0)
-                    .map_err(|e| candle_to_ocr_inference(self.model_name, "LM head input", e))?,
-            )
-            .and_then(|logits| logits.squeeze(0))
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "language model head", e))
     }
 
     /// Decode token ids without any post-processing.

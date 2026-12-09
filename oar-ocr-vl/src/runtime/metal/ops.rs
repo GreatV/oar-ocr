@@ -14,6 +14,7 @@ const SOURCE_KEY: &str = file!();
 const SOURCE: &str = concat!(
     include_str!("half.metal"),
     include_str!("silu.metal"),
+    include_str!("dense_multirow.metal"),
     include_str!("fused.metal")
 );
 

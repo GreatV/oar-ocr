@@ -749,6 +749,57 @@ pub(crate) fn select_penalized_greedy_token_cuda(
         .map_err(|e| candle_to_ocr_inference(model, "GPU penalized argmax", e))
 }
 
+/// Some decoders need the vocabulary scores for tracing or logit processors.
+pub(crate) enum HeadOutput {
+    Logits(Tensor),
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    Greedy(Tensor),
+}
+
+impl HeadOutput {
+    pub(crate) fn project(
+        head: &super::layers::LinearLayer,
+        hidden: &Tensor,
+        plain_greedy: bool,
+    ) -> candle_core::Result<Self> {
+        use candle_nn::Module;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if plain_greedy && let Some(ids) = head.try_metal_greedy_argmax(hidden, 1.)? {
+            return Ok(Self::Greedy(ids));
+        }
+        let _ = plain_greedy;
+        Ok(Self::Logits(head.forward(hidden)?))
+    }
+}
+
+/// Select a single token, optionally retaining the unprocessed top three logits.
+pub(crate) fn greedy_from_logits(
+    logits: &Tensor,
+    trace: Option<&mut Vec<[(u32, f32); 3]>>,
+    model: &str,
+) -> Result<u32, Error> {
+    if let Some(trace) = trace {
+        trace.push(super::trace::top3(logits)?);
+    }
+    select_greedy_token(logits, model)
+}
+
+pub(crate) fn greedy_from_hidden(
+    head: &super::layers::LinearLayer,
+    hidden: &Tensor,
+    trace: Option<&mut Vec<[(u32, f32); 3]>>,
+    model: &str,
+) -> Result<u32, Error> {
+    use candle_nn::Module;
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if trace.is_none()
+        && let Some(ids) = head.try_metal_greedy_argmax(hidden, 1.)?
+    {
+        return Ok(ids.reshape(())?.to_scalar()?);
+    }
+    greedy_from_logits(&head.forward(hidden)?.flatten_all()?, trace, model)
+}
+
 /// Lowest-index greedy token selection on a 1D/flat logit row, running on CUDA when available.
 pub(crate) fn select_greedy_token(logits: &Tensor, model: &str) -> Result<u32, Error> {
     select_greedy_token_masked(logits, &[], model)

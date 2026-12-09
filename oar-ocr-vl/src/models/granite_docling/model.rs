@@ -13,6 +13,7 @@ use crate::{
     runtime::{
         cache::TrimmableKvCache,
         checkpoint::{collect_safetensors, load_json_config},
+        sampling::HeadOutput,
         trace::top3,
     },
 };
@@ -274,12 +275,18 @@ impl GraniteDocling {
                 .forward(&embeds.unsqueeze(0)?, &rope, &mut cache, &deep, &positions)?;
         drop(deep);
         drop(embeds);
-        let last = self.text.logits(&hidden.i((.., ids.len() - 1, ..))?)?;
-        let first = greedy_ids(&last)?[0];
+        let last = hidden.i((.., ids.len() - 1, ..))?;
+        let first = match self.text.predictions(&last, traced)? {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            HeadOutput::Greedy(ids) => ids.reshape(())?.to_scalar()?,
+            HeadOutput::Logits(logits) => {
+                if traced {
+                    trace.step_top.push(top3(&logits)?);
+                }
+                greedy_ids(&logits)?[0]
+            }
+        };
         trace.tokens.push(first);
-        if traced {
-            trace.step_top.push(top3(&last)?);
-        }
         let mut verified = Vec::new();
         if !self.heads.is_empty() {
             verified.extend_from_slice(&ids[1..]);
@@ -317,22 +324,32 @@ impl GraniteDocling {
                     .text
                     .forward(&emb, &rope, &mut cache, &[], &positions)?,
             };
-            let logits = self.text.logits(&hidden)?.squeeze(0)?;
             verified.clear();
-            // The target contributes each matched draft and the first correction (or the bonus after a full match).
-            // Read predictions and their proposals in a single synchronization.
             let count = input.dim(0)?;
-            let decisions = if count == 1 {
-                greedy_ids(&logits)?
-            } else {
-                let draft = input.narrow(0, 1, count - 1)?;
-                if let Some(winners) = crate::runtime::sampling::device_greedy_rows(&logits, NAME)?
-                {
-                    Tensor::cat(&[&winners, &draft], 0)?.to_vec1::<u32>()?
+            let read_ids = |ids: Tensor| {
+                if count == 1 {
+                    ids.to_vec1::<u32>()
                 } else {
-                    let mut winners = greedy_ids(&logits)?;
-                    winners.extend(draft.to_vec1::<u32>()?);
-                    winners
+                    Tensor::cat(&[ids, input.narrow(0, 1, count - 1)?], 0)?.to_vec1::<u32>()
+                }
+            };
+            let (decisions, logits) = match self.text.predictions(&hidden, traced)? {
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                HeadOutput::Greedy(ids) => (read_ids(ids)?, None),
+                HeadOutput::Logits(logits) => {
+                    let logits = logits.squeeze(0)?;
+                    let decisions = if count == 1 {
+                        greedy_ids(&logits)?
+                    } else if let Some(ids) =
+                        crate::runtime::sampling::device_greedy_rows(&logits, NAME)?
+                    {
+                        read_ids(ids)?
+                    } else {
+                        let mut ids = greedy_ids(&logits)?;
+                        ids.extend(input.narrow(0, 1, count - 1)?.to_vec1::<u32>()?);
+                        ids
+                    };
+                    (decisions, traced.then_some(logits))
                 }
             };
             let (winners, draft) = decisions.split_at(count);
@@ -341,7 +358,7 @@ impl GraniteDocling {
             }
             for (i, &token) in winners.iter().enumerate() {
                 trace.tokens.push(token);
-                if traced {
+                if let Some(logits) = &logits {
                     trace.step_top.push(top3(&logits.i(i)?)?);
                 }
                 verified.push(token);

@@ -548,11 +548,6 @@ impl PaddleOcrVl {
             .i((.., max_seq_len - 1, ..))
             .and_then(|hidden| hidden.contiguous())
             .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "get last hidden", e))?;
-        let mut batched_logits = self
-            .lm_head
-            .forward(&last_hidden)
-            .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "lm_head", e))?;
-
         // 9. Autoregressive decode
         let mut generated: Vec<Vec<u32>> = vec![Vec::new(); batch_size];
         let mut finished: Vec<bool> = vec![false; batch_size];
@@ -565,20 +560,15 @@ impl PaddleOcrVl {
         let mut generation_mask = GenerationMask::new(pad_lens, self.dtype, &self.device);
         let mut kv_len = max_seq_len;
 
+        if max_new_tokens == 0 {
+            return Ok(generated);
+        }
+        let mut next_tokens =
+            self.predict_tokens(&last_hidden, &finished, step_top.as_deref_mut())?;
         for step in 0..max_new_tokens {
             if finished.iter().all(|&f| f) {
                 break;
             }
-            if let Some(step_top) = step_top.as_deref_mut() {
-                step_top.push(
-                    batched_logits
-                        .i(0)
-                        .and_then(|logits| top3(&logits))
-                        .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "trace logits", e))?,
-                );
-            }
-            let next_tokens = greedy_batch_tokens(&batched_logits, &finished)
-                .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "argmax", e))?;
             for (i, &tok) in next_tokens.iter().enumerate() {
                 if !finished[i] {
                     if tok == self.eos_token_id || self.sep_token_id.is_some_and(|id| id == tok) {
@@ -613,17 +603,19 @@ impl PaddleOcrVl {
                 .view(kv_len)
                 .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "create gen mask", e))?;
 
-            batched_logits = if batch_size == 1 {
-                self.llm
-                    .forward_decode_logits(&embeds, &pos, gen_mask.as_ref(), &self.lm_head)?
-                    .unsqueeze(0)
-                    .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "batch logits", e))?
-            } else {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            let eager = self.device.is_metal() || batch_size > 1;
+            #[cfg(not(all(feature = "metal", target_os = "macos")))]
+            let eager = batch_size > 1;
+            next_tokens = if eager {
                 let hs = self.llm.forward(&embeds, &pos, gen_mask.as_ref())?;
-                self.lm_head
-                    .forward(&hs)
-                    .and_then(|t| t.squeeze(1))
-                    .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "lm_head step", e))?
+                self.predict_tokens(&hs, &finished, step_top.as_deref_mut())?
+            } else {
+                let logits = self
+                    .llm
+                    .forward_decode_logits(&embeds, &pos, gen_mask.as_ref(), &self.lm_head)?
+                    .unsqueeze(0)?;
+                Self::select_tokens(&logits, &finished, step_top.as_deref_mut())?
             };
 
             for (i, p) in positions.iter_mut().enumerate() {
@@ -634,6 +626,42 @@ impl PaddleOcrVl {
         }
 
         Ok(generated)
+    }
+
+    fn predict_tokens(
+        &self,
+        hidden: &Tensor,
+        finished: &[bool],
+        trace: Option<&mut Vec<[(u32, f32); 3]>>,
+    ) -> Result<Vec<u32>, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if trace.is_none()
+            && let Some(ids) = self.lm_head.try_metal_greedy_argmax(hidden, 1.)?
+        {
+            let mut ids = ids.to_vec1()?;
+            for (id, &done) in ids.iter_mut().zip(finished) {
+                if done {
+                    *id = 0;
+                }
+            }
+            return Ok(ids);
+        }
+        let logits = self
+            .lm_head
+            .forward(hidden)?
+            .reshape((finished.len(), ()))?;
+        Self::select_tokens(&logits, finished, trace)
+    }
+
+    fn select_tokens(
+        logits: &Tensor,
+        finished: &[bool],
+        trace: Option<&mut Vec<[(u32, f32); 3]>>,
+    ) -> Result<Vec<u32>, Error> {
+        if let Some(trace) = trace {
+            trace.push(top3(&logits.i(0)?)?);
+        }
+        Ok(greedy_batch_tokens(logits, finished)?)
     }
 
     pub fn decode_tokens(
