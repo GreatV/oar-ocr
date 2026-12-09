@@ -68,6 +68,36 @@ extern "C" __global__ void append_kv_bf16(
   cache[(size_t(head) * cache_len + start + token) * head_dim + lane] = source[index];
 }
 
+extern "C" __global__ void append_kv_f32(
+    float* cache,
+    const float* source,
+    const uint32_t* cumulative_lengths,
+    uint32_t query_len,
+    uint32_t num_heads,
+    uint32_t head_dim,
+    uint32_t cache_len) {
+  const uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t count = num_heads * query_len * head_dim;
+  if (index >= count) {
+    return;
+  }
+
+  const uint32_t head_stride = query_len * head_dim;
+  const uint32_t head = index / head_stride;
+  const uint32_t within_head = index - head * head_stride;
+  const uint32_t token = within_head / head_dim;
+  const uint32_t lane = within_head - token * head_dim;
+  const uint32_t end = cumulative_lengths[1];
+  if (end < query_len) {
+    return;
+  }
+  const uint32_t start = end - query_len;
+  if (start >= cache_len || token >= cache_len - start) {
+    return;
+  }
+  cache[(size_t(head) * cache_len + start + token) * head_dim + lane] = source[index];
+}
+
 // Write head-major [head, query, lane] data into the token-major physical
 // layout consumed by FlashAttention's paged split-KV kernel. Blocks are stored
 // in identity order, so the flattened destination is [token, head, lane].
@@ -1141,3 +1171,63 @@ extern "C" __global__ void flash_decode_gqa_combine_##name(                   \
 FLASH_DECODE_KERNELS(bf16, __nv_bfloat16)
 FLASH_DECODE_KERNELS(f16, half)
 #undef FLASH_DECODE_KERNELS
+
+// Fuse MLA score addition, scaling, dynamic KV length masking, and row-wise
+// F32 softmax for single-sequence CUDA-graph decode.
+extern "C" __global__ void mla_masked_softmax_f32(
+    const float* scores_latent,
+    const float* scores_rot,
+    const uint32_t* cumulative_lengths,
+    float* probs,
+    uint32_t rows,
+    uint32_t cache_len,
+    float scale) {
+  const uint32_t row = blockIdx.x;
+  const uint32_t tid = threadIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  const uint32_t live = min(cumulative_lengths[1], cache_len);
+  const size_t base = static_cast<size_t>(row) * cache_len;
+
+  float thread_max = -CUDART_INF_F;
+  for (uint32_t col = tid; col < live; col += blockDim.x) {
+    const float s = (scores_latent[base + col] + scores_rot[base + col]) * scale;
+    thread_max = fmaxf(thread_max, s);
+  }
+  __shared__ float smem[256];
+  smem[tid] = thread_max;
+  for (uint32_t stride = 128; stride > 0; stride >>= 1) {
+    __syncthreads();
+    if (tid < stride) {
+      smem[tid] = fmaxf(smem[tid], smem[tid + stride]);
+    }
+  }
+  __syncthreads();
+  const float row_max = smem[0];
+  __syncthreads();
+  const bool valid_max = isfinite(row_max);
+
+  float thread_sum = 0.0f;
+  for (uint32_t col = tid; col < live; col += blockDim.x) {
+    const float s = (scores_latent[base + col] + scores_rot[base + col]) * scale;
+    const float e = valid_max ? expf(s - row_max) : 0.0f;
+    probs[base + col] = e;
+    thread_sum += e;
+  }
+  for (uint32_t col = live + tid; col < cache_len; col += blockDim.x) {
+    probs[base + col] = 0.0f;
+  }
+  smem[tid] = thread_sum;
+  for (uint32_t stride = 128; stride > 0; stride >>= 1) {
+    __syncthreads();
+    if (tid < stride) {
+      smem[tid] += smem[tid + stride];
+    }
+  }
+  __syncthreads();
+  const float inv_sum = smem[0] > 0.0f ? (1.0f / smem[0]) : 0.0f;
+  for (uint32_t col = tid; col < live; col += blockDim.x) {
+    probs[base + col] *= inv_sum;
+  }
+}
