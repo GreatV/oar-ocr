@@ -321,12 +321,199 @@ __device__ void gd_norm_gate(T* out, const float* core, const T* proj, const T* 
     out[row * D + col] = T(float(norm) * (gate / (1.f + expf(-gate))));
   }
 }
+template<typename T>
+__device__ void gd_chunk_prep(
+    const T* mixed,
+    const T* proj,
+    const float* params,
+    float* q_out,
+    float* q_exp_g_out,
+    float* k_out,
+    float* k_decay_out,
+    float* u_rhs_out,
+    float* w_rhs_out,
+    float* g_cum_out,
+    float* beta_out,
+    float* chunk_decay_out,
+    unsigned batch,
+    unsigned seq,
+    unsigned heads,
+    unsigned key_heads,
+    size_t channel_stride) {
+  constexpr unsigned C = 64;
+  constexpr unsigned D = 128;
+  const unsigned tid = threadIdx.x;
+  const unsigned bh_total = batch * heads;
+  const size_t blk = blockIdx.x;
+  const unsigned chunk = static_cast<unsigned>(blk / bh_total);
+  const unsigned bh = static_cast<unsigned>(blk - static_cast<size_t>(chunk) * bh_total);
+  const unsigned batch_idx = bh / heads;
+  const unsigned head = bh - batch_idx * heads;
+  const unsigned key_head = head / (heads / key_heads);
+  const size_t channels = static_cast<size_t>(2 * key_heads + heads) * D;
+  const size_t width = channels + static_cast<size_t>(heads) * (D + 2);
+
+  __shared__ float s_g[C];
+  __shared__ float s_beta[C];
+  __shared__ float s_qsum[4];
+  __shared__ float s_ksum[4];
+
+  if (tid < C) {
+    const unsigned token = chunk * C + tid;
+    if (token < seq) {
+      const size_t row = static_cast<size_t>(batch_idx) * seq + token;
+      const T* ba = proj + row * width + channels + static_cast<size_t>(heads) * D;
+      const float a = float(ba[heads + head]) + params[head];
+      const float softplus = fmaxf(a, 0.f) + logf(1.f + expf(-fabsf(a)));
+      s_g[tid] = params[heads + head] * softplus;
+      s_beta[tid] = float(gd_sigmoid(ba[head]));
+    } else {
+      s_g[tid] = 0.f;
+      s_beta[tid] = 0.f;
+    }
+  }
+  __syncthreads();
+
+  // Inclusive prefix sum of log-decays inside the chunk.
+  for (unsigned offset = 1; offset < C; offset <<= 1) {
+    float val = 0.f;
+    if (tid < C) {
+      val = s_g[tid];
+      if (tid >= offset) val += s_g[tid - offset];
+    }
+    __syncthreads();
+    if (tid < C) s_g[tid] = val;
+    __syncthreads();
+  }
+
+  if (tid < C) {
+    g_cum_out[blk * C + tid] = s_g[tid];
+    beta_out[blk * C + tid] = s_beta[tid];
+  }
+  if (tid == 0) {
+    chunk_decay_out[blk] = expf(s_g[C - 1]);
+  }
+
+  const unsigned warp = tid >> 5;
+  const unsigned lane = tid & 31;
+  const float q_scale = rsqrtf(float(D));
+  const float g_last = s_g[C - 1];
+
+  for (unsigned t = 0; t < C; ++t) {
+    const unsigned token = chunk * C + t;
+    const size_t dst = (blk * C + t) * D + tid;
+    if (token >= seq) {
+      q_out[dst] = 0.f;
+      q_exp_g_out[dst] = 0.f;
+      k_out[dst] = 0.f;
+      k_decay_out[dst] = 0.f;
+      u_rhs_out[dst] = 0.f;
+      w_rhs_out[dst] = 0.f;
+      continue;
+    }
+    const size_t row = static_cast<size_t>(batch_idx) * seq + token;
+    const T* x = mixed + row * channels * channel_stride;
+    const float qf = float(x[(key_head * D + tid) * channel_stride]);
+    const float kf = float(x[((key_heads + key_head) * D + tid) * channel_stride]);
+    const float vf = float(x[((2 * key_heads + head) * D + tid) * channel_stride]);
+
+    float qs = qf * qf;
+    float ks = kf * kf;
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      qs += __shfl_xor_sync(0xffffffff, qs, mask);
+      ks += __shfl_xor_sync(0xffffffff, ks, mask);
+    }
+    if (lane == 0) {
+      s_qsum[warp] = qs;
+      s_ksum[warp] = ks;
+    }
+    __syncthreads();
+    const float q_inv =
+        rsqrtf((s_qsum[0] + s_qsum[1]) + (s_qsum[2] + s_qsum[3]) + 1.0e-6f) * q_scale;
+    const float k_inv =
+        rsqrtf((s_ksum[0] + s_ksum[1]) + (s_ksum[2] + s_ksum[3]) + 1.0e-6f);
+
+    const float qn = qf * q_inv;
+    const float kn = kf * k_inv;
+    const float gt = s_g[t];
+    const float bt = s_beta[t];
+    const float eg = expf(gt);
+    const float kd = expf(g_last - gt);
+
+    q_out[dst] = qn;
+    q_exp_g_out[dst] = qn * eg;
+    k_out[dst] = kn;
+    k_decay_out[dst] = kn * kd;
+    u_rhs_out[dst] = vf * bt;
+    w_rhs_out[dst] = kn * (bt * eg);
+    __syncthreads();
+  }
+}
 } // namespace
+
+extern "C" __global__ void gd_chunk_wy_solve(
+    const float* kk,
+    const float* qk,
+    const float* g_cum,
+    const float* beta,
+    float* m_out,
+    float* qk_out) {
+  constexpr int C = 64;
+  const size_t blk = blockIdx.x;
+  const int col = threadIdx.x;
+  const size_t base64 = blk * C;
+  const size_t base4096 = blk * (C * C);
+
+  __shared__ float s_G[C];
+  __shared__ float s_beta[C];
+  __shared__ float s_A[C][C + 1];
+  __shared__ float s_M[C][C + 1];
+
+  s_G[col] = g_cum[base64 + col];
+  s_beta[col] = beta[base64 + col];
+  __syncthreads();
+
+  const float g_col = s_G[col];
+  for (int row = 0; row < C; ++row) {
+    const size_t idx = base4096 + static_cast<size_t>(row) * C + col;
+    if (row > col) {
+      const float decay = expf(s_G[row] - g_col);
+      s_A[row][col] = s_beta[row] * decay * kk[idx];
+      qk_out[idx] = decay * qk[idx];
+      s_M[row][col] = 0.f;
+    } else if (row == col) {
+      s_A[row][col] = 0.f;
+      qk_out[idx] = qk[idx];
+      s_M[row][col] = 1.f;
+    } else {
+      s_A[row][col] = 0.f;
+      qk_out[idx] = 0.f;
+      s_M[row][col] = 0.f;
+    }
+  }
+  __syncthreads();
+
+  // Forward substitution for M = (I + A)^-1; each thread owns one independent column.
+  for (int row = col + 1; row < C; ++row) {
+    float sum = 0.f;
+    for (int m = col; m < row; ++m) {
+      sum = fmaf(s_A[row][m], s_M[m][col], sum);
+    }
+    s_M[row][col] = -sum;
+  }
+  __syncthreads();
+
+  for (int row = 0; row < C; ++row) {
+    m_out[base4096 + static_cast<size_t>(row) * C + col] = s_M[row][col];
+  }
+}
 
 #define GD_KERNELS(suffix, T) \
 extern "C" __global__ void gd_tiled_##suffix(float* state, const T* x, const T* proj, const float* params, float* out, unsigned seq, unsigned heads, unsigned keys, size_t stride) { gd_tiled(state, x, proj, params, out, seq, heads, keys, stride); } \
 extern "C" __global__ void gd_conv_##suffix(T* state, const T* proj, const float* w, unsigned channels, unsigned taps, size_t width, size_t count) { gd_conv_step(state, proj, w, channels, taps, width, count); } \
-extern "C" __global__ void gd_norm_##suffix(T* out, const float* core, const T* proj, const T* w, unsigned heads, unsigned channels, unsigned seq, float eps) { gd_norm_gate(out, core, proj, w, heads, channels, seq, eps); }
+extern "C" __global__ void gd_norm_##suffix(T* out, const float* core, const T* proj, const T* w, unsigned heads, unsigned channels, unsigned seq, float eps) { gd_norm_gate(out, core, proj, w, heads, channels, seq, eps); } \
+extern "C" __global__ void gd_chunk_prep_##suffix(const T* mixed, const T* proj, const float* params, float* q_out, float* q_exp_g_out, float* k_out, float* k_decay_out, float* u_rhs_out, float* w_rhs_out, float* g_cum_out, float* beta_out, float* chunk_decay_out, unsigned batch, unsigned seq, unsigned heads, unsigned keys, size_t stride) { gd_chunk_prep(mixed, proj, params, q_out, q_exp_g_out, k_out, k_decay_out, u_rhs_out, w_rhs_out, g_cum_out, beta_out, chunk_decay_out, batch, seq, heads, keys, stride); }
 
 GD_KERNELS(bf16, __nv_bfloat16)
 GD_KERNELS(f16, half)
