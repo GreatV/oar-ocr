@@ -95,6 +95,197 @@ impl OrtCoreMLConfig {
     }
 }
 
+/// Advanced NVIDIA CUDA execution-provider options.
+///
+/// These options live on [`OrtSessionConfig`] instead of adding fields to
+/// [`OrtExecutionProvider::CUDA`], preserving source compatibility for code
+/// that constructs or exhaustively matches the provider variant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
+pub struct OrtCudaConfig {
+    /// Enable TensorFloat-32 (TF32) math for matrix multiplications and
+    /// convolutions on Ampere+ GPUs.
+    pub use_tf32: Option<bool>,
+    /// Prefer NHWC layouts over NCHW for convolution-heavy models on Tensor
+    /// Core GPUs.
+    pub prefer_nhwc: Option<bool>,
+    /// Fuse convolution and bias addition where supported.
+    pub fuse_conv_bias: Option<bool>,
+    /// Enable ONNX Runtime CUDA Graph capture and replay for fixed-shape
+    /// sessions.
+    pub cuda_graph: Option<bool>,
+    /// Pad 1D convolutions to `[N, C, 1, D]` for cuDNN compatibility.
+    pub conv1d_pad_to_nc1d: Option<bool>,
+    /// Enable strict mode for fused `SkipLayerNorm` nodes (trades performance
+    /// for accuracy).
+    pub skip_layer_norm_strict_mode: Option<bool>,
+}
+
+impl OrtCudaConfig {
+    /// Enables or disables TensorFloat-32 (TF32) math on Ampere+ GPUs.
+    pub fn with_tf32(mut self, enable: bool) -> Self {
+        self.use_tf32 = Some(enable);
+        self
+    }
+
+    /// Prefers NHWC layouts over NCHW for convolution-heavy models.
+    pub fn with_prefer_nhwc(mut self, enable: bool) -> Self {
+        self.prefer_nhwc = Some(enable);
+        self
+    }
+
+    /// Enables or disables convolution+bias fusion.
+    pub fn with_fuse_conv_bias(mut self, enable: bool) -> Self {
+        self.fuse_conv_bias = Some(enable);
+        self
+    }
+
+    /// Enables or disables ONNX Runtime CUDA Graph capture and replay.
+    pub fn with_cuda_graph(mut self, enable: bool) -> Self {
+        self.cuda_graph = Some(enable);
+        self
+    }
+
+    /// Pads 1D convolutions to `[N, C, 1, D]` for cuDNN.
+    pub fn with_conv1d_pad_to_nc1d(mut self, enable: bool) -> Self {
+        self.conv1d_pad_to_nc1d = Some(enable);
+        self
+    }
+
+    /// Enables or disables strict mode for fused `SkipLayerNorm` nodes.
+    pub fn with_skip_layer_norm_strict_mode(mut self, enable: bool) -> Self {
+        self.skip_layer_norm_strict_mode = Some(enable);
+        self
+    }
+}
+
+/// Advanced NVIDIA TensorRT execution-provider options.
+///
+/// These options live on [`OrtSessionConfig`] instead of adding fields to
+/// [`OrtExecutionProvider::TensorRT`], preserving source compatibility for code
+/// that constructs or exhaustively matches the provider variant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
+pub struct OrtTensorRTConfig {
+    /// Enable BF16 precision in TensorRT engines.
+    pub bf16_enable: Option<bool>,
+    /// Enable INT8 precision in TensorRT engines.
+    pub int8_enable: Option<bool>,
+    /// Enable TensorRT CUDA Graph capture and replay.
+    pub cuda_graph: Option<bool>,
+    /// Share execution-context memory across TensorRT subgraphs.
+    pub context_memory_sharing: Option<bool>,
+    /// Keep `LayerNormalization` nodes in FP32 when FP16/BF16 is enabled.
+    pub layer_norm_fp32_fallback: Option<bool>,
+    /// Enable TensorRT builder heuristics to shorten engine build times.
+    pub build_heuristics: Option<bool>,
+    /// Enable structured sparsity support in TensorRT engines.
+    pub sparsity: Option<bool>,
+    /// TensorRT builder optimization level (`0..=5`).
+    pub builder_optimization_level: Option<u8>,
+    /// Maximum number of auxiliary streams used by TensorRT.
+    pub auxiliary_streams: Option<i8>,
+    /// Minimum input shapes for dynamic TensorRT optimization profiles
+    /// (`trt_profile_min_shapes` syntax, e.g. `"x:1x3x48x16"`).
+    pub profile_min_shapes: Option<String>,
+    /// Maximum input shapes for dynamic TensorRT optimization profiles
+    /// (`trt_profile_max_shapes` syntax).
+    pub profile_max_shapes: Option<String>,
+    /// Optimal input shapes for dynamic TensorRT optimization profiles
+    /// (`trt_profile_opt_shapes` syntax).
+    pub profile_opt_shapes: Option<String>,
+    /// Build hardware-compatible TensorRT engines across Ampere+ GPUs.
+    pub engine_hw_compatible: Option<bool>,
+    /// Embed mode when dumping EP-context models (`0` or `1`).
+    pub ep_context_embed_mode: Option<u8>,
+}
+
+impl OrtTensorRTConfig {
+    /// Enables or disables BF16 precision in TensorRT engines.
+    pub fn with_bf16(mut self, enable: bool) -> Self {
+        self.bf16_enable = Some(enable);
+        self
+    }
+
+    /// Enables or disables INT8 precision in TensorRT engines.
+    pub fn with_int8(mut self, enable: bool) -> Self {
+        self.int8_enable = Some(enable);
+        self
+    }
+
+    /// Enables or disables TensorRT CUDA Graph capture and replay.
+    pub fn with_cuda_graph(mut self, enable: bool) -> Self {
+        self.cuda_graph = Some(enable);
+        self
+    }
+
+    /// Enables or disables execution-context memory sharing across subgraphs.
+    pub fn with_context_memory_sharing(mut self, enable: bool) -> Self {
+        self.context_memory_sharing = Some(enable);
+        self
+    }
+
+    /// Keeps `LayerNormalization` nodes in FP32 when FP16/BF16 is enabled.
+    pub fn with_layer_norm_fp32_fallback(mut self, enable: bool) -> Self {
+        self.layer_norm_fp32_fallback = Some(enable);
+        self
+    }
+
+    /// Enables or disables TensorRT builder heuristics.
+    pub fn with_build_heuristics(mut self, enable: bool) -> Self {
+        self.build_heuristics = Some(enable);
+        self
+    }
+
+    /// Enables or disables structured sparsity support.
+    pub fn with_sparsity(mut self, enable: bool) -> Self {
+        self.sparsity = Some(enable);
+        self
+    }
+
+    /// Sets the TensorRT builder optimization level (`0..=5`).
+    pub fn with_builder_optimization_level(mut self, level: u8) -> Self {
+        self.builder_optimization_level = Some(level);
+        self
+    }
+
+    /// Sets the maximum number of auxiliary streams used by TensorRT.
+    pub fn with_auxiliary_streams(mut self, streams: i8) -> Self {
+        self.auxiliary_streams = Some(streams);
+        self
+    }
+
+    /// Sets minimum input shapes for dynamic TensorRT optimization profiles.
+    pub fn with_profile_min_shapes(mut self, shapes: impl Into<String>) -> Self {
+        self.profile_min_shapes = Some(shapes.into());
+        self
+    }
+
+    /// Sets maximum input shapes for dynamic TensorRT optimization profiles.
+    pub fn with_profile_max_shapes(mut self, shapes: impl Into<String>) -> Self {
+        self.profile_max_shapes = Some(shapes.into());
+        self
+    }
+
+    /// Sets optimal input shapes for dynamic TensorRT optimization profiles.
+    pub fn with_profile_opt_shapes(mut self, shapes: impl Into<String>) -> Self {
+        self.profile_opt_shapes = Some(shapes.into());
+        self
+    }
+
+    /// Enables or disables hardware-compatible TensorRT engine builds.
+    pub fn with_engine_hw_compatible(mut self, enable: bool) -> Self {
+        self.engine_hw_compatible = Some(enable);
+        self
+    }
+
+    /// Sets the EP-context embed mode (`0` or `1`).
+    pub fn with_ep_context_embed_mode(mut self, mode: u8) -> Self {
+        self.ep_context_embed_mode = Some(mode);
+        self
+    }
+}
+
 /// Identifies automatic candidates by provider kind and device ID, ignoring
 /// tuning fields that model builders may adjust before resolution.
 fn auto_signature(providers: &[OrtExecutionProvider]) -> String {
@@ -227,6 +418,12 @@ pub struct OrtSessionConfig {
     /// Advanced options for any CoreML execution provider in this session.
     #[serde(default)]
     pub coreml_config: Option<OrtCoreMLConfig>,
+    /// Advanced options for any CUDA execution provider in this session.
+    #[serde(default)]
+    pub cuda_config: Option<OrtCudaConfig>,
+    /// Advanced options for any TensorRT execution provider in this session.
+    #[serde(default)]
+    pub tensorrt_config: Option<Box<OrtTensorRTConfig>>,
     /// Pending automatic provider-selection signature (cleared once resolved or
     /// when `execution_providers` is replaced).
     #[serde(skip)]
@@ -292,17 +489,31 @@ impl OrtSessionConfig {
     /// runtimes, so configure global runtime settings before calling this method.
     /// Explicit provider lists and caller-supplied session settings are preserved.
     pub fn resolve_auto(self) -> Self {
-        self.resolve_auto_with_probe(crate::core::inference::OrtInfer::probe_execution_provider)
+        let cuda_config = self.cuda_config.clone();
+        let tensorrt_config = self.tensorrt_config.clone();
+        let coreml_config = self.coreml_config.clone();
+        self.resolve_auto_with_probe(move |provider| {
+            crate::core::inference::OrtInfer::probe_execution_provider_with_configs(
+                provider,
+                cuda_config.as_ref(),
+                tensorrt_config.as_deref(),
+                coreml_config.as_ref(),
+            )
+        })
     }
 
     /// Verifies that every configured non-CPU execution provider can register
     /// with ONNX Runtime instead of silently falling back to CPU.
     pub fn verify_execution_providers(&self) -> Result<(), crate::core::errors::OCRError> {
+        let cuda_config = self.cuda_config();
+        let tensorrt_config = self.tensorrt_config();
         let coreml_config = self.coreml_config();
         for provider in self.get_execution_providers() {
             if !matches!(provider, OrtExecutionProvider::CPU) {
-                crate::core::inference::OrtInfer::probe_execution_provider_with_coreml(
+                crate::core::inference::OrtInfer::probe_execution_provider_with_configs(
                     &provider,
+                    cuda_config,
+                    tensorrt_config,
                     coreml_config,
                 )
                 .map_err(crate::core::errors::OCRError::session)?;
@@ -465,6 +676,28 @@ impl OrtSessionConfig {
     /// Returns the advanced CoreML configuration if set.
     pub fn coreml_config(&self) -> Option<&OrtCoreMLConfig> {
         self.coreml_config.as_ref()
+    }
+
+    /// Sets advanced options for any CUDA execution provider in this session.
+    pub fn with_cuda_config(mut self, config: OrtCudaConfig) -> Self {
+        self.cuda_config = Some(config);
+        self
+    }
+
+    /// Returns the advanced CUDA configuration if set.
+    pub fn cuda_config(&self) -> Option<&OrtCudaConfig> {
+        self.cuda_config.as_ref()
+    }
+
+    /// Sets advanced options for any TensorRT execution provider in this session.
+    pub fn with_tensorrt_config(mut self, config: OrtTensorRTConfig) -> Self {
+        self.tensorrt_config = Some(Box::new(config));
+        self
+    }
+
+    /// Returns the advanced TensorRT configuration if set.
+    pub fn tensorrt_config(&self) -> Option<&OrtTensorRTConfig> {
+        self.tensorrt_config.as_deref()
     }
 
     /// Effective intra-op thread count, defaulting to available parallelism.
@@ -817,5 +1050,48 @@ mod tests {
         };
         let config = OrtSessionConfig::new().with_coreml_config(expected.clone());
         assert_eq!(config.coreml_config(), Some(&expected));
+    }
+
+    #[test]
+    fn cuda_and_tensorrt_advanced_configs_round_trip_and_deserialize_defaults() {
+        let cuda = OrtCudaConfig::default()
+            .with_tf32(true)
+            .with_prefer_nhwc(true)
+            .with_fuse_conv_bias(true)
+            .with_cuda_graph(false)
+            .with_conv1d_pad_to_nc1d(true)
+            .with_skip_layer_norm_strict_mode(false);
+        let trt = OrtTensorRTConfig::default()
+            .with_bf16(true)
+            .with_int8(false)
+            .with_cuda_graph(true)
+            .with_context_memory_sharing(true)
+            .with_layer_norm_fp32_fallback(true)
+            .with_build_heuristics(true)
+            .with_sparsity(false)
+            .with_builder_optimization_level(4)
+            .with_auxiliary_streams(2)
+            .with_profile_min_shapes("x:1x3x48x16")
+            .with_profile_opt_shapes("x:4x3x48x320")
+            .with_profile_max_shapes("x:16x3x48x1024")
+            .with_engine_hw_compatible(true)
+            .with_ep_context_embed_mode(1);
+
+        let config = OrtSessionConfig::new()
+            .with_cuda_config(cuda.clone())
+            .with_tensorrt_config(trt.clone());
+        assert_eq!(config.cuda_config(), Some(&cuda));
+        assert_eq!(config.tensorrt_config(), Some(&trt));
+
+        let json = serde_json::to_string(&config).unwrap();
+        let decoded: OrtSessionConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.cuda_config(), Some(&cuda));
+        assert_eq!(decoded.tensorrt_config(), Some(&trt));
+
+        // Legacy serialized configs without advanced EP fields deserialize cleanly.
+        let legacy: OrtSessionConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.cuda_config(), None);
+        assert_eq!(legacy.tensorrt_config(), None);
+        assert_eq!(legacy.coreml_config(), None);
     }
 }

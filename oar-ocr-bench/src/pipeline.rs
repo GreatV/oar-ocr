@@ -82,7 +82,7 @@ pub(crate) struct VlPipeline {
 }
 
 pub(crate) enum DeviceSelection {
-    Classic(OrtSessionConfig),
+    Classic(Box<OrtSessionConfig>),
     Vl(candle_core::Device),
 }
 
@@ -96,7 +96,7 @@ impl DeviceSelection {
             };
             return Ok(Self::Vl(device));
         }
-        Ok(Self::Classic(ort_config(case)?))
+        Ok(Self::Classic(Box::new(ort_config(case)?)))
     }
 
     pub(crate) fn name(&self) -> Result<String> {
@@ -144,7 +144,7 @@ impl Pipeline {
                     source(m.recognizer.as_deref().context("missing recognizer")?),
                     source(m.dictionary.as_deref().context("missing dictionary")?),
                 )
-                .ort_session(config);
+                .ort_session(*config);
                 if let Some(bytes) = case.options.gpu_memory_budget {
                     builder = builder.gpu_memory_budget(bytes);
                 }
@@ -157,7 +157,7 @@ impl Pipeline {
                 let mut builder = OARStructureBuilder::new(source(
                     m.layout.as_deref().context("missing layout")?,
                 ))
-                .ort_session(config);
+                .ort_session(*config);
                 if let Some(bytes) = case.options.gpu_memory_budget {
                     builder = builder.gpu_memory_budget(bytes);
                 }

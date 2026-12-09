@@ -204,7 +204,8 @@ fn layout_model_config_for(name: &str) -> LayoutModelConfig {
 }
 
 /// Turns CUDA arena shrinkage on for a CUDA session config unless the caller
-/// already chose a value; CPU-only configs are left untouched.
+/// already chose a value or enabled CUDA graphs (which require stable arena
+/// allocations across runs); CPU-only configs are left untouched.
 fn default_arena_shrinkage(config: &mut OrtSessionConfig) {
     use crate::core::config::OrtExecutionProvider;
     let uses_cuda = config
@@ -212,7 +213,11 @@ fn default_arena_shrinkage(config: &mut OrtSessionConfig) {
         .iter()
         .flatten()
         .any(|ep| matches!(ep, OrtExecutionProvider::CUDA { .. }));
-    if uses_cuda && config.arena_shrinkage.is_none() {
+    let uses_cuda_graph = config
+        .cuda_config
+        .as_ref()
+        .is_some_and(|cuda| cuda.cuda_graph == Some(true));
+    if uses_cuda && !uses_cuda_graph && config.arena_shrinkage.is_none() {
         config.arena_shrinkage = Some(true);
     }
 }
@@ -2583,6 +2588,12 @@ mod tests {
             OrtSessionConfig::new().with_execution_providers(vec![OrtExecutionProvider::CPU]);
         default_arena_shrinkage(&mut cpu);
         assert_eq!(cpu.arena_shrinkage, None);
+
+        let mut cuda_graph = OrtSessionConfig::new()
+            .with_execution_providers(vec![cuda()])
+            .with_cuda_config(crate::core::config::OrtCudaConfig::default().with_cuda_graph(true));
+        default_arena_shrinkage(&mut cuda_graph);
+        assert_eq!(cuda_graph.arena_shrinkage, None);
     }
 
     #[test]

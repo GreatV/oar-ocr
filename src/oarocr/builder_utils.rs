@@ -101,7 +101,11 @@ pub(crate) fn apply_gpu_memory_budget(
             uses_cuda = true;
         }
     }
-    if uses_cuda {
+    let uses_cuda_graph = config
+        .cuda_config
+        .as_ref()
+        .is_some_and(|cuda| cuda.cuda_graph == Some(true));
+    if uses_cuda && !uses_cuda_graph {
         config.arena_shrinkage.get_or_insert(true);
     }
     Ok(())
@@ -249,6 +253,12 @@ mod tests {
             cudnn_conv_use_max_workspace: Some(false), ..
         } if strategy == "NextPowerOfTwo" && *limit == budget / 2)
         );
+
+        config.arena_shrinkage = None;
+        config = config
+            .with_cuda_config(crate::core::config::OrtCudaConfig::default().with_cuda_graph(true));
+        apply_gpu_memory_budget(Some(&mut config), Some(budget)).unwrap();
+        assert_eq!(config.arena_shrinkage, None);
     }
 
     #[test]
