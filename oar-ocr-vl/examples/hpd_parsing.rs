@@ -23,6 +23,14 @@ use tracing::{error, info};
 #[command(name = "hpd-parsing")]
 #[command(about = "PaddlePaddle HPD-Parsing hierarchical document parsing")]
 struct Args {
+    /// Compute dtype for inference.
+    #[arg(long, value_enum, default_value = "auto")]
+    dtype: utils::Dtype,
+
+    /// Decoder and P-MTP weight quantization (none, q8 or q4).
+    #[arg(long, default_value = "none")]
+    quantization: oar_ocr_vl::Quantization,
+
     /// Path to the PaddlePaddle/HPD-Parsing model directory
     #[arg(short, long)]
     model_dir: PathBuf,
@@ -88,7 +96,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let device = parse_device(&args.device)?;
     info!("Loading {}", args.model_dir.display());
     let started = Instant::now();
-    let model = HpdParsing::from_dir(&args.model_dir, device)?;
+    let model = HpdParsing::from_dir_with_runtime(
+        &args.model_dir,
+        oar_ocr_vl::RuntimeConfig::new(device)
+            .with_dtype_policy(args.dtype.into())
+            .with_quantization(args.quantization),
+    )?;
     info!("Model loaded in {:.2}s", started.elapsed().as_secs_f64());
     let generation = HpdGenerationConfig::default()
         .with_max_new_tokens(args.max_tokens)

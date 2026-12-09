@@ -20,6 +20,25 @@ fn metal(storage: &Storage) -> Result<&MetalStorage> {
 }
 
 impl LinearLayer {
+    /// Reduce verification blocks with the same projection geometry as single-token decode.
+    pub(crate) fn try_metal_greedy_chunks(&self, rows: &Tensor) -> Result<Option<Tensor>> {
+        let (count, _) = rows.dims2()?;
+        if count <= 8 {
+            return self.try_metal_greedy_argmax(&rows.unsqueeze(0)?, 1.);
+        }
+        let mut chunks = Vec::with_capacity(count.div_ceil(8));
+        for start in (0..count).step_by(8) {
+            let block = rows
+                .narrow(0, start, (count - start).min(8))?
+                .unsqueeze(0)?;
+            let Some(ids) = self.try_metal_greedy_argmax(&block, 1.)? else {
+                return Ok(None);
+            };
+            chunks.push(ids);
+        }
+        Ok(Some(Tensor::cat(&chunks, 0)?))
+    }
+
     /// Returns one device-resident ID per row, or None when forward() uses a
     /// different arithmetic kernel. Keep the geometry of the original input.
     pub(crate) fn try_metal_greedy_argmax(

@@ -1,6 +1,6 @@
 use super::config::HunyuanOcrConfig;
 use crate::attention::{
-    RotaryEmbedding, flash_attention, scaled_dot_product_attention_gqa, select_rope_sections,
+    RotaryEmbedding, flash_attention, select_rope_sections, speculative_decode_attention,
 };
 use crate::error::Error;
 use crate::runtime::cache::TrimmableKvCache;
@@ -371,7 +371,7 @@ impl HunyuanAttention {
         };
         let attn_output = match flash_output {
             Some(output) => output,
-            None => scaled_dot_product_attention_gqa(
+            None => speculative_decode_attention(
                 q,
                 &k_all,
                 &v_all,
@@ -817,6 +817,27 @@ impl HunyuanLlm {
         let len = inputs_embeds
             .dim(1)
             .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "decode sequence length", e))?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if inputs_embeds.device().is_metal() && causal_mask.is_none() && len > 8 {
+            let mut hidden = Vec::new();
+            let mut aux = Vec::new();
+            for offset in (0..len).step_by(8) {
+                let block = inputs_embeds.narrow(1, offset, (len - offset).min(8))?;
+                let output =
+                    self.forward_with_aux_decode(&block, start + offset, None, aux_layer_ids)?;
+                hidden.push(output.hidden_states);
+                aux.extend(output.aux_hidden_states);
+            }
+            return Ok(HunyuanLlmOutput {
+                hidden_states: Tensor::cat(&hidden, 1)?,
+                aux_hidden_states: if aux.is_empty() {
+                    None
+                } else {
+                    Some(Tensor::cat(&aux, 1)?)
+                },
+                logits: None,
+            });
+        }
         if start + len > DECODE_ROPE_CACHE_LEN {
             #[cfg(feature = "cuda")]
             self.invalidate_cuda_graph();
@@ -962,6 +983,38 @@ impl HunyuanLlm {
         #[cfg(not(feature = "cuda"))]
         let cos_sin: Option<Tensor> = None;
         let mut aux = Vec::with_capacity(aux_layer_ids.len());
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if crate::runtime::metal::compact_half_rows(inputs_embeds) && !self.layers.is_empty() {
+            use crate::runtime::metal::norm_add::{NextNorm, norm_add_rms};
+            let mut normalized = self.layers[0].input_layernorm.forward(inputs_embeds)?;
+            for (i, layer) in self.layers.iter().enumerate() {
+                let attn = &layer.self_attn;
+                let (q, k, v) = attn.project_qkv(&normalized, cos, sin, None)?;
+                let delta =
+                    attn.attend_projected(&q, &k, &v, inputs_embeds.dtype(), causal_mask)?;
+                let (sum, post) =
+                    residual_rms_norm(&hidden_states, &delta, &layer.post_attention_layernorm)?;
+                let mlp = layer.mlp.forward(&post)?;
+                let next = self
+                    .layers
+                    .get(i + 1)
+                    .map_or(&self.norm, |layer| &layer.input_layernorm);
+                (hidden_states, normalized) =
+                    norm_add_rms(&sum, &mlp, None, next, NextNorm::Standalone)?;
+                if aux_layer_ids.contains(&(i + 1)) {
+                    aux.push(hidden_states.clone());
+                }
+            }
+            return Ok(HunyuanLlmOutput {
+                hidden_states: normalized,
+                aux_hidden_states: if aux.is_empty() {
+                    None
+                } else {
+                    Some(Tensor::cat(&aux, 2)?)
+                },
+                logits: None,
+            });
+        }
         for (index, layer) in self.layers.iter().enumerate() {
             hidden_states =
                 layer.forward(&hidden_states, cos, sin, cos_sin.as_ref(), causal_mask)?;
@@ -1291,5 +1344,140 @@ mod tests {
         );
         assert_eq!(ar_cuda_graph_capacity(100, 0), None);
         assert_eq!(ar_cuda_graph_capacity(DECODE_ROPE_CACHE_LEN, 1), None);
+    }
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+pub(super) mod metal_tests {
+    use super::*;
+    use candle_core::{D, DType, Device, Shape};
+    use candle_nn::{Init, VarBuilder, var_builder::SimpleBackend};
+
+    // Fixed nonuniform weights, including learned per-dimension Q/K norms.
+    struct Weights;
+    impl SimpleBackend for Weights {
+        fn get(
+            &self,
+            shape: Shape,
+            name: &str,
+            _: Init,
+            dtype: DType,
+            device: &Device,
+        ) -> candle_core::Result<Tensor> {
+            let mut seed = name
+                .bytes()
+                .fold(1u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b)));
+            let values = (0..shape.elem_count())
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let value = ((seed >> 16) as f32 - 32768.) / 32768.;
+                    if name.contains("norm") {
+                        1. + value * 0.25
+                    } else {
+                        value * 0.025
+                    }
+                })
+                .collect();
+            Tensor::from_vec(values, shape, device)?.to_dtype(dtype)
+        }
+
+        fn contains_tensor(&self, _: &str) -> bool {
+            true
+        }
+        fn get_unchecked(&self, name: &str, _: DType, _: &Device) -> candle_core::Result<Tensor> {
+            candle_core::bail!("missing shape for test weight {name}")
+        }
+    }
+
+    pub(crate) fn weights(dtype: DType, device: &Device) -> VarBuilder<'static> {
+        VarBuilder::from_backend(Box::new(Weights), dtype, device.clone())
+    }
+    pub(crate) fn config() -> Result<HunyuanOcrConfig, Error> {
+        let mut cfg = HunyuanOcrConfig::from_path(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/models/hunyuanocr/fixtures/nested_config.json"
+        ))?;
+        cfg.hidden_size = 512;
+        cfg.num_hidden_layers = 2;
+        cfg.num_attention_heads = 4;
+        cfg.num_key_value_heads = 2;
+        cfg.intermediate_size = 768;
+        cfg.vocab_size = 256;
+        Ok(cfg)
+    }
+
+    #[test]
+    fn metal_prefill_and_verify_match_causal_ar() -> Result<(), Error> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let cfg = config()?;
+        for dtype in [DType::F16, DType::BF16] {
+            for quant in [
+                crate::Quantization::None,
+                crate::Quantization::Q8,
+                crate::Quantization::Q4,
+            ] {
+                let model = HunyuanLlm::load(&cfg, weights(dtype, &dev), quant)?;
+                let prefix = model.embed(&Tensor::new(&[[9u32, 5, 31, 17]], &dev)?)?;
+                let pos = Tensor::arange(0i64, 4, &dev)?
+                    .reshape((1, 1, 4))?
+                    .broadcast_as((4, 1, 4))?;
+                let mask = crate::attention::create_causal_mask(4, 4, dtype, &dev)?;
+                let prefill = |mask: Option<&Tensor>| {
+                    model.clear_kv_cache();
+                    model.forward_with_aux(&prefix, &pos, mask, &[1, 2])
+                };
+                let masked = prefill(Some(&mask))?.hidden_states;
+                let implicit = prefill(None)?.hidden_states;
+                let err = (&masked.to_dtype(DType::F32)? - &implicit.to_dtype(DType::F32)?)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                assert!(err <= 1e-3, "{dtype:?}/{quant:?} prefill {err}");
+                let project = |t: &Tensor| -> candle_core::Result<Vec<u32>> {
+                    t.squeeze(0)?
+                        .matmul(&model.token_embedding_weight().t()?)?
+                        .argmax(D::Minus1)?
+                        .to_vec1()
+                };
+                assert_eq!(project(&masked)?, project(&implicit)?);
+                for n in [4, 16] {
+                    let embeds =
+                        model.embed(&Tensor::arange(1u32, 1 + n as u32, &dev)?.unsqueeze(0)?)?;
+                    prefill(None)?;
+                    let verified = model.forward_with_aux_decode(&embeds, 4, None, &[1, 2])?;
+                    prefill(None)?;
+                    let mut hidden = Vec::new();
+                    let mut aux = Vec::new();
+                    for i in 0..n {
+                        let row = model.forward_with_aux_decode(
+                            &embeds.narrow(1, i, 1)?,
+                            4 + i,
+                            None,
+                            &[1, 2],
+                        )?;
+                        hidden.push(row.hidden_states);
+                        aux.push(row.aux_hidden_states.unwrap());
+                    }
+                    for (block, rows) in [
+                        (verified.hidden_states, hidden),
+                        (verified.aux_hidden_states.unwrap(), aux),
+                    ] {
+                        let reference = Tensor::cat(&rows, 1)?;
+                        assert_eq!(
+                            block
+                                .ne(&reference)?
+                                .to_dtype(DType::U32)?
+                                .sum_all()?
+                                .to_scalar::<u32>()?,
+                            0,
+                            "{dtype:?}/{quant:?} {n} rows"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

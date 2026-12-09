@@ -93,6 +93,7 @@ const CONTEXT_KV_PAGE_SIZE: usize = 32;
 
 #[derive(Debug)]
 struct ContextKv {
+    contiguous: crate::runtime::cache::TrimmableKvCache,
     storage: Option<(Tensor, Tensor)>,
     block_table: Option<Tensor>,
     k: Option<Tensor>,
@@ -104,6 +105,7 @@ struct ContextKv {
 impl Default for ContextKv {
     fn default() -> Self {
         Self {
+            contiguous: crate::runtime::cache::TrimmableKvCache::new(2, usize::MAX),
             storage: None,
             block_table: None,
             k: None,
@@ -116,6 +118,7 @@ impl Default for ContextKv {
 
 impl ContextKv {
     fn reset(&mut self) {
+        self.contiguous.reset();
         self.k = None;
         self.v = None;
         self.len = 0;
@@ -231,6 +234,18 @@ impl ContextKv {
     }
 
     fn append(&mut self, k: &Tensor, v: &Tensor) -> Result<(), Error> {
+        if !k.device().is_cuda() {
+            if self.contiguous.storage_capacity() == 0 {
+                let capacity = (k.dim(2)? + 128).next_multiple_of(CONTEXT_KV_PAGE_SIZE);
+                self.contiguous
+                    .initialize_storage_with_capacity(k, capacity)?;
+            }
+            let (keys, values) = self.contiguous.append(k, v)?;
+            self.len = self.contiguous.current_seq_len();
+            self.k = Some(keys);
+            self.v = Some(values);
+            return Ok(());
+        }
         let added = k
             .dim(2)
             .map_err(|e| tensor_err("HunyuanOCR DFlash: context K length", e))?;
@@ -291,6 +306,27 @@ impl ContextKv {
             return Err(Error::InvalidInput {
                 message: "HunyuanOCR DFlash: context cache is empty".to_string(),
             });
+        }
+        if !k.device().is_cuda() {
+            // A query is transient. Reject incompatible geometry before append
+            // can reset the committed cache to accommodate a new page.
+            let compatible = |stored: Option<&Tensor>, query: &Tensor| {
+                stored.is_some_and(|t| {
+                t.dtype() == query.dtype() && t.device().same_device(query.device())
+                    && matches!((t.dims(), query.dims()), ([1,h,_,d],[1,qh,_,qd]) if h == qh && d == qd)
+            })
+            };
+            if !compatible(self.contiguous.k(), k)
+                || !compatible(self.contiguous.v(), v)
+                || k.dims() != v.dims()
+            {
+                return Err(Error::invalid_input(
+                    "DFlash query does not match the committed context",
+                ));
+            }
+            let combined = self.contiguous.append(k, v)?;
+            self.contiguous.trim_to(self.len)?;
+            return Ok(combined);
         }
         let query_len = k
             .dim(2)
@@ -838,6 +874,20 @@ impl DFlashModel {
     ) -> Result<Self, Error> {
         let model_dir = model_dir.as_ref();
         let cfg = DFlashConfig::from_path(model_dir.join("config.json"))?;
+        let files = crate::utils::collect_safetensors(model_dir, "HunyuanOCR DFlash")?;
+        let vb = crate::runtime::checkpoint::load_safetensors(&files, dtype, device)
+            .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "load safetensors", e))?;
+        Self::load(cfg, vb, lm_head_weight, quantized_head)
+    }
+
+    pub(super) fn load(
+        cfg: DFlashConfig,
+        vb: VarBuilder,
+        lm_head_weight: &Tensor,
+        quantized_head: Option<LinearLayer>,
+    ) -> Result<Self, Error> {
+        let device = vb.device();
+        let dtype = vb.dtype();
         cfg.validate()?;
         let (target_vocab_size, target_hidden_size) = lm_head_weight
             .dims2()
@@ -853,9 +903,6 @@ impl DFlashModel {
         let lm_head_weight_t = lm_head_weight
             .transpose(0, 1)
             .map_err(|e| tensor_err("HunyuanOCR DFlash: transpose target LM head", e))?;
-        let files = crate::utils::collect_safetensors(model_dir, "HunyuanOCR DFlash")?;
-        let vb = crate::runtime::checkpoint::load_safetensors(&files, dtype, device)
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "load safetensors", e))?;
         let fc = linear_no_bias(
             cfg.hidden_size * cfg.dflash_config.target_layer_ids.len(),
             cfg.hidden_size,
@@ -1099,6 +1146,19 @@ impl DFlashModel {
             .narrow(1, 1, num_spec)
             .and_then(|tensor| tensor.squeeze(0))
             .map_err(|e| tensor_err("HunyuanOCR DFlash: draft mask rows", e))?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if self.device.is_metal() {
+            let dense;
+            let head = if let Some(head) = &self.quantized_head {
+                head
+            } else {
+                dense = LinearLayer::Dense(Linear::new(self.lm_head_weight_t.t()?, None));
+                &dense
+            };
+            if let Some(ids) = head.try_metal_greedy_chunks(&draft_rows)? {
+                return Ok(ids);
+            }
+        }
         let logits = match &self.quantized_head {
             Some(head) => head.forward(&draft_rows),
             None => draft_rows.matmul(&self.lm_head_weight_t),
@@ -1346,5 +1406,118 @@ mod tests {
                 .iter()
                 .all(|&x| x == 1.0)
         );
+    }
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+mod metal_tests {
+    use super::*;
+    #[test]
+    fn fifteen_proposal_rows_match_materialized_logits() -> Result<(), Error> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let cfg = DFlashConfig {
+            block_size: 16,
+            hidden_size: 512,
+            intermediate_size: 768,
+            num_attention_heads: 4,
+            num_hidden_layers: 1,
+            num_key_value_heads: 2,
+            head_dim: 128,
+            vocab_size: 256,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10000.,
+            dflash_config: DFlashTargetConfig {
+                mask_token_id: 255,
+                target_layer_ids: vec![0, 1],
+            },
+        };
+        for dtype in [DType::F16, DType::BF16] {
+            let vb = super::super::llm::metal_tests::weights(dtype, &dev);
+            let w = vb.get((256, 512), "head")?;
+            let hidden = vb.get((1, 16, 512), "hidden")?;
+            for quant in [
+                crate::Quantization::None,
+                crate::Quantization::Q8,
+                crate::Quantization::Q4,
+            ] {
+                let head = (quant != crate::Quantization::None)
+                    .then(|| LinearLayer::for_lm_head(Linear::new(w.clone(), None), quant))
+                    .transpose()?;
+                let rows = hidden.narrow(1, 1, 15)?.squeeze(0)?;
+                let expected = match &head {
+                    Some(head) => head.forward(&rows)?,
+                    None => rows.matmul(&w.t()?)?,
+                }
+                .argmax(D::Minus1)?
+                .to_vec1::<u32>()?;
+                let draft = DFlashModel::load(cfg.clone(), vb.clone(), &w, head)?;
+                assert_eq!(
+                    draft.proposals_from_hidden(&hidden)?.to_vec1::<u32>()?,
+                    expected,
+                    "{dtype:?}/{quant:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transient_queries_growth_and_reset() -> Result<(), Error> {
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        for dtype in [DType::F16, DType::BF16] {
+            let mut cache = ContextKv::default();
+            let mut committed = Vec::new();
+            for (length, temporary) in [
+                (4, false),
+                (210, true),
+                (32, false),
+                (8, true),
+                (225, false),
+                (2, true),
+            ] {
+                let ids = Tensor::arange(0u32, (2 * length * 4) as u32, &Device::Cpu)?
+                    .reshape((1, 2, length, 4))?
+                    .to_dtype(dtype)?;
+                let k = ids.to_device(&device)?;
+                let v = k.neg()?;
+                let all = if temporary {
+                    cache.with_queries(&k, &v)?
+                } else {
+                    cache.append(&k, &v)?;
+                    (cache.k.clone().unwrap(), cache.v.clone().unwrap())
+                };
+                let expected = Tensor::cat(&[&committed, std::slice::from_ref(&ids)].concat(), 2)?;
+                for (actual, reference) in [(all.0, expected.clone()), (all.1, expected.neg()?)] {
+                    assert_eq!(
+                        actual
+                            .to_device(&Device::Cpu)?
+                            .to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?,
+                        reference
+                            .to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?
+                    );
+                }
+                if !temporary {
+                    committed.push(ids);
+                }
+                assert_eq!(
+                    cache.len,
+                    committed.iter().map(|v| v.dims()[2]).sum::<usize>()
+                );
+            }
+            cache.reset();
+            let row = Tensor::ones((1, 2, 1, 4), dtype, &device)?;
+            cache.append(&row, &row)?;
+            assert_eq!(cache.len, 1);
+            assert!(cache.storage.is_none());
+        }
+        Ok(())
     }
 }

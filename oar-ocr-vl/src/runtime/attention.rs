@@ -569,23 +569,32 @@ pub fn segmented_scaled_dot_product_attention_gqa(
     }
     weights = match mask {
         Some(mask) => weights.broadcast_add(mask)?,
-        None if is_causal => {
+        // A one-token Metal query can attend to the entire committed prefix.
+        // Avoid building and uploading an all-zero mask for every forked layer.
+        None if is_causal && !(query_len == 1 && q.device().is_metal()) => {
             let causal = create_causal_mask(query_len, kv_len, weights.dtype(), q.device())?;
             weights.broadcast_add(&causal)?
         }
         None => weights,
     };
     let weight_dtype = weights.dtype();
-    let weights =
-        candle_nn::ops::softmax_last_dim(&weights.to_dtype(DType::F32)?)?.to_dtype(weight_dtype)?;
+    let probabilities = candle_nn::ops::softmax_last_dim(&weights.to_dtype(DType::F32)?)?;
+    // On Metal a half-precision private tail can begin at an odd element.
+    // Slice probabilities in F32, then cast each segment from an aligned view.
+    let cast_segments = q.device().is_metal() && matches!(weight_dtype, DType::BF16 | DType::F16);
+    let weights = if cast_segments {
+        probabilities
+    } else {
+        probabilities.to_dtype(weight_dtype)?
+    };
 
     let mut offset = 0;
     let mut output: Option<Tensor> = None;
     for ((_, v), len) in segments.iter().zip(lengths) {
-        let segment_weights =
-            weights
-                .narrow(3, offset, len)?
-                .reshape((grouped_batch, grouped_queries, len))?;
+        let segment_weights = weights
+            .narrow(3, offset, len)?
+            .to_dtype(weight_dtype)?
+            .reshape((grouped_batch, grouped_queries, len))?;
         let grouped_v = v.reshape((grouped_batch, len, head_dim))?;
         let segment_output = segment_weights.matmul(&grouped_v)?;
         output = Some(match output {

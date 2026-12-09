@@ -759,7 +759,7 @@ fn attention_masked_single(
     scaling: f64,
     num_kv_groups: usize,
 ) -> Result<Tensor, Error> {
-    scaled_dot_product_attention_gqa(
+    crate::runtime::attention::speculative_decode_attention(
         q,
         k,
         v,
@@ -2209,6 +2209,14 @@ impl Qwen3VlTextModel {
         len
     }
 
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn trim_kv_cache(&self, len: usize) -> Result<(), Error> {
+        for layer in &self.layers {
+            layer.attention.kv_cache.borrow_mut().trim_to(len)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn clear_cache(&self) {
         for layer in &self.layers {
             layer.clear_cache();
@@ -2803,6 +2811,30 @@ mod tests {
                 crate::runtime::metal::float_bits(&expected)?,
                 crate::runtime::metal::float_bits(&actual)?
             );
+        }
+        let mut start = 3;
+        for len in 2..=8 {
+            let tokens = Tensor::arange(1u32, 1 + len as u32, &dev)?.unsqueeze(0)?;
+            let embeds = fused.embed(&tokens)?;
+            let positions =
+                crate::backbones::qwen_vl_processing::text_position_ids(start, len, "test", &dev)?;
+            let actual = fused.forward(&embeds, &positions, None, None, None)?;
+            let mut rows = Vec::with_capacity(len);
+            for i in 0..len {
+                rows.push(reference.forward(
+                    &embeds.narrow(1, i, 1)?,
+                    &positions.narrow(2, i, 1)?,
+                    None,
+                    None,
+                    None,
+                )?);
+            }
+            assert_eq!(
+                crate::runtime::metal::float_bits(&actual)?,
+                crate::runtime::metal::float_bits(&Tensor::cat(&rows, 1)?)?,
+                "{len} verification rows"
+            );
+            start += len as i64;
         }
         Ok(())
     }

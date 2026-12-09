@@ -9,7 +9,7 @@
 //! eager fallback) is written once here for both.
 
 use crate::attention::{
-    RotaryEmbedding, flash_attention, scaled_dot_product_attention_gqa, select_rope_sections,
+    RotaryEmbedding, flash_attention, select_rope_sections, speculative_decode_attention,
 };
 use crate::error::Error;
 use crate::runtime::cache::TrimmableKvCache;
@@ -256,7 +256,7 @@ impl Qwen2VlAttention {
         };
         let attn_output = match flash {
             Some(attn) => attn,
-            None => scaled_dot_product_attention_gqa(
+            None => speculative_decode_attention(
                 &q,
                 &k,
                 &v,

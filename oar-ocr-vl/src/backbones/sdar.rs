@@ -581,6 +581,12 @@ impl SdarAttention {
             } else {
                 None
             };
+            if q_row.device().is_metal() && mode.is_causal && (2..=8).contains(&s) {
+                rows.push(attend_verified_prefixes(
+                    &q_row, &segments, self.scale, n_rep,
+                )?);
+                continue;
+            }
             rows.push(
                 segmented_scaled_dot_product_attention_gqa(
                     &q_row,
@@ -596,6 +602,64 @@ impl SdarAttention {
         let attn = Tensor::cat(&rows, 0)?;
         self.project_attention_output(&attn, b, s)
     }
+}
+
+/// Use the same softmax width and value reduction as each ordinary AR step,
+/// including the private KV tail of a fork with an immutable shared prefix.
+fn attend_verified_prefixes(
+    q: &Tensor,
+    segments: &[(Tensor, Tensor)],
+    scale: f64,
+    groups: usize,
+) -> candle_core::Result<Tensor> {
+    if let [(k, v)] = segments {
+        return crate::runtime::attention::speculative_decode_attention(
+            q, k, v, None, scale, true, groups,
+        );
+    }
+    let [(shared_k, shared_v), (local_k, local_v)] = segments else {
+        candle_core::bail!("SDAR verification requires one or two KV segments")
+    };
+    let (_, heads, seq, dim) = q.dims4()?;
+    let kv_heads = shared_k.dim(1)?;
+    let shared = shared_k.dim(2)?;
+    let past = local_k.dim(2)? - seq;
+    let queries = q.reshape((kv_heads, groups * seq, dim))?;
+    // The inherited prefix is identical for every row. Share its two large
+    // matrix products while retaining the AR width for each private tail.
+    let keys = shared_k.reshape((kv_heads, shared, dim))?.transpose(1, 2)?;
+    let prefix_scores = (queries.matmul(&keys)? * scale)?
+        .reshape((heads, seq, shared))?
+        .to_dtype(DType::F32)?;
+    let mut prefix_weights = Vec::with_capacity(seq);
+    let mut tail_context = Vec::with_capacity(seq);
+    for i in 0..seq {
+        let end = past + i + 1;
+        let row = q.narrow(2, i, 1)?.reshape((kv_heads, groups, dim))?;
+        let keys = local_k
+            .narrow(2, 0, end)?
+            .reshape((kv_heads, end, dim))?
+            .transpose(1, 2)?;
+        let tail_scores = (row.matmul(&keys)? * scale)?
+            .reshape((heads, 1, end))?
+            .to_dtype(DType::F32)?;
+        let scores = Tensor::cat(&[&prefix_scores.narrow(1, i, 1)?, &tail_scores], 2)?;
+        // Slice the F32 probabilities before casting. A private half row may
+        // start at an odd element, which Metal cannot bind to a strided copy.
+        let weights = candle_nn::ops::softmax_last_dim(&scores.contiguous()?)?;
+        prefix_weights.push(weights.narrow(2, 0, shared)?.to_dtype(q.dtype())?);
+        let tail = weights
+            .narrow(2, shared, end)?
+            .to_dtype(q.dtype())?
+            .reshape((kv_heads, groups, end))?;
+        let values = local_v.narrow(2, 0, end)?.reshape((kv_heads, end, dim))?;
+        tail_context.push(tail.matmul(&values)?.reshape((1, heads, 1, dim))?);
+    }
+    let prefix = Tensor::cat(&prefix_weights, 1)?
+        .reshape((kv_heads, groups * seq, shared))?
+        .matmul(&shared_v.reshape((kv_heads, shared, dim))?)?
+        .reshape((1, heads, seq, dim))?;
+    prefix + Tensor::cat(&tail_context, 2)?
 }
 
 #[derive(Debug)]
@@ -821,6 +885,31 @@ impl SdarModel {
                 ),
             });
         }
+        // Compact batch GEMV and single-sequence GEMV have different reduction
+        // orders on Metal. Keep each branch's verification rows on the batch
+        // axis for projections, and restore sequence order for its private KV.
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if inputs_embeds.device().is_metal() && batch > 1 && (2..=8).contains(&seq) {
+            let mut verified = Vec::with_capacity(batch);
+            for (row, cache) in caches.iter_mut().enumerate() {
+                let (cos, sin) = self.rope_for(&positions[row])?;
+                let as_batch = |t: Tensor| t.reshape((seq, 1, 1, t.dim(candle_core::D::Minus1)?));
+                let rope = RotaryTables::new(as_batch(cos)?, as_batch(sin)?)?;
+                let embeds = inputs_embeds.get(row)?.unsqueeze(1)?;
+                let hidden = self.forward_layers(&embeds, |i, attn, x| {
+                    let (q, k, v) = attn.project_qkv(x, &rope)?;
+                    let sequence = |t: Tensor| t.transpose(0, 2)?.contiguous();
+                    let segments =
+                        cache.layers[i].kv_segments(&sequence(k)?, &sequence(v)?, true)?;
+                    let q = sequence(q)?;
+                    let groups = attn.num_heads / attn.num_kv_heads;
+                    let ctx = attend_verified_prefixes(&q, &segments, attn.scale, groups)?;
+                    attn.project_attention_output(&ctx, seq, 1)
+                })?;
+                verified.push(hidden.transpose(0, 1)?);
+            }
+            return Ok(Tensor::cat(&verified, 0)?);
+        }
         let (cos, sin) = self.rope_for_batch(positions)?;
         let rope = RotaryTables::new(cos.squeeze(0)?.unsqueeze(1)?, sin.squeeze(0)?.unsqueeze(1)?)?;
         let mode = AttentionMode {
@@ -1032,6 +1121,96 @@ mod tests {
             }
         }
         graph.unwrap().dispose();
+        Ok(())
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn forked_metal_verification_matches_ar_batch_widths() -> Result<(), Error> {
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let cfg: SdarConfig = serde_json::from_value(serde_json::json!({
+            "vocab_size":97, "hidden_size":256, "intermediate_size":384,
+            "num_hidden_layers":2, "num_attention_heads":2, "num_key_value_heads":1,
+            "max_position_embeddings":256
+        }))
+        .unwrap();
+        let vars = candle_nn::VarMap::new();
+        let _ = SdarModel::load(
+            &cfg,
+            VarBuilder::from_varmap(&vars, DType::F32, &Device::Cpu),
+            DType::F32,
+            crate::Quantization::None,
+        )?;
+        let weights = vars
+            .data()
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, var)| {
+                Ok((
+                    key.clone(),
+                    var.as_tensor().to_dtype(DType::F16)?.to_device(&device)?,
+                ))
+            })
+            .collect::<candle_core::Result<_>>()?;
+        let vb = VarBuilder::from_tensors(weights, DType::F16, &device);
+        for quant in [
+            crate::Quantization::None,
+            crate::Quantization::Q8,
+            crate::Quantization::Q4,
+        ] {
+            let model = SdarModel::load(&cfg, vb.clone(), DType::F16, quant)?;
+            let mut parent = SdarKvCache::new(model.num_layers());
+            let prompt = Tensor::arange(0u32, 20, &device)?.unsqueeze(0)?;
+            model.forward_causal(
+                &model.embed(&prompt)?,
+                &(0..20).collect::<Vec<_>>(),
+                &mut parent,
+                true,
+            )?;
+            for batch in [1usize, 2, 5, 8] {
+                let width = if batch == 1 { 7 } else { batch };
+                let fork = || {
+                    (0..batch)
+                        .map(|row| parent.fork_at(12 + row))
+                        .collect::<Result<Vec<_>, _>>()
+                };
+                let mut speculative = fork()?;
+                let mut ar = fork()?;
+                let inputs = Tensor::arange(0u32, (batch * width) as u32, &device)?
+                    .reshape((batch, width))?;
+                let embeds = model.embed(&inputs)?;
+                let pos = (0..batch)
+                    .map(|row| (0..width).map(|i| (12 + row + i) as i64).collect())
+                    .collect::<Vec<Vec<_>>>();
+                let mut masks = CausalMaskCache::default();
+                let actual = model.forward_causal_batch(
+                    &embeds,
+                    &pos,
+                    &mut speculative.iter_mut().collect::<Vec<_>>(),
+                    &mut masks,
+                )?;
+                let mut steps = Vec::new();
+                for i in 0..width {
+                    let one = pos.iter().map(|row| vec![row[i]]).collect::<Vec<_>>();
+                    steps.push(model.forward_causal_batch(
+                        &embeds.narrow(1, i, 1)?.contiguous()?,
+                        &one,
+                        &mut ar.iter_mut().collect::<Vec<_>>(),
+                        &mut masks,
+                    )?);
+                }
+                let expected = crate::runtime::metal::float_bits(&Tensor::cat(&steps, 1)?)?;
+                let actual = crate::runtime::metal::float_bits(&actual)?;
+                assert_eq!(
+                    expected.iter().zip(actual).position(|(a, b)| *a != b),
+                    None,
+                    "{quant} batch {batch} width {width}"
+                );
+            }
+        }
         Ok(())
     }
 
