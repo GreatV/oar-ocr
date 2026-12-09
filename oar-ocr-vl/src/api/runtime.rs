@@ -42,6 +42,40 @@ impl std::str::FromStr for Quantization {
     }
 }
 
+/// Storage policy for supported single-sequence Metal decoder KV caches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KvCacheQuantization {
+    /// Keep keys and values in the model compute dtype.
+    #[default]
+    None,
+    /// Signed eight-bit keys and values with a half scale per token and KV head.
+    Q8,
+}
+
+impl std::fmt::Display for KvCacheQuantization {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::None => "none",
+            Self::Q8 => "q8",
+        })
+    }
+}
+
+impl std::str::FromStr for KvCacheQuantization {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "q8" | "q8_0" | "int8" => Ok(Self::Q8),
+            _ => Err(format!(
+                "unknown KV cache quantization {value:?}, expected none or q8"
+            )),
+        }
+    }
+}
+
 /// Compute dtype selection for model loading.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DTypePolicy {
@@ -60,6 +94,8 @@ pub struct RuntimeConfig {
     pub dtype: DTypePolicy,
     /// Decoder weight storage policy.
     pub quantization: Quantization,
+    /// Decoder KV cache storage policy.
+    pub kv_cache_quantization: KvCacheQuantization,
 }
 
 impl RuntimeConfig {
@@ -68,12 +104,19 @@ impl RuntimeConfig {
             device,
             dtype: DTypePolicy::Auto,
             quantization: Quantization::None,
+            kv_cache_quantization: KvCacheQuantization::None,
         }
     }
 
     /// Select decoder weight quantization when loading the model.
     pub fn with_quantization(mut self, quantization: Quantization) -> Self {
         self.quantization = quantization;
+        self
+    }
+
+    /// Select KV storage for supported single-sequence Metal decoders.
+    pub fn with_kv_cache_quantization(mut self, kv_quant: KvCacheQuantization) -> Self {
+        self.kv_cache_quantization = kv_quant;
         self
     }
 
@@ -105,6 +148,21 @@ impl RuntimeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kv_quantization_names_and_default() {
+        let runtime = RuntimeConfig::new(Device::Cpu);
+        assert_eq!(runtime.kv_cache_quantization, KvCacheQuantization::None);
+        assert_eq!("none".parse(), Ok(KvCacheQuantization::None));
+        assert_eq!(KvCacheQuantization::None.to_string(), "none");
+        for name in ["q8", "Q8_0", "int8"] {
+            assert_eq!(name.parse(), Ok(KvCacheQuantization::Q8));
+        }
+        let runtime = runtime.with_kv_cache_quantization(KvCacheQuantization::Q8);
+        assert_eq!(runtime.kv_cache_quantization.to_string(), "q8");
+        assert_eq!(runtime.quantization, Quantization::None);
+        assert!("q4".parse::<KvCacheQuantization>().is_err());
+    }
 
     #[test]
     fn quantization_names_and_options() {

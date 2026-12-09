@@ -83,7 +83,7 @@ pub(crate) struct MtpDraftHead<B: MtpBlock> {
     enorm: RmsNorm,
     hnorm: RmsNorm,
     eh_proj: LinearLayer,
-    block: B,
+    pub(crate) block: B,
     shared_norm: RmsNorm,
     shared_head: LinearLayer,
     // Must stay the last field: drops after `block` and `shared_head` so any

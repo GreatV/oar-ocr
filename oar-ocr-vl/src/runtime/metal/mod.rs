@@ -2,6 +2,7 @@
 
 pub(crate) mod checkpoint;
 pub(crate) mod deep_encoder;
+pub(crate) mod kv_q8;
 mod lm_head;
 pub(crate) mod moe;
 pub(crate) mod norm_add;

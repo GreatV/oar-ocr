@@ -78,6 +78,23 @@ pub struct OrtCoreMLConfig {
     pub model_cache_dir: Option<String>,
 }
 
+impl OrtCoreMLConfig {
+    /// Reuse compiled partitions across launches under `$OAR_HOME/coreml_cache`
+    /// (default `~/.oar/coreml_cache`). A read-only home can still run inference.
+    pub fn with_persistent_model_cache(mut self) -> Self {
+        let home = std::env::var_os("OAR_HOME")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".oar"));
+        let path = home.join("coreml_cache");
+        match std::fs::create_dir_all(&path) {
+            Ok(()) => self.model_cache_dir = path.to_str().map(str::to_owned),
+            Err(error) => tracing::warn!(?path, %error, "CoreML model cache unavailable"),
+        }
+        self
+    }
+}
+
 /// Identifies automatic candidates by provider kind and device ID, ignoring
 /// tuning fields that model builders may adjust before resolution.
 fn auto_signature(providers: &[OrtExecutionProvider]) -> String {

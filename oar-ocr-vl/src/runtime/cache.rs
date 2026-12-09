@@ -36,6 +36,10 @@ pub struct TrimmableKvCache {
     /// first append) and the `max_seq_len()` accessor; organic growth in
     /// `append` does not preallocate to this size.
     configured_capacity: usize,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    quantization: crate::KvCacheQuantization,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    q8: Option<Box<super::metal::kv_q8::MetalQ8Kv>>,
 }
 
 // `TrimmableKvCache` lives at the crate root so every model's attention path
@@ -53,12 +57,127 @@ impl TrimmableKvCache {
             cur_len: 0,
             capacity: 0,
             configured_capacity: max_len,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            quantization: crate::KvCacheQuantization::None,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            q8: None,
         }
+    }
+
+    pub fn new_with_quant(
+        cat_dim: usize,
+        max_len: usize,
+        kv_quant: crate::KvCacheQuantization,
+    ) -> Self {
+        let mut cache = Self::new(cat_dim, max_len);
+        cache.configure_quantization(kv_quant);
+        cache
+    }
+
+    // Called when constructing a decoder, before the first append.
+    pub(crate) fn configure_quantization(&mut self, _mode: crate::KvCacheQuantization) {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            self.quantization = _mode;
+        }
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn uses_q8(&self, x: &Tensor, dim: usize) -> bool {
+        self.quantization == crate::KvCacheQuantization::Q8
+            && self.cat_dim == 2
+            && self.kv.is_none()
+            && x.dims()[0] == 1
+            && matches!(dim, 64 | 128)
+            && matches!(
+                x.dtype(),
+                candle_core::DType::F16 | candle_core::DType::BF16
+            )
+            && super::metal::supports_apple7(x.device())
+    }
+
+    /// Append once. For the initial multi-token prompt the caller attends to
+    /// the original K/V. Subsequent rows attend to their respective live prefix.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn append_q8(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        scale: f64,
+    ) -> Result<Option<Tensor>> {
+        let (batch, heads, seq, dim) = q.dims4()?;
+        let (kb, kh, ks, kd) = k.dims4()?;
+        if batch != 1
+            || kb != batch
+            || kh == 0
+            || heads == 0
+            || !heads.is_multiple_of(kh)
+            || seq == 0
+            || ks != seq
+            || kd != dim
+            || k.dtype() != q.dtype()
+            || !k.device().same_device(q.device())
+        {
+            candle_core::bail!("incompatible Q8 query and KV geometry");
+        }
+        if v.shape() != k.shape() || v.dtype() != k.dtype() || !v.device().same_device(k.device()) {
+            candle_core::bail!("Q8 values must match the key shape, dtype and device");
+        }
+        // A prior padded batch may have left a reusable dense allocation at reset.
+        if self.storage.is_some() {
+            if self.cur_len != 0 {
+                candle_core::bail!("cannot quantize a live dense KV prefix");
+            }
+            self.storage = None;
+            self.capacity = 0;
+        }
+        let required = self
+            .cur_len
+            .checked_add(seq)
+            .ok_or_else(|| candle_core::Error::Msg("Q8 cache length overflow".into()))?;
+        let past = self.cur_len;
+        if self
+            .q8
+            .as_ref()
+            .is_none_or(|cache| required > cache.capacity())
+        {
+            let capacity = required
+                .saturating_add(128)
+                .max(self.capacity.saturating_mul(2));
+            let capacity = if required <= self.configured_capacity {
+                capacity.min(self.configured_capacity)
+            } else {
+                capacity
+            };
+            let grown = super::metal::kv_q8::MetalQ8Kv::new(k, capacity)?;
+            if let Some(old) = &self.q8 {
+                grown.copy_prefix(old, past)?;
+            }
+            self.q8 = Some(Box::new(grown));
+            self.capacity = capacity;
+        }
+        let cache = self.q8.as_ref().expect("Q8 storage initialized");
+        cache.append(k, v, past)?;
+        let output = if past == 0 && seq > 1 {
+            None
+        } else {
+            Some(cache.attend(q, required, scale)?)
+        };
+        self.cur_len = required;
+        Ok(output)
     }
 
     /// Append `(k_new, v_new)` into preallocated storage and return current
     /// logical K/V views.
     pub fn append(&mut self, k_new: &Tensor, v_new: &Tensor) -> Result<(Tensor, Tensor)> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if self.q8.is_some() {
+            if self.cur_len != 0 {
+                candle_core::bail!("cannot append dense KV to a live Q8 prefix");
+            }
+            self.reset();
+        }
         let new_len = k_new.dim(self.cat_dim)?;
         let reusable = self.storage.as_ref().is_some_and(|(storage_k, storage_v)| {
             storage_k.dtype() == k_new.dtype()
@@ -160,6 +279,11 @@ impl TrimmableKvCache {
         if len >= self.cur_len {
             return Ok(());
         }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if self.q8.is_some() {
+            self.cur_len = len;
+            return Ok(());
+        }
         if len == 0 {
             self.reset();
             return Ok(());
@@ -190,10 +314,6 @@ impl TrimmableKvCache {
     /// Each index must be `< current_seq_len()`. Indices may be repeated,
     /// though typical callers pass distinct positions.
     pub fn keep_indices(&mut self, indices: &[u32]) -> Result<()> {
-        if indices.is_empty() {
-            self.reset();
-            return Ok(());
-        }
         for &i in indices {
             if (i as usize) >= self.cur_len {
                 return Err(candle_core::Error::Msg(format!(
@@ -202,14 +322,18 @@ impl TrimmableKvCache {
                 )));
             }
         }
+        if indices.iter().enumerate().all(|(i, &x)| x as usize == i) {
+            return self.trim_to(indices.len());
+        }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if self.q8.is_some() {
+            candle_core::bail!("Q8 keep_indices only supports an identity prefix");
+        }
         let Some((k, v)) = self.kv.as_ref() else {
             return Err(candle_core::Error::Msg(
                 "TrimmableKvCache::keep_indices on empty cache".into(),
             ));
         };
-        if indices.iter().enumerate().all(|(i, &x)| x as usize == i) {
-            return self.trim_to(indices.len());
-        }
         let device = k.device();
         // `Tensor::new(&[u32], device)` lands the slice directly via candle's
         // `NdArray for &[S]` impl — no `indices.to_vec()` allocation needed.
@@ -498,6 +622,10 @@ impl TrimmableKvCache {
     }
 
     pub fn reset(&mut self) {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if self.q8.take().is_some() {
+            self.capacity = 0;
+        }
         self.kv = None;
         self.cur_len = 0;
     }

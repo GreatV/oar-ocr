@@ -139,6 +139,7 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
         load_vision: impl FnOnce(VarBuilder) -> Result<V, Error>,
     ) -> Result<Self, Error> {
         let model_name = spec.model_name;
+        let kv_quant = runtime.kv_cache_quantization;
         let (device, dtype, quant) = runtime.resolve_all();
         let image_cfg =
             QwenVlImageProcessorConfig::from_path(model_dir.join("preprocessor_config.json"))?;
@@ -210,7 +211,8 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
         let vb = crate::runtime::checkpoint::load_safetensors(&weight_files, dtype, &device)
             .map_err(|e| candle_to_ocr_inference(model_name, "load safetensors", e))?;
 
-        let text = Qwen2VlTextModel::load(&spec.text_cfg, vb.pp("model"), quant)?;
+        let mut text = Qwen2VlTextModel::load(&spec.text_cfg, vb.pp("model"), quant)?;
+        text.configure_kv_quantization(kv_quant);
         let vision = load_vision(vb.pp("visual"))?;
 
         let mut eos_token_ids = vec![spec.eos_token_id];
