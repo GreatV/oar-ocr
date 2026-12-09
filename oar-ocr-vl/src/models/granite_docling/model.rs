@@ -210,6 +210,7 @@ impl GraniteDocling {
         let height = processor.size.height as usize;
         let width = processor.size.width as usize;
         let tile_elements = 3 * height * width;
+        let num_tiles = pixels.len() / tile_elements;
         let prompt = format!(
             "<|start_of_role|>user<|end_of_role|>{expanded}{}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>",
             task.prompt()
@@ -218,7 +219,12 @@ impl GraniteDocling {
             .tokenizer
             .encode(prompt, false)
             .map_err(|e| Error::config(format!("{NAME} prompt: {e}")))?;
-        let ids = encoding.get_ids();
+        let ids = expand_tile_image_tokens(
+            encoding.get_ids(),
+            self.config.image_token_id,
+            num_tiles,
+            processing::SEQ,
+        )?;
         let cfg = &self.config.text_config;
         let capacity = ids
             .len()
@@ -233,13 +239,16 @@ impl GraniteDocling {
             .filter(|(_, t)| **t == self.config.image_token_id)
             .map(|(i, _)| i as u32)
             .collect();
-        if indices.len() != pixels.len() / tile_elements * processing::SEQ {
+        if indices.len() != num_tiles * processing::SEQ {
             return Err(Error::invalid_input(
                 "image placeholder count differs from tile features",
             ));
         }
         let positions = Tensor::new(indices.as_slice(), &self.device)?;
-        let embeds = self.text.embed.forward(&Tensor::new(ids, &self.device)?)?;
+        let embeds = self
+            .text
+            .embed
+            .forward(&Tensor::new(ids.as_slice(), &self.device)?)?;
         let mut taps = vec![Vec::new(); self.config.vision_config.deepstack_visual_indexes.len()];
         let mut slots = indices.as_chunks::<{ processing::SEQ }>().0.iter();
         for batch in pixels.chunks(self.tile_batch * tile_elements) {
@@ -392,5 +401,44 @@ impl GraniteDocling {
             );
         }
         Ok(trace)
+    }
+}
+
+/// Expand the leading `num_tiles` occurrences of `image_token_id` to
+/// `tokens_per_tile` copies each.
+fn expand_tile_image_tokens(
+    ids: &[u32],
+    image_token_id: u32,
+    num_tiles: usize,
+    tokens_per_tile: usize,
+) -> Result<Vec<u32>, Error> {
+    let extra = num_tiles.saturating_mul(tokens_per_tile.saturating_sub(1));
+    let mut expanded = Vec::with_capacity(ids.len() + extra);
+    let mut seen = 0usize;
+    for &id in ids {
+        if id == image_token_id && seen < num_tiles {
+            expanded.extend(std::iter::repeat_n(image_token_id, tokens_per_tile));
+            seen += 1;
+        } else {
+            expanded.push(id);
+        }
+    }
+    if seen != num_tiles {
+        return Err(Error::invalid_input(
+            "image placeholder count differs from tile features",
+        ));
+    }
+    Ok(expanded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_tile_image_tokens_expands_each_tile_placeholder() {
+        let expanded = expand_tile_image_tokens(&[1, 7, 2, 7, 3], 7, 2, 3).unwrap();
+        assert_eq!(expanded, vec![1, 7, 7, 7, 2, 7, 7, 7, 3]);
+        assert!(expand_tile_image_tokens(&[1, 7, 2], 7, 2, 3).is_err());
     }
 }

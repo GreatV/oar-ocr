@@ -296,14 +296,15 @@ impl MiniCpmOcr {
         instruction: &str,
     ) -> Result<Vec<u32>, Error> {
         let prompt = processing::build_prompt(
-            &inputs.placeholder(self.image_config.use_image_id),
+            &inputs.compact_placeholder(self.image_config.use_image_id),
             instruction,
         );
         let encoding = self
             .tokenizer
             .encode(prompt, false)
             .map_err(|e| Error::invalid_input(format!("MiniCPM-OCR tokenization failed: {e}")))?;
-        Ok(encoding.get_ids().to_vec())
+        let counts = inputs.slice_token_counts();
+        expand_leading_image_tokens(encoding.get_ids(), self.config.image_token_id, &counts)
     }
 
     /// Decode generated tokens without task-specific cleanup.
@@ -391,24 +392,32 @@ impl MiniCpmOcr {
         input_ids: &[u32],
         inputs: &MiniCpmOcrImageInputs,
     ) -> Result<Tensor, Error> {
-        let ids = Tensor::from_vec(input_ids.to_vec(), (1, input_ids.len()), &self.device)
-            .map_err(infer)?;
-        let text = self.text.embed(&ids)?.squeeze(0).map_err(infer)?;
-        let visual = self
-            .vision
-            .forward(&inputs.slices)?
-            .to_dtype(text.dtype())
-            .map_err(infer)?;
         let image_token = self.config.image_token_id;
         let placeholders = input_ids.iter().filter(|&&id| id == image_token).count();
+        let text_ids: Vec<u32> = input_ids
+            .iter()
+            .copied()
+            .filter(|&id| id != image_token)
+            .collect();
+        let visual = self.vision.forward(&inputs.slices)?;
         if placeholders != inputs.num_tokens() || placeholders != visual.dim(0).map_err(infer)? {
             return Err(Error::invalid_input(format!(
                 "MiniCPM-OCR image placeholders ({placeholders}) != visual tokens ({})",
                 inputs.num_tokens()
             )));
         }
+        if text_ids.is_empty() {
+            return visual
+                .to_dtype(self.dtype)
+                .and_then(|x| x.unsqueeze(0))
+                .map_err(infer);
+        }
+        let ids = Tensor::from_vec(text_ids, (1, input_ids.len() - placeholders), &self.device)
+            .map_err(infer)?;
+        let text = self.text.embed(&ids)?.squeeze(0).map_err(infer)?;
+        let visual = visual.to_dtype(text.dtype()).map_err(infer)?;
         let mut pieces = Vec::new();
-        let (mut start, mut consumed) = (0, 0);
+        let (mut start, mut text_consumed, mut visual_consumed) = (0, 0, 0);
         while start < input_ids.len() {
             let is_image = input_ids[start] == image_token;
             let len = input_ids[start..]
@@ -417,10 +426,11 @@ impl MiniCpmOcr {
                 .count();
             pieces.push(
                 if is_image {
-                    consumed += len;
-                    visual.narrow(0, consumed - len, len)
+                    visual_consumed += len;
+                    visual.narrow(0, visual_consumed - len, len)
                 } else {
-                    text.narrow(0, start, len)
+                    text_consumed += len;
+                    text.narrow(0, text_consumed - len, len)
                 }
                 .map_err(infer)?,
             );
@@ -433,5 +443,44 @@ impl MiniCpmOcr {
 
     pub fn tokenizer(&self) -> &Tokenizer {
         &self.tokenizer
+    }
+}
+
+/// Expand the leading `counts.len()` occurrences of `image_token_id` in order,
+/// leaving any literal occurrences inside a caller-supplied instruction intact.
+fn expand_leading_image_tokens(
+    ids: &[u32],
+    image_token_id: u32,
+    counts: &[usize],
+) -> Result<Vec<u32>, Error> {
+    let extra: usize = counts.iter().map(|&n| n.saturating_sub(1)).sum();
+    let mut expanded = Vec::with_capacity(ids.len() + extra);
+    let mut idx = 0usize;
+    for &id in ids {
+        if id == image_token_id && idx < counts.len() {
+            expanded.extend(std::iter::repeat_n(image_token_id, counts[idx]));
+            idx += 1;
+        } else {
+            expanded.push(id);
+        }
+    }
+    if idx != counts.len() {
+        return Err(Error::invalid_input(format!(
+            "MiniCPM-OCR prompt placeholder count ({idx}) != slices ({})",
+            counts.len()
+        )));
+    }
+    Ok(expanded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_leading_image_tokens_preserves_trailing_instruction_tokens() {
+        let expanded = expand_leading_image_tokens(&[1, 9, 2, 9, 3, 9], 9, &[3, 2]).unwrap();
+        assert_eq!(expanded, vec![1, 9, 9, 9, 2, 9, 9, 3, 9]);
+        assert!(expand_leading_image_tokens(&[1, 9, 2], 9, &[3, 2]).is_err());
     }
 }

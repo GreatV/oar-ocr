@@ -154,12 +154,12 @@ impl ImageProcessor {
                 None,
             ));
         }
-        Ok((pixels, image_prompt(cols, rows)))
+        Ok((pixels, image_prompt(cols, rows, 1)))
     }
 }
-fn image_prompt(cols: u32, rows: u32) -> String {
+fn image_prompt(cols: u32, rows: u32, tokens_per_tile: usize) -> String {
     let mut out = String::new();
-    let tokens = "<image>".repeat(SEQ);
+    let tokens = "<image>".repeat(tokens_per_tile);
     for row in 1..=rows {
         for col in 1..=cols {
             write!(
@@ -204,9 +204,10 @@ mod tests {
             ..custom
         };
         assert_eq!(single.tile_grid(4096, 4096), (1, 1));
-        assert!(image_prompt(1, 1).ends_with("<image>\n"));
-        let prompt = image_prompt(2, 1);
+        assert!(image_prompt(1, 1, 1).ends_with("<image>\n"));
+        let prompt = image_prompt(2, 1, 1);
         assert!(prompt.contains("<image>\n\n<fake_token_around_image><global-img>"));
-        assert_eq!(prompt.matches("<image>").count(), 3 * SEQ);
+        assert_eq!(prompt.matches("<image>").count(), 3);
+        assert_eq!(image_prompt(2, 1, SEQ).matches("<image>").count(), 3 * SEQ);
     }
 }

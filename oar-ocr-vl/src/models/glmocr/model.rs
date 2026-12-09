@@ -363,15 +363,13 @@ impl GlmOcr {
                 }
             };
             let prompt = build_prompt(instruction.as_ref());
-            let prompt = expand_image_tokens(&prompt, count)?;
-
             let enc = self
                 .tokenizer
                 .encode(prompt, false)
                 .map_err(|e| Error::InvalidInput {
                     message: format!("GLM-OCR: tokenizer encode failed: {e}"),
                 })?;
-            let input_ids = enc.get_ids().to_vec();
+            let input_ids = expand_first_image_token_id(enc.get_ids(), self.image_token_id, count)?;
             if input_ids.is_empty() {
                 return Err(Error::InvalidInput {
                     message: "GLM-OCR: empty prompt after tokenization".to_string(),
@@ -912,16 +910,6 @@ impl GlmOcr {
 
     fn prepare_inputs(&self, input_ids: &[u32], image_embeds: &Tensor) -> Result<Tensor, Error> {
         let seq_len = input_ids.len();
-        let token_ids =
-            Tensor::from_vec(input_ids.to_vec(), (1, seq_len), &self.device).map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "GLM-OCR: create input_ids tensor",
-                    e,
-                )
-            })?;
-        let mut embeds = self.text.embed(&token_ids)?;
-
         let image_embeds = image_embeds.to_dtype(self.dtype).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
@@ -933,13 +921,7 @@ impl GlmOcr {
         let indices: Vec<usize> = input_ids
             .iter()
             .enumerate()
-            .filter_map(|(i, &id)| {
-                if id == self.image_token_id {
-                    Some(i)
-                } else {
-                    None
-                }
-            })
+            .filter_map(|(i, &id)| (id == self.image_token_id).then_some(i))
             .collect();
         let image_embeds_len = image_embeds.dim(0).map_err(|e| {
             candle_to_ocr_processing(
@@ -970,53 +952,8 @@ impl GlmOcr {
             });
         }
 
-        let hidden_size = embeds.dim(2).map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "GLM-OCR: embed hidden_size",
-                e,
-            )
-        })?;
-
-        let prefix = if start > 0 {
-            embeds.narrow(1, 0, start).map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "GLM-OCR: embed prefix narrow",
-                    e,
-                )
-            })?
-        } else {
-            Tensor::zeros((1, 0, hidden_size), embeds.dtype(), embeds.device()).map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "GLM-OCR: embed prefix zeros",
-                    e,
-                )
-            })?
-        };
-
         let suffix_start = end + 1;
-        let suffix = if suffix_start < seq_len {
-            embeds
-                .narrow(1, suffix_start, seq_len - suffix_start)
-                .map_err(|e| {
-                    candle_to_ocr_processing(
-                        crate::error::ProcessingStage::TensorOperation,
-                        "GLM-OCR: embed suffix narrow",
-                        e,
-                    )
-                })?
-        } else {
-            Tensor::zeros((1, 0, hidden_size), embeds.dtype(), embeds.device()).map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "GLM-OCR: embed suffix zeros",
-                    e,
-                )
-            })?
-        };
-
+        let suffix_len = seq_len - suffix_start;
         let image_embeds = image_embeds.unsqueeze(0).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
@@ -1024,15 +961,51 @@ impl GlmOcr {
                 e,
             )
         })?;
-        embeds = Tensor::cat(&[&prefix, &image_embeds, &suffix], 1).map_err(|e| {
+        if start == 0 && suffix_len == 0 {
+            return Ok(image_embeds);
+        }
+
+        // Embed only the non-image prefix and suffix tokens in a single call.
+        let mut text_ids = Vec::with_capacity(start + suffix_len);
+        text_ids.extend_from_slice(&input_ids[..start]);
+        text_ids.extend_from_slice(&input_ids[suffix_start..]);
+        let token_ids =
+            Tensor::from_vec(text_ids, (1, start + suffix_len), &self.device).map_err(|e| {
+                candle_to_ocr_processing(
+                    crate::error::ProcessingStage::TensorOperation,
+                    "GLM-OCR: create input_ids tensor",
+                    e,
+                )
+            })?;
+        let text_embeds = self.text.embed(&token_ids)?;
+        let mut parts: Vec<Tensor> = Vec::with_capacity(3);
+        if start > 0 {
+            parts.push(text_embeds.narrow(1, 0, start).map_err(|e| {
+                candle_to_ocr_processing(
+                    crate::error::ProcessingStage::TensorOperation,
+                    "GLM-OCR: embed prefix narrow",
+                    e,
+                )
+            })?);
+        }
+        parts.push(image_embeds);
+        if suffix_len > 0 {
+            parts.push(text_embeds.narrow(1, start, suffix_len).map_err(|e| {
+                candle_to_ocr_processing(
+                    crate::error::ProcessingStage::TensorOperation,
+                    "GLM-OCR: embed suffix narrow",
+                    e,
+                )
+            })?);
+        }
+        let refs: Vec<&Tensor> = parts.iter().collect();
+        Tensor::cat(&refs, 1).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
                 "GLM-OCR: embed cat",
                 e,
             )
-        })?;
-
-        Ok(embeds)
+        })
     }
 
     fn logits_from_hidden(&self, hidden: &Tensor) -> Result<Tensor, Error> {
@@ -1093,26 +1066,40 @@ fn build_prompt(instruction: &str) -> String {
     )
 }
 
-fn expand_image_tokens(prompt: &str, num_image_tokens: usize) -> Result<String, Error> {
+fn expand_first_image_token_id(
+    ids: &[u32],
+    image_token_id: u32,
+    num_image_tokens: usize,
+) -> Result<Vec<u32>, Error> {
     if num_image_tokens == 0 {
         return Err(Error::InvalidInput {
             message: "GLM-OCR: num_image_tokens is zero".to_string(),
         });
     }
-    if !prompt.contains("<|image|>") {
-        return Err(Error::InvalidInput {
+    let pos = ids
+        .iter()
+        .position(|&id| id == image_token_id)
+        .ok_or_else(|| Error::InvalidInput {
             message: "GLM-OCR: prompt missing <|image|> token".to_string(),
-        });
-    }
-    let placeholder = "<|placeholder|>";
-    let repeated = placeholder.repeat(num_image_tokens);
-    let expanded = prompt.replacen("<|image|>", &repeated, 1);
-    Ok(expanded.replace(placeholder, "<|image|>"))
+        })?;
+    let mut expanded = Vec::with_capacity(ids.len() - 1 + num_image_tokens);
+    expanded.extend_from_slice(&ids[..pos]);
+    expanded.extend(std::iter::repeat_n(image_token_id, num_image_tokens));
+    expanded.extend_from_slice(&ids[pos + 1..]);
+    Ok(expanded)
 }
 
 #[cfg(test)]
 mod repetition_tests {
     use super::*;
+
+    #[test]
+    fn expand_first_image_token_id_replaces_only_first_placeholder() {
+        let expanded = expand_first_image_token_id(&[1, 99, 2, 99, 3], 99, 4).unwrap();
+        assert_eq!(expanded, vec![1, 99, 99, 99, 99, 2, 99, 3]);
+        assert!(expand_first_image_token_id(&[1, 2], 99, 2).is_err());
+        assert!(expand_first_image_token_id(&[1, 99, 2], 99, 0).is_err());
+    }
 
     #[test]
     fn sdk_penalty_is_presence_based_for_prompt_and_proposal_prefixes() {
