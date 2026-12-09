@@ -1205,6 +1205,7 @@ extern "C" __global__ void mla_masked_softmax_f32(
   }
   __syncthreads();
   const float row_max = smem[0];
+  __syncthreads();
   const bool valid_max = isfinite(row_max);
 
   float thread_sum = 0.0f;
