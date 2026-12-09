@@ -1416,6 +1416,7 @@ impl InplaceOp3 for DynamicKvAppend {
         match cache.dtype() {
             candle_core::DType::F16 => launch!(half::f16, "append_kv_f16"),
             candle_core::DType::BF16 => launch!(half::bf16, "append_kv_bf16"),
+            candle_core::DType::F32 => launch!(f32, "append_kv_f32"),
             dtype => candle_core::bail!("dynamic KV append does not support {dtype:?}"),
         }
         Ok(())
@@ -1504,6 +1505,111 @@ impl InplaceOp3 for DynamicPagedKvAppend {
         );
         unsafe { builder.launch(LaunchConfig::for_num_elems(count as u32)) }.w()?;
         Ok(())
+    }
+}
+
+/// Fused score addition, scaling, dynamic KV length masking, and row-wise F32
+/// softmax for single-sequence MLA CUDA-graph decode.
+pub(crate) struct MlaMaskedSoftmaxF32 {
+    pub scale: f32,
+}
+
+impl CustomOp3 for MlaMaskedSoftmaxF32 {
+    fn name(&self) -> &'static str {
+        "oar-mla-masked-softmax-f32"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _scores_latent: &CpuStorage,
+        _latent_layout: &Layout,
+        _scores_rot: &CpuStorage,
+        _rot_layout: &Layout,
+        _lengths: &CpuStorage,
+        _lengths_layout: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("MLA masked softmax is CUDA-only")
+    }
+
+    fn cuda_fwd(
+        &self,
+        scores_latent: &candle_core::CudaStorage,
+        latent_layout: &Layout,
+        scores_rot: &candle_core::CudaStorage,
+        rot_layout: &Layout,
+        lengths: &candle_core::CudaStorage,
+        lengths_layout: &Layout,
+    ) -> Result<(candle_core::CudaStorage, Shape)> {
+        use candle_core::cuda_backend::WrapErr;
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+
+        if !latent_layout.is_contiguous()
+            || !rot_layout.is_contiguous()
+            || !lengths_layout.is_contiguous()
+            || scores_latent.dtype() != candle_core::DType::F32
+            || scores_rot.dtype() != candle_core::DType::F32
+            || lengths.dtype() != candle_core::DType::U32
+            || latent_layout.shape() != rot_layout.shape()
+            || !self.scale.is_finite()
+        {
+            candle_core::bail!(
+                "invalid MLA masked softmax inputs: latent={:?}/{:?} rot={:?}/{:?} lengths={:?}/{:?}",
+                latent_layout.shape(),
+                scores_latent.dtype(),
+                rot_layout.shape(),
+                scores_rot.dtype(),
+                lengths_layout.shape(),
+                lengths.dtype(),
+            )
+        }
+        let (batch, heads, cache_len) = latent_layout.shape().dims3()?;
+        if batch != 1 || lengths_layout.shape().dims1()? != 2 {
+            candle_core::bail!(
+                "MLA masked softmax expects batch=1 and cumulative lengths [2], got batch={batch}, lengths={:?}",
+                lengths_layout.shape()
+            )
+        }
+        let device = scores_latent.device().clone();
+        let total = heads * cache_len;
+        let output = unsafe { device.alloc::<f32>(total) }?;
+        if total == 0 {
+            return Ok((
+                candle_core::CudaStorage::wrap_cuda_slice(output, device),
+                latent_layout.shape().clone(),
+            ));
+        }
+        let latent_slice = scores_latent
+            .as_cuda_slice::<f32>()?
+            .slice(latent_layout.start_offset()..);
+        let rot_slice = scores_rot
+            .as_cuda_slice::<f32>()?
+            .slice(rot_layout.start_offset()..);
+        let lengths_slice = lengths
+            .as_cuda_slice::<u32>()?
+            .slice(lengths_layout.start_offset()..);
+        let function =
+            device.get_or_load_custom_func("mla_masked_softmax_f32", CUDA_KERNEL_MODULE, PTX)?;
+        let rows = u32::try_from(heads)?;
+        let cache_len_u32 = u32::try_from(cache_len)?;
+        let mut builder = function.builder();
+        builder
+            .arg(&latent_slice)
+            .arg(&rot_slice)
+            .arg(&lengths_slice)
+            .arg(&output);
+        candle_core::builder_arg!(builder, rows, cache_len_u32, self.scale);
+        unsafe {
+            builder.launch(LaunchConfig {
+                grid_dim: (rows, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .w()?;
+        Ok((
+            candle_core::CudaStorage::wrap_cuda_slice(output, device),
+            latent_layout.shape().clone(),
+        ))
     }
 }
 
@@ -1673,6 +1779,58 @@ mod tests {
             actual.to_vec3::<half::bf16>()?,
             expected.to_vec3::<half::bf16>()?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mla_masked_softmax_matches_prefix_and_zeros_tail() -> Result<()> {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
+            return Ok(());
+        };
+        let heads = 4usize;
+        let cache_len = 520usize;
+        let scale = 192.0f32.powf(-0.5);
+        let mut s1 = vec![0.0f32; heads * cache_len];
+        let mut s2 = vec![0.0f32; heads * cache_len];
+        for h in 0..heads {
+            for c in 0..cache_len {
+                let idx = h * cache_len + c;
+                s1[idx] = (((idx * 31 + 7) % 199) as f32 - 99.0) * 0.1;
+                s2[idx] = (((idx * 17 + 3) % 193) as f32 - 96.0) * 0.08;
+            }
+        }
+        // Poison tail columns to confirm dynamic masking ignores them completely.
+        for live in [1usize, 7, 257, 520] {
+            let mut p1 = s1.clone();
+            let mut p2 = s2.clone();
+            for h in 0..heads {
+                for c in live..cache_len {
+                    p1[h * cache_len + c] = 1e30;
+                    p2[h * cache_len + c] = 1e30;
+                }
+            }
+            let t1 = Tensor::from_vec(p1, (1, heads, cache_len), &device)?;
+            let t2 = Tensor::from_vec(p2, (1, heads, cache_len), &device)?;
+            let lengths = Tensor::new(&[0u32, live as u32], &device)?;
+            let probs = t1.apply_op3_no_bwd(&t2, &lengths, &MlaMaskedSoftmaxF32 { scale })?;
+
+            let exp_prefix = candle_nn::ops::softmax_last_dim(
+                &((t1.narrow(2, 0, live)? + t2.narrow(2, 0, live)?)? * f64::from(scale))?,
+            )?;
+            let err = (probs.narrow(2, 0, live)? - exp_prefix)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(err < 1e-6, "live={live} softmax prefix error {err}");
+            if live < cache_len {
+                let tail_max = probs
+                    .narrow(2, live, cache_len - live)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                assert_eq!(tail_max, 0.0, "live={live} tail must be exact zero");
+            }
+        }
         Ok(())
     }
 }

@@ -4,6 +4,8 @@ use super::text::TextModel;
 use super::vision::VisionModel;
 use super::{DEFAULT_PROMPT, YoutuParsingOmniParseOptions};
 use crate::runtime::checkpoint::{collect_safetensors, load_optional_json_config};
+#[cfg(feature = "cuda")]
+use crate::runtime::decoder_graph::CudaGraphDrainGuard;
 use crate::runtime::errors::candle_to_ocr_inference;
 use crate::runtime::layers::LinearLayer;
 use crate::{BatchResult, Error, RuntimeConfig};
@@ -53,6 +55,11 @@ pub struct YoutuParsingOmni {
     stop_mask: Tensor,
     device: Device,
     dtype: DType,
+    #[cfg(feature = "cuda")]
+    cuda_graphs: bool,
+    // Drop last to drain errors from freeing graph-referenced weights.
+    #[cfg(feature = "cuda")]
+    _drain_guard: CudaGraphDrainGuard,
 }
 
 struct CacheGuard<'a>(&'a TextModel);
@@ -64,6 +71,18 @@ impl Drop for CacheGuard<'_> {
 }
 
 impl YoutuParsingOmni {
+    /// Set whether to use CUDA graphs for decoding. Enabled by default.
+    #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+    pub fn with_cuda_graphs(mut self, enabled: bool) -> Self {
+        #[cfg(feature = "cuda")]
+        {
+            self.cuda_graphs = enabled && !self.text.is_quantized();
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = enabled;
+        self
+    }
+
     /// Load the checkpoint with an automatically selected compute dtype.
     pub fn from_dir(model_dir: impl AsRef<Path>, device: Device) -> Result<Self, Error> {
         Self::from_dir_with_runtime(model_dir, RuntimeConfig::new(device))
@@ -159,8 +178,12 @@ impl YoutuParsingOmni {
             head: LinearLayer::for_lm_head(head, quant)?,
             stop_ids,
             stop_mask,
+            #[cfg(feature = "cuda")]
+            _drain_guard: CudaGraphDrainGuard::new(&device),
             device,
             dtype,
+            #[cfg(feature = "cuda")]
+            cuda_graphs: quant == crate::Quantization::None,
         })
     }
 
@@ -221,8 +244,13 @@ impl YoutuParsingOmni {
         image: &RgbImage,
         options: &YoutuParsingOmniParseOptions,
     ) -> Result<(Vec<u32>, bool), Error> {
+        #[cfg(feature = "cuda")]
+        let _drain = (self.cuda_graphs && self.device.is_cuda())
+            .then(|| CudaGraphDrainGuard::new(&self.device));
         self.text.clear_cache();
         let _cache = CacheGuard(&self.text);
+        #[cfg(feature = "cuda")]
+        let mut graph = super::graph::Graph::default();
         let plan = self.image_plan(image, options)?;
         let (ids, indices) = prompt_tokens(
             &self.tokenizer,
@@ -270,7 +298,18 @@ impl YoutuParsingOmni {
         let mut tokens = Vec::new();
         for step in 0..options.max_new_tokens {
             let len = embeddings.dim(1)?;
-            let hidden = self.text.forward(&embeddings, offset)?;
+            #[cfg(feature = "cuda")]
+            let captured = if step > 0 && self.cuda_graphs {
+                graph.forward(&self.text, &embeddings, offset, limit)?
+            } else {
+                None
+            };
+            #[cfg(not(feature = "cuda"))]
+            let captured: Option<Tensor> = None;
+            let hidden = match captured {
+                Some(h) => h,
+                None => self.text.forward(&embeddings, offset)?,
+            };
             let logits = self.head.forward(&hidden.i((.., len - 1, ..))?)?;
             let token = sample_token(&logits, &self.stop_mask, tokens.len())?;
             if self.stop_ids.contains(&token) {

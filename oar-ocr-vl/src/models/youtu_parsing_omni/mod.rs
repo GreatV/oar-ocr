@@ -5,6 +5,8 @@
 //! decoder. Audio and video inputs are outside this image-based API.
 
 mod config;
+#[cfg(feature = "cuda")]
+mod graph;
 mod json_output;
 mod layers;
 mod model;

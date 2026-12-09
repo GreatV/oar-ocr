@@ -796,11 +796,20 @@ pub(crate) fn sync_graph_tensor(
 pub(crate) struct CudaGraphKvLengths {
     tensor: Tensor,
     host: RefCell<candle_core::cuda_backend::cudarc::driver::PinnedHostSlice<u32>>,
+    copy_done: candle_core::cuda_backend::cudarc::driver::CudaEvent,
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for CudaGraphKvLengths {
+    fn drop(&mut self) {
+        let _ = self.copy_done.synchronize();
+    }
 }
 
 #[cfg(feature = "cuda")]
 struct CopyPinnedKvLengths<'a> {
     source: &'a candle_core::cuda_backend::cudarc::driver::PinnedHostSlice<u32>,
+    copy_done: &'a candle_core::cuda_backend::cudarc::driver::CudaEvent,
 }
 
 /// Per-row u32 device values for a batched decode graph: one u32 per row,
@@ -811,6 +820,14 @@ struct CopyPinnedKvLengths<'a> {
 pub(crate) struct CudaGraphPerRowU32 {
     tensor: Tensor,
     host: RefCell<candle_core::cuda_backend::cudarc::driver::PinnedHostSlice<u32>>,
+    copy_done: candle_core::cuda_backend::cudarc::driver::CudaEvent,
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for CudaGraphPerRowU32 {
+    fn drop(&mut self) {
+        let _ = self.copy_done.synchronize();
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -834,6 +851,7 @@ impl CudaGraphPerRowU32 {
         // SAFETY: the slice is initialized immediately below before the
         // page-locked allocation can be read or copied.
         let mut host = unsafe { stream.context().alloc_pinned::<u32>(len) }.w()?;
+        let copy_done = stream.context().new_event(None).w()?;
         let host_ptr = host.as_mut_ptr().w()?;
         // SAFETY: `host` owns `len` properly aligned u32 slots.
         unsafe {
@@ -846,6 +864,7 @@ impl CudaGraphPerRowU32 {
         Ok(Self {
             tensor,
             host: RefCell::new(host),
+            copy_done,
         })
     }
 
@@ -864,9 +883,10 @@ impl CudaGraphPerRowU32 {
             );
         }
         let mut host = self.host.borrow_mut();
+        self.copy_done.synchronize().w()?;
         let host_ptr = host.as_mut_ptr().w()?;
-        // SAFETY: waiting in `as_mut_ptr` makes the previous asynchronous
-        // copy safe to overwrite; the slice spans exactly the owned slots.
+        // SAFETY: `copy_done.synchronize()` completed the previous async H2D
+        // copy out of `host`; the slice spans exactly the owned slots.
         unsafe {
             for (slot, value) in std::iter::zip(
                 std::slice::from_raw_parts_mut(host_ptr, values.len()),
@@ -875,8 +895,10 @@ impl CudaGraphPerRowU32 {
                 *slot = *value;
             }
         }
-        self.tensor
-            .inplace_op1(&CopyPinnedKvLengths { source: &host })
+        self.tensor.inplace_op1(&CopyPinnedKvLengths {
+            source: &host,
+            copy_done: &self.copy_done,
+        })
     }
 }
 
@@ -902,6 +924,8 @@ impl InplaceOp1 for CopyPinnedKvLengths<'_> {
         storage: &mut candle_core::CudaStorage,
         layout: &Layout,
     ) -> candle_core::Result<()> {
+        use candle_core::cuda_backend::WrapErr;
+
         let Some((start, end)) = layout.contiguous_offsets() else {
             candle_core::bail!("CUDA-graph KV lengths must be contiguous")
         };
@@ -915,7 +939,12 @@ impl InplaceOp1 for CopyPinnedKvLengths<'_> {
         let device = storage.device.clone();
         let destination = storage.as_cuda_slice_mut::<u32>()?;
         let mut destination = destination.slice_mut(start..end);
-        device.memcpy_htod(self.source, &mut destination)
+        device.memcpy_htod(self.source, &mut destination)?;
+        // Record unconditionally: cudarc skips recording `PinnedHostSlice`'s
+        // internal event in single-stream mode, so without an explicit event
+        // back-to-back updates can overwrite pinned host memory while the
+        // previous async H2D copy is still queued on the decoder stream.
+        self.copy_done.record(&device.cuda_stream()).w()
     }
 }
 
@@ -934,6 +963,7 @@ impl CudaGraphKvLengths {
         // SAFETY: both u32 elements are initialized immediately below before
         // the page-locked allocation can be read or copied.
         let mut host = unsafe { stream.context().alloc_pinned::<u32>(2) }.w()?;
+        let copy_done = stream.context().new_event(None).w()?;
         let host_ptr = host.as_mut_ptr().w()?;
         // SAFETY: `host` owns two properly aligned u32 slots.
         unsafe {
@@ -943,6 +973,7 @@ impl CudaGraphKvLengths {
         Ok(Self {
             tensor,
             host: RefCell::new(host),
+            copy_done,
         })
     }
 
@@ -956,15 +987,18 @@ impl CudaGraphKvLengths {
         let kv_len = u32::try_from(kv_len)
             .map_err(|_| candle_core::Error::Msg("KV length exceeds u32".to_string()))?;
         let mut host = self.host.borrow_mut();
+        self.copy_done.synchronize().w()?;
         let host_ptr = host.as_mut_ptr().w()?;
-        // SAFETY: `host` owns two properly aligned u32 slots, and waiting in
-        // `as_mut_ptr` makes the previous asynchronous copy safe to overwrite.
+        // SAFETY: `host` owns two properly aligned u32 slots, and
+        // `copy_done.synchronize()` completed the previous asynchronous copy.
         unsafe {
             host_ptr.write(0);
             host_ptr.add(1).write(kv_len);
         }
-        self.tensor
-            .inplace_op1(&CopyPinnedKvLengths { source: &host })
+        self.tensor.inplace_op1(&CopyPinnedKvLengths {
+            source: &host,
+            copy_done: &self.copy_done,
+        })
     }
 }
 
