@@ -1,4 +1,6 @@
 use super::config::GlmOcrVisionConfig;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use crate::backbones::vision_batch::vision_chunks;
 use crate::error::Error;
 use crate::runtime::attention::on_compute_device;
 use crate::runtime::layers::SwiGluMlp;
@@ -208,7 +210,13 @@ impl GlmOcrVisionAttention {
         Ok((heads(q)?, heads(k)?, heads(v)?))
     }
 
-    fn forward(&self, hidden_states: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, Error> {
+    fn forward(
+        &self,
+        hidden_states: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        segments: &[(usize, usize)],
+    ) -> Result<Tensor, Error> {
         let seq_len = hidden_states.dim(0).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
@@ -235,6 +243,9 @@ impl GlmOcrVisionAttention {
                 chunked_vision_attention, flash_attention, scaled_dot_product_attention,
                 vision_attention,
             };
+            if segments.len() > 1 {
+                return crate::backbones::vision_batch::segmented_attention(&q, &k, &v, segments);
+            }
             if q.device().is_metal() {
                 let chunk = if seq_len <= VISION_CHUNKED_ATTN_SEQ_THRESHOLD {
                     seq_len.max(1)
@@ -292,12 +303,18 @@ impl GlmOcrVisionBlock {
         })
     }
 
-    fn forward(&self, hidden_states: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, Error> {
+    fn forward(
+        &self,
+        hidden_states: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        segments: &[(usize, usize)],
+    ) -> Result<Tensor, Error> {
         let normed = self
             .norm1
             .forward(hidden_states)
             .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision norm1 forward", e))?;
-        let attn_out = self.attn.forward(&normed, cos, sin)?;
+        let attn_out = self.attn.forward(&normed, cos, sin, segments)?;
         let (hidden_states, normed) =
             crate::runtime::layers::add_rms_norm(hidden_states, &attn_out, &self.norm2)
                 .map_err(|e| candle_to_ocr_inference("GLM-OCR", "vision residual and norm2", e))?;
@@ -559,9 +576,42 @@ impl GlmOcrVisionModel {
         pixel_values: &Tensor,
         grid_thw: (usize, usize, usize),
     ) -> Result<Tensor, Error> {
+        self.encode_chunk(pixel_values, &[grid_thw], &[])
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub fn forward_packed(
+        &self,
+        pixel_values: &Tensor,
+        grids: &[(usize, usize, usize)],
+    ) -> Result<Vec<Tensor>, Error> {
+        let mut outputs = Vec::with_capacity(grids.len());
+        let unit = self.cfg.spatial_merge_size.pow(2);
+        // Larger combined GEMMs changed a greedy token on the dense F16 page fixture.
+        const PATCH_BUDGET: usize = 1024;
+        for chunk in vision_chunks(grids, pixel_values.device(), PATCH_BUDGET)? {
+            let pixels = pixel_values.narrow(0, chunk.start, chunk.len)?;
+            let merged = self.encode_chunk(&pixels, chunk.grids, &chunk.segments)?;
+            for (start, len) in chunk.segments {
+                outputs.push(merged.narrow(0, start / unit, len / unit)?);
+            }
+        }
+        Ok(outputs)
+    }
+
+    fn encode_chunk(
+        &self,
+        pixel_values: &Tensor,
+        grids: &[(usize, usize, usize)],
+        segments: &[(usize, usize)],
+    ) -> Result<Tensor, Error> {
         let mut hidden_states = self.patch_embed.forward(pixel_values)?;
 
-        let rotary_pos_emb = self.rot_pos_emb(grid_thw)?;
+        let tables = grids
+            .iter()
+            .map(|&g| self.rot_pos_emb(g))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rotary_pos_emb = Tensor::cat(&tables, 0)?;
         let emb = Tensor::cat(&[&rotary_pos_emb, &rotary_pos_emb], D::Minus1).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
@@ -585,7 +635,7 @@ impl GlmOcrVisionModel {
         })?;
 
         for block in &self.blocks {
-            hidden_states = block.forward(&hidden_states, &cos, &sin)?;
+            hidden_states = block.forward(&hidden_states, &cos, &sin, segments)?;
         }
 
         hidden_states = self
@@ -692,4 +742,42 @@ mod tests {
         };
         check_vision_rotary(&device, DType::BF16)
     }
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+#[test]
+fn packed_crops_match_separate_images_and_isolate_pixels() -> Result<(), crate::Error> {
+    use crate::runtime::metal::vision_fixture::{check_crops, weights};
+    use candle_core::{DType, Device};
+    let Ok(device) = Device::new_metal(0) else {
+        return Ok(());
+    };
+    let config = GlmOcrVisionConfig {
+        model_type: "glm_ocr".into(),
+        hidden_size: 64,
+        depth: 2,
+        num_heads: 1,
+        attention_bias: true,
+        attention_dropout: 0.,
+        in_channels: 3,
+        intermediate_size: 96,
+        hidden_act: candle_nn::Activation::Silu,
+        image_size: 8,
+        patch_size: 2,
+        out_hidden_size: 64,
+        rms_norm_eps: 1e-5,
+        spatial_merge_size: 2,
+        temporal_patch_size: 1,
+    };
+    for dtype in [DType::F16, DType::BF16] {
+        let model = GlmOcrVisionModel::load(&config, weights(dtype, &device))?;
+        check_crops(&device, dtype, &[12], 2, |x, grids| {
+            Ok(vec![if grids.len() == 1 {
+                model.forward(x, grids[0])?
+            } else {
+                Tensor::cat(&model.forward_packed(x, grids)?, 0)?
+            }])
+        })?;
+    }
+    Ok(())
 }

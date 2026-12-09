@@ -312,3 +312,45 @@ impl Text {
         self.head.forward(hidden)? / self.logits_scaling
     }
 }
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+#[test]
+fn causal_prefill_matches_eager_prefixes_with_and_without_cached_keys() -> Result<()> {
+    use crate::runtime::{
+        attention::scaled_dot_product_attention_gqa, metal::vision_fixture::weights,
+    };
+    let Ok(device) = Device::new_metal(0) else {
+        return Ok(());
+    };
+    let vb = weights(DType::F16, &device);
+    for past in [0, 19] {
+        let len = 131;
+        let scale = 0.125;
+        let q = (vb.get((1, 4, len, 64), "q")? * 256.)?;
+        let k = (vb.get((1, 2, past + len, 64), "k")? * 256.)?;
+        let v = (vb.get(k.shape(), "v")? * 256.)?;
+        let actual = candle_nn::ops::sdpa(&q, &k, &v, None, true, scale as f32, 1.)?;
+        let cpu = |t: &Tensor| t.to_device(&Device::Cpu)?.to_dtype(DType::F32);
+        let (q, k, v) = (cpu(&q)?, cpu(&k)?, cpu(&v)?);
+        let mut reference = Vec::new();
+        for start in (0..len).step_by(17) {
+            let count = (len - start).min(17);
+            let end = past + start + count;
+            reference.push(scaled_dot_product_attention_gqa(
+                &q.narrow(2, start, count)?,
+                &k.narrow(2, 0, end)?,
+                &v.narrow(2, 0, end)?,
+                None,
+                scale,
+                true,
+                2,
+            )?);
+        }
+        let delta = (cpu(&actual)? - Tensor::cat(&reference, 2)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(delta < 2e-3, "past={past}, maximum causal error {delta}");
+    }
+    Ok(())
+}

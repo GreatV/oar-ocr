@@ -9,6 +9,7 @@
 //! inject into its first decoder layers.
 
 use crate::backbones::patch_merger::{MergerKeys, SpatialPatchMerger};
+use crate::backbones::vision_batch::{QWEN3_PATCH_BUDGET, segmented_attention, vision_chunks};
 use crate::error::Error;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
 use crate::runtime::layers::{add_channel_bias, linear_forward};
@@ -206,8 +207,14 @@ impl VisionAttention {
         })
     }
 
-    /// Non-causal attention over one image's patches.
-    fn forward(&self, hidden_states: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, Error> {
+    /// Bidirectional attention within each image's patch range.
+    fn forward(
+        &self,
+        hidden_states: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        segments: &[(usize, usize)],
+    ) -> Result<Tensor, Error> {
         use crate::runtime::attention::{
             VISION_CHUNKED_ATTN_SEQ_THRESHOLD, flash_attention, scaled_dot_product_attention,
             vision_attention,
@@ -220,18 +227,28 @@ impl VisionAttention {
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision qkv projection", e))?;
         let (q, k, v) = vision_qkv_rotary(&qkv, cos, sin, MODEL_NAME)?;
 
-        let attention = match flash_attention(&q, &k, &v, self.scale, false)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision flash attention", e))?
+        let attention = if segments.len() > 1 {
+            segmented_attention(&q, &k, &v, segments)?
+        } else if q.device().is_metal()
+            && sequence_length > VISION_CHUNKED_ATTN_SEQ_THRESHOLD
+            && let Some(output) =
+                crate::runtime::attention::try_fused_sdpa(&q, &k, &v, None, self.scale, false)?
         {
-            Some(output) => output,
-            None if sequence_length > VISION_CHUNKED_ATTN_SEQ_THRESHOLD => {
-                let chunk_size = vision_chunk_size(self.num_heads, sequence_length);
-                vision_attention(&q, &k, &v, self.scale, chunk_size).map_err(|e| {
-                    candle_to_ocr_inference(MODEL_NAME, "chunked vision attention", e)
-                })?
+            output
+        } else {
+            match flash_attention(&q, &k, &v, self.scale, false)
+                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision flash attention", e))?
+            {
+                Some(output) => output,
+                None if sequence_length > VISION_CHUNKED_ATTN_SEQ_THRESHOLD => {
+                    let chunk_size = vision_chunk_size(self.num_heads, sequence_length);
+                    vision_attention(&q, &k, &v, self.scale, chunk_size).map_err(|e| {
+                        candle_to_ocr_inference(MODEL_NAME, "chunked vision attention", e)
+                    })?
+                }
+                None => scaled_dot_product_attention(&q, &k, &v, None, self.scale, false)
+                    .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision attention", e))?,
             }
-            None => scaled_dot_product_attention(&q, &k, &v, None, self.scale, false)
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision attention", e))?,
         };
         let attention = crate::runtime::tensor::merge_heads(
             &attention,
@@ -281,6 +298,20 @@ impl VisionMlp {
         }
     }
 
+    fn project_activated(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if matches!(self.activation, Activation::GeluPytorchTanh)
+            && let Some(result) = crate::runtime::metal::ops::try_linear_gelu(
+                &self.linear_fc1,
+                x,
+                crate::runtime::metal::ops::GeluMetal::Tanh,
+            )
+        {
+            return result;
+        }
+        self.activate(&linear_forward(&self.linear_fc1, x)?)
+    }
+
     fn forward(&self, hidden_states: &Tensor) -> Result<Tensor, Error> {
         // The tower layout is (seq, hidden). The intermediate is
         // (seq, intermediate): at 65536 patches in F32 that is 1 GiB, so
@@ -302,8 +333,8 @@ impl VisionMlp {
             .saturating_mul(self.intermediate_size)
             .saturating_mul(element_size);
         if on_cuda || intermediate_bytes <= budget {
-            let hidden_states = linear_forward(&self.linear_fc1, hidden_states)
-                .and_then(|value| self.activate(&value))
+            let hidden_states = self
+                .project_activated(hidden_states)
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision MLP fc1", e))?;
             return linear_forward(&self.linear_fc2, &hidden_states)
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision MLP fc2", e));
@@ -314,8 +345,8 @@ impl VisionMlp {
         while start < rows {
             let len = (rows - start).min(CHUNK);
             let chunk = hidden_states.narrow(0, start, len)?;
-            let activated = linear_forward(&self.linear_fc1, &chunk)
-                .and_then(|value| self.activate(&value))
+            let activated = self
+                .project_activated(&chunk)
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision MLP fc1", e))?;
             chunks.push(
                 linear_forward(&self.linear_fc2, &activated)
@@ -357,12 +388,18 @@ impl VisionBlock {
         })
     }
 
-    fn forward(&self, hidden_states: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, Error> {
+    fn forward(
+        &self,
+        hidden_states: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        segments: &[(usize, usize)],
+    ) -> Result<Tensor, Error> {
         let normed = self
             .norm1
             .forward(hidden_states)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "vision norm1", e))?;
-        let attention = self.attention.forward(&normed, cos, sin)?;
+        let attention = self.attention.forward(&normed, cos, sin, segments)?;
         let hidden_states = (hidden_states + attention).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
@@ -465,26 +502,29 @@ impl Qwen3VlVisionModel {
         let mut deepstack_outputs: Vec<Vec<Tensor>> = (0..self.deepstack_mergers.len())
             .map(|_| Vec::new())
             .collect();
-        let mut offset = 0usize;
-        for &(t, h, w) in grid_thw {
-            let num_patches = t * h * w;
+        for chunk in vision_chunks(grid_thw, pixel_values.device(), QWEN3_PATCH_BUDGET)? {
             let patches = pixel_values
-                .narrow(0, offset, num_patches)
+                .narrow(0, chunk.start, chunk.len)
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "narrow patches", e))?;
-            offset += num_patches;
 
             let mut hidden_states = self.patch_embed.forward(&patches)?;
-            let pos_embeds = interpolate_position_embedding(
-                &self.position_embedding,
-                self.position_grid_size,
-                (t, h, w),
-                self.spatial_merge_size,
-            )?;
+            let positions = chunk
+                .grids
+                .iter()
+                .map(|&grid| {
+                    interpolate_position_embedding(
+                        &self.position_embedding,
+                        self.position_grid_size,
+                        grid,
+                        self.spatial_merge_size,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let pos_embeds = Tensor::cat(&positions, 0)?;
             hidden_states = hidden_states
                 .broadcast_add(&pos_embeds)
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "add position embedding", e))?;
-            let (height_ids, width_ids) =
-                merge_grouped_positions((t, h, w), self.spatial_merge_size, MODEL_NAME)?;
+            let (height_ids, width_ids) = chunk.positions(self.spatial_merge_size, MODEL_NAME)?;
             let (cos, sin) = vision_rotary_cos_sin(
                 &frequency_table,
                 &height_ids,
@@ -494,7 +534,7 @@ impl Qwen3VlVisionModel {
             )?;
 
             for (layer_index, block) in self.blocks.iter().enumerate() {
-                hidden_states = block.forward(&hidden_states, &cos, &sin)?;
+                hidden_states = block.forward(&hidden_states, &cos, &sin, &chunk.segments)?;
                 if let Some(tap) = self
                     .deepstack_visual_indexes
                     .iter()
@@ -652,7 +692,7 @@ mod tests {
     use candle_core::{DType, Device, Tensor};
     use std::collections::HashMap;
 
-    fn tiny_config() -> Qwen3VlVisionConfig {
+    pub(super) fn tiny_config() -> Qwen3VlVisionConfig {
         Qwen3VlVisionConfig {
             model_type: "qwen3_vl".into(),
             depth: 2,
@@ -821,4 +861,106 @@ mod tests {
             .unwrap();
         assert!(max_diff < 1e-4, "chunked vision MLP diverged: {max_diff}");
     }
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+#[test]
+fn packed_crops_match_separate_images_and_isolate_pixels() -> Result<(), crate::Error> {
+    use crate::runtime::metal::vision_fixture::{check_crops, weights};
+    use candle_core::{DType, Device};
+    let Ok(device) = Device::new_metal(0) else {
+        return Ok(());
+    };
+    let config = Qwen3VlVisionConfig {
+        model_type: "qwen3_vl".into(),
+        depth: 2,
+        hidden_size: 64,
+        intermediate_size: 96,
+        num_heads: 1,
+        in_channels: 3,
+        patch_size: 2,
+        spatial_merge_size: 2,
+        temporal_patch_size: 1,
+        out_hidden_size: 64,
+        num_position_embeddings: 16,
+        hidden_act: Activation::GeluPytorchTanh,
+        deepstack_visual_indexes: vec![0],
+    };
+    for dtype in [DType::F16, DType::BF16] {
+        let model = Qwen3VlVisionModel::load(&config, weights(dtype, &device))?;
+        check_crops(&device, dtype, &[12], 2, |x, grids| {
+            let (last, mut taps) = model.forward(x, grids)?;
+            taps.push(last);
+            Ok(taps)
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+#[test]
+fn long_metal_vision_attention_matches_chunked_eager() -> Result<(), Error> {
+    use crate::runtime::metal::vision_fixture::weights;
+    use candle_core::{DType, Device};
+    let Ok(device) = Device::new_metal(0) else {
+        return Ok(());
+    };
+    let mut cfg = tests::tiny_config();
+    cfg.hidden_size = 64;
+    let model = VisionAttention::load(&cfg, weights(DType::F16, &device))?;
+    let len = 1025;
+    let rows = (weights(DType::F16, &device).get((len, 64), "fixture")? * 16.)?;
+    let angles = weights(DType::F32, &device).get((len, 64), "angles")?;
+    let (cos, sin) = (angles.cos()?, angles.sin()?);
+    let actual = model.forward(&rows, &cos, &sin, &[(0, len)])?;
+    // CPU RoPE and bounded F32 attention provide an independent eager reference.
+    let qkv = linear_forward(&model.qkv, &rows)?
+        .reshape((len, 3, 1, 64))?
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F32)?;
+    let (q, k, v) = vision_qkv_rotary(
+        &qkv,
+        &cos.to_device(&Device::Cpu)?,
+        &sin.to_device(&Device::Cpu)?,
+        MODEL_NAME,
+    )?;
+    let context =
+        crate::runtime::attention::chunked_vision_attention(&q, &k, &v, model.scale, 128)?;
+    let merged = crate::runtime::tensor::merge_heads(&context, (len, 64))?
+        .to_device(&device)?
+        .to_dtype(DType::F16)?;
+    let reference = linear_forward(&model.proj, &merged)?;
+    let err = (actual.to_dtype(DType::F32)? - reference.to_dtype(DType::F32)?)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    assert!(err < 2e-3, "maximum attention error {err}");
+    Ok(())
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+#[test]
+fn metal_tanh_mlp_matches_separate_projection_and_activation() -> Result<(), Error> {
+    use crate::runtime::metal::{float_bits, vision_fixture::weights};
+    use candle_core::{DType, Device};
+    let Ok(device) = Device::new_metal(0) else {
+        return Ok(());
+    };
+    let mut cfg = tests::tiny_config();
+    cfg.hidden_size = 64;
+    cfg.intermediate_size = 128;
+    for dtype in [DType::F16, DType::BF16] {
+        let vb = weights(dtype, &device);
+        let mlp = VisionMlp::load(&cfg, vb.clone())?;
+        let rows = (vb.get((113, 64), "fixture")? * 16.)?;
+        let activated = mlp.activate(&linear_forward(&mlp.linear_fc1, &rows)?)?;
+        let reference = linear_forward(&mlp.linear_fc2, &activated)?;
+        for budget in [1024, usize::MAX] {
+            assert_eq!(
+                float_bits(&mlp.forward_with_budget(&rows, budget)?)?,
+                float_bits(&reference)?
+            );
+        }
+    }
+    Ok(())
 }

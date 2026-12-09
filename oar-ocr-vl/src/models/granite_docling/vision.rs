@@ -1,6 +1,7 @@
 use super::config::VisionConfig;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use crate::runtime::layers::ParallelLinear;
+use crate::runtime::layers::linear_forward;
 use crate::runtime::{
     attention::global_vision_attention,
     tensor::{gelu_tanh, merge_heads},
@@ -109,9 +110,9 @@ impl Layer {
         let norm = self.input.forward(x)?;
         let [q, k, v] = self.qkv.heads(&norm, self.heads)?;
         let attn = merge_heads(&global_vision_attention(&q, &k, &v)?, x.shape().clone())?;
-        let x = (x + self.out.forward(&attn)?)?;
+        let x = (x + linear_forward(&self.out, &attn)?)?;
         let mid = self.mlp_hidden(&self.post.forward(&x)?)?;
-        x + self.fc2.forward(&mid)?
+        x + linear_forward(&self.fc2, &mid)?
     }
 }
 
@@ -220,19 +221,15 @@ impl Vision {
                 let merger = &self.mergers[deep.len()];
                 let tap = merger.norm.forward(&shuffle(&x)?)?;
                 deep.push(
-                    merger
-                        .fc2
-                        .forward(&merger.fc1.forward(&tap)?.gelu_erf()?)?
+                    linear_forward(&merger.fc2, &linear_forward(&merger.fc1, &tap)?.gelu_erf()?)?
                         .flatten(0, 1)?,
                 );
             }
         }
         let x = self.input.forward(&self.post.forward(&x)?)?;
-        let x = self
-            .projection
-            .forward(&shuffle(&x)?)?
-            .broadcast_add(&self.position_2d)?;
-        let x = self.fc2.forward(&self.mid.forward(&x)?.gelu_erf()?)?;
+        let x =
+            linear_forward(&self.projection, &shuffle(&x)?)?.broadcast_add(&self.position_2d)?;
+        let x = linear_forward(&self.fc2, &self.mid.forward(&x)?.gelu_erf()?)?;
         Ok((self.out.forward(&x)?.flatten(0, 1)?, deep))
     }
 }
@@ -281,4 +278,48 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+#[test]
+fn tile_batch_preserves_visual_tokens_and_connector_taps() -> Result<()> {
+    use crate::runtime::metal::vision_fixture::weights;
+    use candle_core::{DType, Device};
+    let Ok(device) = Device::new_metal(0) else {
+        return Ok(());
+    };
+    let cfg = VisionConfig {
+        image_size: 32,
+        patch_size: 4,
+        scale_factor: 2,
+        hidden_size: 64,
+        out_hidden_size: 64,
+        num_attention_heads: 1,
+        intermediate_size: 96,
+        num_hidden_layers: 2,
+        use_fine_route: false,
+        layer_norm_eps: 1e-6,
+        deepstack_visual_indexes: vec![0, 1],
+    };
+    let vb = weights(DType::F16, &device);
+    let tower = Vision::load(&cfg, vb.clone())?;
+    let pixels = vb.get((3, 3, 32, 32), "pixels")?;
+    let (vis, taps) = tower.forward(&pixels)?;
+    for tile in 0..3 {
+        let (reference, refs) = tower.forward(&pixels.narrow(0, tile, 1)?)?;
+        assert_eq!(refs.len(), taps.len());
+        for (actual, expected) in std::iter::once(&vis)
+            .chain(&taps)
+            .zip(std::iter::once(&reference).chain(&refs))
+        {
+            let rows = expected.dim(0)?;
+            let delta = (actual.narrow(0, tile * rows, rows)?.to_dtype(DType::F32)?
+                - expected.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+            assert!(delta < 1e-2, "tile {tile} error {delta}");
+        }
+    }
+    Ok(())
 }

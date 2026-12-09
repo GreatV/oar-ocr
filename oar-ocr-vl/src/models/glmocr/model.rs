@@ -1,6 +1,6 @@
 use super::config::{EosTokenId, GlmOcrConfig, GlmOcrImageProcessorConfig};
 use super::mtp::GlmOcrMtpModel;
-use super::processing::{GlmOcrImageInputs, preprocess_image};
+use super::processing::preprocess_image;
 use super::text::GlmOcrTextModel;
 use super::vision::GlmOcrVisionModel;
 use crate::backbones::qwen_vl_processing::build_mrope_position_ids;
@@ -308,6 +308,16 @@ impl GlmOcr {
     ) -> Result<Vec<Vec<u32>>, Error> {
         let max_new_tokens = options.max_new_tokens;
         let mut results = Vec::with_capacity(images.len());
+        let preprocess = |image: &RgbImage| {
+            preprocess_image(
+                image,
+                &self.image_cfg,
+                &self.cfg.vision_config,
+                &self.device,
+                self.dtype,
+            )
+        };
+
         #[cfg(all(feature = "metal", target_os = "macos"))]
         let metal_regions = images.len() > 1
             && step_top.is_none()
@@ -316,17 +326,44 @@ impl GlmOcr {
         #[cfg(all(feature = "metal", target_os = "macos"))]
         let mut prompts = Vec::new();
 
-        for (image, instruction) in images.iter().zip(instructions.iter()) {
-            let image_inputs = preprocess_image(
-                image,
-                &self.image_cfg,
-                &self.cfg.vision_config,
-                &self.device,
-                self.dtype,
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let mut packed = if metal_regions {
+            let crops = images
+                .iter()
+                .map(preprocess)
+                .collect::<Result<Vec<_>, _>>()?;
+            let pixels = Tensor::cat(
+                &crops.iter().map(|c| &c.pixel_values).collect::<Vec<_>>(),
+                0,
             )?;
-
+            let grids = crops.iter().map(|c| c.grid_thw).collect::<Vec<_>>();
+            let counts = crops
+                .into_iter()
+                .map(|c| c.num_image_tokens)
+                .collect::<Vec<_>>();
+            let features = self.vision.forward_packed(&pixels, &grids)?;
+            grids
+                .into_iter()
+                .zip(counts)
+                .zip(features)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        }
+        .into_iter();
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        let mut packed = std::iter::empty();
+        for (image, instruction) in images.iter().zip(instructions) {
+            let ((grid, count), features) = match packed.next() {
+                Some(crop) => crop,
+                None => {
+                    let crop = preprocess(image)?;
+                    let features = self.vision.forward(&crop.pixel_values, crop.grid_thw)?;
+                    ((crop.grid_thw, crop.num_image_tokens), features)
+                }
+            };
             let prompt = build_prompt(instruction.as_ref());
-            let prompt = expand_image_tokens(&prompt, image_inputs.num_image_tokens)?;
+            let prompt = expand_image_tokens(&prompt, count)?;
 
             let enc = self
                 .tokenizer
@@ -342,10 +379,10 @@ impl GlmOcr {
             }
 
             let seq_len = input_ids.len();
-            let inputs_embeds = self.prepare_inputs(&input_ids, &image_inputs)?;
+            let inputs_embeds = self.prepare_inputs(&input_ids, &features)?;
             let (position_ids, rope_delta) = build_mrope_position_ids(
                 &input_ids,
-                &[image_inputs.grid_thw],
+                &[grid],
                 self.cfg.vision_config.spatial_merge_size,
                 self.image_token_id,
                 None,
@@ -873,11 +910,7 @@ impl GlmOcr {
         self.decode_tokens_raw(tokens)
     }
 
-    fn prepare_inputs(
-        &self,
-        input_ids: &[u32],
-        image_inputs: &GlmOcrImageInputs,
-    ) -> Result<Tensor, Error> {
+    fn prepare_inputs(&self, input_ids: &[u32], image_embeds: &Tensor) -> Result<Tensor, Error> {
         let seq_len = input_ids.len();
         let token_ids =
             Tensor::from_vec(input_ids.to_vec(), (1, seq_len), &self.device).map_err(|e| {
@@ -889,9 +922,6 @@ impl GlmOcr {
             })?;
         let mut embeds = self.text.embed(&token_ids)?;
 
-        let image_embeds = self
-            .vision
-            .forward(&image_inputs.pixel_values, image_inputs.grid_thw)?;
         let image_embeds = image_embeds.to_dtype(self.dtype).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,

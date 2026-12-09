@@ -3,12 +3,11 @@ use crate::attention::{
     scaled_dot_product_attention, vision_attention,
 };
 use crate::backbones::patch_merger::{MergerKeys, SpatialPatchMerger};
+use crate::backbones::vision_batch::{REGION_PATCH_BUDGET, segmented_attention, vision_chunks};
 use crate::error::Error;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
 use crate::runtime::layers::linear_forward;
-use crate::runtime::tensor::{
-    VisionRotaryEmbedding, merge_grouped_positions, vision_qkv_rotary, vision_rotary_cos_sin,
-};
+use crate::runtime::tensor::{VisionRotaryEmbedding, vision_qkv_rotary, vision_rotary_cos_sin};
 use candle_core::Tensor;
 use candle_nn::{LayerNorm, LayerNormConfig, Linear, Module, VarBuilder, layer_norm, linear};
 use serde::Deserialize;
@@ -205,7 +204,13 @@ impl VisionAttention {
         })
     }
 
-    fn forward(&self, hidden_states: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, Error> {
+    fn forward(
+        &self,
+        hidden_states: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        segments: &[(usize, usize)],
+    ) -> Result<Tensor, Error> {
         let seq_len = hidden_states
             .dim(0)
             .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision hidden_states dim", e))?;
@@ -219,7 +224,9 @@ impl VisionAttention {
         let seq_len = q
             .dim(2)
             .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision q dim", e))?;
-        let attn = if seq_len > VISION_CHUNKED_ATTN_SEQ_THRESHOLD {
+        let attn = if segments.len() > 1 {
+            segmented_attention(&q, &k, &v, segments)?
+        } else if seq_len > VISION_CHUNKED_ATTN_SEQ_THRESHOLD {
             vision_attention(&q, &k, &v, self.scale, VISION_CHUNKED_ATTN_CHUNK_SIZE)
                 .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision attention", e))?
         } else {
@@ -300,12 +307,18 @@ impl VisionBlock {
         })
     }
 
-    fn forward(&self, hidden_states: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, Error> {
+    fn forward(
+        &self,
+        hidden_states: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        segments: &[(usize, usize)],
+    ) -> Result<Tensor, Error> {
         let normed = self
             .norm1
             .forward(hidden_states)
             .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision norm1 forward", e))?;
-        let attn_out = self.attn.forward(&normed, cos, sin)?;
+        let attn_out = self.attn.forward(&normed, cos, sin, segments)?;
         let hidden_states = (hidden_states + attn_out).map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
@@ -405,43 +418,7 @@ impl Qwen2VlVisionModel {
         pixel_values: &Tensor,
         grid_thw: &[(usize, usize, usize)],
     ) -> Result<Tensor, Error> {
-        let max_grid = grid_thw
-            .iter()
-            .map(|(_, h, w)| (*h).max(*w))
-            .max()
-            .unwrap_or(0);
-        let rotary_full = self
-            .rotary_pos_emb
-            .forward(max_grid, pixel_values.device())?;
-
-        let mut outputs: Vec<Tensor> = Vec::with_capacity(grid_thw.len());
-        let mut offset = 0usize;
-        for &(t, h, w) in grid_thw {
-            let num_patches = t * h * w;
-            let patches = pixel_values
-                .narrow(0, offset, num_patches)
-                .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision narrow patches", e))?;
-            offset += num_patches;
-
-            let mut hidden = self.patch_embed.forward(&patches)?;
-            let (hpos, wpos) =
-                merge_grouped_positions((t, h, w), self.spatial_merge_size, "Qwen2-VL")?;
-            let (cos, sin) = vision_rotary_cos_sin(
-                &rotary_full,
-                &hpos,
-                &wpos,
-                "Qwen2-VL",
-                pixel_values.device(),
-            )?;
-            for block in &self.blocks {
-                hidden = block.forward(&hidden, &cos, &sin)?;
-            }
-            outputs.push(hidden);
-        }
-
-        let refs: Vec<&Tensor> = outputs.iter().collect();
-        Tensor::cat(&refs, 0)
-            .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision tokens cat", e))
+        self.encode(pixel_values, grid_thw, None)
     }
 
     pub fn forward(
@@ -449,11 +426,19 @@ impl Qwen2VlVisionModel {
         pixel_values: &Tensor,
         grid_thw: &[(usize, usize, usize)],
     ) -> Result<Tensor, Error> {
-        let merger = self.merger.as_ref().ok_or_else(|| Error::Config {
-            message: "Qwen2-VL: vision merger not loaded (backbone-only model)".to_string(),
+        let merger = self.merger.as_ref().ok_or_else(|| {
+            Error::config("Qwen2-VL: vision merger not loaded (backbone-only model)")
         })?;
-        let mut outputs: Vec<Tensor> = Vec::with_capacity(grid_thw.len());
+        self.encode(pixel_values, grid_thw, Some(merger))
+    }
 
+    fn encode(
+        &self,
+        pixel_values: &Tensor,
+        grid_thw: &[(usize, usize, usize)],
+        merger: Option<&SpatialPatchMerger>,
+    ) -> Result<Tensor, Error> {
+        let mut outputs = Vec::new();
         let max_grid = grid_thw
             .iter()
             .map(|(_, h, w)| (*h).max(*w))
@@ -463,18 +448,14 @@ impl Qwen2VlVisionModel {
             .rotary_pos_emb
             .forward(max_grid, pixel_values.device())?;
 
-        let mut offset = 0usize;
-        for &(t, h, w) in grid_thw {
-            let num_patches = t * h * w;
+        for chunk in vision_chunks(grid_thw, pixel_values.device(), REGION_PATCH_BUDGET)? {
             let patches = pixel_values
-                .narrow(0, offset, num_patches)
+                .narrow(0, chunk.start, chunk.len)
                 .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision narrow patches", e))?;
-            offset += num_patches;
 
             let mut hidden = self.patch_embed.forward(&patches)?;
 
-            let (hpos, wpos) =
-                merge_grouped_positions((t, h, w), self.spatial_merge_size, "Qwen2-VL")?;
+            let (hpos, wpos) = chunk.positions(self.spatial_merge_size, "Qwen2-VL")?;
             let (cos, sin) = vision_rotary_cos_sin(
                 &rotary_full,
                 &hpos,
@@ -484,15 +465,51 @@ impl Qwen2VlVisionModel {
             )?;
 
             for block in &self.blocks {
-                hidden = block.forward(&hidden, &cos, &sin)?;
+                hidden = block.forward(&hidden, &cos, &sin, &chunk.segments)?;
             }
 
-            let merged = merger.forward(&hidden)?;
-            outputs.push(merged);
+            outputs.push(match merger {
+                Some(merger) => merger.forward(&hidden)?,
+                None => hidden,
+            });
         }
 
         let refs: Vec<&Tensor> = outputs.iter().collect();
         Tensor::cat(&refs, 0)
             .map_err(|e| candle_to_ocr_inference("Qwen2-VL", "vision outputs cat", e))
     }
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+#[test]
+fn packed_crops_match_separate_images_and_isolate_pixels() -> Result<(), crate::Error> {
+    use crate::runtime::metal::vision_fixture::{check_crops, weights};
+    use candle_core::{DType, Device};
+    let Ok(device) = Device::new_metal(0) else {
+        return Ok(());
+    };
+    let config = Qwen2VlVisionConfig {
+        depth: 2,
+        embed_dim: 64,
+        hidden_size: 64,
+        hidden_act: "quick_gelu".into(),
+        mlp_ratio: 2.,
+        num_heads: 1,
+        in_chans: Some(3),
+        in_channels_alias: None,
+        patch_size: 2,
+        spatial_merge_size: 1,
+        spatial_patch_size: None,
+        temporal_patch_size: 1,
+    };
+    for dtype in [DType::F16, DType::BF16] {
+        let model = Qwen2VlVisionModel::load(&config, weights(dtype, &device))?;
+        check_crops(&device, dtype, &[12], 1, |x, grids| {
+            Ok(vec![
+                model.forward_tokens(x, grids)?,
+                model.forward(x, grids)?,
+            ])
+        })?;
+    }
+    Ok(())
 }

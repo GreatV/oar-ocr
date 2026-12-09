@@ -32,6 +32,7 @@ pub struct GraniteDocling {
     vision: Vision,
     text: Text,
     heads: Vec<Head>,
+    tile_batch: usize,
     tokenizer: Tokenizer,
     device: Device,
     dtype: DType,
@@ -127,6 +128,16 @@ impl GraniteDocling {
             vision,
             text,
             heads,
+            // Vision shares unified memory with the resident text checkpoint and its draft heads.
+            tile_batch: if device.is_metal()
+                && dtype == DType::F16
+                && quant != crate::Quantization::Q8
+            {
+                // Two dense F16 tiles preserve full-page location tokens.
+                2
+            } else {
+                8
+            },
             tokenizer,
             #[cfg(feature = "cuda")]
             _drain_guard: CudaGraphDrainGuard::new(&device),
@@ -227,12 +238,8 @@ impl GraniteDocling {
         let positions = Tensor::new(indices.as_slice(), &self.device)?;
         let embeds = self.text.embed.forward(&Tensor::new(ids, &self.device)?)?;
         let mut taps = vec![Vec::new(); self.config.vision_config.deepstack_visual_indexes.len()];
-        // The converted checkpoint and all three draft heads share unified
-        // memory with vision prefill. Two tiles bound the F16 working set.
-        let bounded_vision = self.device.is_metal() && self.dtype == DType::F16;
-        let tile_batch = if bounded_vision { 2 } else { 8 };
         let mut slots = indices.as_chunks::<{ processing::SEQ }>().0.iter();
-        for batch in pixels.chunks(tile_batch * tile_elements) {
+        for batch in pixels.chunks(self.tile_batch * tile_elements) {
             let count = batch.len() / tile_elements;
             let batch = Tensor::from_slice(batch, (count, 3, height, width), &self.device)?
                 .to_dtype(self.dtype)?;
@@ -255,7 +262,7 @@ impl GraniteDocling {
             }
         }
         drop(pixels);
-        if bounded_vision {
+        if self.device.is_metal() && self.dtype == DType::F16 {
             self.device.synchronize()?;
         }
         let deep = taps

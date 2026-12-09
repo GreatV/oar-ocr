@@ -16,3 +16,5 @@ pub(crate) mod swin_v2;
 
 pub(crate) mod u2net;
 pub(crate) mod vit;
+
+pub(crate) mod vision_batch;
