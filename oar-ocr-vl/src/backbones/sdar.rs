@@ -880,6 +880,11 @@ impl SdarModel {
         Ok(normed)
     }
 
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn greedy_ids(&self, hidden: &Tensor) -> Result<Option<Tensor>, Error> {
+        Ok(self.lm_head.try_metal_greedy_argmax(hidden, 1.)?)
+    }
+
     /// Project hidden states `(1, S, hidden)` to logits `(1, S, vocab)`.
     pub fn lm_logits(&self, hidden: &Tensor) -> Result<Tensor, Error> {
         self.lm_head

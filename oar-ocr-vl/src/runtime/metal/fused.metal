@@ -294,10 +294,6 @@ INSTANTIATE(nchw_bias_activation, half, f16)
 
 // One SIMD group reduces Rows output channels for the entire compact batch.
 // Both inputs use aligned 16-byte loads, including software BF16 on Apple M1.
-template<typename T> inline void unpack_eight(uint4 bits, thread float4& lo, thread float4& hi) {
-    lo = to_float4(as_type<vec<T,4>>(bits.xy));
-    hi = to_float4(as_type<vec<T,4>>(bits.zw));
-}
 template<typename T, uint Batch, uint Rows>
 kernel void dense_batch_gemv(device const uint4* x, device const uint4* weights,
                              device const T* bias, device T* out, constant uint4& params,
@@ -308,22 +304,7 @@ kernel void dense_batch_gemv(device const uint4* x, device const uint4* weights,
     uint row = (group.x * (threads.x / 32) + sg) * Rows;
     if (row >= n) return;
     float acc[Rows][Batch] = {};
-    for (uint col = lane; col < k8; col += 32) {
-        float4 lo[Batch], hi[Batch];
-#pragma clang loop unroll(full)
-        for (uint b = 0; b < Batch; ++b) {
-            unpack_eight<T>(x[size_t(b) * k8 + col], lo[b], hi[b]);
-        }
-#pragma clang loop unroll(full)
-        for (uint r = 0; r < Rows; ++r) {
-            float4 wlo, whi;
-            unpack_eight<T>(weights[size_t(min(row + r, n - 1)) * k8 + col], wlo, whi);
-#pragma clang loop unroll(full)
-            for (uint b = 0; b < Batch; ++b) {
-                acc[r][b] += dot(wlo, lo[b]) + dot(whi, hi[b]);
-            }
-        }
-    }
+    dense_batch_dots<T>(x, weights, k8, n, row, lane, acc);
     for (uint r = 0; r < Rows && row + r < n; ++r) {
         for (uint b = 0; b < Batch; ++b) {
             T v = from_f32<T>(simd_sum(acc[r][b]));
@@ -352,19 +333,7 @@ kernel void dense_sequence_gemv(device const vec<T, 4>* x, device const vec<T, 4
     const uint first = (group * 4 + sg) * Rows;
     if (first >= n) return;
     float acc[Rows][Batch] = {};
-    for (uint col = lane; col < k4; col += 32) {
-        float4 inputs[Batch];
-        for (uint b = 0; b < Batch; ++b)
-            inputs[b] = to_float4(x[size_t(b) * k4 + col]);
-        for (uint r = 0; r < Rows; ++r) {
-            float4 w = to_float4(weights[size_t(min(first + r, n - 1)) * k4 + col]);
-            for (uint b = 0; b < Batch; ++b) {
-                for (uint c = 0; c < 4; ++c) {
-                    acc[r][b] += w[c] * inputs[b][c];
-                }
-            }
-        }
-    }
+    dense_sequence_dots(x, weights, k4, n, first, lane, acc);
     for (uint r = 0; r < Rows && first + r < n; ++r) {
         for (uint b = 0; b < Batch; ++b) {
             float v = acc[r][b];

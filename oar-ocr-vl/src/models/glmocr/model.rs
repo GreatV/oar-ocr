@@ -13,6 +13,7 @@ use crate::runtime::layers::LinearLayer;
 use crate::runtime::metal::regions::{self, RegionDecoder};
 #[cfg(feature = "cuda")]
 use crate::runtime::sampling::DeviceRepetitionHistory;
+use crate::runtime::sampling::HeadOutput;
 use crate::runtime::sampling::{
     RepetitionHistory, argmax_with_unique_repetition_penalty, dflash_argmax_with_host_proposals,
     penalize_logits_tensor,
@@ -474,31 +475,37 @@ impl GlmOcr {
                 e,
             )
         })?;
-        let mut logits = self.logits_from_hidden(&last)?;
+        let plain = step_top.is_none() && self.repetition_penalty == 1.;
+        let mut scores = HeadOutput::project(&self.lm_head, &last.unsqueeze(0)?, plain)?;
         let mut generated = Vec::with_capacity(max_new_tokens);
         let mut history = prompt_ids.to_vec();
 
         #[cfg(feature = "cuda")]
-        let bitmap = if step_top.is_none() {
-            DeviceRepetitionHistory::for_bf16_cuda(
-                "GLM-OCR",
-                &logits,
-                prompt_ids,
-                self.repetition_penalty,
-                true,
-            )?
-        } else {
-            None
+        let bitmap = match &scores {
+            HeadOutput::Logits(logits) if step_top.is_none() => {
+                DeviceRepetitionHistory::for_bf16_cuda(
+                    "GLM-OCR",
+                    &logits.flatten_all()?,
+                    prompt_ids,
+                    self.repetition_penalty,
+                    true,
+                )?
+            }
+            _ => None,
         };
         for (step, pos) in (seq_len as i64..).take(max_new_tokens).enumerate() {
-            let tok = select_ar_token(
-                &logits,
-                &history,
-                self.repetition_penalty,
-                step_top.as_deref_mut(),
-                #[cfg(feature = "cuda")]
-                bitmap.as_ref(),
-            )?;
+            let tok = match &scores {
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                HeadOutput::Greedy(ids) => ids.reshape(())?.to_scalar()?,
+                HeadOutput::Logits(logits) => select_ar_token(
+                    &logits.flatten_all()?,
+                    &history,
+                    self.repetition_penalty,
+                    step_top.as_deref_mut(),
+                    #[cfg(feature = "cuda")]
+                    bitmap.as_ref(),
+                )?,
+            };
             if self.eos_token_ids.contains(&tok) {
                 break;
             }
@@ -517,32 +524,39 @@ impl GlmOcr {
             let p = pos + rope_delta;
             let pos_ids = Tensor::new(&[[[p]], [[p]], [[p]]], &self.device)
                 .map_err(|e| candle_to_ocr_inference("GLM-OCR", "decode position ids", e))?;
-            logits = self
-                .text
-                .forward_decode_logits(&embed, &pos_ids, &self.lm_head)?;
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if plain && self.device.is_metal() {
+                scores = HeadOutput::project(
+                    &self.lm_head,
+                    &self.text.forward(&embed, &pos_ids, None)?,
+                    true,
+                )?;
+                continue;
+            }
+            scores = HeadOutput::Logits(self.text.forward_decode_logits(
+                &embed,
+                &pos_ids,
+                &self.lm_head,
+            )?);
         }
         Ok(generated)
     }
 
-    fn generate_mtp_tokens(
+    fn mtp_first_token(
         &self,
+        last: &Tensor,
         prompt_ids: &[u32],
-        prompt_position_ids: &Tensor,
-        prompt_hidden: &Tensor,
-        rope_delta: i64,
-        max_new_tokens: usize,
-        mtp: &GlmOcrMtpModel,
-    ) -> Result<Vec<u32>, Error> {
-        let prompt_len = prompt_ids.len();
-        let last = prompt_hidden.i((0, prompt_len - 1, ..)).map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "GLM-OCR: get MTP target hidden",
-                e,
-            )
-        })?;
-        let logits = self.logits_from_hidden(&last)?;
-        let mut history = if self.device.is_metal() && self.repetition_penalty != 1.0 {
+    ) -> Result<(MtpHistory, u32), Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if self.repetition_penalty == 1.
+            && let Some(ids) = self
+                .lm_head
+                .try_metal_greedy_argmax(&last.unsqueeze(0)?, 1.)?
+        {
+            return Ok((MtpHistory::Plain, ids.reshape(())?.to_scalar()?));
+        }
+        let logits = self.logits_from_hidden(last)?;
+        let history = if self.device.is_metal() && self.repetition_penalty != 1.0 {
             MtpHistory::Host(RepetitionHistory::from_tokens(
                 logits.elem_count(),
                 prompt_ids,
@@ -564,7 +578,7 @@ impl GlmOcr {
                 MtpHistory::Plain
             }
         };
-        let mut current_token = match &history {
+        let token = match &history {
             MtpHistory::Host(h) => argmax_with_unique_repetition_penalty(
                 "GLM-OCR",
                 &logits,
@@ -575,6 +589,27 @@ impl GlmOcr {
             MtpHistory::Cuda(bitmap) => bitmap.select("GLM-OCR", &logits)?,
             MtpHistory::Plain => logits.argmax(D::Minus1)?.to_scalar()?,
         };
+        Ok((history, token))
+    }
+
+    fn generate_mtp_tokens(
+        &self,
+        prompt_ids: &[u32],
+        prompt_position_ids: &Tensor,
+        prompt_hidden: &Tensor,
+        rope_delta: i64,
+        max_new_tokens: usize,
+        mtp: &GlmOcrMtpModel,
+    ) -> Result<Vec<u32>, Error> {
+        let prompt_len = prompt_ids.len();
+        let last = prompt_hidden.i((0, prompt_len - 1, ..)).map_err(|e| {
+            candle_to_ocr_processing(
+                crate::error::ProcessingStage::TensorOperation,
+                "GLM-OCR: get MTP target hidden",
+                e,
+            )
+        })?;
+        let (mut history, mut current_token) = self.mtp_first_token(&last, prompt_ids)?;
         if max_new_tokens == 0 || self.eos_token_ids.contains(&current_token) {
             return Ok(Vec::new());
         }
@@ -622,36 +657,51 @@ impl GlmOcr {
             let query_embeds = self.text.embed(&query)?;
             let query_positions =
                 text_position_ids(target_position, query_len, "GLM-OCR", &self.device)?;
-            let (target_hidden, target_logits) = self.text.forward_verification_logits(
-                &query_embeds,
-                &query_positions,
-                &self.lm_head,
-            )?;
-            #[cfg(feature = "cuda")]
-            let query_tokens = query.flatten_all()?;
-            let target_tokens = match &mut history {
-                MtpHistory::Host(h) => {
-                    h.insert(current_token);
-                    dflash_argmax_with_host_proposals(
-                        "GLM-OCR",
-                        &target_logits,
-                        h,
-                        &drafts,
-                        self.repetition_penalty,
-                    )?
-                }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            let plain = self.device.is_metal() && matches!(history, MtpHistory::Plain);
+            #[cfg(not(all(feature = "metal", target_os = "macos")))]
+            let plain = false;
+            let (target_hidden, target_tokens) = if plain {
+                let hidden = self.text.forward(&query_embeds, &query_positions, None)?;
+                let ids = match HeadOutput::project(&self.lm_head, &hidden, true)? {
+                    #[cfg(all(feature = "metal", target_os = "macos"))]
+                    HeadOutput::Greedy(ids) => ids,
+                    HeadOutput::Logits(logits) => logits.argmax(D::Minus1)?.flatten_all()?,
+                };
+                (hidden, ids.to_vec1::<u32>()?)
+            } else {
+                let (target_hidden, target_logits) = self.text.forward_verification_logits(
+                    &query_embeds,
+                    &query_positions,
+                    &self.lm_head,
+                )?;
                 #[cfg(feature = "cuda")]
-                MtpHistory::Cuda(bitmap) => {
-                    bitmap.mark_tensor("GLM-OCR", &query_tokens.narrow(0, 0, 1)?)?;
-                    bitmap
-                        .verify_proposals(
+                let query_tokens = query.flatten_all()?;
+                let target_tokens = match &mut history {
+                    MtpHistory::Host(h) => {
+                        h.insert(current_token);
+                        dflash_argmax_with_host_proposals(
                             "GLM-OCR",
                             &target_logits,
-                            &query_tokens.narrow(0, 1, draft_count)?,
+                            h,
+                            &drafts,
+                            self.repetition_penalty,
                         )?
-                        .to_vec1::<u32>()?
-                }
-                MtpHistory::Plain => target_logits.argmax(D::Minus1)?.to_vec1::<u32>()?,
+                    }
+                    #[cfg(feature = "cuda")]
+                    MtpHistory::Cuda(bitmap) => {
+                        bitmap.mark_tensor("GLM-OCR", &query_tokens.narrow(0, 0, 1)?)?;
+                        bitmap
+                            .verify_proposals(
+                                "GLM-OCR",
+                                &target_logits,
+                                &query_tokens.narrow(0, 1, draft_count)?,
+                            )?
+                            .to_vec1::<u32>()?
+                    }
+                    MtpHistory::Plain => target_logits.argmax(D::Minus1)?.to_vec1::<u32>()?,
+                };
+                (target_hidden, target_tokens)
             };
 
             rounds += 1;

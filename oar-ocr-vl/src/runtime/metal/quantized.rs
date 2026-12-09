@@ -44,6 +44,7 @@ fn pipeline(
     format: Quantization,
     dtype: DType,
     op: Op,
+    winners: bool,
 ) -> Result<ComputePipeline> {
     macro_rules! batch_name {
         ($q:literal, $t:literal, $kind:literal, $m:expr) => {
@@ -84,7 +85,17 @@ fn pipeline(
         (Quantization::Q8, DType::F32) => names!("q8", "f32"),
         _ => candle_core::bail!("unsupported Metal linear format {format} / {dtype:?}"),
     };
-    load_pipeline(device, file!(), SOURCE, name)
+    if winners {
+        const HEAD_SOURCE: &str = concat!(
+            include_str!("half.metal"),
+            include_str!("winner.metal"),
+            "\n#define OAR_HEAD_WINNERS\n",
+            include_str!("quantized.metal")
+        );
+        load_pipeline(device, concat!(file!(), "/head"), HEAD_SOURCE, name)
+    } else {
+        load_pipeline(device, file!(), SOURCE, name)
+    }
 }
 
 fn metal(storage: &Storage) -> Result<&MetalStorage> {
@@ -99,7 +110,7 @@ pub(super) fn quantize_pipeline(
     format: Quantization,
     dtype: DType,
 ) -> Result<ComputePipeline> {
-    pipeline(device, format, dtype, Op::Quantize)
+    pipeline(device, format, dtype, Op::Quantize, false)
 }
 
 fn tensor(storage: MetalStorage, shape: Shape) -> Tensor {
@@ -219,6 +230,7 @@ impl MetalQuantizedLinear {
             self.format,
             dtype,
             Op::Dequantize,
+            false,
         )?;
         let (q, ql) = self.quants.storage_and_layout();
         let (m, ml) = self.metadata.storage_and_layout();
@@ -236,7 +248,11 @@ impl MetalQuantizedLinear {
 
     // Short reduction axes and sufficiently many output channels favor
     // native 8x8 matrix fragments. Narrow down-projections keep SIMD GEMV.
-    fn batch8_pipeline(&self, x: &Tensor) -> Result<Option<(ComputePipeline, usize)>> {
+    fn batch8_pipeline(
+        &self,
+        x: &Tensor,
+        winners: bool,
+    ) -> Result<Option<(ComputePipeline, usize)>> {
         if x.dtype() != DType::F16
             || !(512..=1024).contains(&self.k)
             || !self.k.is_multiple_of(GROUP)
@@ -246,16 +262,26 @@ impl MetalQuantizedLinear {
         {
             return Ok(None);
         }
+        macro_rules! variant {
+            ($q:literal,$tile:literal) => {
+                if winners {
+                    concat!($q, "_batch_head_m8_", $tile, "_f16")
+                } else {
+                    concat!($q, "_batch_gemv_m8_", $tile, "_f16")
+                }
+            };
+        }
         let (function, channels) = match (self.format, self.n >= 16384) {
-            (Quantization::Q8, true) => ("q8_batch_gemv_m8_tiled_f16", 8),
-            (Quantization::Q4, true) => ("q4_batch_gemv_m8_tiled_f16", 8),
-            (Quantization::Q8, false) if self.n >= 6 * self.k => ("q8_batch_gemv_m8_reg4_f16", 32),
-            (Quantization::Q8, false) => ("q8_batch_gemv_m8_reg1_f16", 8),
-            (Quantization::Q4, false) => ("q4_batch_gemv_m8_reg1_f16", 8),
+            (Quantization::Q8, true) => (variant!("q8", "tiled"), 8),
+            (Quantization::Q4, true) => (variant!("q4", "tiled"), 8),
+            (Quantization::Q8, false) if self.n >= 6 * self.k => (variant!("q8", "reg4"), 32),
+            (Quantization::Q8, false) => (variant!("q8", "reg1"), 8),
+            (Quantization::Q4, false) => (variant!("q4", "reg1"), 8),
             _ => return Ok(None),
         };
         const MATRIX_SOURCE: &str = concat!(
             include_str!("half.metal"),
+            include_str!("winner.metal"),
             include_str!("quantized_batch8.metal")
         );
         let pipe = load_pipeline(
@@ -277,8 +303,12 @@ impl MetalQuantizedLinear {
         }
     }
 
-    fn gemv(&self, x: &Tensor, shape: Shape, rows: usize, bias: Option<&Tensor>) -> Result<Tensor> {
+    fn gemv(&self, x: &Tensor, output: ProjectionOutput, bias: Option<&Tensor>) -> Result<Tensor> {
+        let rows = match &output {
+            ProjectionOutput::Logits { rows, .. } | ProjectionOutput::Winners { rows, .. } => *rows,
+        };
         let wide = self.wide_gemv();
+        let winners = matches!(output, ProjectionOutput::Winners { .. });
         // A speculative sequence uses the same accumulation (including Q4
         // scale/offset rounding) as a single autoregressive row.
         let sequence = matches!(x.dims(), [1, 2..=8, _]);
@@ -292,27 +322,67 @@ impl MetalQuantizedLinear {
             Op::Gemv
         };
         let matrix = if rows == 8 && !sequence {
-            self.batch8_pipeline(x)?
+            self.batch8_pipeline(x, winners)?
         } else {
             None
         };
+        let matrix_batch = matrix.is_some();
         let (pipe, channels) = match matrix {
             Some(kernel) => kernel,
             None => (
-                pipeline(x.device().as_metal_device()?, self.format, x.dtype(), op)?,
+                pipeline(
+                    x.device().as_metal_device()?,
+                    self.format,
+                    x.dtype(),
+                    op,
+                    winners,
+                )?,
                 if sequence && wide { 2 } else { OUTPUT_ROWS },
             ),
         };
-        let simds = SIMD_GROUPS.min(pipe.max_total_threads_per_threadgroup() / GROUP);
+        // The 128-bit group-32 Q4 stream is faster with four SIMD groups.
+        let packed_q4 = self.format == Quantization::Q4 && rows == 1 && wide;
+        let max_groups = if winners && !matrix_batch && !packed_q4 {
+            8
+        } else {
+            SIMD_GROUPS
+        };
+        let simds = max_groups.min(pipe.max_total_threads_per_threadgroup() / GROUP);
         if simds == 0 || pipe.as_ref().threadExecutionWidth() != GROUP {
             candle_core::bail!("quantized GEMV requires 32-lane SIMD groups")
         }
-        let grid = Grid::Threadgroups {
-            width: self.n.div_ceil(simds * channels),
-            height: 1,
-            threads: simds * GROUP,
-        };
-        self.project(x, shape, rows, bias, &pipe, grid)
+        self.project(
+            x,
+            output,
+            bias,
+            &pipe,
+            (self.n.div_ceil(simds * channels), 1, simds * GROUP),
+        )
+    }
+
+    pub(super) fn greedy_tiles(
+        &self,
+        x: &Tensor,
+        rows: usize,
+        multiplier: f32,
+    ) -> Result<Option<Tensor>> {
+        if x.dims().last() != Some(&self.k)
+            || self.n == 0
+            || !self.quants.device().same_device(x.device())
+        {
+            return Ok(None);
+        }
+        let bias = self
+            .bias
+            .as_ref()
+            .map(|b| b.to_dtype(x.dtype()))
+            .transpose()?;
+        self.gemv(
+            x,
+            ProjectionOutput::Winners { rows, multiplier },
+            bias.as_ref(),
+        )
+        .map(Some)
     }
 
     fn gemm(
@@ -371,29 +441,40 @@ impl MetalQuantizedLinear {
         {
             return Ok(None);
         }
-        let grid = Grid::Threadgroups {
-            width: self.n.div_ceil(bn),
-            height: rows.div_ceil(bm),
-            threads,
-        };
-        self.project(x, shape.clone(), rows, bias, &pipeline, grid)
-            .map(Some)
+        self.project(
+            x,
+            ProjectionOutput::Logits {
+                shape: shape.clone(),
+                rows,
+            },
+            bias,
+            &pipeline,
+            (self.n.div_ceil(bn), rows.div_ceil(bm), threads),
+        )
+        .map(Some)
     }
 
     fn project(
         &self,
         x: &Tensor,
-        shape: Shape,
-        rows: usize,
+        output: ProjectionOutput,
         bias: Option<&Tensor>,
         pipe: &ComputePipeline,
-        grid: Grid,
+        (width, height, threads): (usize, usize, usize),
     ) -> Result<Tensor> {
+        let (shape, rows, dtype, tiles, multiplier) = match output {
+            ProjectionOutput::Logits { shape, rows } => (shape, rows, x.dtype(), 0, 1f32),
+            ProjectionOutput::Winners { rows, multiplier } => {
+                ((rows, width, 2).into(), rows, DType::U32, width, multiplier)
+            }
+        };
         let params = [
             u32::try_from(self.k)?,
             u32::try_from(self.n)?,
             u32::from(bias.is_some()),
             u32::try_from(rows)?,
+            u32::try_from(tiles)?,
+            multiplier.to_bits(),
         ];
         let (xs, xl) = x.storage_and_layout();
         let (qs, ql) = self.quants.storage_and_layout();
@@ -408,12 +489,21 @@ impl MetalQuantizedLinear {
                 (metal(&bs)?, bl),
             ],
             &params,
-            x.dtype(),
+            dtype,
             shape,
-            grid,
+            Grid::Threadgroups {
+                width,
+                height,
+                threads,
+            },
         )?;
         Ok(tensor(out, shape))
     }
+}
+
+enum ProjectionOutput {
+    Logits { shape: Shape, rows: usize },
+    Winners { rows: usize, multiplier: f32 },
 }
 
 impl Module for MetalQuantizedLinear {
@@ -435,7 +525,7 @@ impl Module for MetalQuantizedLinear {
             .map(|b| b.to_dtype(x.dtype()))
             .transpose()?;
         if rows <= GEMV_MAX_ROWS {
-            return self.gemv(&x, shape, rows, bias.as_ref());
+            return self.gemv(&x, ProjectionOutput::Logits { shape, rows }, bias.as_ref());
         }
         // Short recognition crops amortize materializing an entire weight matrix poorly.
         // Large full-page prefills reach higher throughput with Candle's matmul.
@@ -818,7 +908,7 @@ mod tests {
             for format in [Quantization::Q8, Quantization::Q4] {
                 let layer =
                     MetalQuantizedLinear::new(Linear::new(w.clone(), Some(b.clone())), format)?;
-                assert!(layer.batch8_pipeline(&x)?.is_some());
+                assert!(layer.batch8_pipeline(&x, false)?.is_some());
                 let result = layer.forward(&x)?.to_dtype(DType::F32)?;
                 for row in 0..8 {
                     let single = layer.forward(&x.narrow(0, row, 1)?)?.to_dtype(DType::F32)?;

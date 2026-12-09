@@ -23,7 +23,45 @@ kernel void quantize(device const T* w, device uchar* bytes, device half* meta, 
 
 struct MatParams {
     uint k, n, bias, m;
+#ifdef OAR_HEAD_WINNERS
+    uint tiles;
+    float multiplier;
+#endif
 };
+
+// Use the same dot products, scale application and activation-dtype cast for
+// materialized logits and fused selection. Only the output epilogue differs.
+#ifdef OAR_HEAD_WINNERS
+constant constexpr bool head_winners = true;
+#else
+constant constexpr bool head_winners = false;
+#endif
+
+template<typename T>
+inline void store_gemv(device T* out, constant MatParams& p, uint b, uint channel,
+                       T logit, thread uint2& best) {
+#ifdef OAR_HEAD_WINNERS
+    if (p.multiplier != 1.f) logit = from_f32<T>(fma(to_f32(logit),p.multiplier,0.f));
+    best = better(best,uint2(score_key(to_f32(logit)),channel));
+#else
+    out[size_t(b)*p.n+channel] = logit;
+#endif
+}
+
+template<typename T, uint Batch>
+inline void finish_gemv(device T* out, constant MatParams& p, uint group, uint sg, uint lane,
+                        uint groups, thread uint2 (&best)[Batch], threadgroup uint2* tile) {
+#ifdef OAR_HEAD_WINNERS
+    if (!lane) {
+        for (uint b=0;b<Batch;++b) tile[b*groups+sg] = best[b];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b=sg;b<Batch;b+=groups) {
+        uint2 winner=simd_winner(lane<groups ? tile[b*groups+lane] : uint2(0,UINT_MAX));
+        if (!lane) ((device uint2*)out)[size_t(b)*p.tiles+group] = winner;
+    }
+#endif
+}
 
 template <typename T> inline float4 load_four(device const T* x) {
     return float4(to_f32(x[0]), to_f32(x[1]), to_f32(x[2]), to_f32(x[3]));
@@ -37,7 +75,8 @@ kernel void gemv(device const T* x, device const uchar* bytes, device const half
                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                  uint3 threads [[threads_per_threadgroup]]) {
     uint first = (group.x * (threads.x / 32) + sg) * Rows;
-    if (first >= p.n) return;
+    if (!head_winners && first >= p.n) return;
+    uint2 best[1] = {uint2(0, UINT_MAX)};
     float accum[Rows] = {};
     for (uint col = lane * Span; col < p.k; col += 32 * Span) {
         float4 a[Span / 4];
@@ -51,11 +90,23 @@ kernel void gemv(device const T* x, device const uchar* bytes, device const half
             size_t i = size_t(first + r) * p.k + col;
             float v = 0;
             if (Q4) {
+                uint4 packed;
+                if (head_winners && Span == 32) packed = ((device const uint4*)bytes)[i / 32];
                 for (uint j = 0; j < Span / 8; ++j) {
-                    uchar4 q = as_type<uchar4>(((device const uint*)bytes)[i / 8 + j]);
+                    uint word = head_winners && Span == 32 ? packed[j] : ((device const uint*)bytes)[i / 8 + j];
+                    uchar4 q = as_type<uchar4>(word);
                     float4 even = float4(a[2 * j].xz, a[2 * j + 1].xz);
                     float4 odd = float4(a[2 * j].yw, a[2 * j + 1].yw);
-                    v += dot(even, float4(q & uchar4(15))) + dot(odd, float4(q >> 4));
+                    if (head_winners && Span == 32) {
+                        // A half with exponent 10 has unit spacing. Place each nibble
+                        // in its mantissa to decode four exact integers per vector.
+                        ushort4 bits = ushort4(q);
+                        float4 lo = float4(as_type<half4>((bits & 15u) | ushort4(0x6400))) - 1024.f;
+                        float4 hi = float4(as_type<half4>((bits >> 4) | ushort4(0x6400))) - 1024.f;
+                        v += dot(even, lo) + dot(odd, hi);
+                    } else {
+                        v += dot(even, float4(q & uchar4(15))) + dot(odd, float4(q >> 4));
+                    }
                 }
                 float2 sm = float2(((device const half2*)meta)[i / 32]);
                 accum[r] += v * sm.x + sum * sm.y;
@@ -68,8 +119,10 @@ kernel void gemv(device const T* x, device const uchar* bytes, device const half
     }
     for (uint r = 0; r < Rows && first + r < p.n; ++r) {
         float val = simd_sum(accum[r]);
-        if (lane == 0) out[first + r] = from_f32<T>(val + (p.bias ? to_f32(bias[first + r]) : 0.f));
+        if (lane == 0) store_gemv(out,p,0,first+r,from_f32<T>(val + (p.bias ? to_f32(bias[first + r]) : 0.f)),best[0]);
     }
+    threadgroup uint2 tile[1 * 8];
+    finish_gemv(out,p,group.x,sg,lane,threads.x/32,best,tile);
 }
 
 // One SIMD group computes each output channel for all positions. Load weights
@@ -80,7 +133,9 @@ kernel void sequence_batched_gemv(device const T* x, device const uchar* bytes, 
                                   uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                   uint lane [[thread_index_in_simdgroup]], uint3 threads [[threads_per_threadgroup]]) {
     const uint first = (group.x * (threads.x / 32) + sg) * Rows;
-    if (first >= p.n) return;
+    if (!head_winners && first >= p.n) return;
+    uint2 best[Batch];
+    for (uint b = 0; b < Batch; ++b) best[b] = uint2(0, UINT_MAX);
     float accum[Rows][Batch] = {};
     for (uint col = lane * Span; col < p.k; col += 32 * Span) {
 #pragma clang loop unroll(full)
@@ -130,9 +185,11 @@ kernel void sequence_batched_gemv(device const T* x, device const uchar* bytes, 
         float rbias = p.bias ? to_f32(bias[first + r]) : 0.f;
         for (uint b = 0; b < Batch; ++b) {
             float val = simd_sum(accum[r][b]);
-            if (lane == 0) out[size_t(b) * p.n + first + r] = from_f32<T>(val + rbias);
+            if (lane == 0) store_gemv(out,p,b,first+r,from_f32<T>(val + rbias),best[b]);
         }
     }
+    threadgroup uint2 tile[Batch * 8];
+    finish_gemv(out,p,group.x,sg,lane,threads.x/32,best,tile);
 }
 
 // A SIMD group owns its output rows for all Batch tokens, sharing each
@@ -143,7 +200,9 @@ kernel void batched_gemv(device const T* x, device const uchar* bytes, device co
                          uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]], uint3 threads [[threads_per_threadgroup]]) {
     const uint row = (group.x * (threads.x / 32) + sg) * Rows;
-    if (row >= p.n) return;
+    if (!head_winners && row >= p.n) return;
+    uint2 best[Batch];
+    for (uint b = 0; b < Batch; ++b) best[b] = uint2(0, UINT_MAX);
     float accum[Rows][Batch] = {};
     for (uint col = lane * Span; col < p.k; col += 32 * Span) {
         float4 activations[Batch][Span / 4];
@@ -195,9 +254,11 @@ kernel void batched_gemv(device const T* x, device const uchar* bytes, device co
     for (uint r = 0; r < Rows && row + r < p.n; ++r) {
         for (uint b = 0; b < Batch; ++b) {
             float v = simd_sum(accum[r][b]);
-            if (lane == 0) out[size_t(b) * p.n + row + r] = from_f32<T>(v + (p.bias ? to_f32(bias[row+r]) : 0.f));
+            if (lane == 0) store_gemv(out,p,b,row+r,from_f32<T>(v + (p.bias ? to_f32(bias[row+r]) : 0.f)),best[b]);
         }
     }
+    threadgroup uint2 tile[Batch * 8];
+    finish_gemv(out,p,group.x,sg,lane,threads.x/32,best,tile);
 }
 
 template <typename T> inline vec<T, 4> round_four(float4 x) { return vec<T, 4>(x); }

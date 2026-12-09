@@ -5,12 +5,11 @@ use super::vision::VisionTower;
 use crate::backbones::qwen3_5::text::Qwen35TextModel;
 use crate::runtime::checkpoint::{collect_safetensors, load_json_config};
 use crate::runtime::layers::LinearLayer;
-use crate::runtime::sampling::select_greedy_token as select_greedy;
+use crate::runtime::sampling::{greedy_from_hidden, greedy_from_logits};
 pub use crate::runtime::trace::GenerationTrace;
-use crate::runtime::trace::top3;
 use crate::{BatchResult, Error, RuntimeConfig};
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{Linear, Module};
+use candle_nn::Linear;
 use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -345,16 +344,18 @@ impl MiniCpmOcr {
         let position_ids = Tensor::from_vec(positions.repeat(3), (3, 1, prompt_len), &self.device)
             .map_err(infer)?;
         let hidden = self.text.forward(&embeds, &position_ids)?;
-        let mut logits = self.logits(&hidden.i((0, prompt_len - 1, ..)).map_err(infer)?)?;
+        let last_hidden = hidden.i((0, prompt_len - 1, ..)).map_err(infer)?;
+        let mut token = greedy_from_hidden(
+            &self.lm_head,
+            &last_hidden.unsqueeze(0)?,
+            step_top.as_deref_mut(),
+            MODEL_NAME,
+        )?;
         let mut generated = Vec::new();
         // Record the decode bucket after the prefill; the CUDA graph capture
         // itself waits for the first decode step.
         self.text.prepare_decode_graph(prompt_len, max_new_tokens)?;
         for step in 0..max_new_tokens {
-            if let Some(step_top) = step_top.as_deref_mut() {
-                step_top.push(top3(&logits).map_err(infer)?);
-            }
-            let token = select_greedy_token(&logits)?;
             if self.stop_token_ids.contains(&token) {
                 break;
             }
@@ -369,17 +370,16 @@ impl MiniCpmOcr {
             let position_ids = Tensor::new(position, &self.device)?
                 .broadcast_as((3, 1, 1))
                 .map_err(infer)?;
-            logits =
-                match self
-                    .text
-                    .decode_step_graph(&token_embed, &position_ids, &self.lm_head)?
-                {
-                    Some(logits) => logits,
-                    None => {
-                        let hidden = self.text.forward(&token_embed, &position_ids)?;
-                        self.logits(&hidden.i((0, 0, ..)).map_err(infer)?)?
-                    }
-                };
+            token = match self
+                .text
+                .decode_step_graph(&token_embed, &position_ids, &self.lm_head)?
+            {
+                Some(logits) => greedy_from_logits(&logits, step_top.as_deref_mut(), MODEL_NAME)?,
+                None => {
+                    let hidden = self.text.forward(&token_embed, &position_ids)?;
+                    greedy_from_hidden(&self.lm_head, &hidden, step_top.as_deref_mut(), MODEL_NAME)?
+                }
+            };
         }
         Ok(generated)
     }
@@ -431,19 +431,7 @@ impl MiniCpmOcr {
             .map_err(infer)
     }
 
-    fn logits(&self, hidden: &Tensor) -> Result<Tensor, Error> {
-        hidden
-            .unsqueeze(0)
-            .and_then(|x| self.lm_head.forward(&x))
-            .and_then(|x| x.squeeze(0))
-            .map_err(infer)
-    }
-
     pub fn tokenizer(&self) -> &Tokenizer {
         &self.tokenizer
     }
-}
-
-fn select_greedy_token(logits: &Tensor) -> Result<u32, Error> {
-    select_greedy(logits, MODEL_NAME)
 }

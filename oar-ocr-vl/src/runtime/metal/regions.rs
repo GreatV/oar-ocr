@@ -195,20 +195,32 @@ struct Decoder<'a, M> {
 }
 
 impl<M: RegionDecoder> Decoder<'_, M> {
-    fn logits(
+    fn predict(
         &self,
         embeds: &Tensor,
         positions: &Tensor,
         pass: &mut RegionAttention<'_>,
-    ) -> Result<Tensor, Error> {
+        requests: &[Request],
+        active: &[usize],
+    ) -> Result<Vec<u32>, Error> {
         let hidden = self.model.forward_regions(embeds, positions, pass)?;
-        if hidden.dim(1)? == 1 {
-            // Keep the batch geometry for the projection, then drop its unit
-            // axis without materializing a selection of the last token.
-            return Ok(self.lm_head.forward(&hidden)?.squeeze(1)?);
+        let last = if hidden.dim(1)? == 1 {
+            hidden
+        } else {
+            hidden.i((.., hidden.dim(1)? - 1, ..))?.contiguous()?
+        };
+        if active.iter().all(|&i| {
+            let request = &requests[i];
+            request.seen.as_ref().is_none_or(|h| h.ids().is_empty())
+                && no_repeat_ngram_banned_tokens(&request.prompt.history, self.sampling.ngram)
+                    .is_empty()
+        }) && let Some(ids) = self.lm_head.try_metal_greedy_argmax(&last, 1.)?
+        {
+            return Ok(super::lm_head::region_winner_ids(ids)?);
         }
-        let last = hidden.i((.., hidden.dim(1)? - 1, ..))?.contiguous()?;
-        Ok(self.lm_head.forward(&last)?)
+        let logits = self.lm_head.forward(&last)?;
+        let logits = logits.reshape((active.len(), logits.dim(D::Minus1)?))?;
+        self.sampling.select(&logits, requests, active)
     }
 
     fn step(
@@ -240,8 +252,7 @@ impl<M: RegionDecoder> Decoder<'_, M> {
             active.len(),
             1,
         ))?;
-        let logits = self.logits(&embeds, &pos, pass)?;
-        self.sampling.select(&logits, requests, active)
+        self.predict(&embeds, &pos, pass, requests, active)
     }
 
     // When the prompt itself exceeds the ceiling, prefill it once directly
@@ -263,10 +274,13 @@ impl<M: RegionDecoder> Decoder<'_, M> {
         let mut pass = RegionAttention::Eager(&mut eager);
         if live_slot.is_none() {
             let p = &request.prompt;
-            let logits = self.logits(&p.embeddings, &p.positions, &mut pass)?;
-            let token = self
-                .sampling
-                .select(&logits, std::slice::from_ref(request), &[0])?[0];
+            let token = self.predict(
+                &p.embeddings,
+                &p.positions,
+                &mut pass,
+                std::slice::from_ref(request),
+                &[0],
+            )?[0];
             if !self.sampling.accept(request, token, self.budget) {
                 return Ok(());
             }
@@ -341,12 +355,13 @@ impl<M: RegionDecoder> Decoder<'_, M> {
                             self.finish_region(&mut requests[i], None)?;
                             continue;
                         }
-                        let logits = self.logits(
+                        let token = self.predict(
                             &p.embeddings,
                             &p.positions,
                             &mut RegionAttention::Prefill(&mut caches, slot),
-                        )?;
-                        let token = self.sampling.select(&logits, &requests, &[i])?[0];
+                            &requests,
+                            &[i],
+                        )?[0];
                         if !self.sampling.accept(&mut requests[i], token, self.budget) {
                             continue;
                         }
