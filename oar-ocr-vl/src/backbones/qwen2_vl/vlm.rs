@@ -90,6 +90,8 @@ pub(crate) struct Qwen2VlVlmSpec {
 
 pub(crate) struct Qwen2VlVlm<V> {
     #[cfg(all(feature = "metal", target_os = "macos"))]
+    ngram_speculation: bool,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     table_prompt: &'static str,
     pub(super) model_name: &'static str,
     pub(super) device: Device,
@@ -246,6 +248,8 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
         #[cfg(feature = "cuda")]
         let _drain_guard = CudaGraphDrainGuard::new(&device);
         Ok(Self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            ngram_speculation: crate::runtime::ngram_spec::supported(&device, dtype, quant),
             #[cfg(all(feature = "metal", target_os = "macos"))]
             table_prompt: spec.table_prompt,
             model_name,
@@ -727,6 +731,12 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
         let pad_lens: Vec<usize> = seq_lens.iter().map(|&len| max_seq_len - len).collect();
         let mut kv_len = max_seq_len;
 
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let speculate = batch_size == 1
+            && self.ngram_speculation
+            && greedy
+            && !self.has_active_repetition_penalty()
+            && self.no_repeat_ngram_size == 0;
         for step in 0..max_new_tokens {
             if finished.iter().all(|&f| f) {
                 break;
@@ -771,6 +781,31 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
 
             if finished.iter().all(|&f| f) || step + 1 == max_new_tokens {
                 break;
+            }
+
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if speculate && crate::runtime::ngram_spec::ready(&generated[0]) {
+                use crate::runtime::ngram_spec;
+                let (ids, _) = ngram_spec::resume(
+                    std::mem::take(&mut generated[0]),
+                    max_new_tokens,
+                    max_seq_len,
+                    |block, offset| {
+                        let tokens = Tensor::new(block, &self.device)?.unsqueeze(0)?;
+                        let embeds = self.text.embed(&tokens)?;
+                        let pos = crate::backbones::qwen_vl_processing::text_position_ids(
+                            seq_lens[0] as i64 + rope_deltas[0] + offset as i64,
+                            block.len(),
+                            model_name,
+                            &self.device,
+                        )?;
+                        let hidden = self.text.forward(&embeds, &pos, None)?;
+                        ngram_spec::greedy_rows(&self.lm_head, &hidden)
+                    },
+                    |len| self.text.trim_kv_cache(len),
+                    |ids, token| ngram_spec::emit_until_stop(ids, token, &self.eos_token_ids),
+                )?;
+                return Ok(vec![ids]);
             }
 
             let tokens = Tensor::new(next_tokens, &self.device)

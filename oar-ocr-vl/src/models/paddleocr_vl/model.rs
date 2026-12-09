@@ -92,6 +92,8 @@ pub(super) struct PreparedPrompt {
 }
 
 pub struct PaddleOcrVl {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    ngram_speculation: bool,
     device: Device,
     dtype: DType,
     image_cfg: PaddleOcrVlImageProcessorConfig,
@@ -196,6 +198,8 @@ impl PaddleOcrVl {
         #[cfg(feature = "cuda")]
         let _drain_guard = CudaGraphDrainGuard::new(&device);
         Ok(Self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            ngram_speculation: crate::runtime::ngram_spec::supported(&device, dtype, quant),
             device,
             dtype,
             image_cfg,
@@ -565,6 +569,8 @@ impl PaddleOcrVl {
         }
         let mut next_tokens =
             self.predict_tokens(&last_hidden, &finished, step_top.as_deref_mut())?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let speculate = batch_size == 1 && self.ngram_speculation && step_top.is_none();
         for step in 0..max_new_tokens {
             if finished.iter().all(|&f| f) {
                 break;
@@ -584,6 +590,40 @@ impl PaddleOcrVl {
             }
             if step + 1 == max_new_tokens {
                 break;
+            }
+
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if speculate && crate::runtime::ngram_spec::ready(&generated[0]) {
+                use crate::runtime::ngram_spec;
+                let (ids, _) = ngram_spec::resume(
+                    std::mem::take(&mut generated[0]),
+                    max_new_tokens,
+                    max_seq_len,
+                    |block, offset| {
+                        let tokens = Tensor::new(block, &self.device)?.unsqueeze(0)?;
+                        let embeds = self.llm.embed(&tokens)?;
+                        let pos = crate::backbones::qwen_vl_processing::text_position_ids(
+                            prompts[0].next_position + offset as i64,
+                            block.len(),
+                            "PaddleOCR-VL",
+                            &self.device,
+                        )?;
+                        let hidden = self.llm.forward(&embeds, &pos, None)?;
+                        ngram_spec::greedy_rows(&self.lm_head, &hidden)
+                    },
+                    |len| self.llm.trim_kv_cache(len),
+                    |ids, token| {
+                        ngram_spec::emit_until_stop(
+                            ids,
+                            token,
+                            &[
+                                self.eos_token_id,
+                                self.sep_token_id.unwrap_or(self.eos_token_id),
+                            ],
+                        )
+                    },
+                )?;
+                return Ok(vec![ids]);
             }
 
             // Batch forward

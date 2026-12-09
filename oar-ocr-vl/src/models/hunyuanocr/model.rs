@@ -15,7 +15,8 @@ use crate::runtime::sampling::DeviceRepetitionHistory;
 #[cfg(test)]
 use crate::runtime::sampling::batched_argmax_with_unique_repetition_parts;
 use crate::runtime::sampling::{
-    RepetitionHistory, argmax_with_unique_repetition_penalty, dflash_argmax_with_host_proposals,
+    HeadOutput, RepetitionHistory, argmax_with_unique_repetition_penalty,
+    dflash_argmax_with_host_proposals,
 };
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
 use candle_core::{D, DType, Device, IndexOp, Tensor};
@@ -596,7 +597,7 @@ impl HunyuanOcr {
             .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "stack pos", e))?;
 
         // 4. Create attention mask
-        let mask = if batch_size == 1 && self.device.is_cuda() {
+        let mask = if batch_size == 1 && (self.device.is_cuda() || self.device.is_metal()) {
             None
         } else {
             let causal = create_causal_mask(max_seq_len, max_seq_len, self.dtype, &self.device)
@@ -668,12 +669,12 @@ impl HunyuanOcr {
         };
 
         // 6. Get initial logits per sample
-        let mut logits_list: Vec<Tensor> = Vec::with_capacity(batch_size);
+        let mut logits_list: Vec<HeadOutput> = Vec::with_capacity(batch_size);
         for i in 0..batch_size {
             let last = hidden
                 .i((i, max_seq_len - 1, ..))
                 .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "get last hidden", e))?;
-            let logits = self.logits_from_hidden(&last)?;
+            let logits = self.target_row(&last)?;
             logits_list.push(logits);
         }
 
@@ -731,7 +732,7 @@ impl HunyuanOcr {
             }
 
             let mut next_tokens: Vec<u32> = Vec::with_capacity(batch_size);
-            for (i, logits) in logits_list.iter().enumerate() {
+            for (i, scores) in logits_list.iter().enumerate() {
                 if finished[i] {
                     next_tokens.push(0); // Padding token for finished samples
                 } else {
@@ -742,36 +743,12 @@ impl HunyuanOcr {
                     // can spiral into runaway-repeat loops on large-context
                     // inputs (observed on chart_01.jpg, seq≈11584, producing
                     // 33K chars of synthetic Mermaid node IDs `BZ, BZW, …`).
-                    let tok =
-                        if self.repetition_penalty > 1.0 && !repetition_histories[i].is_empty() {
-                            #[cfg(feature = "cuda")]
-                            {
-                                if let Some(history) = repetition_history_device.as_ref() {
-                                    history.select("HunyuanOCR", logits)?
-                                } else {
-                                    argmax_with_unique_repetition_penalty(
-                                        "HunyuanOCR",
-                                        logits,
-                                        repetition_histories[i].ids(),
-                                        self.repetition_penalty as f32,
-                                    )?
-                                }
-                            }
-                            #[cfg(not(feature = "cuda"))]
-                            {
-                                argmax_with_unique_repetition_penalty(
-                                    "HunyuanOCR",
-                                    logits,
-                                    repetition_histories[i].ids(),
-                                    self.repetition_penalty as f32,
-                                )?
-                            }
-                        } else {
-                            logits
-                                .argmax(D::Minus1)
-                                .and_then(|t| t.to_scalar::<u32>())
-                                .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "argmax", e))?
-                        };
+                    let tok = self.select_target_row(
+                        scores,
+                        &repetition_histories[i],
+                        #[cfg(feature = "cuda")]
+                        repetition_history_device.as_ref(),
+                    )?;
 
                     if self.stop_token_ids.contains(&tok) {
                         finished[i] = true;
@@ -829,13 +806,13 @@ impl HunyuanOcr {
                 let logits = logits
                     .i((0, 0, ..))
                     .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "get graph logits", e))?;
-                logits_list.push(logits);
+                logits_list.push(HeadOutput::Logits(logits));
             } else {
                 for i in 0..batch_size {
                     let h = hs
                         .i((i, 0, ..))
                         .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "get hs", e))?;
-                    let logits = self.logits_from_hidden(&h)?;
+                    let logits = self.target_row(&h)?;
                     logits_list.push(logits);
                 }
             }
@@ -858,7 +835,7 @@ impl HunyuanOcr {
     fn generate_dflash_tokens(
         &self,
         dflash: &DFlashModel,
-        initial_logits: Tensor,
+        initial_scores: HeadOutput,
         prompt_tokens: &[u32],
         max_new_tokens: usize,
     ) -> Result<Vec<u32>, Error> {
@@ -888,35 +865,12 @@ impl HunyuanOcr {
         } else {
             None
         };
-        let first = if self.repetition_penalty > 1.0 && !repetition_history.is_empty() {
+        let first = self.select_target_row(
+            &initial_scores,
+            &repetition_history,
             #[cfg(feature = "cuda")]
-            {
-                if let Some(history) = repetition_history_device.as_ref() {
-                    history.select("HunyuanOCR DFlash", &initial_logits)?
-                } else {
-                    argmax_with_unique_repetition_penalty(
-                        "HunyuanOCR DFlash",
-                        &initial_logits,
-                        repetition_history.ids(),
-                        self.repetition_penalty as f32,
-                    )?
-                }
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                argmax_with_unique_repetition_penalty(
-                    "HunyuanOCR DFlash",
-                    &initial_logits,
-                    repetition_history.ids(),
-                    self.repetition_penalty as f32,
-                )?
-            }
-        } else {
-            initial_logits
-                .argmax(D::Minus1)
-                .and_then(|token| token.to_scalar::<u32>())
-                .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "initial argmax", e))?
-        };
+            repetition_history_device.as_ref(),
+        )?;
         if self.stop_token_ids.contains(&first) {
             self.llm.clear_kv_cache();
             dflash.clear_context();
@@ -984,7 +938,7 @@ impl HunyuanOcr {
                 .and_then(|t| t.reshape((1, num_spec + 1)))
                 .map_err(|e| candle_to_ocr_inference("HunyuanOCR DFlash", "verify ids", e))?;
             let verify_embeds = self.llm.embed(&verify_ids)?;
-            let verify_mask = if self.device.is_cuda() {
+            let verify_mask = if self.device.is_cuda() || self.device.is_metal() {
                 None
             } else {
                 Some(
@@ -1009,15 +963,17 @@ impl HunyuanOcr {
                 message: "HunyuanOCR DFlash: target verification did not return auxiliary states"
                     .to_string(),
             })?;
-            let target_logits = if let Some(logits) = output.logits.as_ref() {
-                logits.squeeze(0).map_err(|e| {
-                    candle_to_ocr_inference("HunyuanOCR DFlash", "graph target logits", e)
-                })?
-            } else {
-                let target_rows = output.hidden_states.squeeze(0).map_err(|e| {
-                    candle_to_ocr_inference("HunyuanOCR DFlash", "target verify rows", e)
-                })?;
-                self.logits_from_hidden_batch(&target_rows)?
+            let target_logits = || -> Result<Tensor, Error> {
+                Ok(if let Some(logits) = output.logits.as_ref() {
+                    logits.squeeze(0).map_err(|e| {
+                        candle_to_ocr_inference("HunyuanOCR DFlash", "graph target logits", e)
+                    })?
+                } else {
+                    let target_rows = output.hidden_states.squeeze(0).map_err(|e| {
+                        candle_to_ocr_inference("HunyuanOCR DFlash", "target verify rows", e)
+                    })?;
+                    self.logits_from_hidden_batch(&target_rows)?
+                })
             };
             // CPU backends need proposal values to build each row's history.
             // CUDA keeps them device-resident through target sampling so the
@@ -1032,13 +988,22 @@ impl HunyuanOcr {
                 })?)
             };
             let target_tokens = if self.repetition_penalty <= 1.0 {
-                target_logits
-                    .argmax(D::Minus1)
-                    .and_then(|t| t.to_vec1::<u32>())
-                    .map_err(|e| {
-                        candle_to_ocr_inference("HunyuanOCR DFlash", "batched target argmax", e)
-                    })?
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                let reduced = self.metal_target_ids(&output.hidden_states)?;
+                #[cfg(not(all(feature = "metal", target_os = "macos")))]
+                let reduced: Option<Tensor> = None;
+                if let Some(ids) = reduced {
+                    ids.to_vec1::<u32>()?
+                } else {
+                    target_logits()?
+                        .argmax(D::Minus1)
+                        .and_then(|t| t.to_vec1::<u32>())
+                        .map_err(|e| {
+                            candle_to_ocr_inference("HunyuanOCR DFlash", "batched target argmax", e)
+                        })?
+                }
             } else {
+                let target_logits = target_logits()?;
                 #[cfg(feature = "cuda")]
                 {
                     if self.device.is_cuda() && self.dtype == DType::BF16 {
@@ -1195,6 +1160,57 @@ impl HunyuanOcr {
 
     fn decode_generated_tokens(&self, tokens: &[u32]) -> Result<String, Error> {
         Ok(self.decode_tokens_raw(tokens)?.trim().to_string())
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn metal_target_ids(&self, hidden: &Tensor) -> Result<Option<Tensor>, Error> {
+        if !self.device.is_metal() || self.repetition_penalty > 1. {
+            return Ok(None);
+        }
+        let dense;
+        let head = if let Some(head) = &self.quantized_head {
+            head
+        } else {
+            dense = LinearLayer::Dense(candle_nn::Linear::new(
+                self.llm.token_embedding_weight(),
+                None,
+            ));
+            &dense
+        };
+        Ok(head.try_metal_greedy_chunks(&hidden.reshape(((), hidden.dim(D::Minus1)?))?)?)
+    }
+
+    fn select_target_row(
+        &self,
+        scores: &HeadOutput,
+        history: &RepetitionHistory,
+        #[cfg(feature = "cuda")] device_history: Option<&DeviceRepetitionHistory>,
+    ) -> Result<u32, Error> {
+        match scores {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            HeadOutput::Greedy(ids) => Ok(ids.reshape(())?.to_scalar()?),
+            HeadOutput::Logits(logits) if self.repetition_penalty > 1.0 && !history.is_empty() => {
+                #[cfg(feature = "cuda")]
+                if let Some(device_history) = device_history {
+                    return device_history.select("HunyuanOCR", logits);
+                }
+                argmax_with_unique_repetition_penalty(
+                    "HunyuanOCR",
+                    logits,
+                    history.ids(),
+                    self.repetition_penalty as f32,
+                )
+            }
+            HeadOutput::Logits(logits) => Ok(logits.argmax(D::Minus1)?.to_scalar()?),
+        }
+    }
+
+    fn target_row(&self, hidden: &Tensor) -> Result<HeadOutput, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(ids) = self.metal_target_ids(hidden)? {
+            return Ok(HeadOutput::Greedy(ids));
+        }
+        Ok(HeadOutput::Logits(self.logits_from_hidden(hidden)?))
     }
 
     fn logits_from_hidden(&self, hidden: &Tensor) -> Result<Tensor, Error> {
@@ -1504,5 +1520,128 @@ mod tests {
     fn v1_prompt_keeps_empty_system_token() {
         let prompt = build_prompt("read", HunyuanOcrVersion::V1);
         assert!(prompt.starts_with("<｜hy_begin▁of▁sentence｜><｜hy_place▁holder▁no▁3｜>"));
+    }
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+mod metal_dflash_tests {
+    use super::super::{
+        DFlashConfig, DFlashTargetConfig,
+        llm::metal_tests::{config, weights},
+    };
+    use super::*;
+    use candle_nn::VarBuilder;
+
+    #[test]
+    fn draft_and_target_match_independent_autoregression() -> Result<(), Error> {
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        for dtype in [DType::F16, DType::BF16] {
+            let mut cfg = config()?;
+            cfg.vision_config.hidden_size = 16;
+            cfg.vision_config.max_image_size = 32;
+            cfg.vision_config.num_hidden_layers = 0;
+            let version = cfg.version();
+            let target =
+                HunyuanLlm::load(&cfg, weights(dtype, &device), crate::Quantization::None)?;
+            let draft = DFlashModel::load(
+                DFlashConfig {
+                    hidden_size: cfg.hidden_size,
+                    intermediate_size: cfg.intermediate_size,
+                    vocab_size: cfg.vocab_size,
+                    head_dim: cfg.head_dim,
+                    num_attention_heads: cfg.num_attention_heads,
+                    num_key_value_heads: cfg.num_key_value_heads,
+                    num_hidden_layers: 1,
+                    block_size: 16,
+                    rms_norm_eps: cfg.rms_norm_eps,
+                    rope_theta: cfg.rope_theta,
+                    dflash_config: DFlashTargetConfig {
+                        mask_token_id: 255,
+                        target_layer_ids: vec![0, 1],
+                    },
+                },
+                weights(dtype, &device),
+                &target.token_embedding_weight(),
+                None,
+            )?;
+            let vision = HunyuanVisionModel::load(
+                &cfg.vision_config,
+                version,
+                VarBuilder::zeros(dtype, &device),
+            )?;
+            let mut model = HunyuanOcr {
+                cfg,
+                device: device.clone(),
+                dtype,
+                version,
+                llm: target,
+                vision,
+                quantized_head: None,
+                tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+                stop_token_ids: vec![],
+                dflash: None,
+                image_cfg: HunyuanOcrImageProcessorConfig {
+                    min_pixels: 1,
+                    max_pixels: 1024,
+                    patch_size: 16,
+                    resample: None,
+                    temporal_patch_size: 1,
+                    merge_size: 2,
+                    image_mean: vec![0.; 3],
+                    image_std: vec![1.; 3],
+                },
+                repetition_penalty: 1.,
+            };
+            let prompt = [11u32, 17, 23, 31];
+            let embeds = model
+                .llm
+                .embed(&Tensor::new(&prompt, &device)?.unsqueeze(0)?)?;
+            for penalty in [1., 1.05] {
+                model.set_repetition_penalty(penalty)?;
+                let mut history = RepetitionHistory::from_tokens(model.cfg.vocab_size, &prompt);
+                model.llm.clear_kv_cache();
+                let mut last = model
+                    .llm
+                    .forward_with_aux_decode(&embeds, 0, None, &[])?
+                    .hidden_states
+                    .i((0, 3, ..))?;
+                let mut reference = Vec::new();
+                for i in 0..19 {
+                    let logits = model.logits_from_hidden(&last)?;
+                    let id = if penalty > 1. {
+                        argmax_with_unique_repetition_penalty(
+                            "test",
+                            &logits,
+                            history.ids(),
+                            penalty as f32,
+                        )?
+                    } else {
+                        logits.argmax(D::Minus1)?.to_scalar()?
+                    };
+                    reference.push(id);
+                    history.insert(id);
+                    let row = model.llm.embed(&Tensor::new(&[[id]], &device)?)?;
+                    last = model
+                        .llm
+                        .forward_with_aux_decode(&row, prompt.len() + i, None, &[])?
+                        .hidden_states
+                        .i((0, 0, ..))?;
+                }
+                model.llm.clear_kv_cache();
+                let prefill = model
+                    .llm
+                    .forward_with_aux_decode(&embeds, 0, None, &[1, 2])?;
+                draft.reset_context(&prefill.aux_hidden_states.unwrap())?;
+                let initial = model.target_row(&prefill.hidden_states.i((0, 3, ..))?)?;
+                assert_eq!(
+                    model.generate_dflash_tokens(&draft, initial, &prompt, 19)?,
+                    reference,
+                    "{dtype:?} penalty {penalty}"
+                );
+            }
+        }
+        Ok(())
     }
 }

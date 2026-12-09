@@ -43,6 +43,8 @@ pub const DEFAULT_MAX_NEW_TOKENS: usize = 8_192;
 
 /// End-to-end WeVisDoc page parser backed by Qwen3-VL.
 pub struct WeVisDoc {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    ngram_speculation: bool,
     device: Device,
     dtype: DType,
     cfg: WeVisDocConfig,
@@ -148,6 +150,8 @@ impl WeVisDoc {
         #[cfg(feature = "cuda")]
         let _drain_guard = crate::runtime::decoder_graph::CudaGraphDrainGuard::new(&device);
         Ok(Self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            ngram_speculation: crate::runtime::ngram_spec::supported(&device, dtype, quant),
             device,
             dtype,
             cfg,
@@ -412,6 +416,21 @@ impl WeVisDoc {
             None,
             MODEL_NAME,
         )?;
+        let emit = |ids: &mut Vec<u32>, token| {
+            use std::ops::ControlFlow;
+            if self.stop_token_ids.contains(&token) {
+                return ControlFlow::Break(true);
+            }
+            ids.push(token);
+            match loop_guard_action(loop_guard, ids, max_new_tokens) {
+                Some(LoopAction::TrimStop { period, repeats }) => {
+                    ids.truncate(ids.len() - (repeats - 1) * period);
+                    ControlFlow::Break(false)
+                }
+                Some(LoopAction::Stop) => ControlFlow::Break(false),
+                None => ControlFlow::Continue(()),
+            }
+        };
         let mut generated = Vec::new();
         generated
             .try_reserve_exact(max_new_tokens)
@@ -420,24 +439,35 @@ impl WeVisDoc {
             })?;
 
         for step in 0..max_new_tokens {
-            if self.stop_token_ids.contains(&token) {
-                return Ok((generated, true));
-            }
-            generated.push(token);
-            // A greedy loop never reaches EOS; cutting the repeated cycles
-            // (one is kept) both bounds the output and saves the rest of
-            // the token budget. Region crops only — see
-            // `generate_tokens_with_loop_guard`.
-            match loop_guard_action(loop_guard, &generated, max_new_tokens) {
-                Some(LoopAction::TrimStop { period, repeats }) => {
-                    generated.truncate(generated.len() - (repeats - 1) * period);
-                    return Ok((generated, false));
-                }
-                Some(LoopAction::Stop) => return Ok((generated, false)),
-                None => {}
+            if let std::ops::ControlFlow::Break(eos) = emit(&mut generated, token) {
+                return Ok((generated, eos));
             }
             if step + 1 == max_new_tokens {
                 break;
+            }
+
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if self.ngram_speculation && crate::runtime::ngram_spec::ready(&generated) {
+                use crate::runtime::ngram_spec;
+                return ngram_spec::resume(
+                    generated,
+                    max_new_tokens,
+                    prompt_len,
+                    |block, offset| {
+                        let tokens = Tensor::new(block, &self.device)?.unsqueeze(0)?;
+                        let embeds = self.text.embed(&tokens)?;
+                        let pos = text_position_ids(
+                            (prompt_len + offset) as i64 + rope_delta,
+                            block.len(),
+                            MODEL_NAME,
+                            &self.device,
+                        )?;
+                        let hidden = self.text.forward(&embeds, &pos, None, None, None)?;
+                        ngram_spec::greedy_rows(&self.lm_head, &hidden)
+                    },
+                    |len| self.text.trim_kv_cache(len),
+                    emit,
+                );
             }
 
             let token_ids = Tensor::from_vec(vec![token], (1, 1), &self.device).map_err(|e| {
