@@ -14,13 +14,12 @@ use crate::attention::{
     VISION_CHUNKED_ATTN_CHUNK_SIZE, VISION_CHUNKED_ATTN_SEQ_THRESHOLD,
     scaled_dot_product_attention, vision_attention,
 };
+use crate::backbones::vision_batch::{QWEN25_PATCH_BUDGET, vision_chunks};
 use crate::error::Error;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
 use crate::runtime::layers::SwiGluMlp;
 use crate::runtime::layers::linear_forward;
-use crate::runtime::tensor::{
-    VisionRotaryEmbedding, merge_grouped_positions, vision_qkv_rotary, vision_rotary_cos_sin,
-};
+use crate::runtime::tensor::{VisionRotaryEmbedding, vision_qkv_rotary, vision_rotary_cos_sin};
 use candle_core::Tensor;
 use candle_nn::{Linear, Module, VarBuilder, linear, rms_norm};
 use serde::Deserialize;
@@ -495,20 +494,17 @@ impl TeleOcrVisionModel {
         let merge_unit = self.spatial_merge_size * self.spatial_merge_size;
 
         let mut outputs: Vec<Tensor> = Vec::with_capacity(grid_thw.len());
-        let mut offset = 0usize;
-        for &(t, h, w) in grid_thw {
-            let num_patches = t * h * w;
+        for chunk in vision_chunks(grid_thw, device, QWEN25_PATCH_BUDGET)? {
+            let num_patches = chunk.len;
             let patches = pixel_values
-                .narrow(0, offset, num_patches)
+                .narrow(0, chunk.start, num_patches)
                 .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision narrow patches", e))?;
-            offset += num_patches;
 
             let mut hidden = self.patch_embed.forward(&patches)?;
 
-            let (hpos, wpos) =
-                merge_grouped_positions((t, h, w), self.spatial_merge_size, "Qwen2.5-VL")?;
+            let (hpos, wpos) = chunk.positions(self.spatial_merge_size, "Qwen2.5-VL")?;
             let plan = window_plan(
-                &[(t, h, w)],
+                chunk.grids,
                 self.spatial_merge_size,
                 self.patch_size,
                 self.window_size,
@@ -568,10 +564,10 @@ impl TeleOcrVisionModel {
                 .windows(2)
                 .map(|pair| (pair[0], pair[1] - pair[0]))
                 .collect();
-            let fullatt_segment = [(0usize, num_patches)];
+
             for (layer, block) in self.blocks.iter().enumerate() {
                 let segments: &[(usize, usize)] = if self.fullatt_block_indexes.contains(&layer) {
-                    &fullatt_segment
+                    &chunk.segments
                 } else {
                     &window_segments
                 };
@@ -710,4 +706,37 @@ mod tests {
         let err = window_plan(&[(1, 16, 16)], MERGE, PATCH, 100).unwrap_err();
         assert!(err.to_string().contains("window_size"), "{err}");
     }
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+#[test]
+fn packed_crops_match_separate_images_and_isolate_pixels() -> Result<(), crate::Error> {
+    use crate::runtime::metal::vision_fixture::{check_crops, weights};
+    use candle_core::{DType, Device};
+    let Ok(device) = Device::new_metal(0) else {
+        return Ok(());
+    };
+    let config = TeleOcrVisionConfig {
+        depth: 2,
+        hidden_size: 64,
+        out_hidden_size: 64,
+        num_heads: 1,
+        intermediate_size: 96,
+        hidden_act: "silu".into(),
+        in_chans: Some(3),
+        in_channels_alias: None,
+        patch_size: 2,
+        spatial_merge_size: 2,
+        spatial_patch_size: None,
+        temporal_patch_size: 1,
+        window_size: 8,
+        fullatt_block_indexes: vec![1],
+    };
+    for dtype in [DType::F16, DType::BF16] {
+        let model = TeleOcrVisionModel::load(&config, weights(dtype, &device))?;
+        check_crops(&device, dtype, &[12], 2, |x, grids| {
+            Ok(vec![model.forward(x, grids)?])
+        })?;
+    }
+    Ok(())
 }

@@ -59,6 +59,12 @@ pub struct WeVisDoc {
     _drain_guard: crate::runtime::decoder_graph::CudaGraphDrainGuard,
 }
 
+struct PageVision {
+    grid: (usize, usize, usize),
+    merged: Tensor,
+    taps: Vec<Tensor>,
+}
+
 struct TextCacheGuard<'a>(&'a Qwen3VlTextModel);
 
 impl Drop for TextCacheGuard<'_> {
@@ -203,21 +209,49 @@ impl WeVisDoc {
         max_new_tokens: usize,
         loop_guard: LoopGuard,
     ) -> crate::error::BatchResult<Vec<u32>> {
+        if self.device.is_metal() && images.len() > 1 && max_new_tokens > 0 {
+            let mut results = Vec::with_capacity(images.len());
+            // Limit pixel uploads as well as encoder intermediates. Page text
+            // still uses its independent KV cache, with no padded batch mask.
+            let merge = self.cfg.vision_config.spatial_merge_size;
+            let mut remaining = images;
+            while !remaining.is_empty() {
+                let mut budget = crate::backbones::vision_batch::QWEN3_PATCH_BUDGET;
+                let count = remaining
+                    .iter()
+                    .take(4)
+                    .map_while(|image| {
+                        let tokens = plan_num_image_tokens(image, &self.image_cfg).ok()?;
+                        budget =
+                            budget.checked_sub(tokens.checked_mul(merge)?.checked_mul(merge)?)?;
+                        Some(())
+                    })
+                    .count();
+                // Oversize and invalid pages go through the ordinary single-page path.
+                let (group, rest) = remaining.split_at(count.max(1));
+                remaining = rest;
+                if group.len() > 1
+                    && let Ok(features) = self.encode_pages(group)
+                {
+                    results.extend(group.iter().zip(features).map(|(image, visual)| {
+                        self.generate_with_vision(image, max_new_tokens, loop_guard, Some(visual))
+                            .map(|(ids, _)| ids)
+                    }));
+                } else {
+                    results.extend(group.iter().map(|image| {
+                        self.generate_one(image, max_new_tokens, loop_guard)
+                            .map(|(ids, _)| ids)
+                    }));
+                }
+            }
+            return Ok(results);
+        }
         // Without the per-row flash path, batched prefill would have to
         // materialize a quadratic (B,1,S,S) mask — pages near the token
         // limit already need gigabytes for it. Running the pages through
         // the single-page decoder instead keeps every row bit-identical to
         // the reference single-page decoding at single-page memory cost.
-        if !row_flash_attention_available(&self.device, self.dtype) {
-            return Ok(images
-                .iter()
-                .map(|image| {
-                    self.generate_one(image, max_new_tokens, loop_guard)
-                        .map(|(tokens, _)| tokens)
-                })
-                .collect());
-        }
-        if images.len() <= 1 {
+        if images.len() <= 1 || !row_flash_attention_available(&self.device, self.dtype) {
             return Ok(images
                 .iter()
                 .map(|image| {
@@ -230,6 +264,50 @@ impl WeVisDoc {
             .map(|results| results.into_iter().map(Ok).collect())
     }
 
+    fn encode_pages(&self, images: &[RgbImage]) -> Result<Vec<PageVision>, Error> {
+        let inputs = images
+            .iter()
+            .map(|image| {
+                preprocess_image(
+                    image,
+                    &self.image_cfg,
+                    &self.cfg.vision_config,
+                    &self.device,
+                    self.dtype,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let grids = inputs
+            .iter()
+            .map(|image| image.grid_thw)
+            .collect::<Vec<_>>();
+        let pixels = Tensor::cat(
+            &inputs
+                .iter()
+                .map(|image| &image.pixel_values)
+                .collect::<Vec<_>>(),
+            0,
+        )?;
+        let (merged, taps) = self.vision.forward(&pixels, &grids)?;
+        let mut offset = 0;
+        inputs
+            .into_iter()
+            .map(|image| {
+                let len = image.num_image_tokens;
+                let visual = PageVision {
+                    grid: image.grid_thw,
+                    merged: merged.narrow(0, offset, len)?,
+                    taps: taps
+                        .iter()
+                        .map(|tap| tap.narrow(0, offset, len))
+                        .collect::<candle_core::Result<Vec<_>>>()?,
+                };
+                offset += len;
+                Ok(visual)
+            })
+            .collect()
+    }
+
     /// Generate one page's tokens plus whether decoding stopped on an EOS
     /// token. `false` means the token budget ran out first — the official
     /// `wevisdoc/local.py` treats that as a truncation error.
@@ -238,6 +316,16 @@ impl WeVisDoc {
         image: &RgbImage,
         max_new_tokens: usize,
         loop_guard: LoopGuard,
+    ) -> Result<(Vec<u32>, bool), Error> {
+        self.generate_with_vision(image, max_new_tokens, loop_guard, None)
+    }
+
+    fn generate_with_vision(
+        &self,
+        image: &RgbImage,
+        max_new_tokens: usize,
+        loop_guard: LoopGuard,
+        visual: Option<PageVision>,
     ) -> Result<(Vec<u32>, bool), Error> {
         self.text.clear_cache();
         let _cache_guard = TextCacheGuard(&self.text);
@@ -279,17 +367,27 @@ impl WeVisDoc {
                 .release_incompatible_fixed_storage(None, expected_bucket)?;
         }
 
-        let image_inputs = preprocess_image(
-            image,
-            &self.image_cfg,
-            &self.cfg.vision_config,
-            &self.device,
-            self.dtype,
-        )?;
-        let (inputs_embeds, deepstack) = self.prepare_inputs(&input_ids, &image_inputs)?;
+        let (grid, inputs_embeds, deepstack) = match visual {
+            Some(features) => {
+                let (embeds, deep) =
+                    self.merge_inputs(&input_ids, features.merged, features.taps)?;
+                (features.grid, embeds, deep)
+            }
+            None => {
+                let image_inputs = preprocess_image(
+                    image,
+                    &self.image_cfg,
+                    &self.cfg.vision_config,
+                    &self.device,
+                    self.dtype,
+                )?;
+                let (embeds, deep) = self.prepare_inputs(&input_ids, &image_inputs)?;
+                (image_inputs.grid_thw, embeds, deep)
+            }
+        };
         let (position_ids, rope_delta) = build_position_ids(
             &input_ids,
-            image_inputs.grid_thw,
+            grid,
             self.cfg.vision_config.spatial_merge_size,
             self.cfg.vision_start_token_id,
             self.image_token_id,
@@ -681,13 +779,22 @@ impl WeVisDoc {
         input_ids: &[u32],
         image_inputs: &WeVisDocImageInputs,
     ) -> Result<(Tensor, DeepstackVisualEmbeds), Error> {
+        let (image_embeds, deepstack_features) = self
+            .vision
+            .forward(&image_inputs.pixel_values, &[image_inputs.grid_thw])?;
+        self.merge_inputs(input_ids, image_embeds, deepstack_features)
+    }
+
+    fn merge_inputs(
+        &self,
+        input_ids: &[u32],
+        image_embeds: Tensor,
+        deepstack_features: Vec<Tensor>,
+    ) -> Result<(Tensor, DeepstackVisualEmbeds), Error> {
         let seq_len = input_ids.len();
         let token_ids = Tensor::from_vec(input_ids.to_vec(), (1, seq_len), &self.device)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "create prompt token ids", e))?;
         let embeds = self.text.embed(&token_ids)?;
-        let (image_embeds, deepstack_features) = self
-            .vision
-            .forward(&image_inputs.pixel_values, &[image_inputs.grid_thw])?;
         let image_embeds = image_embeds
             .to_dtype(self.dtype)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "cast image embeddings", e))?;

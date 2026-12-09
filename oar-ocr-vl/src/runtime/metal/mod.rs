@@ -280,3 +280,6 @@ mod tests {
         device.synchronize()
     }
 }
+
+#[cfg(test)]
+pub(crate) mod vision_fixture;

@@ -1,4 +1,5 @@
 use super::SiglipNavitConfig;
+use crate::backbones::vision_batch::{REGION_PATCH_BUDGET, segmented_attention, vision_chunks};
 use crate::error::Error;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
 use crate::runtime::layers::ParallelLinear;
@@ -227,12 +228,18 @@ impl VisionAttention {
         &self,
         hidden_states: &Tensor,
         rope_emb: Option<(&Tensor, &Tensor)>,
+        segments: &[(usize, usize)],
     ) -> Result<Tensor, Error> {
         let (b, seq, embed_dim) = hidden_states
             .dims3()
             .map_err(|e| candle_to_ocr_inference(self.model_name, "vision attn dims3", e))?;
 
         let (q, k, v) = self.project_heads(hidden_states, rope_emb)?;
+        if segments.len() > 1 {
+            let context = segmented_attention(&q, &k, &v, segments)?;
+            let rows = crate::runtime::tensor::merge_heads(&context, (b, seq, embed_dim))?;
+            return Ok(linear_forward(&self.out_proj, &rows)?);
+        }
         // Tiled Metal SDPA consumes the transposed views directly. Above the
         // threshold the released eager path rounds scores and probabilities
         // in the model dtype; substituting full SDPA changes those outputs.
@@ -419,13 +426,14 @@ impl VisionEncoderLayer {
         &self,
         hidden_states: &Tensor,
         rope_emb: Option<(&Tensor, &Tensor)>,
+        segments: &[(usize, usize)],
     ) -> Result<Tensor, Error> {
         let residual = hidden_states.clone();
         let hidden_states = self
             .layer_norm1
             .forward(hidden_states)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "vision ln1", e))?;
-        let attn = self.self_attn.forward(&hidden_states, rope_emb)?;
+        let attn = self.self_attn.forward(&hidden_states, rope_emb, segments)?;
         let hidden_states = (&residual + &attn)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "vision attn residual add", e))?;
 
@@ -614,33 +622,23 @@ impl SiglipNavitVision {
         pixel_values: &Tensor,
         image_grid_thw: &[(usize, usize, usize)],
     ) -> Result<Vec<Tensor>, Error> {
-        // One image at a time: the body below packs all patches into a single
-        // unmasked sequence, so with several images every patch of one attends
-        // to the others and the features blend (upstream separates them with a
-        // block-diagonal `cu_seqlens` mask). Per-image encoding computes the
-        // same thing and leaves the single-image path byte-identical.
-        if image_grid_thw.len() > 1 {
-            let mut outputs = Vec::with_capacity(image_grid_thw.len());
-            let mut start = 0usize;
-            for &grid in image_grid_thw {
-                let (t, h, w) = grid;
-                let len = t * h * w;
-                let patches = pixel_values.narrow(0, start, len).map_err(|e| {
-                    candle_to_ocr_processing(
-                        crate::error::ProcessingStage::TensorOperation,
-                        format!(
-                            "{}: vision slice pixel_values per image failed",
-                            self.model_name
-                        ),
-                        e,
-                    )
-                })?;
-                outputs.extend(self.forward(&patches, std::slice::from_ref(&grid))?);
-                start += len;
-            }
-            return Ok(outputs);
+        if image_grid_thw.len() <= 1 {
+            return self.encode_chunk(pixel_values, image_grid_thw, &[]);
         }
+        let mut outputs = Vec::with_capacity(image_grid_thw.len());
+        for chunk in vision_chunks(image_grid_thw, pixel_values.device(), REGION_PATCH_BUDGET)? {
+            let pixels = pixel_values.narrow(0, chunk.start, chunk.len)?;
+            outputs.extend(self.encode_chunk(&pixels, chunk.grids, &chunk.segments)?);
+        }
+        Ok(outputs)
+    }
 
+    fn encode_chunk(
+        &self,
+        pixel_values: &Tensor,
+        image_grid_thw: &[(usize, usize, usize)],
+        segments: &[(usize, usize)],
+    ) -> Result<Vec<Tensor>, Error> {
         let device = pixel_values.device();
 
         // Compute height/width position IDs for 2D rope
@@ -684,8 +682,7 @@ impl SiglipNavitVision {
 
         // Upstream adds *interpolated* 2D position embeddings (not `packing_position_embedding`)
         // when `interpolate_pos_encoding=True`.
-        let mut segments: Vec<Tensor> = Vec::with_capacity(image_grid_thw.len());
-        let mut start = 0usize;
+        let mut positions = Vec::with_capacity(image_grid_thw.len());
         for &(t, h, w) in image_grid_thw {
             if t != 1 {
                 return Err(Error::InvalidInput {
@@ -695,36 +692,20 @@ impl SiglipNavitVision {
                     ),
                 });
             }
-            let len = t * h * w;
-            let end = start + len;
-            let seg = patch.i((start..end, ..)).map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    format!("{}: vision slice patch embeddings failed", self.model_name),
-                    e,
-                )
-            })?;
-            let pos = self
-                .embeddings
-                .interpolate_pos_encoding(h, w, device, seg.dtype())?;
-            let seg = seg.broadcast_add(&pos).map_err(|e| {
+            positions.push(self.embeddings.interpolate_pos_encoding(
+                h,
+                w,
+                device,
+                patch.dtype(),
+            )?);
+        }
+        let positions = Tensor::cat(&positions, 0)?;
+        let patch = patch
+            .narrow(0, 0, positions.dim(0)?)?
+            .broadcast_add(&positions)
+            .map_err(|e| {
                 candle_to_ocr_inference(self.model_name, "vision add interpolated pos", e)
             })?;
-            segments.push(seg);
-            start = end;
-        }
-
-        let refs: Vec<&Tensor> = segments.iter().collect();
-        let patch = Tensor::cat(&refs, 0).map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                format!(
-                    "{}: vision concat pos-added patches failed",
-                    self.model_name
-                ),
-                e,
-            )
-        })?;
 
         let mut hidden = patch.unsqueeze(0).map_err(|e| {
             candle_to_ocr_processing(
@@ -737,7 +718,7 @@ impl SiglipNavitVision {
         // Pass rope embeddings to each layer
         let rope_emb = Some((&cos, &sin));
         for layer in self.layers.iter() {
-            hidden = layer.forward(&hidden, rope_emb)?;
+            hidden = layer.forward(&hidden, rope_emb, segments)?;
         }
 
         hidden = self.post_layernorm.forward(&hidden).map_err(|e| {
@@ -940,4 +921,34 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert!((out[0] - 1.5).abs() < 1e-6, "got {}", out[0]);
     }
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+#[test]
+fn packed_crops_match_separate_images_and_isolate_pixels() -> Result<(), crate::Error> {
+    use crate::runtime::metal::vision_fixture::{check_crops, weights};
+    use candle_core::{DType, Device};
+    let Ok(device) = Device::new_metal(0) else {
+        return Ok(());
+    };
+    let config = SiglipNavitConfig {
+        model_name: "test",
+        hidden_size: 64,
+        intermediate_size: 128,
+        num_attention_heads: 1,
+        num_hidden_layers: 2,
+        num_channels: 3,
+        image_size: 8,
+        patch_size: 2,
+        spatial_merge_size: 1,
+        layer_norm_eps: 1e-5,
+        hidden_act: "gelu_pytorch_tanh".into(),
+    };
+    for dtype in [DType::F16, DType::BF16] {
+        let model = SiglipNavitVision::load(&config, weights(dtype, &device))?;
+        check_crops(&device, dtype, &[3, 2, 2], 1, |x, grids| {
+            Ok(vec![Tensor::cat(&model.forward(x, grids)?, 0)?])
+        })?;
+    }
+    Ok(())
 }
