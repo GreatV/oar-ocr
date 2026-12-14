@@ -388,6 +388,20 @@ pub struct TableStructureDecodeOutput {
     pub structure_scores: Vec<f32>,
 }
 
+/// How a table structure model normalises its cell boxes, so how [`TableStructureDecode`] scales them back
+/// to the original image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TableBoxNormalization {
+    /// To the padded square input: both axes are scaled by the image's longest side (`SLANet_plus`, as
+    /// PaddleX's `TableLabelDecode._get_bbox_scales`).
+    #[default]
+    PaddedSquare,
+    /// Each axis to the image's own side: x by its width, y by its height (`SLANeXt_wired` and
+    /// `SLANeXt_wireless`: their outputs span `[0, 1]` on both axes, even for a table several times wider
+    /// than tall).
+    ImageSize,
+}
+
 /// Table structure decoder that converts model outputs to HTML tokens and bboxes.
 #[derive(Debug, Clone)]
 pub struct TableStructureDecode {
@@ -399,6 +413,8 @@ pub struct TableStructureDecode {
     td_token_indices: Vec<usize>,
     /// End token index
     end_idx: usize,
+    /// How the model's boxes are normalised
+    box_normalization: TableBoxNormalization,
 }
 
 impl TableStructureDecode {
@@ -481,7 +497,14 @@ impl TableStructureDecode {
             ignored_tokens,
             td_token_indices,
             end_idx,
+            box_normalization: TableBoxNormalization::default(),
         })
+    }
+
+    /// Sets how the model normalises its boxes (default: [`TableBoxNormalization::PaddedSquare`]).
+    pub fn with_box_normalization(mut self, box_normalization: TableBoxNormalization) -> Self {
+        self.box_normalization = box_normalization;
+        self
     }
 
     /// Loads dictionary from file.
@@ -671,11 +694,12 @@ impl TableStructureDecode {
 
     /// Extracts and denormalizes bounding box.
     ///
-    /// TableLabelDecode computes bbox scales as:
+    /// With [`TableBoxNormalization::PaddedSquare`], as TableLabelDecode computes bbox scales:
     ///   `ratio = min(padded_w / orig_w, padded_h / orig_h)` and
     ///   `scale = padded_{w,h} / ratio = max(orig_w, orig_h)`.
-    /// For SLANeXt / SLANet_plus models the padded input is square, so both axes
-    /// use the same `scale` (the longest side of the original image).
+    /// SLANet_plus's padded input is square, so both axes use the same `scale` (the longest side of the
+    /// original image). With [`TableBoxNormalization::ImageSize`] (SLANeXt), x is scaled by the original
+    /// width and y by the original height.
     fn extract_bbox(
         &self,
         bbox_preds: &ndarray::Array3<f32>,
@@ -703,14 +727,20 @@ impl TableStructureDecode {
                 });
             }
 
-            // Equivalent to TableLabelDecode _get_bbox_scales() for SLANeXt/SLANet_plus:
+            // PaddedSquare: equivalent to TableLabelDecode _get_bbox_scales() for SLANet_plus:
             // padded_w == padded_h == target_size, so target_size / scale == max(orig_w, orig_h).
-            let longest_side = target_size / scale;
+            // ImageSize: each axis by its own side.
+            let (x_scale, y_scale) = match self.box_normalization {
+                TableBoxNormalization::PaddedSquare => {
+                    let longest_side = target_size / scale;
+                    (longest_side, longest_side)
+                }
+                TableBoxNormalization::ImageSize => (orig_w, orig_h),
+            };
 
-            // Model outputs are normalized to [0,1] w.r.t. the padded square.
-            // Scale by the longest side and clamp to the original dimensions.
+            // Scale and clamp to the original dimensions.
             for (idx, coord_ref) in bbox.iter_mut().enumerate() {
-                let mut coord = *coord_ref * longest_side;
+                let mut coord = *coord_ref * if idx % 2 == 0 { x_scale } else { y_scale };
 
                 if idx % 2 == 0 {
                     coord = coord.clamp(0.0, orig_w);
@@ -984,6 +1014,7 @@ mod tests {
             ignored_tokens: Vec::new(),
             td_token_indices: Vec::new(),
             end_idx: 0,
+            box_normalization: TableBoxNormalization::PaddedSquare,
         };
 
         // Simulate normalized bbox predictions for a portrait image (orig 300x600)
@@ -1026,6 +1057,50 @@ mod tests {
                 exp
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_extract_bbox_image_size_scaling_for_slanext() -> Result<(), OCRError> {
+        let decoder = TableStructureDecode {
+            character_dict: Vec::new(),
+            ignored_tokens: Vec::new(),
+            td_token_indices: Vec::new(),
+            end_idx: 0,
+            box_normalization: TableBoxNormalization::ImageSize,
+        };
+
+        // The bottom-right cell of a wide table (orig 551x132), as SLANeXt_wired predicts it: its y
+        // coordinates are fractions of the image's height.
+        let mut bbox_preds = ndarray::Array3::<f32>::zeros((1, 1, 8));
+        let preds = [0.737f32, 0.476, 0.969, 0.508, 0.971, 0.953, 0.751, 0.949];
+        for (i, val) in preds.iter().enumerate() {
+            bbox_preds[[0, 0, i]] = *val;
+        }
+        let (orig_h, orig_w, target_size) = (132.0f32, 551.0f32, 512.0f32);
+        let scale = target_size / orig_h.max(orig_w);
+        let shape_info = [[
+            orig_h,
+            orig_w,
+            scale,
+            target_size - orig_h * scale,
+            0.0,
+            target_size,
+        ]];
+
+        let bbox = decoder.extract_bbox(&bbox_preds, 0, 0, &shape_info)?;
+
+        for (idx, (got, pred)) in bbox.iter().zip(preds).enumerate() {
+            let side = if idx % 2 == 0 { orig_w } else { orig_h };
+            assert!(
+                (got - pred * side).abs() < 1e-3,
+                "bbox coord {idx}: got {got}, expected {}",
+                pred * side
+            );
+        }
+        // Inside the image: by the longest side, the cell's top (0.476 * 551 = 262) would fall below
+        // the image's bottom (132), and the whole box would be clamped onto it.
+        assert!(bbox[1] < orig_h && bbox[5] < orig_h);
         Ok(())
     }
 }

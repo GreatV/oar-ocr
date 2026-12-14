@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::config::OrtSessionConfig;
 use crate::core::{ModelSource, OCRError, OcrResult};
 use crate::models::recognition::{SLANetModel, SLANetModelBuilder};
-use crate::processors::TableStructureDecode;
+use crate::processors::{TableBoxNormalization, TableStructureDecode};
 
 /// Configuration for table structure recognition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +74,16 @@ impl TableStructureModelFamily {
             Some(Self::Wired)
         } else {
             None
+        }
+    }
+
+    /// How the family's models normalise their cell boxes: SLANeXt by the image's width and height,
+    /// SLANet_plus by the padded square (PaddleX's `TableLabelDecode` scales every model but SLANet by the
+    /// longest side, which puts SLANeXt's boxes of a wide table below the image).
+    fn box_normalization(self) -> TableBoxNormalization {
+        match self {
+            Self::Wired => TableBoxNormalization::ImageSize,
+            Self::Wireless => TableBoxNormalization::PaddedSquare,
         }
     }
 
@@ -316,7 +326,8 @@ impl TableStructureRecognitionPredictorBuilder {
                 model_builder.with_ort_config(super::prefer_heuristic_cudnn_search(ort_cfg));
         }
         let model = model_builder.build(model_source)?;
-        let decoder = TableStructureDecode::from_dict_path(&dict_path)?;
+        let decoder = TableStructureDecode::from_dict_path(&dict_path)?
+            .with_box_normalization(family.box_normalization());
 
         Ok(TableStructureRecognitionPredictor {
             model,
@@ -334,7 +345,7 @@ impl Default for TableStructureRecognitionPredictorBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::TableStructureModelFamily;
+    use super::{TableBoxNormalization, TableStructureModelFamily};
     use std::path::Path;
 
     #[test]
@@ -352,6 +363,14 @@ mod tests {
             Some(TableStructureModelFamily::Wireless)
         );
         assert_eq!(TableStructureModelFamily::from_model_name("unknown"), None);
+        assert_eq!(
+            TableStructureModelFamily::Wired.box_normalization(),
+            TableBoxNormalization::ImageSize
+        );
+        assert_eq!(
+            TableStructureModelFamily::Wireless.box_normalization(),
+            TableBoxNormalization::PaddedSquare
+        );
         assert_eq!(
             TableStructureModelFamily::detect_from_path(Path::new("slanet_plus.onnx")),
             Some(TableStructureModelFamily::Wireless)

@@ -45,8 +45,8 @@ pub use table_ocr_split::{
     detect_cross_cell_ocr_boxes, split_ocr_box_at_cell_boundaries, split_text_by_ratio,
 };
 pub use table_structure_decode::{
-    CellGridInfo, TableStructureDecode, TableStructureDecodeOutput, parse_cell_grid_info,
-    wrap_table_html, wrap_table_html_with_content,
+    CellGridInfo, TableBoxNormalization, TableStructureDecode, TableStructureDecodeOutput,
+    parse_cell_grid_info, wrap_table_html, wrap_table_html_with_content,
 };
 pub use types::*;
 pub use unimernet_preprocess::{UniMERNetPreprocessParams, UniMERNetPreprocessor};
