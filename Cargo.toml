@@ -17,7 +17,7 @@ oar-ocr-vl = { version = "0.11.2", path = "oar-ocr-vl", default-features = false
 
 # Shared third-party dependencies (kept in sync via workspace inheritance).
 clap = { version = "4.5.42", features = ["derive"] }
-hayro = "0.9"
+hayro = "0.10"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff", "gif", "pnm", "ico", "rayon"] }
 rayon = "1.8"
