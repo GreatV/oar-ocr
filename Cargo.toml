@@ -95,7 +95,7 @@ tracing.workspace = true
 unicode-bidi = "0.3.18"
 unicode-normalization = "0.1.25"
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
-wide = { version = "1.6", optional = true }
+wide = { version = "1.8", optional = true }
 # Indra OCR n-gram language models (.npz archives), enabled via feature `indra`.
 zip = { version = "9.5", default-features = false, features = ["deflate-flate2"], optional = true }
 
