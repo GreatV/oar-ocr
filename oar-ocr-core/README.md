@@ -20,5 +20,6 @@ cargo add oar-ocr-core
 - `core::config`: shared `ConfigError`.
 - `core::download` (`auto-download`): SHA-256-verified single-file registry (`resolve_path`, `fetch`, `REGISTRY`) and immutable repo snapshots (`DownloadSource`, `download_snapshot`, `download_snapshot_from`).
 - `domain`: `TextRegion`, `LayoutElementType`, `TableType`, `FormulaResult`, `StructureResult`, and DocLang XML serialization (`domain::doclang`).
+- `domain::ocr` provides `LineDetection`, `TextLineDetector` and `TextLineRecognizer` for composing page detectors and line readers across inference backends.
 - `processors`: geometric primitives (`Point`, `BoundingBox`, `MinAreaRect`) and layout overlap helpers.
 - `utils`: content-sniffing image loading (`load_image`, `load_image_from_memory`, `load_images`, `open_image_any_format`), resize-and-pad, and region masking.

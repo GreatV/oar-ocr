@@ -794,12 +794,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Batch processing {} image(s) with configured batching",
         images.len()
     );
-    // Only the warm-up runs need a cloned image set; the final (or only) run
-    // can move `images` directly, so `--repeat 1` (the default) never pays a
-    // clone.
     for iteration in 1..args.repeat {
         let predict_start = Instant::now();
-        analyzer.predict_images(images.clone());
+        analyzer.predict_images(&images);
         info!(
             "Structure inference completed (run {}/{}) in {:.2}ms",
             iteration,
@@ -808,7 +805,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let predict_start = Instant::now();
-    let batch_results = analyzer.predict_images(images);
+    let batch_results = analyzer.predict_images(&images);
     info!(
         "Structure inference completed (run {}/{}) in {:.2}ms",
         args.repeat,

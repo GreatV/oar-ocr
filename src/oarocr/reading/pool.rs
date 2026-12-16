@@ -48,6 +48,7 @@ fn standard_rows(boxes: &[BoundingBox], seal: bool) -> Vec<Vec<usize>> {
 }
 
 struct Candidates {
+    source: usize,
     pieces: Range<usize>,
     whole: Option<usize>,
 }
@@ -114,6 +115,7 @@ impl OAROCR {
                 None
             };
             lines.push(Candidates {
+                source: i,
                 pieces: start..candidates.len(),
                 whole: original,
             });
@@ -132,12 +134,12 @@ impl OAROCR {
 
     pub(in crate::oarocr) fn read_batch(
         &self,
-        inputs: &[(&Arc<RgbImage>, Vec<BoundingBox>)],
+        inputs: &[(&Arc<RgbImage>, crate::oarocr::ocr::PageBoxes)],
     ) -> Result<Vec<PageRead>, OCRError> {
         const MAX_POOLED_CROPS: usize = 4096;
         let plans: Vec<_> = inputs
             .iter()
-            .map(|(img, boxes)| self.plan_page(img, boxes))
+            .map(|(img, boxes)| self.plan_page(img, &boxes.lines))
             .collect::<Result<_, _>>()?;
         let mut readings: Vec<_> = plans
             .iter()
@@ -161,13 +163,18 @@ impl OAROCR {
             while start < plan.boxes.len() {
                 let end = (start + MAX_POOLED_CROPS - pool.len()).min(plan.boxes.len());
                 let boxes = &plan.boxes[start..end];
-                let crops = match self.stages.crop_strategy {
-                    CropStrategy::Standard => TextCroppingProcessor::new(true)
-                        .process((Arc::clone(image), boxes.to_vec()))?,
-                    CropStrategy::PerspectiveCubic | CropStrategy::UprightCubic => boxes
+                let crops = if self.stages.crop_strategy == CropStrategy::Standard
+                    && self.pipeline.text_detection_adapter.onnx().is_some()
+                {
+                    TextCroppingProcessor::new(true).process((Arc::clone(image), boxes.to_vec()))?
+                } else {
+                    boxes
                         .iter()
-                        .map(|b| self.crop_line(image, &quad(b)).map(|c| Some(Arc::new(c))))
-                        .collect::<Result<_, _>>()?,
+                        .map(|b| {
+                            self.try_crop_line(image, &quad(b))
+                                .map(|crop| crop.map(Arc::new))
+                        })
+                        .collect::<Result<_, _>>()?
                 };
                 let (indices, mut valid): (Vec<_>, Vec<_>) = crops
                     .into_iter()
@@ -212,7 +219,11 @@ impl OAROCR {
                     }
                     for i in keep {
                         polygons.push(plan.boxes[i].clone());
-                        reads.push(std::mem::take(&mut readings[i]));
+                        let mut read = std::mem::take(&mut readings[i]);
+                        if line.whole.is_none() || line.whole == Some(i) {
+                            read.source = Some(line.source);
+                        }
+                        reads.push(read);
                     }
                 }
                 let boxes: Vec<_> = polygons.iter().map(quad).collect();

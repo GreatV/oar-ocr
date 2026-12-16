@@ -166,9 +166,10 @@ fn normalize_chw_simd(
     let pixels = rgb[..3 * plane].as_chunks::<3>().0;
     let (blocks, tail) = pixels.as_chunks::<8>();
     for (((block, red), green), blue) in blocks.iter().zip(red).zip(green).zip(blue) {
-        *red = (f32x8::new(block.map(|p| p[0] as f32)) * red_scale + red_bias).to_array();
-        *green = (f32x8::new(block.map(|p| p[1] as f32)) * green_scale + green_bias).to_array();
-        *blue = (f32x8::new(block.map(|p| p[2] as f32)) * blue_scale + blue_bias).to_array();
+        *red = (f32x8::from_array(block.map(|p| p[0] as f32)) * red_scale + red_bias).to_array();
+        *green =
+            (f32x8::from_array(block.map(|p| p[1] as f32)) * green_scale + green_bias).to_array();
+        *blue = (f32x8::from_array(block.map(|p| p[2] as f32)) * blue_scale + blue_bias).to_array();
     }
     for (((pixel, red), green), blue) in tail.iter().zip(red_tail).zip(green_tail).zip(blue_tail) {
         *red = pixel[0] as f32 * red_scale + red_bias;
@@ -194,10 +195,10 @@ fn argmax_simd(row: &[f32]) -> Option<(usize, f32)> {
     let mut values = f32x8::splat(f32::NEG_INFINITY);
     let mut nan_mask = f32x8::splat(0.0);
     let mut indices = u32x8::splat(0);
-    let mut positions = u32x8::new([0, 1, 2, 3, 4, 5, 6, 7]);
+    let mut positions = u32x8::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
     let (chunks, remainder) = row.as_chunks::<8>();
     for chunk in chunks {
-        let next = f32x8::new(*chunk);
+        let next = f32x8::from_array(*chunk);
         nan_mask |= next.simd_ne(next);
         let replace: u32x8 = cast(next.simd_ge(values));
         // Comparison masks have all-zero or all-one lanes, as select requires.
@@ -257,7 +258,7 @@ fn reduce_max_simd(row: &[f32]) -> f32 {
     let mut acc = f32x8::splat(f32::NEG_INFINITY);
     let (chunks, remainder) = row.as_chunks::<8>();
     for chunk in chunks {
-        let v = f32x8::new(*chunk);
+        let v = f32x8::from_array(*chunk);
         acc = acc.max(v);
     }
     let mut best = f32::NEG_INFINITY;
@@ -332,7 +333,7 @@ pub(super) fn threshold_row(src: &[f32], threshold: f32, dst: &mut [u8]) {
         let (blocks, tail) = src.as_chunks::<8>();
         let (out, rest) = dst.as_chunks_mut::<8>();
         for (block, out) in blocks.iter().zip(out) {
-            let mask: [u32; 8] = cast(f32x8::new(*block).simd_gt(f32x8::splat(threshold)));
+            let mask: [u32; 8] = cast(f32x8::from_array(*block).simd_gt(f32x8::splat(threshold)));
             *out = mask.map(|lane| lane as u8);
         }
         (tail, rest)

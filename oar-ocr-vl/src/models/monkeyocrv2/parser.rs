@@ -53,8 +53,11 @@ impl PageParser for MonkeyOcrV2 {
     type Options = MonkeyOcrV2ParseOptions;
 
     fn parse_page(&self, image: &RgbImage, options: &Self::Options) -> Result<PageDocument, Error> {
+        let (width, height) = image.dimensions();
         if self.two_stage_parsing && options.task == MonkeyOcrV2Task::EndToEnd {
-            return self.parse_two_stage(image, options.max_new_tokens);
+            return self
+                .parse_two_stage(image, options.max_new_tokens)
+                .map(|page| page.with_size(image.width(), image.height()));
         }
         let preprocessor = if matches!(
             options.task,
@@ -77,7 +80,7 @@ impl PageParser for MonkeyOcrV2 {
             .into_iter()
             .next()
             .ok_or_else(|| Error::invalid_input("MonkeyOCRv2 returned no page result"))??;
-        Ok(parse_output(raw, options.task))
+        Ok(parse_output(raw, options.task).with_size(width, height))
     }
 }
 

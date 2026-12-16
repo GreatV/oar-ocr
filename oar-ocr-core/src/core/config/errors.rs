@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Errors that can occur when validating configuration parameters.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum ConfigError {
     /// Error indicating that a batch size is invalid (must be greater than 0).
     #[error("batch size must be greater than 0")]

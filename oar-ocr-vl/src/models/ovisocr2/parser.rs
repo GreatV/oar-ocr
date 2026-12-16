@@ -52,6 +52,7 @@ impl PageParser for OvisOcr2 {
             markdown: Some(markdown.clone()),
             raw_output: Some(markdown),
             ..PageDocument::default()
-        })
+        }
+        .with_size(image.width(), image.height()))
     }
 }

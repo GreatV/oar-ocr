@@ -29,7 +29,7 @@ fn page_text(page: PageDocument) -> String {
     }
 }
 
-/// One of the VL page parsers, detected from the case's model directory and
+/// One of the VL page parsers, selected by the case's explicit model ID and
 /// driven through the crate's unified [`AnyPageParser`] contract.
 struct VlModel(AnyPageParser);
 
@@ -46,6 +46,11 @@ impl VlModel {
             .context("VL requires model")?
             .parse::<AnyPageParserModel>()?;
         let mut options = AnyPageParserLoadOptions::default();
+        if let Some(recognizer) = case.options.recognizer {
+            options = options.with_openocrv2_options(
+                oar_ocr_vl::OpenOcrV2LoadOptions::default().with_recognizer(recognizer),
+            );
+        }
         if let Some(layout_path) = &case.layout_path {
             options = options.with_layout_dir(root.join(layout_path));
         }
@@ -198,22 +203,21 @@ impl Pipeline {
         }
     }
 
-    pub(crate) fn infer(&self, images: &[&RgbImage], case: &Case) -> Result<Vec<String>> {
-        let owned = || images.iter().map(|image| (*image).clone()).collect();
+    pub(crate) fn infer(&self, images: &[RgbImage], case: &Case) -> Result<Vec<String>> {
         match self {
             Self::Ocr(model) => Ok(model
-                .predict(owned())?
+                .predict(images)?
                 .into_iter()
                 .map(|page| page.concatenated_text("\n"))
                 .collect()),
             Self::Structure(model) => model
-                .predict_images(owned())
+                .predict_images(images)
                 .into_iter()
                 .map(|page| Ok(page?.to_markdown()))
                 .collect(),
             Self::Vl(pipeline) => {
                 ensure!(images.len() == 1, "VL PageParser requires a single page");
-                let page = pipeline.model.parse(images[0], case)?;
+                let page = pipeline.model.parse(&images[0], case)?;
                 pipeline.device.synchronize()?;
                 // A truncated or partially recognized page would look faster.
                 ensure!(

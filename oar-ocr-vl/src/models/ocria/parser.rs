@@ -44,6 +44,7 @@ impl PageParser for Ocria {
     type Options = OcriaParseOptions;
 
     fn parse_page(&self, image: &RgbImage, options: &Self::Options) -> Result<PageDocument, Error> {
+        let (width, height) = image.dimensions();
         let image = fit_page(image, options.max_pixels)?;
         let tokens = self
             .generate_tokens(std::slice::from_ref(&*image), options.max_new_tokens)?
@@ -54,6 +55,8 @@ impl PageParser for Ocria {
         Ok(PageDocument {
             markdown: Some(page_markdown(&raw_output)),
             raw_output: Some(raw_output),
+            width,
+            height,
             ..PageDocument::default()
         })
     }

@@ -2,6 +2,7 @@
 
 pub(crate) mod deep_encoder;
 pub(crate) mod deepseek_v2;
+pub(crate) mod hgnetv2;
 pub(crate) mod patch_merger;
 pub(crate) mod pixtral;
 pub(crate) mod qwen25_vl;

@@ -235,6 +235,8 @@ fn run_case(request: &Request) -> Result<Measurement> {
         .as_deref()
         .map(|directory| page_output_paths(directory, &case.name, &pages))
         .transpose()?;
+    let (page_ids, images): (Vec<_>, Vec<_>) =
+        pages.into_iter().map(|page| (page.id, page.image)).unzip();
     let load_start = Instant::now();
     let device = pipeline::DeviceSelection::resolve(case)?;
     let device_name = device.name()?;
@@ -243,19 +245,17 @@ fn run_case(request: &Request) -> Result<Measurement> {
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
     let batch_size = case.options.batch_size();
     for _ in 0..case.warmup {
-        for batch in pages.chunks(batch_size) {
-            let images: Vec<_> = batch.iter().map(|page| &page.image).collect();
-            model.infer(&images, case)?;
+        for batch in images.chunks(batch_size) {
+            model.infer(batch, case)?;
         }
     }
     let mut latencies = Vec::new();
     let mut chars = 0usize;
     let mut measured = 0.0;
     for repeat in 0..case.repetitions {
-        for (batch_index, batch) in pages.chunks(batch_size).enumerate() {
-            let images: Vec<_> = batch.iter().map(|page| &page.image).collect();
+        for (batch_index, batch) in images.chunks(batch_size).enumerate() {
             let start = Instant::now();
-            let outputs = model.infer(&images, case)?;
+            let outputs = model.infer(batch, case)?;
             let elapsed = start.elapsed().as_secs_f64();
             ensure!(outputs.len() == batch.len(), "output count mismatch");
             measured += elapsed;
@@ -277,7 +277,7 @@ fn run_case(request: &Request) -> Result<Measurement> {
     }
     ensure!(measured > 0.0, "measurement timer returned zero");
     Ok(Measurement {
-        pages: pages.iter().map(|page| page.id.clone()).collect(),
+        pages: page_ids,
         load_ms,
         latency_ms: Statistics::calculate(&latencies)?,
         pages_per_second: latencies.len() as f64 / measured,

@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .build()?;
 
     let img = load_image(&image)?;
-    let results = ocr.predict(vec![img])?;
+    let results = ocr.predict(&[img])?;
     for (i, page) in results.iter().enumerate() {
         println!("--- page {i} ---");
         for region in &page.text_regions {

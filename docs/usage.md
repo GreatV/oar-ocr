@@ -6,7 +6,7 @@ This guide covers the detailed usage of OAROCR for text recognition and document
 
 ### Simple Usage
 
-The `pp_ocrv6` preset selects the models, dictionary, and official detection thresholds for a PP-OCRv6 size, so the pipeline is one line. With the `auto-download` feature the names resolve through the model registry; without it they resolve as local paths, like any other model source.
+The `pp_ocrv6` preset selects the models and dictionary for a PP-OCRv6 size and the detection parameters of the PaddleOCR general OCR pipeline, so the pipeline is one line. With the `auto-download` feature the names resolve through the model registry; without it they resolve as local paths, like any other model source.
 
 ```rust
 use oar_ocr::prelude::*;
@@ -18,7 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Process a single image
     let image = load_image(Path::new("document.jpg"))?;
-    let results = ocr.predict(vec![image])?;
+    let results = ocr.predict(&[image])?;
     let result = &results[0];
 
     // Print extracted text with confidence scores
@@ -49,7 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Process a single image
     let image = load_image(Path::new("document.jpg"))?;
-    let results = ocr.predict(vec![image])?;
+    let results = ocr.predict(&[image])?;
     let result = &results[0];
 
     // Print extracted text with confidence scores
@@ -72,7 +72,7 @@ let images = load_images(&[
     "document2.jpg",
     "document3.jpg",
 ])?;
-let results = ocr.predict(images)?;
+let results = ocr.predict(&images)?;
 
 for result in results {
     println!("Image {}: {} text regions found", result.index, result.text_regions.len());
@@ -130,6 +130,25 @@ let ocr = OAROCRBuilder::new(
 | `.region_batch_size(n)` | Set batch size for region processing |
 | `.ort_session(config)` | Apply ONNX Runtime configuration |
 | `.character_dict_content(text)` | Provide the character dictionary as an in-memory string |
+| `.detection_tiling(DetectionTiling::default())` | Detect text on overlapping tiles of large pages to lower detector memory (off by default) |
+
+#### Sliding-Window Detection
+
+`.detection_tiling(DetectionTiling::default())` lowers the detector's peak memory on large pages. The page is still resized as configured; the PP-OCRv6 presets keep the short side at least 64 pixels and cap the long side at 4000. When the resized input is longer than 960 pixels on either side, the detector runs on 960-pixel tiles one at a time, with 192 pixels of overlap between neighbors. Each pixel of the probability map comes from the tile whose center is nearest, and the stitched map is decoded once for the whole page. Pages that fit in one tile take the usual path, and recognition crops lines from the original image.
+
+On OmniDocBench pages, accuracy with this setting matched whole-image detection, while on CPU detection was slower for every page size and thread count measured. Enable it only when detector memory is the constraint, for example Medium on newspaper-sized scans. `OARStructureBuilder::text_detection_tiling` and the CLI's `--tile-detection` turn on the same mode. `build()` fails when tiling cannot apply: with a preset that uses another detection preprocessing (OpenThai, OCRia-nano), or with a `Max` resize limit no larger than the tile, such as the 960 `Max` default of `OAROCRBuilder::new`. Raise the limit with `TextDetectionConfig::default().with_limit_type(LimitType::Min)` and a `limit_side_len`, or use a preset.
+
+```rust
+use oar_ocr::oarocr::{DetectionTiling, OAROCRBuilder, PpOcrV6Size};
+
+let ocr = OAROCRBuilder::pp_ocrv6(PpOcrV6Size::Medium)
+    .detection_tiling(DetectionTiling::default())
+    .build()?;
+```
+
+#### Recovering Dense Text Lines
+
+For tightly spaced horizontal lines, set `.db_geometry(oar_ocr::models::detection::db::DbGeometry::DenseLines)` on `OAROCRBuilder`. This retries long contours that failed the box score check after filtering narrow connections to adjacent text. It can recover missed lines and occasionally pick up extra marks. It works with standard preprocessing and quadrilateral text detection, including sliding windows. The default stays `DbGeometry::Standard`.
 
 #### Loading Models from Memory
 
@@ -233,7 +252,7 @@ use oar_ocr::utils::load_image;
 let ocr = IndraOcrBuilder::new("models/datalab-to/indra-ocr")
     .math(true) // write lines with math as inline LaTeX
     .build()?;
-let page = ocr.predict(vec![load_image("page.png")?])?.remove(0);
+let page = ocr.predict(&[load_image("page.png")?])?.remove(0);
 println!("{}", page.markdown);
 for block in &page.blocks {
     println!("{} {:?}", block.label, block.bbox);
@@ -309,7 +328,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Use as normal
     let image = load_image(Path::new("document.jpg"))?;
-    let results = ocr.predict(vec![image])?;
+    let results = ocr.predict(&[image])?;
 
     Ok(())
 }
@@ -385,19 +404,17 @@ Chart-region recognition in `DocParser` is opt-in through `PaddleOcrVl::with_cha
 
 `oar-ocr-vl` runs on Candle, so it pulls in **no ONNX Runtime** and shares only pure-Rust core types from `oar-ocr-core`:
 
-```toml
-[dependencies]
-oar-ocr-vl = "0.11"
+```bash
+cargo add oar-ocr-vl
 ```
 
 For GPU acceleration, enable CUDA:
 
-```toml
-[dependencies]
-oar-ocr-vl = { version = "0.11", features = ["cuda"] }
+```bash
+cargo add oar-ocr-vl --features cuda
 ```
 
-On macOS, use the `metal` feature instead.
+On macOS, use the `metal` feature instead. `cargo add` selects the latest published release. This guide follows the `main` branch; see the [migration guide](migration.md) when moving between releases.
 
 Layout-first parsing with `DocParser` uses `PpDocLayout`, a native Candle port of PP-DocLayoutV2/V3, or `PpDocLayoutV4`, its PP-DocLayoutV4 counterpart, so no extra dependency is required — only the checkpoint. `from_dir` reads `config.json` and `model.safetensors`, which are published in the `_safetensors` repositories:
 
@@ -574,7 +591,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let image = load_image("document.png")?;
     let options = OvisOcr3ParseOptions::default().with_mode(OvisOcr3ParseMode::Structured);
     let page = model.parse_page(&image, &options)?;
-    println!("{}", page.to_json(image.width(), image.height()));
+    println!("{}", page.to_json());
     Ok(())
 }
 ```
@@ -1093,19 +1110,28 @@ For a 4 GiB GPU, add `.gpu_memory_budget(4 * 1024 * 1024 * 1024)` to either OCR 
 
 ### Task-Specific Configs
 
-Each task has its own configuration struct that can be customized:
+Each task has a configuration struct in `oar_ocr::predictors`. Pass it to the high-level builder or to the task's predictor builder. `TextDetectionConfig`, `TextRecognitionConfig` and `LayoutDetectionConfig` have `with_*` setters over their defaults:
 
 ```rust
-use oar_ocr::domain::TextDetectionConfig;
+use oar_ocr::oarocr::OAROCRBuilder;
+use oar_ocr::predictors::TextDetectionConfig;
 
-let det_config = TextDetectionConfig {
-    score_threshold: 0.3,
-    box_threshold: 0.6,
-    unclip_ratio: 1.5,
-    max_candidates: 1000,
-    ..Default::default()
-};
+let det_config = TextDetectionConfig::default()
+    .with_score_threshold(0.3)
+    .with_box_threshold(0.6)
+    .with_unclip_ratio(1.5)
+    .with_max_candidates(1000);
+
+let ocr = OAROCRBuilder::new(
+    "pp-ocrv6_tiny_det.onnx",
+    "pp-ocrv6_tiny_rec.onnx",
+    "ppocrv6_tiny_dict.txt",
+)
+.text_detection_config(det_config)
+.build()?;
 ```
+
+Every task config has public fields and implements `Default`, so struct update syntax works as well: `TextDetectionConfig { box_threshold: 0.6, ..Default::default() }`.
 
 ## OpenThai Text
 
@@ -1116,7 +1142,7 @@ use oar_ocr::{oarocr::OAROCRBuilder, utils::load_image};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reader = OAROCRBuilder::openthai_from_dir("checkpoints/OpenThai2.0-OCR-Text").build()?;
-    for prediction in reader.predict_with_rows(vec![load_image("thai-page.png")?])? {
+    for prediction in reader.predict_with_rows(&[load_image("thai-page.png")?])? {
         println!("{}", prediction.page.text_by_rows(&prediction.row_ids)?);
     }
     Ok(())
@@ -1136,7 +1162,7 @@ use oar_ocr::{oarocr::OAROCRBuilder, utils::load_image};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reader = OAROCRBuilder::ocria_nano_from_dir("checkpoints/OCRia-nano-1").build()?;
-    let page = reader.predict(vec![load_image("page.png")?])?.remove(0);
+    let page = reader.predict(&[load_image("page.png")?])?.remove(0);
     println!("{}", page.concatenated_text("\n"));
     Ok(())
 }
@@ -1151,7 +1177,7 @@ use oar_ocr::oarocr::OARStructureBuilder;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let structure = OARStructureBuilder::ocria_nano_from_dir("checkpoints/OCRia-nano-1").build()?;
-    let page = structure.predict("page.png")?;
+    let page = structure.predict_path("page.png")?;
     println!("{}", page.to_markdown());
     Ok(())
 }
@@ -1264,7 +1290,7 @@ oar structure --format doclang -o pages document.pdf
 oar indra --format doclang page.png
 ```
 
-In Rust, use `PageDocument::to_doclang()`, `DocumentOutput::to_doclang()`, `StructureResult::to_doclang(width, height)`, or `IndraPage::to_doclang()`. See the [DocLang export format](page-format.md#doclang-export).
+In Rust, use `PageDocument::to_doclang()`, `DocumentOutput::to_doclang()`, `StructureResult::to_doclang()`, or `IndraPage::to_doclang()`. See the [DocLang export format](page-format.md#doclang-export).
 
 ## Chandra OCR 2
 

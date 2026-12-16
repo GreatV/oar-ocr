@@ -74,7 +74,7 @@ impl PageParser for OvisOcr3 {
             OvisOcr3ParseMode::Structured => prompts::DOCUMENT_STRUCTURED,
         };
         let text = self.generate_one(image, prompt, options.max_new_tokens)?;
-        Ok(parse_output(text, options))
+        Ok(parse_output(text, options).with_size(image.width(), image.height()))
     }
 }
 
@@ -189,6 +189,7 @@ fn parse_output(text: String, options: &OvisOcr3ParseOptions) -> PageDocument {
                 markdown: Some(markdown),
                 raw_output: Some(text),
                 diagnostics,
+                ..PageDocument::default()
             };
         }
     }
@@ -225,13 +226,13 @@ mod tests {
             {"bbox":[0,800,100,900],"category":"image","content":"<img src=\"images/bbox_0_800_100_900.jpg\" />"}
         ]"###;
         let image_size = (1600, 1200);
-        let page = parse_output(text.to_string(), &options);
+        let page = parse_output(text.to_string(), &options).with_size(image_size.0, image_size.1);
         assert_eq!(page.raw_output.as_deref(), Some(text));
         let expected_markdown = "# Title\n\nx = 1\n\nHello\n\n## Section";
         assert_eq!(page.markdown.as_deref(), Some(expected_markdown));
         assert_eq!(page.blocks.len(), 9);
         assert!(page.diagnostics.is_empty());
-        let exported = page.to_json(image_size.0, image_size.1);
+        let exported = page.to_json();
         assert_eq!(
             exported["blocks"][1]["bbox"],
             json!([200.0, 300.0, 1400.0, 600.0])
