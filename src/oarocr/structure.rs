@@ -32,6 +32,8 @@ use std::time::Instant;
 const LAYOUT_OVERLAP_IOU_THRESHOLD: f32 = 0.5;
 /// Minimum overlap (in pixels, on both axes) for an OCR box to match a layout box.
 const OCR_LAYOUT_MIN_OVERLAP_PIXELS: f32 = 3.0;
+/// Overlap threshold for duplicate crops, duplicate readings and whole-line reuse.
+const OCR_DUPLICATE_OVERLAP: f32 = 0.8;
 
 /// IoU threshold for determining if an OCR box overlaps with table cells.
 const CELL_OVERLAP_IOU_THRESHOLD: f32 = 0.5;
@@ -1435,8 +1437,8 @@ impl DetectionStructure {
     /// Refinement of overall OCR results using layout boxes.
     ///
     /// This mirrors two behaviors in `layout_parsing/pipeline_v2.py`:
-    /// 1) If a single overall OCR box overlaps multiple layout blocks, re-recognize
-    ///    the intersection crop per block and replace/append OCR entries.
+    /// 1) For lines overlapping multiple layout blocks, keep the original reading
+    ///    when one crop covers the line, or recognize the distinct parts in layout order.
     /// 2) If a non-vision layout block has no matched OCR text, run recognition
     ///    on the layout bbox crop as a fallback.
     ///
@@ -1536,20 +1538,56 @@ impl DetectionStructure {
         )
     }
 
-    /// Re-recognizes every OCR line that overlaps several layout boxes, once per
-    /// box, on the intersection of the line with that box.
+    fn aabb_area(bbox: &BoundingBox) -> f32 {
+        let (x1, y1, x2, y2) = bbox.aabb();
+        (x2 - x1).max(0.0) * (y2 - y1).max(0.0)
+    }
+
+    // PaddleX calculate_overlap_ratio(..., "small") uses the smaller box as the denominator.
+    fn overlap_of_smaller(a: &BoundingBox, b: &BoundingBox) -> f32 {
+        let smaller = Self::aabb_area(a).min(Self::aabb_area(b));
+        if smaller > 0.0 {
+            a.intersection_area(b) / smaller
+        } else {
+            0.0
+        }
+    }
+
+    /// Prefer the largest intersection over thin strips and near-duplicates.
+    /// Stable sorting breaks area ties in layout order, which we restore before recognition.
+    fn distinct_layout_crops(
+        line_box: &BoundingBox,
+        layout_boxes: &[&BoundingBox],
+        blocks: &[usize],
+    ) -> Vec<(usize, BoundingBox)> {
+        let mut candidates: Vec<_> = blocks
+            .iter()
+            .filter_map(|&block| {
+                Self::intersection_box(line_box, layout_boxes[block], 0.0).map(|bbox| (block, bbox))
+            })
+            .collect();
+        candidates.sort_by(|(_, a), (_, b)| Self::aabb_area(b).total_cmp(&Self::aabb_area(a)));
+        let mut kept: Vec<(usize, BoundingBox)> = Vec::new();
+        for (block, crop_box) in candidates {
+            if !kept.iter().any(|(_, other)| {
+                Self::overlap_of_smaller(other, &crop_box) > OCR_DUPLICATE_OVERLAP
+            }) {
+                kept.push((block, crop_box));
+            }
+        }
+        kept.sort_unstable_by_key(|&(block, _)| block);
+        kept
+    }
+
+    /// Refines OCR lines that overlap multiple layout boxes using their distinct intersections.
     ///
-    /// Mirrors the "hurdles" step of `standardized_data` in PaddleX's
-    /// `layout_parsing/pipeline_v2.py`: before each crop is used, the lines
-    /// matched to its layout box (including the line being split, and crops
-    /// already added to that box) lose their text when the crop covers more than
-    /// 80 % of the smaller of the two boxes. The first accepted reading replaces
-    /// the line, later ones are added as new regions and join their layout box's
-    /// matches straight away, so a line read twice is kept once.
+    /// A single crop with IoU above 0.8 keeps the original reading and its geometry.
+    /// Otherwise the first nonempty reading replaces the line and later ones are
+    /// appended. Each retained reading suppresses duplicates in all overlapping
+    /// blocks. Rejected crops never clear text, and suppressed lines stay suppressed.
     ///
-    /// `recognize` returns one `(text, score)` pair per crop; an empty text means
-    /// the crop was rejected (for example by the recognizer's score threshold).
-    /// Returns the number of such lines and the number of crops.
+    /// `recognize` returns parallel vectors of texts and scores in crop order.
+    /// Returns the number of multi-block lines considered and crops sent to recognition.
     fn rerecognize_multi_layout_lines<F>(
         text_regions: &mut Vec<crate::oarocr::TextRegion>,
         layout_elements: &[crate::domain::structure::LayoutElement],
@@ -1562,20 +1600,7 @@ impl DetectionStructure {
         use crate::processors::BoundingBox;
         use crate::utils::BBoxCrop;
 
-        // Intersection over the smaller box (PaddleX `calculate_overlap_ratio(.., "small")`).
-        let overlap_of_smaller = |a: &BoundingBox, b: &BoundingBox| {
-            let area = |bbox: &BoundingBox| {
-                let (x1, y1, x2, y2) = bbox.aabb();
-                (x2 - x1) * (y2 - y1)
-            };
-            let smaller = area(a).min(area(b));
-            if smaller > 0.0 {
-                a.intersection_area(b) / smaller
-            } else {
-                0.0
-            }
-        };
-
+        let original_len = text_regions.len();
         let layout_boxes: Vec<&BoundingBox> = layout_elements
             .iter()
             .filter(|e| !Self::is_excluded_from_ocr_matching(e.element_type))
@@ -1588,15 +1613,43 @@ impl DetectionStructure {
         let mut block_to_ocr: Vec<Vec<usize>> = layout_boxes
             .iter()
             .map(|layout_box| {
-                (0..text_regions.len())
+                (0..original_len)
                     .filter(|&i| overlaps(&text_regions[i].bounding_box, layout_box))
                     .collect()
             })
             .collect();
 
+        let suppress_duplicates = |regions: &mut [crate::oarocr::TextRegion],
+                                   matches: &[Vec<usize>],
+                                   crop_box: &BoundingBox,
+                                   keep_idx: Option<usize>| {
+            for (layout_box, indices) in layout_boxes.iter().zip(matches) {
+                if !overlaps(crop_box, layout_box) {
+                    continue;
+                }
+                for &other_idx in indices {
+                    let other = &mut regions[other_idx];
+                    if Some(other_idx) != keep_idx
+                        && other.text.is_some()
+                        && Self::overlap_of_smaller(&other.bounding_box, crop_box)
+                            > OCR_DUPLICATE_OVERLAP
+                    {
+                        other.text = None;
+                    }
+                }
+            }
+        };
+
         let mut multi_layout_ocr_count = 0;
         let mut multi_layout_crop_count = 0;
-        for ocr_idx in 0..text_regions.len() {
+        for ocr_idx in 0..original_len {
+            if text_regions[ocr_idx]
+                .text
+                .as_deref()
+                .is_none_or(str::is_empty)
+            {
+                continue;
+            }
             let blocks: Vec<usize> = (0..layout_boxes.len())
                 .filter(|&b| block_to_ocr[b].contains(&ocr_idx))
                 .collect();
@@ -1605,14 +1658,18 @@ impl DetectionStructure {
             }
             multi_layout_ocr_count += 1;
 
-            let line_box = text_regions[ocr_idx].bounding_box.clone();
+            let line_box = &text_regions[ocr_idx].bounding_box;
+            let candidates = Self::distinct_layout_crops(line_box, &layout_boxes, &blocks);
+            if let [(_, crop_box)] = candidates.as_slice()
+                && crop_box.iou(line_box) > OCR_DUPLICATE_OVERLAP
+            {
+                suppress_duplicates(text_regions, &block_to_ocr, crop_box, Some(ocr_idx));
+                continue;
+            }
+
             let mut crops = Vec::new();
             let mut crop_boxes = Vec::new();
-            for block in blocks {
-                let Some(crop_box) = Self::intersection_box(&line_box, layout_boxes[block], 0.0)
-                else {
-                    continue;
-                };
+            for (block, crop_box) in candidates {
                 if let Ok(crop_img) = BBoxCrop::crop_bounding_box(page_image, &crop_box) {
                     crops.push(crop_img);
                     crop_boxes.push((block, crop_box));
@@ -1632,29 +1689,33 @@ impl DetectionStructure {
                 .into_iter()
                 .zip(rec_texts.into_iter().zip(rec_scores))
             {
-                for &other_idx in &block_to_ocr[block] {
-                    let other = &mut text_regions[other_idx];
-                    if overlap_of_smaller(&other.bounding_box, &crop_box) > 0.8 {
-                        other.text = None;
-                    }
-                }
                 if text.is_empty() {
                     continue;
                 }
+                suppress_duplicates(text_regions, &block_to_ocr, &crop_box, None);
                 accepted += 1;
-                if accepted == 1 {
+                let idx = if accepted == 1 {
                     let region = &mut text_regions[ocr_idx];
                     region.bounding_box = crop_box.clone();
                     region.dt_poly = Some(crop_box.clone());
                     region.rec_poly = Some(crop_box);
                     region.text = Some(Arc::from(text));
                     region.confidence = Some(score);
+                    ocr_idx
                 } else {
                     text_regions.push(Self::recognized_region(crop_box, text, score));
-                    let new_idx = text_regions.len() - 1;
-                    let matches = &mut block_to_ocr[block];
-                    matches.retain(|&i| i != ocr_idx);
-                    matches.push(new_idx);
+                    block_to_ocr[block].retain(|&i| i != ocr_idx);
+                    text_regions.len() - 1
+                };
+                let crop_box = &text_regions[idx].bounding_box;
+                for (layout_box, indices) in layout_boxes.iter().zip(&mut block_to_ocr) {
+                    if overlaps(crop_box, layout_box) {
+                        if !indices.contains(&idx) {
+                            indices.push(idx);
+                        }
+                    } else if idx == ocr_idx {
+                        indices.retain(|&i| i != idx);
+                    }
                 }
             }
         }
@@ -2580,18 +2641,26 @@ mod tests {
         ) -> Vec<String> {
             let image = image::RgbImage::new(200, 100);
             let mut next = readings.iter();
-            DetectionStructure::rerecognize_multi_layout_lines(regions, layout, &image, |crops| {
-                let texts: Vec<String> = crops
-                    .iter()
-                    .map(|_| next.next().expect("unexpected crop").to_string())
-                    .collect();
-                let scores = texts
-                    .iter()
-                    .map(|t| if t.is_empty() { 0.0 } else { 0.9 })
-                    .collect();
-                Ok((texts, scores))
-            })
+            let (_, crop_count) = DetectionStructure::rerecognize_multi_layout_lines(
+                regions,
+                layout,
+                &image,
+                |crops| {
+                    assert!(!readings.is_empty(), "unexpected recognition call");
+                    let texts: Vec<String> = crops
+                        .iter()
+                        .map(|_| next.next().expect("unexpected crop").to_string())
+                        .collect();
+                    let scores = texts
+                        .iter()
+                        .map(|t| if t.is_empty() { 0.0 } else { 0.9 })
+                        .collect();
+                    Ok((texts, scores))
+                },
+            )
             .unwrap();
+            assert_eq!(crop_count, readings.len());
+            assert!(next.next().is_none(), "unused mock reading");
             regions
                 .iter()
                 .filter_map(|r| r.text.as_deref())
@@ -2613,14 +2682,33 @@ mod tests {
 
         #[test]
         fn line_inside_two_overlapping_boxes_is_returned_once() {
-            // Both crops are the line's own box: the second reading replaces the first.
             let mut regions = vec![line(10.0, 20.0, 190.0, 40.0, "line")];
             let layout = [
                 text_box(0.0, 0.0, 200.0, 60.0),
                 text_box(0.0, 10.0, 200.0, 90.0),
             ];
-            let texts = refine(&mut regions, &layout, &["line", "line"]);
+            let texts = refine(&mut regions, &layout, &[]);
             assert_eq!(texts, ["line"]);
+        }
+
+        #[test]
+        fn line_inside_three_overlapping_boxes_is_returned_once() {
+            let mut regions = vec![line(10.0, 20.0, 190.0, 40.0, "line")];
+            let layout = vec![text_box(0.0, 0.0, 200.0, 60.0); 3];
+            assert_eq!(refine(&mut regions, &layout, &[]), ["line"]);
+            assert_eq!(regions.len(), 1);
+        }
+
+        #[test]
+        fn vertical_overlap_strip_does_not_overwrite_full_line() {
+            let mut regions = vec![line(10.0, 20.0, 190.0, 40.0, "original")];
+            // Put the five-pixel strip first to exercise largest-first pruning.
+            let layout = [
+                text_box(0.0, 35.0, 200.0, 80.0),
+                text_box(0.0, 0.0, 200.0, 50.0),
+            ];
+            assert_eq!(refine(&mut regions, &layout, &[]), ["original"]);
+            assert_eq!(regions[0].bounding_box.aabb(), (10.0, 20.0, 190.0, 40.0));
         }
 
         #[test]
@@ -2647,21 +2735,58 @@ mod tests {
             ];
             let texts = refine(&mut regions, &layout, &["", "right"]);
             assert_eq!(texts, ["right"]);
+            assert_eq!(regions[0].bounding_box.aabb(), (100.0, 20.0, 190.0, 40.0));
         }
 
         #[test]
-        fn crop_appended_for_an_earlier_line_suppresses_a_later_duplicate() {
+        fn rejected_second_crop_does_not_erase_accepted_first_crop() {
+            let mut regions = vec![
+                line(10.0, 20.0, 190.0, 40.0, "left right"),
+                line(130.0, 22.0, 170.0, 38.0, "existing right"),
+            ];
+            let layout = [
+                text_box(0.0, 0.0, 120.0, 60.0),
+                text_box(80.0, 0.0, 200.0, 60.0),
+            ];
+            let texts = refine(&mut regions, &layout, &["left", ""]);
+            assert_eq!(texts, ["left", "existing right"]);
+            assert_eq!(regions[0].bounding_box.aabb(), (10.0, 20.0, 120.0, 40.0));
+        }
+
+        #[test]
+        fn retained_line_suppresses_a_later_duplicate_without_recognition() {
             // Two detections of the same line, both inside two overlapping boxes.
             let mut regions = vec![
                 line(10.0, 20.0, 190.0, 40.0, "line"),
-                line(11.0, 21.0, 189.0, 39.0, "line"),
+                line(11.0, 21.0, 189.0, 39.0, "duplicate"),
             ];
             let layout = [
                 text_box(0.0, 0.0, 200.0, 60.0),
                 text_box(0.0, 10.0, 200.0, 90.0),
             ];
-            let texts = refine(&mut regions, &layout, &["line", "line", "line", "line"]);
+            let texts = refine(&mut regions, &layout, &[]);
             assert_eq!(texts, ["line"]);
+            assert!(regions[1].text.is_none());
+        }
+
+        #[test]
+        fn split_line_suppresses_duplicates_across_overlapping_right_blocks() {
+            let mut regions = vec![
+                line(10.0, 20.0, 190.0, 40.0, "left right"),
+                // Only the last block matches this detection. The larger right crop
+                // covers 3 of its 3.5 pixels. Block matching requires more than 3.
+                line(177.0, 22.0, 180.5, 38.0, "duplicate"),
+            ];
+            let layout = [
+                text_box(0.0, 0.0, 80.0, 60.0),
+                text_box(80.0, 0.0, 180.0, 60.0),
+                text_box(100.0, 0.0, 200.0, 60.0),
+            ];
+            let texts = refine(&mut regions, &layout, &["left", "right"]);
+            assert_eq!(texts, ["left", "right"]);
+            assert!(regions[1].text.is_none());
+            assert_eq!(regions[0].bounding_box.aabb(), (10.0, 20.0, 80.0, 40.0));
+            assert_eq!(regions[2].bounding_box.aabb(), (80.0, 20.0, 180.0, 40.0));
         }
     }
 
