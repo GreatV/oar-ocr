@@ -1553,8 +1553,8 @@ impl DetectionStructure {
         }
     }
 
-    /// Prefer the largest intersection over thin strips and near-duplicates.
-    /// Stable sorting breaks area ties in layout order, which we restore before recognition.
+    /// Merge near-duplicate intersections of the same line, preserving their outer edges.
+    /// Process larger crops first and restore the earliest contributing block's order.
     fn distinct_layout_crops(
         line_box: &BoundingBox,
         layout_boxes: &[&BoundingBox],
@@ -1568,12 +1568,20 @@ impl DetectionStructure {
             .collect();
         candidates.sort_by(|(_, a), (_, b)| Self::aabb_area(b).total_cmp(&Self::aabb_area(a)));
         let mut kept: Vec<(usize, BoundingBox)> = Vec::new();
-        for (block, crop_box) in candidates {
-            if !kept.iter().any(|(_, other)| {
-                Self::overlap_of_smaller(other, &crop_box) > OCR_DUPLICATE_OVERLAP
-            }) {
-                kept.push((block, crop_box));
+        for (mut block, mut crop_box) in candidates {
+            // A union can now cover another retained crop. Each merge removes one entry.
+            while let Some((idx, _)) = kept
+                .iter()
+                .enumerate()
+                .map(|(idx, (_, other))| (idx, Self::overlap_of_smaller(other, &crop_box)))
+                .filter(|&(_, overlap)| overlap > OCR_DUPLICATE_OVERLAP)
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            {
+                let (other_block, other) = kept.remove(idx);
+                block = block.min(other_block);
+                crop_box = crop_box.union(&other);
             }
+            kept.push((block, crop_box));
         }
         kept.sort_unstable_by_key(|&(block, _)| block);
         kept
@@ -1583,8 +1591,8 @@ impl DetectionStructure {
     ///
     /// A single crop with IoU above 0.8 keeps the original reading and its geometry.
     /// Otherwise the first nonempty reading replaces the line and later ones are
-    /// appended. Each retained reading suppresses duplicates in all overlapping
-    /// blocks. Rejected crops never clear text, and suppressed lines stay suppressed.
+    /// appended. A crop suppresses another line only if it covers more than 80% of
+    /// that line's area. Rejected crops never clear text, and suppressed lines stay suppressed.
     ///
     /// `recognize` returns parallel vectors of texts and scores in crop order.
     /// Returns the number of multi-block lines considered and crops sent to recognition.
@@ -1629,10 +1637,10 @@ impl DetectionStructure {
                 }
                 for &other_idx in indices {
                     let other = &mut regions[other_idx];
+                    // Measure coverage of the target so a short crop cannot erase a wider line.
                     if Some(other_idx) != keep_idx
                         && other.text.is_some()
-                        && Self::overlap_of_smaller(&other.bounding_box, crop_box)
-                            > OCR_DUPLICATE_OVERLAP
+                        && other.bounding_box.ioa(crop_box) > OCR_DUPLICATE_OVERLAP
                     {
                         other.text = None;
                     }
@@ -2639,7 +2647,7 @@ mod tests {
             layout: &[LayoutElement],
             readings: &[&str],
         ) -> Vec<String> {
-            let image = image::RgbImage::new(200, 100);
+            let image = image::RgbImage::new(1000, 100);
             let mut next = readings.iter();
             let (_, crop_count) = DetectionStructure::rerecognize_multi_layout_lines(
                 regions,
@@ -2702,7 +2710,7 @@ mod tests {
         #[test]
         fn vertical_overlap_strip_does_not_overwrite_full_line() {
             let mut regions = vec![line(10.0, 20.0, 190.0, 40.0, "original")];
-            // Put the five-pixel strip first to exercise largest-first pruning.
+            // Merging the five-pixel strip into the full line must preserve its geometry.
             let layout = [
                 text_box(0.0, 35.0, 200.0, 80.0),
                 text_box(0.0, 0.0, 200.0, 50.0),
@@ -2773,8 +2781,8 @@ mod tests {
         fn split_line_suppresses_duplicates_across_overlapping_right_blocks() {
             let mut regions = vec![
                 line(10.0, 20.0, 190.0, 40.0, "left right"),
-                // Only the last block matches this detection. The larger right crop
-                // covers 3 of its 3.5 pixels. Block matching requires more than 3.
+                // Only the last block matches this detection. The middle block
+                // overlaps by exactly three pixels, below the required strict cutoff.
                 line(177.0, 22.0, 180.5, 38.0, "duplicate"),
             ];
             let layout = [
@@ -2786,7 +2794,41 @@ mod tests {
             assert_eq!(texts, ["left", "right"]);
             assert!(regions[1].text.is_none());
             assert_eq!(regions[0].bounding_box.aabb(), (10.0, 20.0, 80.0, 40.0));
-            assert_eq!(regions[2].bounding_box.aabb(), (80.0, 20.0, 180.0, 40.0));
+            assert_eq!(regions[2].bounding_box.aabb(), (80.0, 20.0, 190.0, 40.0));
+        }
+
+        #[test]
+        fn narrow_overlapping_line_does_not_suppress_wider_multiline_region() {
+            let mut regions = vec![
+                line(9.0, 20.0, 90.0, 40.0, "duplicate left"),
+                line(10.0, 20.0, 490.0, 40.0, "left right"),
+                // The right block already has text, so fallback would not recover a lost line.
+                line(120.0, 60.0, 400.0, 80.0, "existing right"),
+            ];
+            let layout = [
+                text_box(0.0, 0.0, 90.0, 60.0),
+                text_box(5.0, 10.0, 90.0, 50.0),
+                text_box(90.0, 0.0, 500.0, 90.0),
+            ];
+            let texts = refine(&mut regions, &layout, &["left", "right"]);
+            assert_eq!(texts, ["left", "existing right", "right"]);
+            assert!(regions[0].text.is_none());
+            assert_eq!(regions[1].bounding_box.aabb(), (10.0, 20.0, 90.0, 40.0));
+            assert_eq!(regions[3].bounding_box.aabb(), (90.0, 20.0, 490.0, 40.0));
+        }
+
+        #[test]
+        fn pruning_overlapping_crops_preserves_unique_prefix_edge() {
+            let mut regions = vec![line(10.0, 20.0, 990.0, 40.0, "prefix left right")];
+            let layout = [
+                text_box(10.0, 0.0, 250.0, 60.0),
+                text_box(30.0, 0.0, 300.0, 60.0),
+                text_box(300.0, 0.0, 990.0, 60.0),
+            ];
+            let texts = refine(&mut regions, &layout, &["prefix left", "right"]);
+            assert_eq!(texts, ["prefix left", "right"]);
+            assert_eq!(regions[0].bounding_box.aabb(), (10.0, 20.0, 300.0, 40.0));
+            assert_eq!(regions[1].bounding_box.aabb(), (300.0, 20.0, 990.0, 40.0));
         }
     }
 
