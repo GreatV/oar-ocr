@@ -25,14 +25,19 @@ pub type PPDocLayoutModelOutput = ScaleAwareDetectorModelOutput;
 
 /// PP-DocLayout document layout detection model.
 ///
-/// This is a specialized configuration of the generic ScaleAwareDetectorModel
-/// that uses ScaleFactorAndImageShape inference mode (requires both scale_factor and im_shape).
+/// The S/M exports take `image` and `scale_factor`. Larger variants also take `im_shape`.
 pub type PPDocLayoutModel = ScaleAwareDetectorModel;
 
 /// Builder for PP-DocLayout model.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PPDocLayoutModelBuilder {
     inner: ScaleAwareDetectorModelBuilder,
+}
+
+impl Default for PPDocLayoutModelBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PPDocLayoutModelBuilder {

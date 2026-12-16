@@ -17,8 +17,9 @@ use crate::models::detection::scale_aware_detector::{
     PP_DOCLAYOUT_V4_ROW_LEN, PpDocLayoutV4Outputs,
 };
 use crate::models::detection::{
-    PPDocLayoutModel, PPDocLayoutModelBuilder, PicoDetModel, PicoDetModelBuilder,
-    PicoDetPostprocessConfig, RTDetrModel, RTDetrModelBuilder, RTDetrPostprocessConfig,
+    PPDocLayoutModel, PPDocLayoutModelBuilder, PPDocLayoutPreprocessConfig, PicoDetModel,
+    PicoDetModelBuilder, PicoDetPostprocessConfig, RTDetrModel, RTDetrModelBuilder,
+    RTDetrPostprocessConfig,
 };
 use crate::processors::{BoundingBox, ImageScaleInfo, LayoutPostProcess, apply_nms_with_merge};
 
@@ -460,6 +461,19 @@ macro_rules! layout_presets {
 }
 
 impl LayoutModelConfig {
+    // The S and M checkpoints use PicoDet preprocessing but retain PP-DocLayout postprocessing.
+    fn doclayout_preprocess(&self) -> PPDocLayoutPreprocessConfig {
+        let mut config = match self.model_name.as_str() {
+            "pp-doclayout-s" | "pp-doclayout-m" => PPDocLayoutPreprocessConfig::picodet(),
+            _ => PPDocLayoutPreprocessConfig::pp_doclayout(),
+        };
+        if let Some((height, width)) = self.input_size {
+            config.image_shape = (height, width);
+            config.limit_side_len = height.max(width);
+        }
+        config
+    }
+
     fn class_id(&self, name: &str) -> Option<usize> {
         self.class_labels
             .iter()
@@ -504,7 +518,7 @@ impl LayoutModelConfig {
         picodet_l_layout_3cls => ("picodet-l_layout_3cls", "picodet", (640, 640), PICODET_3_LABELS);
         picodet_s_layout_17cls => ("picodet-s_layout_17cls", "picodet", (480, 480), &DOCLAYOUT_23_LABELS[..17]);
         picodet_l_layout_17cls => ("picodet-l_layout_17cls", "picodet", (640, 640), &DOCLAYOUT_23_LABELS[..17]);
-        rtdetr_h_layout_3cls => ("rt-detr-h_layout_3cls", "rtdetr", (640, 640), &["figure", "table", "seal"]);
+        rtdetr_h_layout_3cls => ("rt-detr-h_layout_3cls", "rtdetr", (640, 640), PICODET_3_LABELS);
         rtdetr_h_layout_17cls => ("rt-detr-h_layout_17cls", "rtdetr", (640, 640), &DOCLAYOUT_23_LABELS[..17]);
         pp_docblocklayout => ("pp-docblocklayout", "pp-doclayout", (640, 640), &["region"]);
         pp_doclayout_s => ("pp-doclayout-s", "pp-doclayout", (480, 480), DOCLAYOUT_23_LABELS);
@@ -1179,7 +1193,8 @@ impl LayoutDetectionPredictorBuilder {
             self.config.nms_threshold,
             self.config.max_elements,
             model_config.model_type.clone(),
-        );
+        )
+        .with_apply_nms(self.config.layout_nms);
 
         let model = match model_config.model_type.as_str() {
             "picodet" => {
@@ -1189,14 +1204,18 @@ impl LayoutDetectionPredictorBuilder {
                 }
                 LayoutModel::PicoDet(builder.build(inference)?)
             }
-            "rtdetr" => LayoutModel::RTDetr(RTDetrModelBuilder::new().build(inference)?),
-            "pp-doclayout" => {
-                let mut builder = PPDocLayoutModelBuilder::new();
+            "rtdetr" => {
+                let mut builder = RTDetrModelBuilder::new();
                 if let Some((h, w)) = model_config.input_size {
                     builder = builder.image_shape(h, w);
                 }
-                LayoutModel::PPDocLayout(builder.build(inference)?)
+                LayoutModel::RTDetr(builder.build(inference)?)
             }
+            "pp-doclayout" => LayoutModel::PPDocLayout(
+                PPDocLayoutModelBuilder::new()
+                    .preprocess_config(model_config.doclayout_preprocess())
+                    .build(inference)?,
+            ),
             other => {
                 return Err(OCRError::InvalidInput {
                     message: format!(
@@ -1224,6 +1243,32 @@ impl Default for LayoutDetectionPredictorBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doclayout_small_and_medium_use_imagenet_with_layout_postprocessing() {
+        for (model, size) in [
+            (LayoutModelConfig::pp_doclayout_s(), 480),
+            (LayoutModelConfig::pp_doclayout_m(), 640),
+        ] {
+            let config = model.doclayout_preprocess();
+            assert_eq!(model.model_type, "pp-doclayout");
+            assert_eq!(config.image_shape, (size, size));
+            assert_eq!(
+                config.color_order,
+                crate::processors::types::ColorOrder::RGB
+            );
+            assert_eq!(config.mean, [0.485, 0.456, 0.406]);
+            assert_eq!(config.std, [0.229, 0.224, 0.225]);
+        }
+        let large = LayoutModelConfig::pp_doclayout_l().doclayout_preprocess();
+        assert_eq!(large.mean, [0.0; 3]);
+        assert_eq!(large.std, [1.0; 3]);
+    }
+
+    #[test]
+    fn rtdetr_three_class_layout_uses_image_label() {
+        assert_eq!(LayoutModelConfig::rtdetr_h_layout_3cls().label(0), "image");
+    }
 
     #[test]
     fn pp_doclayoutv4_slices_rows_per_image() {

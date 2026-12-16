@@ -25,6 +25,7 @@ pub struct LayoutPostProcess {
     score_threshold: f32,
     /// Non-maximum suppression threshold
     nms_threshold: f32,
+    nms_enabled: bool,
     /// Maximum number of detections to return
     max_detections: usize,
     /// Model type (e.g., "picodet", "rtdetr", "pp-doclayout")
@@ -44,9 +45,17 @@ impl LayoutPostProcess {
             num_classes,
             score_threshold,
             nms_threshold,
+            nms_enabled: true,
             max_detections,
             model_type,
         }
+    }
+
+    /// Enable or disable non-maximum suppression (enabled by default).
+    /// Score filtering, the detection limit and reading order still apply.
+    pub fn with_apply_nms(mut self, enabled: bool) -> Self {
+        self.nms_enabled = enabled;
+        self
     }
 
     /// Applies post-processing to layout detection model predictions.
@@ -299,6 +308,11 @@ impl LayoutPostProcess {
                 .partial_cmp(&scores[a])
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+
+        if !self.nms_enabled {
+            indices.truncate(self.max_detections);
+            return indices;
+        }
 
         // Precompute AABB bounds once (used by every IoU). This collapses
         // the original 4 separate `fold` passes per box down to one pass.
@@ -556,13 +570,7 @@ pub fn apply_nms_with_merge(
 
 impl Default for LayoutPostProcess {
     fn default() -> Self {
-        Self {
-            num_classes: 5, // Default for basic layout detection
-            score_threshold: 0.5,
-            nms_threshold: 0.5,
-            max_detections: 100,
-            model_type: "picodet".to_string(),
-        }
+        Self::new(5, 0.5, 0.5, 100, "picodet".to_string())
     }
 }
 
@@ -575,6 +583,25 @@ mod tests {
         let processor = LayoutPostProcess::default();
         assert_eq!(processor.num_classes, 5);
         assert_eq!(processor.score_threshold, 0.5);
+    }
+
+    #[test]
+    fn disabling_nms_retains_overlapping_boxes_up_to_the_detection_limit() {
+        let rows = ndarray::array![
+            [[0.0, 0.7, 60.0, 60.0, 90.0, 90.0]],
+            [[0.0, 0.8, 11.0, 11.0, 51.0, 51.0]],
+            [[0.0, 0.9, 10.0, 10.0, 50.0, 50.0]],
+        ];
+        let shape = ImageScaleInfo::new(100.0, 100.0, 1.0, 1.0);
+        for (model_type, classes) in [("rtdetr", 1), ("picodet", 3)] {
+            let processor = LayoutPostProcess::new(classes, 0.5, 0.5, 2, model_type.into());
+            let (_, _, scores) = processor.process_picodet(rows.view(), &shape);
+            assert_eq!(scores, [0.9, 0.7]);
+            let (_, _, scores) = processor
+                .with_apply_nms(false)
+                .process_picodet(rows.view(), &shape);
+            assert_eq!(scores, [0.9, 0.8]);
+        }
     }
 
     #[test]

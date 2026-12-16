@@ -314,7 +314,8 @@ impl TableCellDetectionPredictorBuilder {
             0.5,
             self.config.max_cells,
             "rtdetr".to_string(),
-        );
+        )
+        .with_apply_nms(false);
 
         Ok(TableCellDetectionPredictor {
             model,

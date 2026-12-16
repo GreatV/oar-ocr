@@ -562,17 +562,13 @@ impl OARStructureBuilder {
         /// An unrecognized name logs a warning and falls back to the default preset.
         layout_model_name(name: impl Into<String>) => layout_model_name;
 
-        /// Sets the reported model name for the wired table structure model
-        /// (e.g. `SLANeXt_wired`).
-        ///
-        /// This is identification metadata: it labels the model in logs and error
-        /// messages. The wired/wireless slot and the table-structure config govern
-        /// the actual input shape and decoding.
+        /// Selects the wired table structure model's input size and box normalization.
+        /// An explicit name takes precedence over the filename and the table type.
+        /// Use `SLANeXt_wired`, `SLANeXt_wireless`, `SLANet` or `SLANet_plus`.
         wired_table_structure_model_name(name: impl Into<String>) => wired_table_structure_model_name;
 
-        /// Sets the reported model name for the wireless table structure model
-        /// (e.g. `SLANet_plus`). Identification metadata only; see
-        /// [`Self::wired_table_structure_model_name`].
+        /// Selects the wireless table structure model's input size and box normalization.
+        /// See [`Self::wired_table_structure_model_name`] for supported names.
         wireless_table_structure_model_name(name: impl Into<String>) => wireless_table_structure_model_name;
 
         /// Sets the reported model name for the wired table cell detector

@@ -30,9 +30,15 @@ pub type PicoDetModelOutput = ScaleAwareDetectorModelOutput;
 pub type PicoDetModel = ScaleAwareDetectorModel;
 
 /// Builder for PicoDet model.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PicoDetModelBuilder {
     inner: ScaleAwareDetectorModelBuilder,
+}
+
+impl Default for PicoDetModelBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PicoDetModelBuilder {

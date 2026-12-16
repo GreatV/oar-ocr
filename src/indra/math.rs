@@ -11,8 +11,9 @@ use crate::core::inference::OrtInfer;
 use image::GrayImage;
 use ort::value::{Tensor, TensorRef};
 use rayon::prelude::*;
+use regex::Regex;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Classifier probability above which a line is read as math.
 const MATH_MIN: f32 = 0.5;
@@ -24,6 +25,32 @@ const EARLY_STOP_MARGIN: f64 = 0.1;
 const BOS: i64 = 1;
 const EOS: i64 = 2;
 const N_SPECIAL: i64 = 4;
+
+/// Keep the plain recognizer's reading for numbers, escaped punctuation and
+/// styling alone. A subscript, superscript or math command selects MathRec.
+pub(super) fn has_math(text: &str) -> bool {
+    // Consume formatting commands, plain symbols and escapes (including an escaped
+    // dollar) as whole tokens. A remaining backslash starts a math command.
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"\\(?:mathrm|mathbf|mathit|mathsf|mathtt|mathcal|mathbb|boldsymbol|textbf|textit|",
+            r"textrm|text|operatorname|q?quad|pm|mp|times|cdot|div|leq?|geq?|neq?|approx|",
+            r"sim|simeq|equiv|rightarrow|leftarrow|to|uparrow|downarrow|longrightarrow|circ|",
+            r"degree|ldots|cdots|dots|prime|bullet|star|ast|mid|vert|Rightarrow|Leftarrow|",
+            r"Leftrightarrow|leftrightarrow)\b|\\[,;:! %#&$]|[\\$_^]",
+        ))
+        .unwrap()
+    });
+    let mut in_math = false;
+    for token in TOKEN.find_iter(text) {
+        match token.as_str() {
+            "$" => in_math = !in_math,
+            "\\" | "^" | "_" if in_math => return true,
+            _ => {}
+        }
+    }
+    false
+}
 
 /// The math models and their vocabulary.
 #[derive(Debug)]
@@ -242,4 +269,19 @@ fn detokenize(tokens: &[&str]) -> String {
         out.push_str(&format!("${}$", math.join(" ")));
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn math_requires_structure_beyond_escaped_symbols() {
+        for value in ["1", "80", "100"] {
+            assert!(!has_math(&detokenize(&["$", value, r"\%", "$"])));
+        }
+        assert!(!has_math(r"$\text{A} \, \; \: \! \ \# \& \$ \pm 5$"));
+        assert!(has_math(r"$80 \%$ of $\frac{1}{2}$"));
+        assert!(has_math(r"$x_i^2$"));
+    }
 }

@@ -397,7 +397,7 @@ pub enum TableBoxNormalization {
     /// PaddleX's `TableLabelDecode._get_bbox_scales`).
     #[default]
     PaddedSquare,
-    /// Each axis to the image's own side: x by its width, y by its height (`SLANeXt_wired` and
+    /// Each axis to the image's own side: x by its width, y by its height (`SLANet`, `SLANeXt_wired` and
     /// `SLANeXt_wireless`: their outputs span `[0, 1]` on both axes, even for a table several times wider
     /// than tall).
     ImageSize,
@@ -699,7 +699,7 @@ impl TableStructureDecode {
     ///   `ratio = min(padded_w / orig_w, padded_h / orig_h)` and
     ///   `scale = padded_{w,h} / ratio = max(orig_w, orig_h)`.
     /// SLANet_plus's padded input is square, so both axes use the same `scale` (the longest side of the
-    /// original image). With [`TableBoxNormalization::ImageSize`] (SLANeXt), x is scaled by the original
+    /// original image). With [`TableBoxNormalization::ImageSize`] (SLANet and SLANeXt), x is scaled by the original
     /// width and y by the original height.
     fn extract_bbox(
         &self,
