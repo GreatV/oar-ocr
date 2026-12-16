@@ -1,5 +1,5 @@
 pub use crate::models::{
-    detection::db::{DbGeometry, DetectionPreprocessing},
+    detection::db::{DbGeometry, DetectionPreprocessing, DetectionTiling},
     recognition::crnn::{CtcDecoding, RecognitionPreprocessing},
 };
 /// Selects the line crop policy.
@@ -64,6 +64,7 @@ pub enum SecondaryRouting {
 #[derive(Debug, Default, PartialEq, Clone)]
 pub(in crate::oarocr) struct PageStages {
     pub(in crate::oarocr) detection_preprocessing: DetectionPreprocessing,
+    pub(in crate::oarocr) detection_tiling: Option<DetectionTiling>,
     pub(in crate::oarocr) db_geometry: DbGeometry,
     pub(in crate::oarocr) recognition_preprocessing: RecognitionPreprocessing,
     pub(in crate::oarocr) ctc_decoding: CtcDecoding,

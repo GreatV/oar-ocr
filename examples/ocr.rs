@@ -353,12 +353,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Run inference. Repetition is useful when CoreML compiles or specializes
-    // graph partitions lazily on the first prediction. Only the warm-up runs
-    // need a cloned image set; the final (or only) run can move `images`
-    // directly, so `--repeat 1` (the default) never pays a clone.
+    // graph partitions lazily on the first prediction.
     for iteration in 1..args.repeat {
         let start = Instant::now();
-        ocr.predict(images.clone())?;
+        ocr.predict(&images)?;
         info!(
             "OCR completed (run {}/{}) in {:.2}ms",
             iteration,
@@ -367,7 +365,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let start = Instant::now();
-    let results = ocr.predict(images)?;
+    let results = ocr.predict(&images)?;
     info!(
         "OCR completed (run {}/{}) in {:.2}ms",
         args.repeat,

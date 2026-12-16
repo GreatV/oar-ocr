@@ -224,8 +224,9 @@ mod tests {
     #[test]
     fn pixel_export_uses_decimal_source_and_honors_edited_blocks() {
         let completion = "<x_0.9746><y_1.2>caption<x_0.0234><y_0.0123><class_Caption>";
-        let mut page = parse(format!("{PROMPT}{completion}</s>"), completion, false);
-        let bbox = |doc: &PageDocument| doc.to_json(1931, 1073)["blocks"][0]["bbox"].clone();
+        let mut page =
+            parse(format!("{PROMPT}{completion}</s>"), completion, false).with_size(1931, 1073);
+        let bbox = |doc: &PageDocument| doc.to_json()["blocks"][0]["bbox"].clone();
         assert_eq!(
             bbox(&page),
             serde_json::json!([0.0234 * 1931., 0.0123 * 1073., 0.9746 * 1931., 1073.])

@@ -55,6 +55,8 @@ CUDA builds target the oldest GPU reported by `nvidia-smi`. Set the build target
 
 Select the compute dtype with `RuntimeConfig::with_dtype`. F16 gave the best measured throughput on Apple Silicon. Eager attention computes softmax in F32. On models with CUDA graphs, `with_cuda_graphs(false)` selects eager decoding.
 
+`AnyPageParserLoadOptions` and `AnyPageParserPretrainedOptions` forward `with_dtype`, `with_quantization` and `with_kv_cache_quantization` to the model's `RuntimeConfig`. `KvCacheQuantization::Q8` stores decoder keys and values in eight bits for single-sequence Metal decoding in TeleOCR, MinerU2.5, WeVisDoc, jina-ocr-v1 and Granite Docling. Leave it at `None` on other devices and for models that require an unquantized cache.
+
 ## Quick Start
 
 ### Unified page parsing
@@ -73,7 +75,7 @@ let parser = AnyPageParser::from_pretrained(
 let image = load_image("document.jpg")?;
 let page = parser.parse_page(&image, &AnyPageParserOptions::default())?;
 println!("{}", page.markdown.as_deref().unwrap_or_default());
-println!("{}", page.to_json(image.width(), image.height()));
+println!("{}", page.to_json());
 ```
 
 `parse_page` returns normalized blocks, Markdown, and diagnostics. `parse_document(&images, &options)` returns a `DocumentOutput` with the ordered pages and document Markdown. Most models process pages independently. Unlimited-OCR-2 reads a joint request and can merge content across page breaks. HunyuanOCR 1.5 and OvisOCR3 also expose explicit joint-generation APIs; see [HunyuanOCR prompts](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#hunyuanocr) and [OvisOCR3 table reconstruction](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#ovisocr3).
@@ -97,7 +99,7 @@ let parser = AnyPageParser::from_dir_with_options(
 )?;
 ```
 
-The layout checkpoint's `model_type` selects V2, V3 or V4. With pretrained loading, `with_layout` overrides the layout repository and `with_layout_dir` selects local weights. Both loaders accept model options through `with_glm_options` and `with_jina_options`.
+The layout checkpoint's `model_type` selects V2, V3 or V4. With pretrained loading, `with_layout` overrides the layout repository and `with_layout_dir` selects local weights. Both loaders accept model options through `with_glm_options`, `with_jina_options` and `with_granite_docling_options`.
 
 ModelScope defaults to `master`. Select Hugging Face (`main`) with `with_source(DownloadSource::HuggingFace)` or pin a revision with `with_revision`. The loader resolves revisions to commits, verifies published SHA-256 hashes (LFS files on Hugging Face), and atomically publishes each snapshot under `$OAR_HOME/models/<org>/<name>/<commit>`. A cached immutable commit needs no network listing.
 
@@ -129,7 +131,7 @@ println!("{}", parser.render_markdown(&structure));
 
 ### JSON, DocLang, and DPP export
 
-`PageDocument::to_json(width, height)` converts normalized boxes to pixels in the shared page schema. `to_doclang()` exports a page or document as DocLang XML. See the [page format and export rules](https://github.com/GreatV/oar-ocr/blob/main/docs/page-format.md).
+`PageDocument::to_json()` converts normalized boxes to pixels of the parsed image, whose size every parser records in `width` and `height`, in the shared page schema. `to_doclang()` exports a page or document as DocLang XML. See the [page format and export rules](https://github.com/GreatV/oar-ocr/blob/main/docs/page-format.md).
 
 `PageDocument::to_dpp(&context, &options)` and `DocumentOutput::to_dpp(&contexts, &options)` implement Document Parsing Protocol draft `a9c49e2` (see the [protocol guide](https://www.parseprotocol.com/guide)). `DppOutput` contains Markdown, a JSON sidecar (one page object or an array), and a report of unmet rules.
 

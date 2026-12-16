@@ -165,7 +165,7 @@ impl PageParser for MinerU {
             ..PageDocument::default()
         };
         page.markdown = Some(render_with_continuations(&page, &continuations));
-        Ok(page)
+        Ok(page.with_size(image.width(), image.height()))
     }
 }
 

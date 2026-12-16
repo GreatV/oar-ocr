@@ -21,8 +21,8 @@ use crate::predictors::{
 use crate::processors::BoundingBox;
 use reading::options::PageStages;
 pub use reading::options::{
-    CropStrategy, CtcDecoding, DbGeometry, DetectionPreprocessing, PageOrientation, ReadingOrder,
-    RecognitionPreprocessing, SecondaryRouting, TextPostprocessing,
+    CropStrategy, CtcDecoding, DbGeometry, DetectionPreprocessing, DetectionTiling,
+    PageOrientation, ReadingOrder, RecognitionPreprocessing, SecondaryRouting, TextPostprocessing,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -200,16 +200,24 @@ impl PpOcrV6Size {
     }
 }
 
-/// The official PaddleOCR detection defaults published for PP-OCRv6
-/// (`DBPostProcess`: `thresh` 0.2, `box_thresh` 0.45 — 0.4 for tiny —
-/// `unclip_ratio` 1.4, `max_candidates` 3000).
-pub(crate) fn pp_ocrv6_detection_config(size: PpOcrV6Size) -> TextDetectionConfig {
+/// The detection parameters of the PaddleOCR general OCR pipeline (PaddleX `OCR.yaml`: `thresh` 0.3, `box_thresh` 0.6, `unclip_ratio` 1.5, `limit_side_len` 64 with `limit_type` min, `max_side_limit` 4000), with the 3000 `max_candidates` the pipeline reads from the PP-OCRv6 model configs.
+fn pp_ocrv6_detection_config() -> TextDetectionConfig {
+    TextDetectionConfig {
+        score_threshold: 0.3,
+        box_threshold: 0.6,
+        unclip_ratio: 1.5,
+        max_candidates: 3000,
+        limit_side_len: Some(64),
+        limit_type: Some(crate::processors::LimitType::Min),
+        max_side_len: Some(4000),
+    }
+}
+
+/// The `DBPostProcess` values in the PP-OCRv6 Tiny detector's own model config (`thresh` 0.2, `box_thresh` 0.4, `unclip_ratio` 1.4, `max_candidates` 3000), which the OpenThai presets build on.
+fn pp_ocrv6_tiny_model_detection_config() -> TextDetectionConfig {
     TextDetectionConfig {
         score_threshold: 0.2,
-        box_threshold: match size {
-            PpOcrV6Size::Tiny => 0.4,
-            _ => 0.45,
-        },
+        box_threshold: 0.4,
         unclip_ratio: 1.4,
         max_candidates: 3000,
         ..TextDetectionConfig::default()
@@ -265,12 +273,15 @@ impl OAROCRBuilder {
     ///
     /// This fills in the registry model names (`pp-ocrv6_{size}_det.onnx`,
     /// `pp-ocrv6_{size}_rec.onnx`), the matching dictionary (tiny ships its
-    /// own reduced one), and the official PP-OCRv6 detection defaults
-    /// (score 0.2, box 0.45 — 0.4 for tiny —, unclip 1.4, up to 3000
-    /// candidates), which behave as defaults: an explicit
+    /// own reduced one), and the detection parameters of the PaddleOCR
+    /// general OCR pipeline (score 0.3, box 0.6, unclip 1.5, up to 3000
+    /// candidates, and a page kept at its own resolution: the short side is
+    /// only raised to 64 pixels and the long side capped at 4000), which
+    /// behave as defaults: an explicit
     /// [`text_detection_config`](Self::text_detection_config) or a
     /// [`text_type`](Self::text_type) like seal or table still replaces
-    /// them. With the
+    /// them. The optional document orientation, rectification and text line
+    /// orientation stages stay off until their models are set. With the
     /// `auto-download` feature the names resolve through the model registry;
     /// without it they resolve as local paths like any other model source.
     /// The returned builder is ordinary, so every setter can still override
@@ -291,7 +302,7 @@ impl OAROCRBuilder {
             size.recognition_model(),
             size.character_dict(),
         )
-        .with_preset_detection_config(pp_ocrv6_detection_config(size))
+        .with_preset_detection_config(pp_ocrv6_detection_config())
     }
 
     /// Build the OpenThai v2.1 preset from registered detector, recognizers and dictionary names.
@@ -336,7 +347,7 @@ impl OAROCRBuilder {
             .thai_nine_classifier(dir.join("judge9.onnx"))
     }
     fn with_openthai_defaults(self, secondary: impl Into<ModelSource>) -> Self {
-        let mut detection = pp_ocrv6_detection_config(PpOcrV6Size::Tiny);
+        let mut detection = pp_ocrv6_tiny_model_detection_config();
         detection.limit_side_len = Some(1280);
         self.with_preset_detection_config(detection)
             .detection_preprocessing(DetectionPreprocessing::PaddedLongSide)
@@ -458,6 +469,13 @@ impl OAROCRBuilder {
     /// Select the detector input border and resize policy.
     pub fn detection_preprocessing(mut self, value: DetectionPreprocessing) -> Self {
         self.stages.detection_preprocessing = value;
+        self
+    }
+    /// Detect text on overlapping tiles of the resized detector input instead of the whole input when its longer side exceeds the tile window.
+    ///
+    /// Off by default. Tiling bounds the detector's peak memory on large pages (Medium on a newspaper scan: process peak from about 3.2 GB to 0.7 GB), at some CPU time and with about the same accuracy; recognition still crops from the original image. It needs [`DetectionPreprocessing::Standard`] with [`DbGeometry::Standard`] or [`DbGeometry::DenseLines`] and a resize that can exceed the window, as in the PP-OCRv6 presets; [`build`](Self::build) fails otherwise, for example with [`new`](Self::new)'s default `Max` 960 limit. See [`DetectionTiling`].
+    pub fn detection_tiling(mut self, value: DetectionTiling) -> Self {
+        self.stages.detection_tiling = Some(value);
         self
     }
     /// Select the polygon scoring and expansion policy for DB detections.
@@ -815,6 +833,9 @@ impl OAROCRBuilder {
             .preprocessing(self.stages.detection_preprocessing)
             .geometry(self.stages.db_geometry)
             .with_config(self.effective_text_detection_config());
+        if let Some(tiling) = self.stages.detection_tiling {
+            detection_builder = detection_builder.tiling(tiling);
+        }
 
         if let Some(ref ort_config) = self.ort_session_config {
             detection_builder = detection_builder.with_ort_config(ort_config.clone());
@@ -986,7 +1007,7 @@ impl OAROCR {
     /// ).build()?;
     ///
     /// let image = load_image(Path::new("document.jpg"))?;
-    /// let results = ocr.predict(vec![image])?;
+    /// let results = ocr.predict(&[image])?;
     ///
     /// for result in results {
     ///     for region in result.text_regions {
@@ -1000,7 +1021,7 @@ impl OAROCR {
     /// ```
     pub fn predict(
         &self,
-        images: Vec<image::RgbImage>,
+        images: &[image::RgbImage],
     ) -> Result<Vec<crate::oarocr::OAROCRResult>, OCRError> {
         Ok(self
             .predict_with_rows(images)?
@@ -1012,7 +1033,7 @@ impl OAROCR {
     /// Return each page with its region-aligned row IDs for joining same-row text with spaces and rows with newlines.
     pub fn predict_with_rows(
         &self,
-        images: Vec<image::RgbImage>,
+        images: &[image::RgbImage],
     ) -> Result<Vec<crate::oarocr::OAROCRPageWithRows>, OCRError> {
         use crate::oarocr::preprocess::DocumentPreprocessor;
         use std::sync::Arc;
@@ -1036,8 +1057,9 @@ impl OAROCR {
             crate::oarocr::preprocess::PreprocessResult,
         )> = Vec::with_capacity(images.len());
 
-        for image in images.into_iter() {
-            let input_img_arc = Arc::new(image);
+        // Each result keeps its page image, so the borrowed input is copied once here.
+        for image in images {
+            let input_img_arc = Arc::new(image.clone());
             let preprocess = preprocessor.preprocess(Arc::clone(&input_img_arc))?;
             prepared.push((input_img_arc, preprocess));
         }
@@ -1398,28 +1420,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pp_ocrv6_preset_sets_names_and_official_detection_defaults() {
-        for (size, det, rec, dict, box_threshold) in [
+    fn pp_ocrv6_preset_sets_names_and_paddleocr_pipeline_detection_defaults() {
+        for (size, det, rec, dict) in [
             (
                 PpOcrV6Size::Tiny,
                 "pp-ocrv6_tiny_det.onnx",
                 "pp-ocrv6_tiny_rec.onnx",
                 "ppocrv6_tiny_dict.txt",
-                0.4,
             ),
             (
                 PpOcrV6Size::Small,
                 "pp-ocrv6_small_det.onnx",
                 "pp-ocrv6_small_rec.onnx",
                 "ppocrv6_dict.txt",
-                0.45,
             ),
             (
                 PpOcrV6Size::Medium,
                 "pp-ocrv6_medium_det.onnx",
                 "pp-ocrv6_medium_rec.onnx",
                 "ppocrv6_dict.txt",
-                0.45,
             ),
         ] {
             let builder = OAROCRBuilder::pp_ocrv6(size);
@@ -1436,10 +1455,23 @@ mod tests {
             // text-type defaults and explicit configs still take over.
             assert!(builder.text_detection_config.is_none());
             let config = builder.preset_text_detection_config.as_ref().unwrap();
-            assert_eq!(config.score_threshold, 0.2);
-            assert_eq!(config.box_threshold, box_threshold);
-            assert_eq!(config.unclip_ratio, 1.4);
+            // The PaddleOCR general OCR pipeline parameters.
+            assert_eq!(
+                (
+                    config.score_threshold,
+                    config.box_threshold,
+                    config.unclip_ratio
+                ),
+                (0.3, 0.6, 1.5)
+            );
             assert_eq!(config.max_candidates, 3000);
+            let effective = builder.effective_text_detection_config();
+            assert_eq!(effective.limit_side_len, Some(64));
+            assert!(matches!(
+                effective.limit_type,
+                Some(crate::processors::LimitType::Min)
+            ));
+            assert_eq!(effective.max_side_len, Some(4000));
             // Text types match case-insensitively: seal/table replace the
             // preset thresholds, anything else keeps them.
             let resolve = |text_type: &str| {
@@ -1449,7 +1481,7 @@ mod tests {
                     .unclip_ratio
             };
             assert_eq!(resolve("Seal"), 0.5);
-            assert_eq!(resolve("GENERAL"), 1.4);
+            assert_eq!(resolve("GENERAL"), 1.5);
         }
     }
 

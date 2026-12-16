@@ -1,6 +1,6 @@
 # Environment Variables
 
-Runtime environment variables read by the oar-ocr crates and their build scripts.
+These variables configure model storage, CPU parallelism, logging and build tools.
 
 ## `OAR_HOME`
 
@@ -10,9 +10,26 @@ Directory where the `auto-download` feature caches model files (default `~/.oar`
 OAR_HOME=/data/oar-models cargo run --release --example ocr -- doc.jpg
 ```
 
+## `ORT_LIB_LOCATION`
+
+At build time, `ort-sys` uses this directory to locate a preinstalled ONNX Runtime. For a build without automatic binary downloads, use `ORT_LIB_LOCATION=/opt/onnxruntime/lib cargo build --no-default-features --features simd`. See [ONNX Runtime setup](features.md#download-binaries) for details.
+
+## `RAYON_NUM_THREADS`
+
+Set a positive integer before starting the process to size the default Rayon thread pool. The `oar` CLI honors an existing value and otherwise uses up to eight available CPU threads. For example, `RAYON_NUM_THREADS=4 oar parse --device cpu page.png` limits the Rayon pool to four threads. ONNX Runtime intra-op threads have a separate setting in `OrtSessionConfig`.
+
 ## VL runtime options
 
-The VL crate reads no runtime environment variables. Select the compute dtype with `RuntimeConfig::with_dtype`, and switch a model to eager decoding with its `with_cuda_graphs(false)` builder. GLM-OCR's MTP head is on by default on CUDA (`GlmOcrLoadOptions::default().with_mtp(false)` turns it off); jina-ocr-v1's FastMTP is off by default (`JinaOcrLoadOptions::default().with_mtp(true)` turns it on). See the [VL README](../oar-ocr-vl/README.md) for details.
+Use `RuntimeConfig`, `AnyPageParserLoadOptions` or `AnyPageParserPretrainedOptions` to configure the compute dtype (`with_dtype`), decoder weight storage (`with_quantization`) and decoder KV cache storage (`with_kv_cache_quantization`). The corresponding `oar parse` flags are `--dtype`, `--quantization` and `--kv-cache-quantization`. Weight and cache quantization default to `none`. Supported decoders can use Q8 or Q4 weights. Q8 KV storage requires a supported single-sequence Metal decoder.
+
+Both page parser loaders accept these model-specific options.
+
+- `with_glm_options` accepts `GlmOcrLoadOptions::default().with_mtp(false)` to disable GLM-OCR's default CUDA MTP head.
+- `with_jina_options` accepts `JinaOcrLoadOptions::default().with_mtp(true)` to enable FastMTP for jina-ocr-v1.
+- `with_granite_docling_options` accepts `GraniteDoclingLoadOptions`. Its MTP heads and CUDA graphs are enabled by default where available. Use `with_mtp(false)` or `with_cuda_graphs(false)` to disable them independently.
+- `with_openocrv2_options` selects the CTC or autoregressive line checkpoint through `OpenOcrV2LoadOptions::with_recognizer`. OpenOCRv2 uses unquantized F32.
+
+See the [VL README](../oar-ocr-vl/README.md) for the supported models and backends.
 
 ## CUDA Build Overrides
 

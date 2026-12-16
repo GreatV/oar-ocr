@@ -24,6 +24,7 @@ impl OpaqueError {
 
 /// Errors that can occur during image processing operations.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ImageProcessError {
     /// The crop size is invalid (e.g., zero dimensions).
     #[error("Invalid crop size")]
@@ -55,6 +56,7 @@ pub enum ImageProcessError {
 /// This enum is used to identify which stage of the OCR pipeline an error occurred in,
 /// providing context for debugging and error handling.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum ProcessingStage {
     /// Error occurred during image processing operations.
     ImageProcessing,
@@ -80,10 +82,21 @@ impl std::fmt::Display for ProcessingStage {
 /// the OCR process, including image loading errors, processing errors,
 /// inference errors, and configuration errors.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum OCRError {
-    /// Error occurred while loading an image.
+    /// Error occurred while decoding an image that has no file path, such as in-memory bytes.
     #[error("image load: {0}")]
     ImageLoad(#[source] image::ImageError),
+
+    /// Error occurred while opening or decoding an image file.
+    #[error("failed to load image '{}': {source}", path.display())]
+    ImageFile {
+        /// The image file that could not be loaded.
+        path: std::path::PathBuf,
+        /// The underlying open or decode error.
+        #[source]
+        source: image::ImageError,
+    },
 
     /// Error occurred during processing.
     #[error("{kind} failed: {context}")]

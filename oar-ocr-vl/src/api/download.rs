@@ -30,6 +30,8 @@ pub(super) const QWEN35_FILES: &[&str] = &[
 pub struct AnyPageParserPretrainedOptions {
     /// Decoder weight storage policy.
     pub quantization: crate::Quantization,
+    /// Decoder KV cache storage policy.
+    pub kv_cache_quantization: crate::KvCacheQuantization,
     /// Granite Docling acceleration options.
     pub granite_docling: crate::GraniteDoclingLoadOptions,
     /// GLM-OCR load options.
@@ -53,6 +55,12 @@ impl AnyPageParserPretrainedOptions {
     /// Select decoder weight quantization when loading the model.
     pub fn with_quantization(mut self, quantization: crate::Quantization) -> Self {
         self.quantization = quantization;
+        self
+    }
+
+    /// Select KV storage for supported single-sequence Metal decoders.
+    pub fn with_kv_cache_quantization(mut self, kv_quant: crate::KvCacheQuantization) -> Self {
+        self.kv_cache_quantization = kv_quant;
         self
     }
 
@@ -116,6 +124,31 @@ impl AnyPageParserPretrainedOptions {
 
     pub(crate) fn source(&self) -> DownloadSource {
         self.source.unwrap_or_default()
+    }
+
+    /// Directory-loading options carrying every model option set here. The
+    /// pattern names every field, so a new option cannot be left out unnoticed.
+    /// The caller resolves the layout directory.
+    pub(crate) fn load_options(&self) -> super::any_page_parser::AnyPageParserLoadOptions {
+        let Self {
+            quantization,
+            kv_cache_quantization,
+            granite_docling,
+            glm,
+            jina,
+            dtype,
+            source: _,
+            revision: _,
+            layout: _,
+            layout_dir: _,
+        } = self;
+        super::any_page_parser::AnyPageParserLoadOptions::default()
+            .with_quantization(*quantization)
+            .with_kv_cache_quantization(*kv_cache_quantization)
+            .with_granite_docling_options(granite_docling.clone())
+            .with_glm_options(glm.clone())
+            .with_jina_options(jina.clone())
+            .with_dtype_policy(*dtype)
     }
 
     pub(crate) fn layout_repo(&self) -> &str {
@@ -184,6 +217,24 @@ pub(crate) fn snapshot_with_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pretrained_options_forward_model_options_to_loading() {
+        let load = AnyPageParserPretrainedOptions::default()
+            .with_dtype(candle_core::DType::F16)
+            .with_quantization(crate::Quantization::Q4)
+            .with_kv_cache_quantization(crate::KvCacheQuantization::Q8)
+            .with_layout_dir("layout")
+            .load_options();
+        assert_eq!(
+            load.dtype,
+            crate::DTypePolicy::Fixed(candle_core::DType::F16)
+        );
+        assert_eq!(load.quantization, crate::Quantization::Q4);
+        assert_eq!(load.kv_cache_quantization, crate::KvCacheQuantization::Q8);
+        // `from_pretrained` resolves the layout directory itself.
+        assert_eq!(load.layout_dir, None);
+    }
 
     #[test]
     fn layout_repo_defaults_to_v4_and_accepts_an_override() {

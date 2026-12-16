@@ -8,7 +8,6 @@ use crate::domain::structure::{
 use crate::models::layout_net::{BLOCK_CLASSES, LayoutNetModel, LayoutUnit};
 use crate::processors::BoundingBox;
 use crate::processors::layout_sorting::{SortableElement, sort_layout_enhanced};
-use std::sync::Arc;
 
 /// OCR followed by a layout model that reads the recognized lines.
 #[derive(Debug)]
@@ -41,11 +40,11 @@ fn rect(b: [f32; 4]) -> BoundingBox {
 impl TextLayoutStructure {
     pub(super) fn predict_image(
         &self,
-        image: image::RgbImage,
+        image: &image::RgbImage,
     ) -> Result<StructureResult, OCRError> {
         let page = self
             .ocr
-            .predict(vec![image])?
+            .predict(std::slice::from_ref(image))?
             .pop()
             .ok_or_else(|| OCRError::invalid_input("OCR returned no page"))?;
         let lines: Vec<LayoutUnit> = page
@@ -179,17 +178,12 @@ impl TextLayoutStructure {
         for (i, element) in elements.iter_mut().enumerate() {
             element.order_index = Some(i as u32 + 1);
         }
-        Ok(StructureResult {
-            input_path: Arc::from("memory"),
-            index: 0,
-            layout_elements: elements,
-            tables,
-            formulas: Vec::new(),
-            text_regions: (!page.text_regions.is_empty()).then_some(page.text_regions),
-            orientation_angle: page.orientation_angle,
-            region_blocks: None,
-            rectified_img: Some(page.input_img),
-            page_continuation_flags: None,
-        })
+        let mut result = StructureResult::new("memory", 0)
+            .with_rectified_img(page.input_img)
+            .with_layout_elements(elements)
+            .with_tables(tables)
+            .with_orientation_angle(page.orientation_angle);
+        result.text_regions = (!page.text_regions.is_empty()).then_some(page.text_regions);
+        Ok(result)
     }
 }

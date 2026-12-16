@@ -12,7 +12,7 @@ use image::RgbImage;
 use oar_ocr::{
     core::config::{OrtExecutionProvider, OrtSessionConfig},
     indra::IndraOcrBuilder,
-    oarocr::{OAROCR, OAROCRBuilder, OARStructure, OARStructureBuilder},
+    oarocr::{DetectionTiling, OAROCR, OAROCRBuilder, OARStructure, OARStructureBuilder},
 };
 use oar_ocr_vl::{
     AnyPageParser, AnyPageParserLoadOptions, AnyPageParserModel, AnyPageParserOptions, PageParser,
@@ -172,6 +172,11 @@ fn run(cli: Cli) -> Result<()> {
                     },
                     _ => bail!("custom OCR models require --det, --rec, and --dict together"),
                 };
+                let builder = if args.tile_detection {
+                    builder.detection_tiling(DetectionTiling::default())
+                } else {
+                    builder
+                };
                 builder
                     .ort_session(classic_device(device, cli.verbose)?)
                     .build().context("could not load OCR models; check the network or provide local --det, --rec, and --dict files")
@@ -199,7 +204,7 @@ fn run(cli: Cli) -> Result<()> {
                      first_index: usize|
                      -> Result<Vec<Document>> {
                         model
-                            .predict_with_rows(images)?
+                            .predict_with_rows(&images)?
                             .into_iter()
                             .zip(pages.iter().map(|(input, number)| (&**input, *number)))
                             .enumerate()
@@ -227,7 +232,7 @@ fn run(cli: Cli) -> Result<()> {
                 false,
                 |images, pages, first_index| {
                     model
-                        .predict_with_rows(images)?
+                        .predict_with_rows(&images)?
                         .into_iter()
                         .zip(pages)
                         .enumerate()
@@ -259,6 +264,11 @@ fn run(cli: Cli) -> Result<()> {
                     },
                     _ => bail!("custom OCR models require --det, --rec, and --dict together"),
                 };
+                let builder = if args.tile_detection {
+                    builder.text_detection_tiling(DetectionTiling::default())
+                } else {
+                    builder
+                };
                 builder
                     .ort_session(classic_device(device, cli.verbose)?)
                     .build().context("could not load structure models; check model-download connectivity and try again")
@@ -285,10 +295,8 @@ fn run(cli: Cli) -> Result<()> {
                           pages: &[(Arc<Input>, usize)],
                           first_index: usize|
                           -> Result<Vec<Document>> {
-                        let dimensions =
-                            images.iter().map(RgbImage::dimensions).collect::<Vec<_>>();
                         model
-                            .predict_images(images)
+                            .predict_images(&images)
                             .into_iter()
                             .zip(pages.iter().map(|(input, number)| (&**input, *number)))
                             .enumerate()
@@ -296,14 +304,13 @@ fn run(cli: Cli) -> Result<()> {
                                 let mut page = page?;
                                 page.input_path = input.path.to_string_lossy().into_owned().into();
                                 page.index = first_index + offset;
-                                let (width, height) = dimensions[offset];
                                 Ok(Document {
                                     text: if doclang {
-                                        page.to_doclang(width, height)
+                                        page.to_doclang()
                                     } else {
                                         page.to_markdown()
                                     },
-                                    json: page.to_json(width, height),
+                                    json: page.to_json(),
                                 })
                             })
                             .collect()
@@ -320,9 +327,8 @@ fn run(cli: Cli) -> Result<()> {
                 PAGE_BATCH_SIZE,
                 false,
                 |images, pages, first_index| {
-                    let dimensions = images.iter().map(RgbImage::dimensions).collect::<Vec<_>>();
                     model
-                        .predict_images(images)
+                        .predict_images(&images)
                         .into_iter()
                         .zip(pages)
                         .enumerate()
@@ -330,14 +336,13 @@ fn run(cli: Cli) -> Result<()> {
                             let mut page = page?;
                             page.input_path = input.path.to_string_lossy().into_owned().into();
                             page.index = first_index + offset;
-                            let (width, height) = dimensions[offset];
                             Ok(Document {
                                 text: if doclang {
-                                    page.to_doclang(width, height)
+                                    page.to_doclang()
                                 } else {
                                     page.to_markdown()
                                 },
-                                json: page.to_json(width, height),
+                                json: page.to_json(),
                             })
                         })
                         .collect()
@@ -409,8 +414,7 @@ fn parse_documents(
     Ok(document
         .pages
         .into_iter()
-        .zip(images)
-        .map(|(page, image)| {
+        .map(|page| {
             for diagnostic in &page.diagnostics {
                 tracing::warn!("{}: {}", input.path.display(), diagnostic.message);
             }
@@ -433,7 +437,7 @@ fn parse_documents(
             };
             Document {
                 text,
-                json: page.to_json(image.width(), image.height()),
+                json: page.to_json(),
             }
         })
         .collect())
@@ -522,14 +526,10 @@ fn ort_device(device: &str, verbose: bool) -> Result<OrtSessionConfig> {
     })
 }
 
-fn load_parser(
-    args: &args::Parse,
-    model: AnyPageParserModel,
-    device: &str,
-) -> Result<AnyPageParser> {
+fn validate_candle_inputs(device: &str, model_dir: Option<&std::path::Path>) -> Result<()> {
     ensure!(
         device != "coreml",
-        "--device coreml is for ONNX pipelines. For vision-language parsing on macOS, use --device metal with --features metal."
+        "--device coreml is for ONNX pipelines. For Candle models on macOS, use --device metal with --features metal."
     );
     if device.starts_with("cuda:") {
         ensure!(
@@ -543,6 +543,22 @@ fn load_parser(
             "Metal requires macOS and a build with --features metal; use --device cpu instead"
         );
     }
+    if let Some(dir) = model_dir {
+        ensure!(
+            dir.is_dir(),
+            "model directory {} does not exist or is not a directory. Point --model-dir at an existing checkpoint directory",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn load_parser(
+    args: &args::Parse,
+    model: AnyPageParserModel,
+    device: &str,
+) -> Result<AnyPageParser> {
+    validate_candle_inputs(device, args.model_dir.as_deref())?;
     if let Some(dir) = &args.layout_dir {
         ensure!(
             dir.is_dir(),
@@ -550,17 +566,17 @@ fn load_parser(
             dir.display()
         );
     }
+    let device = oar_ocr_vl::utils::parse_device(device)
+        .context("could not create the requested device, try --device cpu")?;
+    ensure!(
+        args.kv_cache_quantization == oar_ocr_vl::KvCacheQuantization::None || device.is_metal(),
+        "--kv-cache-quantization q8 requires Metal on macOS and a supported decoder"
+    );
     if let Some(dir) = &args.model_dir {
-        ensure!(
-            dir.is_dir(),
-            "model directory {} does not exist; provide a checkpoint directory or omit --model-dir to download it",
-            dir.display()
-        );
-        let device = oar_ocr_vl::utils::parse_device(device)
-            .context("could not create the requested device; try --device cpu")?;
         let mut options = AnyPageParserLoadOptions::default()
             .with_dtype_policy(args.dtype.into())
-            .with_quantization(args.quantization.into());
+            .with_quantization(args.quantization.into())
+            .with_kv_cache_quantization(args.kv_cache_quantization);
         if let Some(layout) = &args.layout_dir {
             options = options.with_layout_dir(layout);
         }
@@ -572,7 +588,8 @@ fn load_parser(
         use oar_ocr_vl::{AnyPageParserPretrainedOptions, DownloadSource};
         let mut options = AnyPageParserPretrainedOptions::default()
             .with_dtype_policy(args.dtype.into())
-            .with_quantization(args.quantization.into());
+            .with_quantization(args.quantization.into())
+            .with_kv_cache_quantization(args.kv_cache_quantization);
         if let Some(source) = args.source {
             options = options.with_source(match source {
                 args::Source::Modelscope => DownloadSource::ModelScope,
@@ -582,8 +599,6 @@ fn load_parser(
         if let Some(layout) = &args.layout_dir {
             options = options.with_layout_dir(layout);
         }
-        let device = oar_ocr_vl::utils::parse_device(device)
-            .context("could not create the requested device; try --device cpu")?;
         if model == AnyPageParserModel::Ocria {
             tracing::warn!(
                 "OCRia-1 is downloaded from llamaindex/OCRia-1 under the OCRia-1 Model and Code License, which restricts commercial use: https://huggingface.co/llamaindex/OCRia-1/blob/main/LICENSE"
@@ -934,6 +949,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parse_rejects_q8_cache_on_cpu_before_loading_weights() {
+        let cli = Cli::try_parse_from([
+            "oar",
+            "parse",
+            "--kv-cache-quantization",
+            "q8",
+            "--model-dir",
+            ".",
+            "page.png",
+        ])
+        .unwrap();
+        let Command::Parse(args) = cli.command else {
+            unreachable!()
+        };
+        let Err(error) = load_parser(&args, AnyPageParserModel::PaddleOcrVl1_8, "cpu") else {
+            panic!("expected Q8 cache to be rejected on CPU")
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("--kv-cache-quantization q8 requires Metal")
+        );
+    }
+
+    #[test]
     fn parse_redirects_coreml_to_metal_before_loading_models() {
         let cli = Cli::try_parse_from([
             "oar",
@@ -972,19 +1012,19 @@ mod tests {
         let mut table = TableResult::new(b.clone(), TableType::Wired);
         table.html_structure = Some(html.into());
         let classic = StructureResult::new("table.png", 0)
+            .with_size(100, 200)
             .with_layout_elements(vec![LayoutElement::new(b, LayoutElementType::Table, 1.)])
             .with_tables(vec![table]);
-        let vl = PageDocument {
-            blocks: vec![DocumentBlock {
+        let vl = PageDocument::default()
+            .with_size(100, 200)
+            .with_blocks(vec![DocumentBlock {
                 block_type: "table".into(),
                 content: Some(html.into()),
                 angle: None,
                 bbox: [0., 0., 1., 1.],
-            }],
-            ..Default::default()
-        };
+            }]);
         let expected = r#"<doclang><table><location value="0"/><location value="0"/><location value="511"/><location value="511"/><ched/>A &amp; B<lcel/><fcel/>X<nl/><ucel/><xcel/><rhed/>Y<nl/></table></doclang>"#;
-        assert_eq!(classic.to_doclang(100, 200), expected);
+        assert_eq!(classic.to_doclang(), expected);
         assert_eq!(vl.to_doclang(), expected);
         let input = Input::open(
             std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")),

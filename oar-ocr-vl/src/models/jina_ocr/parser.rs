@@ -57,7 +57,8 @@ impl PageParser for JinaOcr {
             raw_output: Some(markdown),
             diagnostics,
             ..PageDocument::default()
-        })
+        }
+        .with_size(image.width(), image.height()))
     }
 }
 

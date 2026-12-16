@@ -37,7 +37,7 @@ impl PageParser for UnlimitedOcr {
 
     fn parse_page(&self, image: &RgbImage, options: &Self::Options) -> Result<PageDocument, Error> {
         let raw = self.generate(std::slice::from_ref(image), &options.generation)?;
-        Ok(page_from_raw(raw, options))
+        Ok(page_from_raw(raw, options).with_size(image.width(), image.height()))
     }
 
     fn parse_document(
@@ -50,7 +50,11 @@ impl PageParser for UnlimitedOcr {
         }
         let generation = document_generation(&options.generation, images.len());
         let raw = self.generate(images, &generation)?;
-        document_from_raw(raw, images.len(), options)
+        let mut document = document_from_raw(raw, images.len(), options)?;
+        for (page, image) in document.pages.iter_mut().zip(images) {
+            (page.width, page.height) = image.dimensions();
+        }
+        Ok(document)
     }
 }
 
@@ -191,14 +195,8 @@ mod tests {
             .replacen("<PAGE>", "< page 1 >", 1)
             .replace("<PAGE>", "</PAGE2>");
         let variant = document_from_raw(variant, 3, &options).unwrap();
-        assert_eq!(
-            variant.pages[0].to_json(100, 100),
-            document.pages[0].to_json(100, 100)
-        );
-        assert_eq!(
-            variant.pages[1].to_json(100, 100),
-            document.pages[1].to_json(100, 100)
-        );
+        assert_eq!(variant.pages[0].to_json(), document.pages[0].to_json());
+        assert_eq!(variant.pages[1].to_json(), document.pages[1].to_json());
         assert_eq!(variant.pages[2].diagnostics.len(), 1);
     }
 }

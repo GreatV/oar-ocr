@@ -104,9 +104,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|path| {
             load_image(path).map_err(|error| format!("Failed to read {}: {error}", path.display()))
         })
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
     let start = Instant::now();
-    let pages = ocr.predict(images)?;
+    let pages = ocr.predict(&images)?;
     info!("Read {} pages in {:.0?}", pages.len(), start.elapsed());
     for (path, page) in args.images.iter().zip(pages) {
         info!(

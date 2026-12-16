@@ -75,7 +75,8 @@ fn range(coords: [f32; 4]) -> (f32, f32) {
         })
 }
 
-fn score(q: &Quad, prob: &[f32], w: usize, h: usize) -> f64 {
+/// The mean probability under `cv2.fillPoly` of the quadrilateral with truncated vertices, as PaddleX `box_score_fast` computes it.
+pub(super) fn score(q: &Quad, prob: &[f32], w: usize, h: usize) -> f64 {
     let bound = |coords, n: usize| {
         let (lo, hi) = range(coords);
         let last = (n - 1) as f32;

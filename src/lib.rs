@@ -56,7 +56,7 @@
 //!
 //! // Process images
 //! let image = load_image(Path::new("document.jpg"))?;
-//! let results = ocr.predict(vec![image])?;
+//! let results = ocr.predict(&[image])?;
 //!
 //! for result in results {
 //!     for region in result.text_regions {
@@ -90,7 +90,7 @@
 //!     .build()?;
 //!
 //! // Analyze document structure
-//! let result = structure.predict("document.jpg")?;
+//! let result = structure.predict_path("document.jpg")?;
 //!
 //! println!("Layout elements: {}", result.layout_elements.len());
 //! println!("Tables: {}", result.tables.len());

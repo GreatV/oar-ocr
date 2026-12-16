@@ -74,6 +74,6 @@ impl PageParser for LightOnOcr3 {
             },
         };
         document.raw_output = Some(raw);
-        Ok(document)
+        Ok(document.with_size(image.width(), image.height()))
     }
 }

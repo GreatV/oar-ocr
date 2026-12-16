@@ -95,6 +95,9 @@ pub(crate) struct Ocr {
     pub(crate) size: OcrSize,
     #[command(flatten)]
     pub(crate) models: ClassicModels,
+    /// Detect text on overlapping 960-pixel tiles of the resized page, which bounds detector memory on large pages but is slower on CPU
+    #[arg(long, conflicts_with_all = ["preset", "det", "rec", "dict"])]
+    pub(crate) tile_detection: bool,
     #[arg(long, value_enum, default_value = "text")]
     pub(crate) format: OcrFormat,
     #[arg(required = true, value_name = "INPUTS", num_args = 1..)]
@@ -135,6 +138,9 @@ pub(crate) struct Structure {
     pub(crate) model_dir: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) models: ClassicModels,
+    /// Detect text on overlapping 960-pixel tiles of the resized page, which bounds detector memory on large pages but is slower on CPU
+    #[arg(long, conflicts_with = "preset")]
+    pub(crate) tile_detection: bool,
     #[arg(long, value_enum, default_value = "markdown")]
     pub(crate) format: PageFormat,
     #[arg(required = true, value_name = "INPUTS", num_args = 1..)]
@@ -244,6 +250,9 @@ pub(crate) struct Parse {
     /// Decoder weight quantization
     #[arg(long, value_enum, default_value = "none")]
     pub(crate) quantization: Quantization,
+    /// KV cache storage for supported single-sequence Metal decoders
+    #[arg(long, default_value = "none", value_name = "none|q8")]
+    pub(crate) kv_cache_quantization: oar_ocr_vl::KvCacheQuantization,
     /// Maximum generated tokens per page or region
     #[arg(long, value_parser = positive)]
     pub(crate) max_tokens: Option<usize>,
@@ -251,7 +260,7 @@ pub(crate) struct Parse {
     #[arg(long, value_parser = positive)]
     pub(crate) region_batch_size: Option<usize>,
     /// Print supported model IDs without loading models
-    #[arg(long, conflicts_with_all = ["model", "images", "model_dir", "layout_dir", "max_tokens", "region_batch_size", "quantization", "dtype"])]
+    #[arg(long, conflicts_with_all = ["model", "images", "model_dir", "layout_dir", "source", "max_tokens", "region_batch_size", "quantization", "kv_cache_quantization", "dtype"])]
     pub(crate) list_models: bool,
     #[arg(long, value_enum, default_value = "markdown")]
     pub(crate) format: PageFormat,
@@ -366,10 +375,38 @@ mod tests {
             assert_eq!(Quantization::from(parse.quantization), expected);
         }
         assert!(Cli::try_parse_from(["oar", "parse", "page.png", "--quantization", "q3"]).is_err());
+        let cli = Cli::try_parse_from([
+            "oar",
+            "parse",
+            "page.png",
+            "--quantization",
+            "q4",
+            "--kv-cache-quantization",
+            "q8",
+        ])
+        .unwrap();
+        let Command::Parse(parse) = cli.command else {
+            unreachable!()
+        };
+        assert_eq!(
+            parse.kv_cache_quantization,
+            oar_ocr_vl::KvCacheQuantization::Q8
+        );
+        assert_eq!(Quantization::from(parse.quantization), Quantization::Q4);
         assert!(
-            Cli::try_parse_from(["oar", "parse", "--list-models", "--quantization", "none"])
+            Cli::try_parse_from(["oar", "parse", "page.png", "--kv-cache-quantization", "q4"])
                 .is_err()
         );
+        for (flag, value) in [
+            ("--quantization", "none"),
+            ("--kv-cache-quantization", "q8"),
+            ("--source", "huggingface"),
+        ] {
+            let error = Cli::try_parse_from(["oar", "parse", "--list-models", flag, value])
+                .err()
+                .expect("listing must be offline");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
     }
 
     #[test]
