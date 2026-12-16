@@ -81,6 +81,7 @@ Choose a full-page parser or pair a layout detector with a region recognizer. Se
 |---|---:|---|
 | [PaddleOCR-VL v1 / 1.5 / 1.6 / 1.8](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#paddleocr-vl) | 0.9B | Text, tables, formulas, and charts. Spotting and seals from 1.5. |
 | [PP-DocLayoutV2/V3/V4](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#pp-doclayout) | 54M / 33M / 34M | Layout and reading order. V4 adds quadrilaterals and deformation. |
+| [OpenOCRv2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#openocrv2) | 9.4M + 22M / 36.7M | Text contours and line recognition with CTC or autoregressive decoding. |
 | [GLM-OCR](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#glm-ocr) | 0.9B | Layout-guided text, table, and formula recognition. |
 | [HunyuanOCR 1.0 / 1.5](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#hunyuanocr) | 1B | Prompt-driven parsing and spotting. Optional DFlash in 1.5. |
 | [Granite Docling v2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#granite-docling-v2) | 2B | Native DocLang XML with locations and picture descriptions. |

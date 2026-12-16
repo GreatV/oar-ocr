@@ -12,6 +12,7 @@ use super::{
     RecognitionPreprocessing, SecondaryRouting, TextPostprocessing,
 };
 use crate::models::classification::ThaiNineModel;
+use crate::oarocr::ocr::{DetectionInfo, PageBoxes};
 use crate::oarocr::{TextRegion, processors::scripts::is_junk, processors::thai as text};
 use crate::{
     core::OCRError,
@@ -46,6 +47,7 @@ struct WordPositions {
 }
 #[derive(Clone, Default)]
 struct Reading {
+    source: Option<usize>,
     available: bool,
     positions: Option<WordPositions>,
     text: String,
@@ -55,6 +57,12 @@ struct Reading {
     /// Read from a region the detector scored under its threshold.
     faint: bool,
 }
+pub(super) struct FinishedPage {
+    pub(super) text_regions: Vec<TextRegion>,
+    pub(super) rows: Vec<usize>,
+    pub(super) detection_scores: Vec<Option<f32>>,
+}
+
 pub(super) struct PageRead {
     polygons: Vec<BoundingBox>,
     boxes: Vec<Quad>,
@@ -89,7 +97,7 @@ impl OAROCR {
             .map(|c| Arc::new(imageops::rotate270(c)))
             .chain(crops.iter().map(|c| Arc::new(imageops::rotate90(c))))
             .collect();
-        let r = self.recognize(&turned, &self.pipeline.text_recognition_adapter)?;
+        let r = self.recognize_primary(&turned)?;
         let score = |rs: &[Reading]| rs.iter().map(|r| r.confidence).sum::<f64>();
         Ok(if score(&r[..crops.len()]) > score(&r[crops.len()..]) {
             270
@@ -124,7 +132,7 @@ impl OAROCR {
             })
             .collect::<Result<_, _>>()?;
         let score: f64 = self
-            .recognize(&crops, &self.pipeline.text_recognition_adapter)?
+            .recognize_primary(&crops)?
             .iter()
             .map(|r| r.confidence)
             .sum();
@@ -137,19 +145,28 @@ impl OAROCR {
         boxes: Vec<BoundingBox>,
     ) -> Result<PageRead, OCRError> {
         Ok(self
-            .read_batch(&[(img, boxes)])?
+            .read_batch(&[(
+                img,
+                PageBoxes {
+                    lines: boxes,
+                    ..Default::default()
+                },
+            )])?
             .pop()
             .expect("one input page"))
     }
     pub(super) fn read_working_page(
         &self,
         original: &Arc<RgbImage>,
-        initial: Vec<BoundingBox>,
-        mut faint: Vec<BoundingBox>,
-    ) -> Result<(Vec<TextRegion>, Vec<usize>, u16), OCRError> {
+        initial: PageBoxes,
+    ) -> Result<(FinishedPage, u16), OCRError> {
         let mut img = original.clone();
         let (width, height) = img.dimensions();
-        let mut boxes = initial;
+        let PageBoxes {
+            lines: mut boxes,
+            mut metadata,
+            mut faint,
+        } = initial;
         let quads = |boxes: &[BoundingBox]| boxes.iter().map(pool::quad).collect::<Vec<_>>();
         let vote = self.stages.page_orientation == PageOrientation::RecognitionVote;
         let mut rotation = if vote {
@@ -166,7 +183,11 @@ impl OAROCR {
                 forward = [0., 1., 0., -1., 0., (width - 1) as f64, 0., 0., 1.];
                 img = Arc::new(imageops::rotate270(img.as_ref()));
             }
-            boxes = self.detect_text_boxes(&img)?;
+            PageBoxes {
+                lines: boxes,
+                metadata,
+                ..
+            } = self.detect_text_boxes(&img)?;
             // Faint candidates belong to the image they were detected in.
             faint.clear();
         }
@@ -175,11 +196,13 @@ impl OAROCR {
         {
             let turned = Arc::new(imageops::rotate270(img.as_ref()));
             let turned_boxes = self.detect_text_boxes(&turned)?;
-            if lines::long_lines(&quads(&turned_boxes)) > 2 * lines::long_lines(&quads(&boxes)) + 5
+            if lines::long_lines(&quads(&turned_boxes.lines))
+                > 2 * lines::long_lines(&quads(&boxes)) + 5
             {
                 forward = [0., 1., 0., -1., 0., (width - 1) as f64, 0., 0., 1.];
                 img = turned;
-                boxes = turned_boxes;
+                boxes = turned_boxes.lines;
+                metadata = turned_boxes.metadata;
                 faint.clear();
                 rotation = 270;
             }
@@ -193,10 +216,15 @@ impl OAROCR {
             let (upright, m) = geometry::deskew(&img, skew);
             img = Arc::new(upright);
             forward = geometry::compose(m, forward);
-            boxes = self.detect_text_boxes(&img)?;
+            PageBoxes {
+                lines: boxes,
+                metadata,
+                ..
+            } = self.detect_text_boxes(&img)?;
             faint.clear();
         }
         if self.stages.split_column_gutters {
+            metadata.clear();
             boxes = lines::split_gutters(&img, &quads(&boxes))
                 .iter()
                 .map(as_bbox)
@@ -235,19 +263,21 @@ impl OAROCR {
             );
             img = Arc::new(imageops::rotate180(img.as_ref()));
             rotation = 180;
-            page = self.read_page(&img, self.detect_text_boxes(&img)?)?;
+            let detected = self.detect_text_boxes(&img)?;
+            metadata = detected.metadata;
+            page = self.read_page(&img, detected.lines)?;
         }
         let back = crate::processors::raster::scalar::invert_homography(&forward)
             .expect("page rotations are invertible");
-        let (regions, rows) = self.finish_page(&img, page, &back)?;
-        Ok((regions, rows, rotation))
+        Ok((self.finish_page(&img, page, &back, &metadata)?, rotation))
     }
     pub(super) fn finish_page(
         &self,
         img: &RgbImage,
         mut page: PageRead,
         back: &Transform,
-    ) -> Result<(Vec<TextRegion>, Vec<usize>), OCRError> {
+        metadata: &[DetectionInfo],
+    ) -> Result<FinishedPage, OCRError> {
         let rules = self.stages.text_postprocessing;
         let thai = matches!(
             rules,
@@ -277,6 +307,7 @@ impl OAROCR {
         let drop_junk = self.pipeline.scripts.is_some();
         let mut regions = Vec::new();
         let mut row_ids = Vec::new();
+        let mut detection_scores = Vec::new();
         for (row, ids) in page.rows.into_iter().enumerate() {
             for i in ids {
                 if frag[i] {
@@ -320,6 +351,11 @@ impl OAROCR {
                     map_polygon(polygon, back)
                 };
                 let mut region = r.region(bbox, value);
+                let detection = r.source.and_then(|id| metadata.get(id));
+                if let Some(contour) = detection.and_then(|d| d.polygon.as_ref()) {
+                    region.dt_poly = Some(map_polygon(contour, back));
+                }
+                detection_scores.push(detection.map(|d| d.score));
                 if r.available && self.return_word_box {
                     region.word_boxes = if let Some(pos) = &r.positions {
                         let words = if !pos.columns.is_empty() && pos.steps > 0 {
@@ -352,7 +388,11 @@ impl OAROCR {
                 });
             }
         }
-        Ok((regions, row_ids))
+        Ok(FinishedPage {
+            text_regions: regions,
+            rows: row_ids,
+            detection_scores,
+        })
     }
 }
 

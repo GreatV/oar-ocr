@@ -6,11 +6,11 @@
 //! under `model.encoder.encoder.*`, which is the name used here.
 
 use super::config::PpDocLayoutConfig;
-use super::dw_conv2d::FastConv2d;
 use super::err::{InferenceResult, infer_err};
 use super::layers::{Activation, ConvNormLayer};
 use super::layers::{FeedForward, SelfAttention};
 use super::mask_head::MaskFeatureHead;
+use crate::backbones::hgnetv2::FastConv2d;
 use crate::error::Error;
 use candle_core::{DType, Device, Tensor};
 use candle_nn::{Conv2d, LayerNorm, Module, VarBuilder, layer_norm};

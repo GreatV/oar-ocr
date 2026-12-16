@@ -10,6 +10,7 @@ Each family links to its checkpoint IDs, prompts, generation options, and weight
 |---|---:|---|
 | [PaddleOCR-VL v1 / 1.5 / 1.6 / 1.8](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#paddleocr-vl) | 0.9B | Text, tables, formulas, and charts. Spotting and seals from 1.5. |
 | [PP-DocLayoutV2/V3/V4](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#pp-doclayout) | 54M / 33M / 34M | Layout and reading order. V4 adds quadrilaterals and deformation. |
+| [OpenOCRv2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#openocrv2) | 9.4M + 22M / 36.7M | Text contours and line recognition with CTC or autoregressive decoding. |
 | [GLM-OCR](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#glm-ocr) | 0.9B | Layout-guided text, table, and formula recognition. |
 | [HunyuanOCR 1.0 / 1.5](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#hunyuanocr) | 1B | Prompt-driven parsing and spotting. Optional DFlash in 1.5. |
 | [Granite Docling v2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#granite-docling-v2) | 2B | Native DocLang XML with locations and picture descriptions. |
@@ -55,7 +56,7 @@ CUDA builds target the oldest GPU reported by `nvidia-smi`. Set the build target
 
 Select the compute dtype with `RuntimeConfig::with_dtype`. F16 gave the best measured throughput on Apple Silicon. Eager attention computes softmax in F32. On models with CUDA graphs, `with_cuda_graphs(false)` selects eager decoding.
 
-`AnyPageParserLoadOptions` and `AnyPageParserPretrainedOptions` forward `with_dtype`, `with_quantization` and `with_kv_cache_quantization` to the model's `RuntimeConfig`. `KvCacheQuantization::Q8` stores decoder keys and values in eight bits for single-sequence Metal decoding in TeleOCR, MinerU2.5, WeVisDoc, jina-ocr-v1 and Granite Docling. Leave it at `None` on other devices and for models that require an unquantized cache.
+`AnyPageParserLoadOptions` and `AnyPageParserPretrainedOptions` forward `with_dtype`, `with_quantization` and `with_kv_cache_quantization` to the model's `RuntimeConfig`. `KvCacheQuantization::Q8` stores decoder keys and values in eight bits for single-sequence Metal decoding in TeleOCR, MinerU2.5, WeVisDoc, jina-ocr-v1 and Granite Docling. Leave it at `None` on other devices and for models such as OpenOCRv2 that require an unquantized cache.
 
 ## Quick Start
 
@@ -99,7 +100,7 @@ let parser = AnyPageParser::from_dir_with_options(
 )?;
 ```
 
-The layout checkpoint's `model_type` selects V2, V3 or V4. With pretrained loading, `with_layout` overrides the layout repository and `with_layout_dir` selects local weights. Both loaders accept model options through `with_glm_options`, `with_jina_options` and `with_granite_docling_options`.
+The layout checkpoint's `model_type` selects V2, V3 or V4. With pretrained loading, `with_layout` overrides the layout repository and `with_layout_dir` selects local weights. Both loaders accept model options through `with_glm_options`, `with_jina_options`, `with_granite_docling_options` and `with_openocrv2_options`.
 
 ModelScope defaults to `master`. Select Hugging Face (`main`) with `with_source(DownloadSource::HuggingFace)` or pin a revision with `with_revision`. The loader resolves revisions to commits, verifies published SHA-256 hashes (LFS files on Hugging Face), and atomically publishes each snapshot under `$OAR_HOME/models/<org>/<name>/<commit>`. A cached immutable commit needs no network listing.
 
@@ -151,6 +152,7 @@ cargo run --release --features cuda -p oar-ocr-vl --example <name> -- ...
 |---|---|
 | `doc_parser` | Pair layout with PaddleOCR-VL, GLM-OCR, TeleOCR, jina, WeVisDoc or VenusOCR using `--model-name`, `--model-dir` and `--layout-dir`. Use `--use-layout-deform` for V4 crop rectification. |
 | `paddleocr_vl` | Run a crop task such as `--task ocr` or `table`. Versions 1.5 onward also accept `spotting` and `seal`. |
+| `openocrv2` | Read pages with polygons and confidence scores. Pass `--ar` for autoregressive recognition or `--lines` for pre-cropped lines. |
 | `glmocr`, `hunyuanocr` | Pass a task instruction with `--prompt`. HunyuanOCR 1.5 accepts `--dflash-dir`. |
 | `granite_docling` | Generate native XML or select content with `--prompt '<doclang> [<table>]'`. |
 | `ovisocr2`, `xiaomi_ocr` | Transcribe one or more pages. OvisOCR2's `--keep-image-tags` retains visual references. For OvisOCR3 use `oar parse --model ATH-MaaS/OvisOCR3`. |
