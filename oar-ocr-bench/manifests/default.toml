@@ -130,3 +130,19 @@ kind = "vl"
 model = "XingChen-AGI/TeleOCR"
 model_path = "models/XingChen-AGI/TeleOCR"
 layout_path = "models/PaddlePaddle/PP-DocLayoutV3_safetensors"
+
+[[cases]]
+name = "openocrv2-ctc"
+kind = "vl"
+model = "Yesianrohn/OpenOCRv2"
+model_path = "models/Yesianrohn/OpenOCRv2"
+[cases.options]
+recognizer = "ctc"
+
+[[cases]]
+name = "openocrv2-ar"
+kind = "vl"
+model = "Yesianrohn/OpenOCRv2"
+model_path = "models/Yesianrohn/OpenOCRv2"
+[cases.options]
+recognizer = "ar"

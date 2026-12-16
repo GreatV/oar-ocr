@@ -33,7 +33,7 @@
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let ocr = IndraOcrBuilder::new("models/datalab-to/indra-ocr").build()?;
-//! let page = ocr.predict(vec![load_image("page.png")?])?.remove(0);
+//! let page = ocr.predict(&[load_image("page.png")?])?.remove(0);
 //! println!("{}", page.markdown);
 //! for line in &page.lines {
 //!     println!("{:?} {}", line.bbox, line.text);
@@ -546,7 +546,7 @@ impl IndraOcr {
     /// image is an [`OCRError::InvalidInput`].
     /// With multiple workers, pages are assigned as engines become free;
     /// results (or the first page error) are returned in input order.
-    pub fn predict(&self, images: Vec<RgbImage>) -> Result<Vec<IndraPage>, OCRError> {
+    pub fn predict(&self, images: &[RgbImage]) -> Result<Vec<IndraPage>, OCRError> {
         if let Some(i) = images
             .iter()
             .position(|im| im.width() == 0 || im.height() == 0)
@@ -1550,7 +1550,7 @@ mod tests {
             .ort_session(cpu.clone().with_intra_threads(1).with_inter_threads(1))
             .build()
             .unwrap();
-        let expected = serial.predict(images.clone()).unwrap();
+        let expected = serial.predict(&images).unwrap();
         drop(serial);
         let parallel = IndraOcrBuilder::new(&dir)
             .workers(3)
@@ -1558,7 +1558,7 @@ mod tests {
             .build()
             .unwrap();
         for _ in 0..2 {
-            let actual = parallel.predict(images.clone()).unwrap();
+            let actual = parallel.predict(&images).unwrap();
             // Serialize all public fields, including lines and confidences;
             // the shared export additionally checks the private table HTML.
             assert_eq!(

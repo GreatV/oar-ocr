@@ -171,16 +171,13 @@ pub fn parse_device_config(
             ane_only: None,
             subgraphs: Some(false),
         };
-        let coreml_config = OrtCoreMLConfig {
-            compute_units: Some(compute_units),
-            model_format: Some(model_format),
-            static_input_shapes: Some(kind == "coreml-static"),
-            specialization_strategy: Some(OrtCoreMLSpecializationStrategy::FastPrediction),
-            allow_low_precision_accumulation_on_gpu: Some(true),
-            profile_compute_plan: None,
-            model_cache_dir: None,
-        }
-        .with_persistent_model_cache();
+        let coreml_config = OrtCoreMLConfig::default()
+            .with_compute_units(compute_units)
+            .with_model_format(model_format)
+            .with_static_input_shapes(kind == "coreml-static")
+            .with_specialization_strategy(OrtCoreMLSpecializationStrategy::FastPrediction)
+            .with_allow_low_precision_accumulation_on_gpu(true)
+            .with_persistent_model_cache();
         return Ok(Some(
             OrtSessionConfig::new()
                 .with_execution_providers(vec![provider])

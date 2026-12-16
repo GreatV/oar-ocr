@@ -67,7 +67,7 @@ impl PageParser for YoutuParsingOmni {
                 ),
             });
         }
-        Ok(document)
+        Ok(document.with_size(image.width(), image.height()))
     }
 }
 

@@ -33,16 +33,16 @@ Install with `cargo add oar-ocr` for ONNX Runtime binaries and SIMD, or `cargo a
 ```rust
 use oar_ocr::prelude::*;
 let ocr = OAROCRBuilder::pp_ocrv6(PpOcrV6Size::Small).build()?;
-let pages = ocr.predict(vec![load_image("page.png")?])?;
+let pages = ocr.predict(&[load_image("page.png")?])?;
 println!("{}", pages[0].concatenated_text("\n"));
 ```
 
-Choose `Tiny` for the fastest pair, reduced dictionary, and 0.4 box threshold, or `Small` or `Medium` for the larger dictionary and 0.45 threshold. Seal detection and explicit detection settings can override the preset.
+Choose `Tiny` for the fastest pair and its reduced dictionary, or `Small` or `Medium` for the larger dictionary. The preset uses the detection parameters of the PaddleOCR general OCR pipeline for every size. Seal detection and explicit detection settings can override the preset.
 
 ```rust
 use oar_ocr::prelude::*;
 let structure = OARStructureBuilder::pp_structurev3().build()?;
-println!("{}", structure.predict("page.png")?.to_markdown());
+println!("{}", structure.predict_path("page.png")?.to_markdown());
 ```
 
 For vision-language parsing, install `cargo add oar-ocr-vl --features auto-download`. Select a checkpoint by its model ID on CPU, CUDA, or Metal.
@@ -57,7 +57,7 @@ let page = parser.parse_page(&load_image("page.png")?, &Default::default())?;
 println!("{}", page.markdown.as_deref().unwrap_or_default());
 ```
 
-Both pipelines provide `to_json(width, height)`. Use `page.to_doclang()` on a VL page or `result.to_doclang(width, height)` on a classic structure result.
+Both pipelines provide `to_json()` and `to_doclang()` on their page results.
 
 ## Supported Models
 
@@ -81,6 +81,7 @@ Choose a full-page parser or pair a layout detector with a region recognizer. Se
 |---|---:|---|
 | [PaddleOCR-VL v1 / 1.5 / 1.6 / 1.8](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#paddleocr-vl) | 0.9B | Text, tables, formulas, and charts. Spotting and seals from 1.5. |
 | [PP-DocLayoutV2/V3/V4](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#pp-doclayout) | 54M / 33M / 34M | Layout and reading order. V4 adds quadrilaterals and deformation. |
+| [OpenOCRv2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#openocrv2) | 9.4M + 22M / 36.7M | Text contours and line recognition with CTC or autoregressive decoding. |
 | [GLM-OCR](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#glm-ocr) | 0.9B | Layout-guided text, table, and formula recognition. |
 | [HunyuanOCR 1.0 / 1.5](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#hunyuanocr) | 1B | Prompt-driven parsing and spotting. Optional DFlash in 1.5. |
 | [Granite Docling v2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#granite-docling-v2) | 2B | Native DocLang XML with locations and picture descriptions. |
@@ -115,6 +116,7 @@ Choose a full-page parser or pair a layout detector with a region recognizer. Se
 - [Classic checkpoints and dictionaries](https://github.com/GreatV/oar-ocr/blob/main/docs/models.md) and [vision-language model reference](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md)
 - [Page JSON and DocLang XML](https://github.com/GreatV/oar-ocr/blob/main/docs/page-format.md)
 - [Cargo features](https://github.com/GreatV/oar-ocr/blob/main/docs/features.md) and [environment variables](https://github.com/GreatV/oar-ocr/blob/main/docs/environment-variables.md)
+- [Migrating from 0.11 to 0.12](https://github.com/GreatV/oar-ocr/blob/main/docs/migration.md)
 - [Benchmarking](https://github.com/GreatV/oar-ocr/blob/main/docs/benchmarking.md) and [FAQ](https://github.com/GreatV/oar-ocr/blob/main/docs/FAQ.md)
 - [Classic examples](https://github.com/GreatV/oar-ocr/tree/main/examples) and [vision-language examples](https://github.com/GreatV/oar-ocr/tree/main/oar-ocr-vl/examples)
 

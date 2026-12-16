@@ -9,7 +9,7 @@ use crate::core::config::OrtSessionConfig;
 use crate::core::{ModelSource, OCRError, OcrResult};
 use crate::models::detection::db::{
     DBModel, DBModelBuilder, DBPostprocessConfig, DBPreprocessConfig, DbGeometry,
-    DetectionPreprocessing,
+    DetectionPreprocessing, DetectionTiling,
 };
 use crate::processors::{BoundingBox, BoxType, LimitType, ScoreMode};
 
@@ -72,6 +72,48 @@ impl Default for TextDetectionConfig {
 }
 
 impl TextDetectionConfig {
+    /// Sets the pixel probability threshold.
+    pub fn with_score_threshold(mut self, score_threshold: f32) -> Self {
+        self.score_threshold = score_threshold;
+        self
+    }
+
+    /// Sets the box confidence threshold.
+    pub fn with_box_threshold(mut self, box_threshold: f32) -> Self {
+        self.box_threshold = box_threshold;
+        self
+    }
+
+    /// Sets the polygon unclip expansion ratio.
+    pub fn with_unclip_ratio(mut self, unclip_ratio: f32) -> Self {
+        self.unclip_ratio = unclip_ratio;
+        self
+    }
+
+    /// Sets the maximum number of candidate regions per image.
+    pub fn with_max_candidates(mut self, max_candidates: usize) -> Self {
+        self.max_candidates = max_candidates;
+        self
+    }
+
+    /// Sets the resize limit side length.
+    pub fn with_limit_side_len(mut self, limit_side_len: u32) -> Self {
+        self.limit_side_len = Some(limit_side_len);
+        self
+    }
+
+    /// Sets the resize limit type.
+    pub fn with_limit_type(mut self, limit_type: LimitType) -> Self {
+        self.limit_type = Some(limit_type);
+        self
+    }
+
+    /// Sets the maximum allowed side length.
+    pub fn with_max_side_len(mut self, max_side_len: u32) -> Self {
+        self.max_side_len = Some(max_side_len);
+        self
+    }
+
     pub fn validate(&self) -> OcrResult<()> {
         super::validate_unit_range("score_threshold", self.score_threshold)?;
         super::validate_unit_range("box_threshold", self.box_threshold)?;
@@ -99,6 +141,7 @@ pub struct TextDetectionPredictor {
     model: DBModel,
     preprocessing: DetectionPreprocessing,
     geometry: DbGeometry,
+    tiling: Option<DetectionTiling>,
     config: TextDetectionConfig,
 }
 
@@ -129,6 +172,7 @@ impl TextDetectionPredictor {
                 images,
                 self.preprocessing,
                 self.geometry,
+                self.tiling,
                 config.limit_side_len.unwrap_or(1280),
                 &geometry_config,
                 with_faint,
@@ -193,6 +237,7 @@ pub struct TextDetectionPredictorBuilder {
     ort_config: Option<OrtSessionConfig>,
     preprocessing: DetectionPreprocessing,
     geometry: DbGeometry,
+    tiling: Option<DetectionTiling>,
     text_type: Option<String>,
 }
 
@@ -203,6 +248,7 @@ impl TextDetectionPredictorBuilder {
             ort_config: None,
             preprocessing: DetectionPreprocessing::Standard,
             geometry: DbGeometry::Standard,
+            tiling: None,
             text_type: None,
         }
     }
@@ -247,6 +293,14 @@ impl TextDetectionPredictorBuilder {
         self
     }
 
+    /// Runs the detector on overlapping tiles of the resized input when its longer side exceeds the tile window.
+    ///
+    /// Off by default. [`build`](Self::build) fails when tiling cannot apply: with non-standard preprocessing, OpenCv or LineKernels geometry, or with a `Max` resize limit no larger than the window. See [`DetectionTiling`].
+    pub fn tiling(mut self, tiling: DetectionTiling) -> Self {
+        self.tiling = Some(tiling);
+        self
+    }
+
     /// Sets the text type (`"seal"` uses `736/Min` + polygon boxes; general uses `960/Max` + quads).
     pub fn text_type(mut self, text_type: impl Into<String>) -> Self {
         self.text_type = Some(text_type.into());
@@ -255,13 +309,30 @@ impl TextDetectionPredictorBuilder {
 
     pub fn build(self, model_source: impl Into<ModelSource>) -> OcrResult<TextDetectionPredictor> {
         self.config.validate()?;
-        let model_source = super::resolve_model_source(model_source.into())?;
-
+        if let Some(tiling) = &self.tiling {
+            tiling.validate()?;
+            if self.preprocessing != DetectionPreprocessing::Standard
+                || !matches!(self.geometry, DbGeometry::Standard | DbGeometry::DenseLines)
+            {
+                return Err(OCRError::ConfigError {
+                    message:
+                        "detection tiling needs standard preprocessing with standard or dense-line geometry"
+                            .to_string(),
+                });
+            }
+        }
         let is_seal = self
             .text_type
             .as_deref()
             .is_some_and(|t| t.eq_ignore_ascii_case("seal"));
 
+        if self.geometry == DbGeometry::DenseLines
+            && (is_seal || self.preprocessing != DetectionPreprocessing::Standard)
+        {
+            return Err(OCRError::ConfigError {
+                message: "dense-line recovery requires standard preprocessing and quadrilateral text boxes".to_string(),
+            });
+        }
         let mut preprocess_config = if is_seal {
             DBPreprocessConfig {
                 limit_side_len: Some(736),
@@ -287,6 +358,20 @@ impl TextDetectionPredictorBuilder {
         if let Some(max_limit) = self.config.max_side_len {
             preprocess_config.max_side_limit = Some(max_limit);
         }
+        if let Some(tiling) = &self.tiling
+            && preprocess_config.limit_type == Some(LimitType::Max)
+            && preprocess_config
+                .limit_side_len
+                .is_some_and(|limit| limit <= tiling.window)
+        {
+            return Err(OCRError::ConfigError {
+                message: format!(
+                    "detection tiling has no effect: the Max limit of {} keeps the detector input within the {}-pixel window; use LimitType::Min as the PP-OCRv6 presets do",
+                    preprocess_config.limit_side_len.unwrap_or_default(),
+                    tiling.window
+                ),
+            });
+        }
 
         let postprocess_config = DBPostprocessConfig {
             score_threshold: self.config.score_threshold,
@@ -302,6 +387,7 @@ impl TextDetectionPredictorBuilder {
             },
         };
 
+        let model_source = super::resolve_model_source(model_source.into())?;
         let mut model_builder = DBModelBuilder::new()
             .preprocess_config(preprocess_config)
             .postprocess_config(postprocess_config);
@@ -314,6 +400,7 @@ impl TextDetectionPredictorBuilder {
             model,
             preprocessing: self.preprocessing,
             geometry: self.geometry,
+            tiling: self.tiling,
             config: self.config,
         })
     }
@@ -322,5 +409,24 @@ impl TextDetectionPredictorBuilder {
 impl Default for TextDetectionPredictorBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiling_is_rejected_where_it_cannot_apply() {
+        let tiled = || TextDetectionPredictor::builder().tiling(DetectionTiling::default());
+        // The general default (960, Max) never lets the input exceed the window.
+        let no_effect = tiled().build("missing.onnx").unwrap_err();
+        assert!(no_effect.to_string().contains("no effect"), "{no_effect}");
+        let other_path = tiled()
+            .with_config(TextDetectionConfig::default().with_limit_type(LimitType::Min))
+            .preprocessing(DetectionPreprocessing::AreaLongSide)
+            .build("missing.onnx")
+            .unwrap_err();
+        assert!(other_path.to_string().contains("standard"), "{other_path}");
     }
 }

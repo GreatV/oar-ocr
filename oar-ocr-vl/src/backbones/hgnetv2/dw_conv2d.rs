@@ -1,4 +1,4 @@
-//! Convolution fast paths for the PP-DocLayout trunk.
+//! Convolution fast paths for HGNetV2 and its heads.
 //!
 //! Candle runs a grouped convolution as one im2col + GEMM per group, so a
 //! depthwise convolution over `C` channels costs `C` launches, and a 1x1
@@ -8,7 +8,7 @@
 //! On Metal, small regular F32 and F16 convolutions pack patches for the same GEMM.
 //! Other configurations use the wrapped convolution.
 
-use super::err::infer_err;
+use super::infer_err;
 use super::layers::Activation;
 use crate::error::Error;
 #[cfg(feature = "cuda")]
@@ -42,13 +42,13 @@ enum Path {
 
 /// A [`Conv2d`] with depthwise and 1x1 fast paths.
 #[derive(Debug, Clone)]
-pub(super) struct FastConv2d {
+pub(crate) struct FastConv2d {
     conv: Conv2d,
     path: Path,
 }
 
 impl FastConv2d {
-    pub(super) fn new(conv: Conv2d) -> std::result::Result<Self, Error> {
+    pub(crate) fn new(conv: Conv2d) -> std::result::Result<Self, Error> {
         let err = |e| infer_err("prepare fast convolution", e);
         let cfg = *conv.config();
         let (out_channels, in_per_group, kh, kw) = conv.weight().dims4().map_err(err)?;
@@ -95,7 +95,7 @@ impl FastConv2d {
     }
 
     /// The wrapped convolution.
-    pub(super) fn conv(&self) -> &Conv2d {
+    pub(crate) fn conv(&self) -> &Conv2d {
         &self.conv
     }
 }
@@ -106,7 +106,7 @@ impl Module for FastConv2d {
     }
 }
 impl FastConv2d {
-    pub(super) fn forward_with_act(&self, x: &Tensor, activation: Activation) -> Result<Tensor> {
+    pub(crate) fn forward_with_act(&self, x: &Tensor, activation: Activation) -> Result<Tensor> {
         let out = match &self.path {
             Path::Pointwise { weight, bias } if x.dtype() == weight.dtype() => {
                 let (batch, channels, height, width) = x.dims4()?;

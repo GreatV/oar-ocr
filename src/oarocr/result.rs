@@ -56,6 +56,8 @@ pub struct OAROCRPageWithRows {
     pub page: OAROCRResult,
     /// One row ID per text region, used by [`OAROCRResult::text_by_rows`].
     pub row_ids: Vec<usize>,
+    /// Detector confidence in text-region order. Synthetic or rerouted lines may lack a score.
+    pub detection_scores: Vec<Option<f32>>,
 }
 
 impl OAROCRResult {

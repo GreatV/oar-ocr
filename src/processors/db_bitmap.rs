@@ -1,4 +1,4 @@
-use crate::processors::contours::{Contour, find_contours};
+use crate::processors::contours::{BorderType, Contour, find_contours};
 use crate::processors::types::ScoreMode;
 use crate::processors::{BoundingBox, MinAreaRect, Point};
 use clipper2_rust::{
@@ -85,10 +85,10 @@ impl DBPostProcess {
         &self,
         pred: &ndarray::ArrayView2<f32>,
         bitmap: &GrayImage,
-        dest_width: u32,
-        dest_height: u32,
+        (dest_width, dest_height): (u32, u32),
         box_thresh: f32,
         unclip_ratio: f32,
+        recover_lines: bool,
     ) -> (Vec<BoundingBox>, Vec<f32>) {
         let height = bitmap.height() as usize;
         let width = bitmap.width() as usize;
@@ -117,9 +117,21 @@ impl DBPostProcess {
                 ScoreMode::Slow => self.box_score_slow(pred, &contour),
             };
 
-            if score < box_thresh {
-                continue;
-            }
+            let (mini_box, score) = if score < box_thresh {
+                if !recover_lines {
+                    continue;
+                }
+                let Some(trimmed) = self.trim_line_contour(bitmap, &contour, &mini_box) else {
+                    continue;
+                };
+                let score = self.box_score_fast(pred, &trimmed);
+                if score < box_thresh {
+                    continue;
+                }
+                (trimmed, score)
+            } else {
+                (mini_box, score)
+            };
 
             let expanded = self
                 .expand_axis_quad(&mini_box, unclip_ratio, width_scale, height_scale)
@@ -147,6 +159,40 @@ impl DBPostProcess {
         }
 
         (boxes, scores)
+    }
+
+    // Thin vertical protrusions can stretch a line's rectangle into the whitespace
+    // between rows. Keep only contour points on horizontal runs of at least five
+    // foreground pixels. The shared bitmap and all accepted boxes stay intact.
+    fn trim_line_contour(
+        &self,
+        bitmap: &GrayImage,
+        contour: &Contour,
+        original: &BoundingBox,
+    ) -> Option<BoundingBox> {
+        if contour.border_type != BorderType::Outer || original.width() < 5.0 * original.height() {
+            return None;
+        }
+        let width = bitmap.width() as usize;
+        let mut points = Vec::new();
+        for &[x, y] in &contour.points {
+            let start = y as usize * width;
+            let row = &bitmap.as_raw()[start..start + width];
+            let x = x as usize;
+            // Each five-pixel window in this slice includes x, even at a page edge.
+            let neighborhood = &row[x.saturating_sub(4)..(x + 5).min(width)];
+            if neighborhood.windows(5).any(|run| !run.contains(&0)) {
+                points.push(Point::new(x as f32, y as f32));
+            }
+        }
+        if points.len() == contour.points.len() {
+            return None;
+        }
+        let (quad, side) = self.get_mini_boxes_from_points(&points)?;
+        let trimmed = BoundingBox::new(quad);
+        // Avoid promoting thin dotted leaders or fragments of the original line.
+        (side >= self.min_size.max(5.0) && trimmed.width() >= 0.9 * original.width())
+            .then_some(trimmed)
     }
 
     /// For an axis-aligned rectangle the extrema of Clipper's rounded joins
@@ -427,6 +473,8 @@ impl DBPostProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::processors::ImageScaleInfo;
+    use ndarray::{Array4, s};
 
     #[test]
     fn analytic_quads_match_clipper_at_page_resolution() {
@@ -521,5 +569,28 @@ mod tests {
 
         let simplified = DBPostProcess::simplify_chain_points(&points);
         assert_eq!(simplified.len(), 4);
+    }
+
+    #[test]
+    fn retries_only_rejected_lines_and_keeps_the_score_threshold() {
+        let post = DBPostProcess::new(None, None, None, None, None, None, None);
+        let mut map = Array4::<f32>::zeros((1, 1, 104, 112));
+        // A clean line, a line with a one-pixel tail, and a weak line with the same tail.
+        map.slice_mut(s![0, 0, 8..14, 8..104]).fill(0.95);
+        for (y, confidence) in [(30usize, 0.95), (55, 0.45)] {
+            map.slice_mut(s![0, 0, y..y + 6, 8..104]).fill(confidence);
+            map.slice_mut(s![0, 0, y + 6..y + 14, 12]).fill(confidence);
+        }
+        map.slice_mut(s![0, 0, 81..85, 8..104]).fill(0.95);
+        map.slice_mut(s![0, 0, 85..94, 12]).fill(0.95);
+        let shapes = [ImageScaleInfo::new(104., 112., 1., 1.)];
+        let (base, scores) = post.apply_view(map.view(), &shapes, None, false);
+        let (recovered, new_scores) = post.apply_view(map.view(), &shapes, None, true);
+        assert_eq!(base[0].len(), 1);
+        assert_eq!(recovered[0].len(), 2);
+        assert_eq!(base[0][0].aabb(), recovered[0][0].aabb());
+        assert_eq!(scores[0][0], new_scores[0][0]);
+        assert!((recovered[0][1].center().y - 32.5).abs() < 1.);
+        assert!(new_scores[0][1] >= post.box_thresh);
     }
 }

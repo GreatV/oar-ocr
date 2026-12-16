@@ -25,6 +25,8 @@ pub(crate) struct Options {
     pub(crate) cpu_threads: Option<usize>,
     pub(crate) region_batch_size: Option<usize>,
     pub(crate) max_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) recognizer: Option<oar_ocr_vl::OpenOcrV2Recognizer>,
     pub(crate) gpu_memory_budget: Option<usize>,
 }
 
@@ -37,6 +39,7 @@ impl Options {
             batch_size: Some(self.batch_size.or(other.batch_size).unwrap_or(1)),
             cpu_threads: Some(self.cpu_threads.or(other.cpu_threads).unwrap_or(4)),
             region_batch_size: self.region_batch_size.or(other.region_batch_size),
+            recognizer: self.recognizer.or(other.recognizer),
             max_tokens: match kind {
                 Kind::Vl => self.max_tokens.or(other.max_tokens),
                 _ => self.max_tokens,
@@ -231,6 +234,13 @@ impl Case {
             self.kind == Kind::Vl || self.model.is_none(),
             "{name}: model applies only to VL cases"
         );
+        ensure!(
+            self.options.recognizer.is_none()
+                || (self.kind == Kind::Vl
+                    && self.model.as_deref()
+                        == Some(oar_ocr_vl::AnyPageParserModel::OpenOcrV2.as_str())),
+            "{name}: options.recognizer requires Yesianrohn/OpenOCRv2"
+        );
         let m = &self.models;
         match self.kind {
             Kind::Ocr => ensure!(
@@ -279,6 +289,27 @@ pub(crate) fn model_source(root: &Path, value: &str) -> std::path::PathBuf {
 mod tests {
     use super::*;
     const SAMPLE: &str = "[inputs]\nimages=['page.png']\n[defaults]\nwarmup=2\n[defaults.options]\ncpu_threads=2\n[[cases]]\nname='tiny'\nkind='ocr'\n[cases.models]\ndetector='det.onnx'\nrecognizer='rec.onnx'\ndictionary='dict.txt'\n";
+
+    #[test]
+    fn openocrv2_cases_select_distinct_checkpoints() {
+        let cases = Manifest::parse(include_str!("../manifests/default.toml"), Some("cpu"), None)
+            .unwrap()
+            .cases;
+        let variants: Vec<_> = cases
+            .iter()
+            .filter_map(|case| case.options.recognizer)
+            .collect();
+        use oar_ocr_vl::OpenOcrV2Recognizer::{Ar, Ctc};
+        assert_eq!(variants, [Ctc, Ar]);
+        assert!(
+            Manifest::parse(
+                &format!("{SAMPLE}\n[cases.options]\nrecognizer='ar'"),
+                None,
+                None
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn parses_defaults_and_overrides() {

@@ -20,6 +20,7 @@ use crate::minicpm_ocr::MiniCpmOcr;
 use crate::monkeyocrv2::{MonkeyOcrV2, MonkeyOcrV2ParseOptions};
 use crate::nemotron_parse::NemotronParse;
 use crate::ocria::{Ocria, OcriaParseOptions};
+use crate::openocrv2::OpenOcrV2;
 use crate::ovisocr2::{OvisOcr2, OvisOcr2ParseOptions};
 use crate::ovisocr3::{OvisOcr3, OvisOcr3ParseOptions};
 use crate::oxr::Oxr;
@@ -177,6 +178,8 @@ pub enum AnyPageParserModel {
     PaddleOcrVl1_8,
     /// ibm-granite/granite-docling-v2-2b.
     GraniteDoclingV2_2B,
+    /// Yesianrohn/OpenOCRv2 with CTC (default) or autoregressive line recognition.
+    OpenOcrV2,
 }
 
 /// Metadata for explicit Hub IDs. Pinned file sets apply only to the publisher's revision.
@@ -233,6 +236,8 @@ model_specs! {
         pinned = Some(("a9357989091e4d70310d6fb29de5527b9febe825", crate::nemotron_parse::INFERENCE_FILES));
     Ocria => "llamaindex/OCRia-1",
         pinned = Some(("489f5fa8f63858545368b9aff44256bbea6e46bc", crate::ocria::INFERENCE_FILES));
+    OpenOcrV2 => "Yesianrohn/OpenOCRv2",
+        pinned = Some((crate::openocrv2::RELEASE, crate::openocrv2::INFERENCE_FILES));
     OvisOcr2 => "ATH-MaaS/OvisOCR2";
     OvisOcr3 => "ATH-MaaS/OvisOCR3";
     Oxr => "SoMarkAI/OXR-1.0", layout = true, huggingface_only = true;
@@ -333,6 +338,8 @@ impl FromStr for AnyPageParserModel {
 pub struct AnyPageParserLoadOptions {
     /// Decoder weight storage policy.
     pub quantization: crate::Quantization,
+    /// Decoder KV cache storage policy.
+    pub kv_cache_quantization: crate::KvCacheQuantization,
     /// PP-DocLayout checkpoint directory used by the layout-composed models.
     pub layout_dir: Option<PathBuf>,
     /// Granite Docling acceleration options.
@@ -341,6 +348,8 @@ pub struct AnyPageParserLoadOptions {
     pub glm: crate::GlmOcrLoadOptions,
     /// Jina OCR load options.
     pub jina: crate::jina_ocr::JinaOcrLoadOptions,
+    /// OpenOCRv2 checkpoint selection.
+    pub openocrv2: crate::OpenOcrV2LoadOptions,
     /// Compute dtype policy forwarded to model loading.
     pub dtype: crate::DTypePolicy,
 }
@@ -350,6 +359,31 @@ impl AnyPageParserLoadOptions {
     pub fn with_quantization(mut self, quantization: crate::Quantization) -> Self {
         self.quantization = quantization;
         self
+    }
+
+    /// Select KV storage for supported single-sequence Metal decoders.
+    pub fn with_kv_cache_quantization(mut self, kv_quant: crate::KvCacheQuantization) -> Self {
+        self.kv_cache_quantization = kv_quant;
+        self
+    }
+
+    /// Runtime policy for the recognition model. The pattern names every field,
+    /// so a new option cannot be left out of the forwarding unnoticed.
+    fn runtime(&self, device: Device) -> crate::RuntimeConfig {
+        let Self {
+            quantization,
+            kv_cache_quantization,
+            dtype,
+            layout_dir: _,
+            granite_docling: _,
+            glm: _,
+            jina: _,
+            openocrv2: _,
+        } = self;
+        crate::RuntimeConfig::new(device)
+            .with_dtype_policy(*dtype)
+            .with_quantization(*quantization)
+            .with_kv_cache_quantization(*kv_cache_quantization)
     }
 
     /// Set the Granite Docling acceleration options.
@@ -364,6 +398,12 @@ impl AnyPageParserLoadOptions {
     /// Set the GLM-OCR load options.
     pub fn with_glm_options(mut self, options: crate::GlmOcrLoadOptions) -> Self {
         self.glm = options;
+        self
+    }
+
+    /// Set the OpenOCRv2 load options.
+    pub fn with_openocrv2_options(mut self, options: crate::OpenOcrV2LoadOptions) -> Self {
+        self.openocrv2 = options;
         self
     }
 
@@ -471,6 +511,8 @@ pub enum AnyPageParser {
     ChandraOcr2(Box<ChandraOcr2>),
     /// Granite Docling native DocLang parsing.
     GraniteDocling(Box<GraniteDocling>),
+    /// OpenOCRv2 contour detection and line recognition.
+    OpenOcrV2(Box<OpenOcrV2>),
 }
 
 // Keep conversions and page dispatch together so each backend uses the same
@@ -528,7 +570,7 @@ parser_dispatch! {
     native:
         HpdParsing => hpd_options, HunyuanOcr => hunyuan_options, JinaOcr => jina_options,
         MinerU => mineru, MinerUDiffusion => mineru_diffusion_options, MonkeyOcrV2 => monkeyocrv2_options,
-        NemotronParse => unified, Ocria => ocria_options, OvisOcr2 => ovisocr2_options,
+        NemotronParse => unified, Ocria => ocria_options, OpenOcrV2 => unified, OvisOcr2 => ovisocr2_options,
         OvisOcr3 => ovisocr3_options, UnlimitedOcr => unlimited_ocr_options, WeVisDoc => wevisdoc_options,
         XiaomiOcr => xiaomi_options, YoutuParsingOmni => youtu_options, LightOnOcr3 => lighton_ocr_options,
         InfinityParser2 => infinity_parser2_options, TyphoonOcr2 => typhoon_ocr2_options,
@@ -589,9 +631,7 @@ impl AnyPageParser {
         options: &AnyPageParserLoadOptions,
     ) -> Result<Self, Error> {
         let model_dir = model_dir.as_ref();
-        let runtime = crate::RuntimeConfig::new(device.clone())
-            .with_dtype_policy(options.dtype)
-            .with_quantization(options.quantization);
+        let runtime = options.runtime(device.clone());
         let load_layout = || {
             PpDocLayoutSource::from_dir_with_runtime(
                 required_layout_dir(options, model)?,
@@ -629,6 +669,9 @@ impl AnyPageParser {
                 .with_output(crate::nemotron_parse::NemotronParseOutput::OpenThai)
                 .into(),
             Id::Ocria => Ocria::from_dir_with_runtime(model_dir, runtime)?.into(),
+            Id::OpenOcrV2 => {
+                OpenOcrV2::from_dir_with_options(model_dir, runtime, options.openocrv2)?.into()
+            }
             Id::OvisOcr2 => OvisOcr2::from_dir_with_runtime(model_dir, runtime)?.into(),
             Id::OvisOcr3 => OvisOcr3::from_dir_with_runtime(model_dir, runtime)?.into(),
             Id::Oxr => LayoutPageParser::new(
@@ -706,7 +749,7 @@ impl AnyPageParser {
     /// against the hashes the source API publishes, and the snapshot is
     /// published only once complete. The layout checkpoint uses its source's
     /// default revision.
-    /// OpenThai Markdown, Nemotron Parse, OCRia-1, VenusOCR, LightOnOCR-3, Infinity-Parser2-Flash, Typhoon OCR V2 and Chandra OCR 2 default to pinned Hugging Face releases. Other models default to ModelScope. The
+    /// OpenThai Markdown, Nemotron Parse, OCRia-1, OpenOCRv2, VenusOCR, LightOnOCR-3, Infinity-Parser2-Flash, Typhoon OCR V2 and Chandra OCR 2 default to pinned Hugging Face releases. Other models default to ModelScope. The
     /// layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, VenusOCR) also download
     /// PP-DocLayoutV4 ([`crate::DEFAULT_LAYOUT_REPO`]) unless the options name another layout repo or point at a local layout directory. Loading then goes
     /// through [`from_dir`](Self::from_dir) with each model's own defaults.
@@ -743,18 +786,22 @@ impl AnyPageParser {
             DownloadSource::HuggingFace => options.revision.as_deref().or(release),
             _ => options.revision.as_deref(),
         };
+        let mut load_options = options.load_options();
         let model_dir = match pinned {
+            _ if model == AnyPageParserModel::OpenOcrV2 => {
+                OpenOcrV2::validate_runtime(&load_options.runtime(device.clone()))?;
+                crate::api::download::snapshot_with_files(
+                    source,
+                    model.as_str(),
+                    revision,
+                    options.openocrv2.recognizer.inference_files(),
+                )?
+            }
             Some((_, files)) if revision == release && source == DownloadSource::HuggingFace => {
                 crate::api::download::snapshot_with_files(source, model.as_str(), revision, files)?
             }
             _ => crate::api::download::snapshot(source, model.as_str(), revision)?,
         };
-        let mut load_options = AnyPageParserLoadOptions::default()
-            .with_quantization(options.quantization)
-            .with_glm_options(options.glm.clone())
-            .with_jina_options(options.jina.clone())
-            .with_granite_docling_options(options.granite_docling.clone())
-            .with_dtype_policy(options.dtype);
         if model.spec().download.layout {
             // The layout checkpoint always uses its source's default
             // revision; a pinned model revision never applies to it.
@@ -1040,6 +1087,31 @@ mod tests {
         assert_eq!(parser.backend().max_new_tokens.get(), 1234);
         parser.parse_page(&image, &custom).unwrap();
         assert_eq!(parser.backend().max_new_tokens.get(), 555);
+    }
+
+    #[test]
+    fn load_options_forward_every_runtime_policy() {
+        let options = AnyPageParserLoadOptions::default()
+            .with_dtype(candle_core::DType::F16)
+            .with_quantization(crate::Quantization::Q8)
+            .with_kv_cache_quantization(crate::KvCacheQuantization::Q8);
+        let runtime = options.runtime(Device::Cpu);
+        assert_eq!(
+            runtime.dtype,
+            crate::DTypePolicy::Fixed(candle_core::DType::F16)
+        );
+        assert_eq!(runtime.quantization, crate::Quantization::Q8);
+        assert_eq!(
+            runtime.kv_cache_quantization,
+            crate::KvCacheQuantization::Q8
+        );
+
+        let default = AnyPageParserLoadOptions::default().runtime(Device::Cpu);
+        assert_eq!(default.quantization, crate::Quantization::None);
+        assert_eq!(
+            default.kv_cache_quantization,
+            crate::KvCacheQuantization::None
+        );
     }
 
     #[test]

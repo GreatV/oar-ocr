@@ -18,6 +18,7 @@ const MODEL_MODULES: &[&str] = &[
     "monkeyocrv2",
     "nemotron_parse",
     "ocria",
+    "openocrv2",
     "ovisocr2",
     "ovisocr3",
     "oxr",

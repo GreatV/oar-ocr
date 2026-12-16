@@ -106,6 +106,11 @@ pub enum DbGeometry {
     /// Use the configured Paddle DB postprocessor.
     #[default]
     Standard,
+    /// Retry rejected horizontal text lines whose boxes are stretched by narrow protrusions.
+    ///
+    /// Uses the standard DB input and quadrilateral scoring. It preserves accepted boxes
+    /// and applies the same box threshold to the trimmed contour on a second pass.
+    DenseLines,
     /// Score a rasterized quadrilateral and expand its truncated vertices with a round offset.
     OpenCv,
     /// Grow each connected component of a shrunk-kernel map back into a line box and join collinear boxes.
@@ -113,6 +118,76 @@ pub enum DbGeometry {
     /// The score threshold binarizes the map and the box threshold is the least mean probability of a component. The unclip ratio and candidate limit are not used.
     LineKernels,
 }
+/// Sliding-window inference for text detection.
+///
+/// The detector input is resized and capped as usual. When its longer side exceeds `window`, the model runs on `window`-sized tiles of that input one at a time, each pixel of the probability map is taken from the tile whose center is nearest along each axis, and the stitched map is decoded once. Inputs that fit in one window take the whole-image path unchanged.
+///
+/// This bounds the detector's peak memory on large pages. On CPU it is slower than whole-image inference, and it does not improve accuracy. With the default overlap of 192, accuracy on OmniDocBench pages matched whole-image detection; an overlap of 96 lost lines on dense newspaper pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DetectionTiling {
+    /// Tile side length in pixels of the resized input; a positive multiple of 32 (default: 960).
+    pub window: u32,
+    /// Overlap between neighboring tiles in pixels; less than `window` (default: 192).
+    pub overlap: u32,
+}
+
+impl Default for DetectionTiling {
+    fn default() -> Self {
+        Self {
+            window: 960,
+            overlap: 192,
+        }
+    }
+}
+
+impl DetectionTiling {
+    /// Sets the tile side length.
+    pub fn with_window(mut self, window: u32) -> Self {
+        self.window = window;
+        self
+    }
+
+    /// Sets the overlap between neighboring tiles.
+    pub fn with_overlap(mut self, overlap: u32) -> Self {
+        self.overlap = overlap;
+        self
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), OCRError> {
+        if self.window == 0 || !self.window.is_multiple_of(32) || self.overlap >= self.window {
+            return Err(OCRError::ConfigError {
+                message: format!(
+                    "detection tiling needs a window that is a positive multiple of 32 and an overlap below it, got window {} and overlap {}",
+                    self.window, self.overlap
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Tile starts along an axis of `len` pixels, the tile size, and the span of the axis each tile owns. The last tile ends at the far edge, and neighbors split their overlap at its middle.
+    fn spans(&self, len: u32) -> (Vec<u32>, u32, Vec<(u32, u32)>) {
+        if len <= self.window {
+            return (vec![0], len, vec![(0, len)]);
+        }
+        let stride = self.window - self.overlap;
+        let count = (len - self.overlap).div_ceil(stride);
+        let starts: Vec<u32> = (0..count)
+            .map(|i| (i * stride).min(len - self.window))
+            .collect();
+        let mut cuts = vec![0];
+        cuts.extend(
+            starts
+                .windows(2)
+                .map(|pair| (pair[0] + self.window + pair[1]) / 2),
+        );
+        cuts.push(len);
+        let owned = cuts.windows(2).map(|pair| (pair[0], pair[1])).collect();
+        (starts, self.window, owned)
+    }
+}
+
 /// Pure DB model implementation.
 ///
 /// This model implements the core DB architecture and can be configured
@@ -258,9 +333,8 @@ impl DBModel {
         batch: Vec<(usize, Cow<'_, RgbImage>, ImageScaleInfo)>,
         boxes_by_image: &mut [Vec<BoundingBox>],
         scores_by_image: &mut [Vec<f32>],
-        score_threshold: f32,
-        box_threshold: f32,
-        unclip_ratio: f32,
+        config: &DBPostProcessConfig,
+        recover_lines: bool,
     ) -> Result<(), OCRError> {
         let mut original_indices = Vec::with_capacity(batch.len());
         let mut resized_images = Vec::with_capacity(batch.len());
@@ -280,7 +354,6 @@ impl DBModel {
         // The callback borrows the ORT-owned output after releasing the session
         // lock. Contours/scoring/unclip can run without copying the heatmap or
         // serializing another caller's inference behind postprocessing.
-        let config = DBPostProcessConfig::new(score_threshold, box_threshold, unclip_ratio);
         let inputs = [(
             self.inference.input_name(),
             TensorInput::Array4(&batch_tensor),
@@ -298,9 +371,12 @@ impl DBModel {
                         .map_err(|e| OCRError::InvalidInput {
                             message: format!("DB: failed to view output as 4D array: {e}"),
                         })?;
-                let (boxes, scores) =
-                    self.postprocessor
-                        .apply_view(predictions, &img_shapes, Some(&config));
+                let (boxes, scores) = self.postprocessor.apply_view(
+                    predictions,
+                    &img_shapes,
+                    Some(config),
+                    recover_lines,
+                );
                 Ok(DBModelOutput { boxes, scores })
             })
             .map_err(|e| OCRError::Inference {
@@ -328,6 +404,63 @@ impl DBModel {
         Ok(())
     }
 
+    /// Runs the model on tiles of one resized input and returns the stitched `[1, 1, h, w]` probability map.
+    fn infer_tiled(
+        &self,
+        input: &RgbImage,
+        tiling: DetectionTiling,
+    ) -> Result<ndarray::Array4<f32>, OCRError> {
+        let (width, height) = input.dimensions();
+        let (xs, tile_w, owned_x) = tiling.spans(width);
+        let (ys, tile_h, owned_y) = tiling.spans(height);
+        let mut map = ndarray::Array4::<f32>::zeros((1, 1, height as usize, width as usize));
+        for (&y0, &(top, bottom)) in ys.iter().zip(&owned_y) {
+            for (&x0, &(left, right)) in xs.iter().zip(&owned_x) {
+                let tile = image::imageops::crop_imm(input, x0, y0, tile_w, tile_h).to_image();
+                let tensor = self.normalizer.normalize_batch_refs(&[&tile])?;
+                drop(tile);
+                let inputs = [(self.inference.input_name(), TensorInput::Array4(&tensor))];
+                self.inference
+                    .infer_first_output_f32(&inputs, |shape, data| {
+                        if shape != [1, 1, tile_h as usize, tile_w as usize] {
+                            return Err(OCRError::InvalidInput {
+                                message: format!(
+                                    "DB: expected a [1, 1, {tile_h}, {tile_w}] tile map, got {shape:?}"
+                                ),
+                            });
+                        }
+                        let tile_map = ndarray::ArrayView2::from_shape(
+                            (tile_h as usize, tile_w as usize),
+                            data,
+                        )
+                        .map_err(|e| OCRError::InvalidInput {
+                            message: format!("DB: failed to view tile output: {e}"),
+                        })?;
+                        let span = |a: u32, b: u32, origin: u32| {
+                            (a - origin) as usize..(b - origin) as usize
+                        };
+                        map.slice_mut(ndarray::s![
+                            0,
+                            0,
+                            top as usize..bottom as usize,
+                            left as usize..right as usize
+                        ])
+                        .assign(&tile_map.slice(ndarray::s![
+                            span(top, bottom, y0),
+                            span(left, right, x0)
+                        ]));
+                        Ok(())
+                    })
+                    .map_err(|e| OCRError::Inference {
+                        model_name: "DB".to_string(),
+                        context: format!("failed to run inference on a {tile_w}x{tile_h} tile"),
+                        source: Box::new(e),
+                    })?;
+            }
+        }
+        Ok(map)
+    }
+
     /// Runs the complete forward pass: preprocess -> infer -> postprocess.
     pub fn forward(
         &self,
@@ -337,7 +470,12 @@ impl DBModel {
         unclip_ratio: f32,
     ) -> Result<DBModelOutput, OCRError> {
         let images = images.into_iter().map(Cow::Owned).collect();
-        self.forward_images(images, score_threshold, box_threshold, unclip_ratio)
+        self.forward_images(
+            images,
+            &DBPostProcessConfig::new(score_threshold, box_threshold, unclip_ratio),
+            None,
+            false,
+        )
     }
 
     /// Keeps shared page pixels borrowed through resizing and normalization.
@@ -349,25 +487,34 @@ impl DBModel {
         unclip_ratio: f32,
     ) -> Result<DBModelOutput, OCRError> {
         let images = images.iter().map(|&image| Cow::Borrowed(image)).collect();
-        self.forward_images(images, score_threshold, box_threshold, unclip_ratio)
+        self.forward_images(
+            images,
+            &DBPostProcessConfig::new(score_threshold, box_threshold, unclip_ratio),
+            None,
+            false,
+        )
     }
 
-    /// Detect with the selected policies. With `with_faint`, also return each image's faint short-token candidates, which only [`DbGeometry::LineKernels`] finds.
+    /// Detect with the selected policies. With `with_faint`, also return each image's faint short-token candidates, which only [`DbGeometry::LineKernels`] finds. `tiling` requires standard preprocessing and a DB quadrilateral decoder.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn detect_with_geometry(
         &self,
         images: &[&RgbImage],
         preprocessing: DetectionPreprocessing,
         geometry: DbGeometry,
+        tiling: Option<DetectionTiling>,
         limit: u32,
         config: &DBPostProcessConfig,
         with_faint: bool,
     ) -> Result<(DBModelOutput, Vec<Vec<BoundingBox>>), OCRError> {
-        if preprocessing == DetectionPreprocessing::Standard && geometry == DbGeometry::Standard {
-            let output = self.forward_refs(
-                images,
-                config.thresh,
-                config.box_thresh,
-                config.unclip_ratio,
+        if preprocessing == DetectionPreprocessing::Standard
+            && matches!(geometry, DbGeometry::Standard | DbGeometry::DenseLines)
+        {
+            let output = self.forward_images(
+                images.iter().map(|&image| Cow::Borrowed(image)).collect(),
+                config,
+                tiling,
+                geometry == DbGeometry::DenseLines,
             )?;
             return Ok((output, vec![Vec::new(); images.len()]));
         }
@@ -492,9 +639,9 @@ impl DBModel {
     fn forward_images(
         &self,
         images: Vec<Cow<'_, RgbImage>>,
-        score_threshold: f32,
-        box_threshold: f32,
-        unclip_ratio: f32,
+        config: &DBPostProcessConfig,
+        tiling: Option<DetectionTiling>,
+        recover_lines: bool,
     ) -> Result<DBModelOutput, OCRError> {
         if images.is_empty() {
             return Ok(DBModelOutput {
@@ -506,9 +653,16 @@ impl DBModel {
         let image_count = images.len();
         let resized = self.resize_images(images);
         let mut groups: Vec<Vec<(usize, Cow<'_, RgbImage>, ImageScaleInfo)>> = Vec::new();
+        let mut tiled = Vec::new();
 
         for item in resized {
             let dims = item.1.dimensions();
+            if let Some(tiling) = tiling
+                && dims.0.max(dims.1) > tiling.window
+            {
+                tiled.push((tiling, item));
+                continue;
+            }
             if let Some(group) = groups
                 .iter_mut()
                 .find(|group| group.first().map(|(_, img, _)| img.dimensions()) == Some(dims))
@@ -533,10 +687,22 @@ impl DBModel {
                 group,
                 &mut boxes_by_image,
                 &mut scores_by_image,
-                score_threshold,
-                box_threshold,
-                unclip_ratio,
+                config,
+                recover_lines,
             )?;
+        }
+
+        for (tiling, (idx, input, shape)) in tiled {
+            let map = self.infer_tiled(&input, tiling)?;
+            drop(input);
+            let (mut boxes, mut scores) = self.postprocessor.apply_view(
+                map.view(),
+                std::slice::from_ref(&shape),
+                Some(config),
+                recover_lines,
+            );
+            boxes_by_image[idx] = boxes.pop().unwrap_or_default();
+            scores_by_image[idx] = scores.pop().unwrap_or_default();
         }
 
         Ok(DBModelOutput {
@@ -643,5 +809,40 @@ impl DBModelBuilder {
 impl Default for DBModelBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DetectionTiling;
+
+    #[test]
+    fn tiles_cover_the_axis_and_split_overlaps_at_the_middle() {
+        let tiling = DetectionTiling::default();
+        assert_eq!(tiling.spans(960), (vec![0], 960, vec![(0, 960)]));
+        // The last tile is pulled back to end at the edge; each cut halves an overlap.
+        assert_eq!(
+            tiling.spans(2000),
+            (
+                vec![0, 768, 1040],
+                960,
+                vec![(0, 864), (864, 1384), (1384, 2000)]
+            )
+        );
+        for len in [992, 1728, 2976, 4000] {
+            let (starts, size, owned) = tiling.spans(len);
+            assert_eq!(owned.first().unwrap().0, 0);
+            assert_eq!(owned.last().unwrap().1, len);
+            for (i, (&start, &(a, b))) in starts.iter().zip(&owned).enumerate() {
+                assert!(
+                    start <= a && a < b && b <= start + size,
+                    "len {len} tile {i}"
+                );
+                if let Some(&next) = starts.get(i + 1) {
+                    assert!(start + size - next >= tiling.overlap);
+                    assert_eq!(owned[i + 1].0, b);
+                }
+            }
+        }
     }
 }

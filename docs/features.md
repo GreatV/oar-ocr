@@ -8,7 +8,7 @@ The Cargo feature named `default` is not an additional capability. It is a featu
 
 | Feature | Enabled by default | Category | Purpose |
 |---|:---:|---|---|
-| `simd` | Yes | CPU optimization | Accelerates CHW image normalization and CTC argmax decoding |
+| `simd` | Yes | CPU optimization | Accelerates CHW image normalization, CTC argmax decoding and DB thresholding |
 | `cuda` | No | Execution provider | Enables the ONNX Runtime CUDA provider for NVIDIA GPUs |
 | `tensorrt` | No | Execution provider | Enables the ONNX Runtime TensorRT provider |
 | `directml` | No | Execution provider | Enables the DirectML provider on Windows |
@@ -41,10 +41,11 @@ With default features disabled, CPU preprocessing uses scalar fallbacks. An ONNX
 
 ### `simd`
 
-`simd` accelerates two hot CPU paths in `oar-ocr`:
+`simd` accelerates three CPU operations in `oar-ocr`.
 
 - Per-pixel CHW image normalization
 - Per-timestep CTC argmax decoding
+- DB probability map thresholding. `threshold_row` converts each score above the threshold to 255 and all others to 0.
 
 The implementation uses `wide` and `multiversion` to select an available instruction set at runtime. Supported targets can use AVX2, SSE4.2, or NEON without compiling with `target-cpu=native`. The SIMD and scalar paths are tested for identical output.
 
@@ -172,14 +173,17 @@ Existing files and explicit paths remain under caller control. In-memory ONNX so
 
 `auto-download` supplies model files at runtime. It does not install ONNX Runtime or any accelerator dependencies.
 
-## `oar-ocr-vl` needs none of this
+## `oar-ocr-vl` features
 
-`oar-ocr-vl` is a separate Candle-based crate. It runs every model on Candle — including layout detection, through `oar_ocr_vl::PpDocLayout`, a native port of PP-DocLayoutV2/V3/V4 — so it depends on zero ONNX Runtime code (sharing only pure-Rust document, geometry, and download types from `oar-ocr-core`), and none of the ONNX Runtime features above apply to it. All model implementations are always available; only its accelerator and `auto-download` features are optional and off by default.
+`oar-ocr-vl` runs all its models on Candle, including PP-DocLayoutV2/V3/V4. It has no ONNX Runtime dependency. All model implementations are available in the default CPU build. The following optional features are off by default.
 
 | Feature | Purpose |
 |---|---|
 | `cuda` | Candle CUDA backend |
-| `metal` | Candle Metal backend |
+| `metal` | Candle Metal backend on macOS |
+| `auto-download` | Download and cache checkpoint snapshots for `AnyPageParser::from_pretrained` |
+| `mkl` | Use Intel MKL for Candle CPU tensor operations on x86-64 |
+| `accelerate` | Use Apple Accelerate for Candle CPU tensor operations on macOS |
 
 To source layout from somewhere else, implement `oar_ocr_vl::LayoutSource` and pass it to `DocParser::parse`.
 
@@ -206,7 +210,7 @@ Features listed in this table are added to the two default features unless `--no
 - Execution provider order matters. ONNX Runtime tries providers in the order supplied to `OrtSessionConfig`.
 - Feature flags compile provider support but do not install GPU drivers, TensorRT, DirectML, Core ML, OpenVINO, or other system runtimes.
 - Avoid `--all-features` for normal builds. Several providers are platform-specific and some provider combinations have no matching prebuilt ONNX Runtime distribution.
-- The `oar-ocr-vl` crate is independent of everything documented here; see [`oar-ocr-vl` needs none of this](#oar-ocr-vl-needs-none-of-this).
+- See [`oar-ocr-vl` features](#oar-ocr-vl-features) for the Candle backends and checkpoint downloads.
 
 Inspect the resolved feature graph with:
 

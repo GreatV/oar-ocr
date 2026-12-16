@@ -48,6 +48,8 @@ dictionary = "ppocrv6_tiny_dict.txt"
 
 Cases may override `device`, `warmup`, `repetitions`, and `[cases.options]`. `structure` cases take a `layout` model (with `layout_name` such as `PP-DocLayoutV3`), optional OCR models, and optional table models. `vl` cases require `model`, the checkpoint's Hugging Face repo ID (for example `PaddlePaddle/PaddleOCR-VL-1.5` or `SoMarkAI/OXR-1.0`), plus the local `model_path`; layout-composed models such as PaddleOCR-VL, GLM-OCR, TeleOCR, and OXR also need a PP-DocLayout `layout_path`. The ID never comes from the directory: most models are fine-tunes whose configs match their public base models, so the ID says what the directory holds.
 
+The default manifest includes `openocrv2-ctc` and `openocrv2-ar`. Select both with `--case openocrv2-ctc --case openocrv2-ar` on the same inputs. These are `kind = "vl"` cases using the page parser and the same `model_path`. Set `recognizer = "ctc"` or `"ar"` under `[cases.options]` for `model = "Yesianrohn/OpenOCRv2"`. The default is CTC. The region batch size controls crop batching for either reader, while `max_tokens` limits AR decoding per line.
+
 ## Official accuracy evaluation
 
 Add `run --save-outputs predictions` to write the last measured repeat's text to `predictions/<case>/<image-stem>.md`, outside inference timing. VL saves the text used for chars/s, OCR saves recognized text, and structure saves Markdown. Use a fresh directory per run: a non-empty case directory is rejected, as are duplicate image stems within a case.

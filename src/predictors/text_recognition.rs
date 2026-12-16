@@ -24,6 +24,12 @@ pub struct TextRecognitionConfig {
 }
 
 impl TextRecognitionConfig {
+    /// Sets the minimum confidence score threshold.
+    pub fn with_score_threshold(mut self, score_threshold: f32) -> Self {
+        self.score_threshold = score_threshold;
+        self
+    }
+
     pub fn validate(&self) -> OcrResult<()> {
         super::validate_unit_range("score_threshold", self.score_threshold)
     }

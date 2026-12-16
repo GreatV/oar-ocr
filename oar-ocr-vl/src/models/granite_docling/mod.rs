@@ -118,6 +118,6 @@ impl PageParser for GraniteDocling {
                 ),
             });
         }
-        Ok(page)
+        Ok(page.with_size(image.width(), image.height()))
     }
 }

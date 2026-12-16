@@ -1,17 +1,25 @@
-//! HGNetV2 backbone shared by PP-DocLayoutV2 and PP-DocLayoutV3.
+//! HGNetV2 backbone shared by PP-DocLayout and OpenOCRv2.
 //!
-//! Ported from `transformers/models/hgnet_v2/modeling_hgnet_v2.py`. Both
-//! checkpoints use the `L` architecture with `use_learnable_affine_block =
-//! false`, so the learnable-affine path is intentionally absent here.
+//! The first three stages of the L backbone also form the B4 feature
+//! extractor. OpenOCRv2 interleaves them with two deformable adapters.
 
-use super::dw_conv2d::FastConv2d;
-use super::err::{InferenceResult, MODEL_NAME};
-use super::layers::load_folded_conv;
+mod dw_conv2d;
+mod layers;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal_conv;
+
 use crate::error::Error;
 use candle_core::{D, Tensor};
 use candle_nn::{Conv2dConfig, VarBuilder};
+pub(crate) use dw_conv2d::FastConv2d;
+pub(crate) use layers::{Activation, load_folded_conv};
+pub(crate) use {Embeddings as HgStem, Stage as HgStage};
 
-/// Stage layout of the `L` architecture, the only one these checkpoints use.
+fn infer_err(context: &'static str, error: candle_core::Error) -> Error {
+    crate::runtime::errors::candle_to_ocr_inference("HGNetV2", context, error)
+}
+
+/// Stage layout of the `L` architecture.
 const STEM_CHANNELS: [usize; 3] = [3, 32, 48];
 const STEM_STRIDES: [usize; 5] = [2, 1, 1, 2, 1];
 const STAGE_IN_CHANNELS: [usize; 4] = [48, 128, 512, 1024];
@@ -65,13 +73,13 @@ impl ConvLayer {
 
     fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
         let act = if self.activation {
-            super::layers::Activation::Relu
+            Activation::Relu
         } else {
-            super::layers::Activation::Identity
+            Activation::Identity
         };
         self.conv
             .forward_with_act(x, act)
-            .infer("backbone convolution")
+            .map_err(|e| infer_err("backbone convolution", e))
     }
 }
 
@@ -223,25 +231,26 @@ impl BasicLayer {
             hidden = layer.forward(&hidden)?;
             outputs.push(hidden.clone());
         }
-        let mut hidden = Tensor::cat(&outputs, 1).infer("backbone block concat")?;
+        let mut hidden =
+            Tensor::cat(&outputs, 1).map_err(|e| infer_err("backbone block concat", e))?;
         for conv in &self.aggregation {
             hidden = conv.forward(&hidden)?;
         }
         if self.residual {
-            hidden = (hidden + x).infer("backbone block residual")?;
+            hidden = (hidden + x).map_err(|e| infer_err("backbone block residual", e))?;
         }
         Ok(hidden)
     }
 }
 
 #[derive(Debug)]
-struct Stage {
+pub(crate) struct Stage {
     downsample: Option<ConvLayer>,
     blocks: Vec<BasicLayer>,
 }
 
 impl Stage {
-    fn load(index: usize, batch_norm_eps: f64, vb: VarBuilder) -> Result<Self, Error> {
+    pub(crate) fn load(index: usize, batch_norm_eps: f64, vb: VarBuilder) -> Result<Self, Error> {
         let in_channels = STAGE_IN_CHANNELS[index];
         let mid_channels = STAGE_MID_CHANNELS[index];
         let out_channels = STAGE_OUT_CHANNELS[index];
@@ -283,7 +292,7 @@ impl Stage {
         Ok(Self { downsample, blocks })
     }
 
-    fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
+    pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
         let mut hidden = match &self.downsample {
             Some(conv) => conv.forward(x)?,
             None => x.clone(),
@@ -298,7 +307,7 @@ impl Stage {
 /// Stem: two parallel paths (max-pooled and doubly-convolved) concatenated,
 /// then squeezed by `stem3`/`stem4`.
 #[derive(Debug)]
-struct Embeddings {
+pub(crate) struct Embeddings {
     stem1: ConvLayer,
     stem2a: ConvLayer,
     stem2b: ConvLayer,
@@ -307,7 +316,7 @@ struct Embeddings {
 }
 
 impl Embeddings {
-    fn load(batch_norm_eps: f64, vb: VarBuilder) -> Result<Self, Error> {
+    pub(crate) fn load(batch_norm_eps: f64, vb: VarBuilder) -> Result<Self, Error> {
         let c = STEM_CHANNELS;
         Ok(Self {
             stem1: ConvLayer::load(
@@ -363,7 +372,7 @@ impl Embeddings {
         })
     }
 
-    fn forward(&self, pixel_values: &Tensor) -> Result<Tensor, Error> {
+    pub(crate) fn forward(&self, pixel_values: &Tensor) -> Result<Tensor, Error> {
         let embedding = self.stem1.forward(pixel_values)?;
         // Torch pads right/bottom by one before each 2x2 stride-1 convolution,
         // and max-pools the padded tensor so both branches keep the same size.
@@ -372,8 +381,9 @@ impl Embeddings {
         let branch = self.stem2b.forward(&pad_right_bottom(&branch)?)?;
         let pooled = padded
             .max_pool2d_with_stride(2, 1)
-            .infer("backbone stem pooling")?;
-        let embedding = Tensor::cat(&[&pooled, &branch], 1).infer("backbone stem concat")?;
+            .map_err(|e| infer_err("backbone stem pooling", e))?;
+        let embedding = Tensor::cat(&[&pooled, &branch], 1)
+            .map_err(|e| infer_err("backbone stem concat", e))?;
         let embedding = self.stem3.forward(&embedding)?;
         self.stem4.forward(&embedding)
     }
@@ -384,14 +394,14 @@ impl Embeddings {
 fn pad_right_bottom(x: &Tensor) -> Result<Tensor, Error> {
     let x = x
         .pad_with_zeros(D::Minus1, 0, 1)
-        .infer("backbone stem pad width")?;
+        .map_err(|e| infer_err("backbone stem pad width", e))?;
     x.pad_with_zeros(D::Minus2, 0, 1)
-        .infer("backbone stem pad height")
+        .map_err(|e| infer_err("backbone stem pad height", e))
 }
 
 /// HGNetV2-L backbone returning the requested stage feature maps.
 #[derive(Debug)]
-pub(super) struct HGNetV2 {
+pub(crate) struct HGNetV2 {
     embedder: Embeddings,
     stages: Vec<Stage>,
     return_idx: Vec<usize>,
@@ -400,7 +410,7 @@ pub(super) struct HGNetV2 {
 impl HGNetV2 {
     /// `return_idx` selects which stages to return, e.g. `[1, 2, 3]` for
     /// stage2/stage3/stage4.
-    pub(super) fn load(
+    pub(crate) fn load(
         return_idx: &[usize],
         batch_norm_eps: f64,
         vb: VarBuilder,
@@ -414,7 +424,7 @@ impl HGNetV2 {
         }
         if let Some(&bad) = return_idx.iter().find(|&&i| i >= stages.len()) {
             return Err(Error::Config {
-                message: format!("{MODEL_NAME}: backbone return_idx {bad} is out of range"),
+                message: format!("HGNetV2: backbone return_idx {bad} is out of range"),
             });
         }
         Ok(Self {
@@ -425,7 +435,7 @@ impl HGNetV2 {
     }
 
     /// Runs the backbone, returning one feature map per entry of `return_idx`.
-    pub(super) fn forward(&self, pixel_values: &Tensor) -> Result<Vec<Tensor>, Error> {
+    pub(crate) fn forward(&self, pixel_values: &Tensor) -> Result<Vec<Tensor>, Error> {
         let mut hidden = self.embedder.forward(pixel_values)?;
         let mut outputs = Vec::with_capacity(self.return_idx.len());
         for (index, stage) in self.stages.iter().enumerate() {

@@ -96,6 +96,6 @@ impl PageParser for TyphoonOcr2 {
         let raw = self.decode_tokens(&tokens)?;
         let mut document = parse_output(&raw, options);
         document.raw_output = Some(raw);
-        Ok(document)
+        Ok(document.with_size(image.width(), image.height()))
     }
 }

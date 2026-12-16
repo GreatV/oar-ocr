@@ -5,7 +5,7 @@
 
 use crate::document::geometry::{BoundingBox, Point};
 
-pub(super) fn minimum_quad(poly: &BoundingBox) -> Option<BoundingBox> {
+pub(crate) fn minimum_quad(poly: &BoundingBox) -> Option<BoundingBox> {
     let mut sorted = poly.points.clone();
     sorted.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
     sorted.dedup();

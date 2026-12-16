@@ -9,6 +9,7 @@ use super::builder_utils::{
     resolve_model_path, resolve_model_source,
 };
 use super::reading;
+use super::{TextLineDetector, TextLineRecognizer, components::Backend};
 use crate::core::ModelSource;
 use crate::core::config::OrtSessionConfig;
 use crate::core::errors::OCRError;
@@ -21,23 +22,35 @@ use crate::predictors::{
 use crate::processors::BoundingBox;
 use reading::options::PageStages;
 pub use reading::options::{
-    CropStrategy, CtcDecoding, DbGeometry, DetectionPreprocessing, PageOrientation, ReadingOrder,
-    RecognitionPreprocessing, SecondaryRouting, TextPostprocessing,
+    CropStrategy, CtcDecoding, DbGeometry, DetectionPreprocessing, DetectionTiling,
+    PageOrientation, ReadingOrder, RecognitionPreprocessing, SecondaryRouting, TextPostprocessing,
 };
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Line boxes of a page and its faint short-token candidates.
-type PageBoxes = (Vec<BoundingBox>, Vec<BoundingBox>);
+#[derive(Clone, Default)]
+pub(super) struct PageBoxes {
+    pub(super) lines: Vec<BoundingBox>,
+    pub(super) faint: Vec<BoundingBox>,
+    pub(super) metadata: Vec<DetectionInfo>,
+}
+
+#[derive(Clone)]
+pub(super) struct DetectionInfo {
+    pub(super) polygon: Option<BoundingBox>,
+    pub(super) score: f32,
+}
 
 /// Internal structure holding the OCR pipeline adapters.
 #[derive(Debug)]
 pub(super) struct OCRPipeline {
     pub(super) rectification_adapter: Option<DocumentRectificationPredictor>,
     pub(super) document_orientation_adapter: Option<DocumentOrientationPredictor>,
-    pub(super) text_detection_adapter: TextDetectionPredictor,
+    pub(super) text_detection_adapter: Backend<TextDetectionPredictor, dyn TextLineDetector>,
     pub(super) text_line_orientation_adapter: Option<TextLineOrientationPredictor>,
-    pub(super) text_recognition_adapter: TextRecognitionPredictor,
+    pub(super) text_recognition_adapter: Backend<TextRecognitionPredictor, dyn TextLineRecognizer>,
     pub(super) secondary_recognizer: Option<(TextRecognitionPredictor, SecondaryRouting)>,
     pub(super) scripts: Option<reading::scripts::ScriptModels>,
     pub(super) thai_nine: Option<ThaiNineModel>,
@@ -128,9 +141,11 @@ pub struct OAROCRBuilder {
     secondary_recognizer: Option<(ModelSource, SecondaryRouting)>,
     script_router: Option<(ModelSource, [ScriptRecognizer; 3])>,
     thai_nine_classifier: Option<ModelSource>,
-    // Required fields
-    text_detection_model: ModelSource,
-    text_recognition_model: ModelSource,
+    // External models are opaque until build consumes the builder. No builder
+    // method calls them or exposes their state across an unwind. Keep the
+    // assertion local to these two pending sources, never the running pipeline.
+    text_detection_model: AssertUnwindSafe<Backend<ModelSource, dyn TextLineDetector>>,
+    text_recognition_model: AssertUnwindSafe<Backend<ModelSource, dyn TextLineRecognizer>>,
     character_dict_path: PathBuf,
     character_dict_content: Option<String>,
 
@@ -200,16 +215,24 @@ impl PpOcrV6Size {
     }
 }
 
-/// The official PaddleOCR detection defaults published for PP-OCRv6
-/// (`DBPostProcess`: `thresh` 0.2, `box_thresh` 0.45 — 0.4 for tiny —
-/// `unclip_ratio` 1.4, `max_candidates` 3000).
-pub(crate) fn pp_ocrv6_detection_config(size: PpOcrV6Size) -> TextDetectionConfig {
+/// The detection parameters of the PaddleOCR general OCR pipeline (PaddleX `OCR.yaml`: `thresh` 0.3, `box_thresh` 0.6, `unclip_ratio` 1.5, `limit_side_len` 64 with `limit_type` min, `max_side_limit` 4000), with the 3000 `max_candidates` the pipeline reads from the PP-OCRv6 model configs.
+fn pp_ocrv6_detection_config() -> TextDetectionConfig {
+    TextDetectionConfig {
+        score_threshold: 0.3,
+        box_threshold: 0.6,
+        unclip_ratio: 1.5,
+        max_candidates: 3000,
+        limit_side_len: Some(64),
+        limit_type: Some(crate::processors::LimitType::Min),
+        max_side_len: Some(4000),
+    }
+}
+
+/// The `DBPostProcess` values in the PP-OCRv6 Tiny detector's own model config (`thresh` 0.2, `box_thresh` 0.4, `unclip_ratio` 1.4, `max_candidates` 3000), which the OpenThai presets build on.
+fn pp_ocrv6_tiny_model_detection_config() -> TextDetectionConfig {
     TextDetectionConfig {
         score_threshold: 0.2,
-        box_threshold: match size {
-            PpOcrV6Size::Tiny => 0.4,
-            _ => 0.45,
-        },
+        box_threshold: 0.4,
         unclip_ratio: 1.4,
         max_candidates: 3000,
         ..TextDetectionConfig::default()
@@ -236,10 +259,55 @@ impl OAROCRBuilder {
         text_recognition_model: impl Into<ModelSource>,
         character_dict_path: impl Into<PathBuf>,
     ) -> Self {
+        Self::from_sources(
+            Backend::Onnx(text_detection_model.into()),
+            Backend::Onnx(text_recognition_model.into()),
+            character_dict_path.into(),
+        )
+    }
+
+    /// Compose two loaded components without resolving ONNX weights or a dictionary.
+    /// The detector supplies its native line order and crop geometry.
+    pub fn from_components(
+        detector: impl TextLineDetector + 'static,
+        recognizer: impl TextLineRecognizer + 'static,
+    ) -> Self {
+        Self::from_sources(
+            Backend::External(Box::new(detector)),
+            Backend::External(Box::new(recognizer)),
+            PathBuf::new(),
+        )
+        .reading_order(ReadingOrder::Detector)
+    }
+
+    /// Replace the detector, retaining the preset's recognizer and page stages.
+    /// The custom detector is responsible for image resizing and tiling.
+    pub fn with_line_detector(mut self, detector: impl TextLineDetector + 'static) -> Self {
+        self.text_detection_model = AssertUnwindSafe(Backend::External(Box::new(detector)));
+        self.stages.read_faint_tokens = false;
+        self
+    }
+
+    /// Replace the recognition stack, including any preset script router or
+    /// secondary recognizer. The new reader supplies its preprocessing and decoder.
+    /// No ONNX recognition weights or character dictionary are loaded.
+    pub fn with_line_recognizer(mut self, recognizer: impl TextLineRecognizer + 'static) -> Self {
+        self.text_recognition_model = AssertUnwindSafe(Backend::External(Box::new(recognizer)));
+        self.secondary_recognizer = None;
+        self.script_router = None;
+        self.stages.read_faint_tokens = false;
+        self
+    }
+
+    fn from_sources(
+        text_detection_model: Backend<ModelSource, dyn TextLineDetector>,
+        text_recognition_model: Backend<ModelSource, dyn TextLineRecognizer>,
+        character_dict_path: PathBuf,
+    ) -> Self {
         Self {
-            text_detection_model: text_detection_model.into(),
-            text_recognition_model: text_recognition_model.into(),
-            character_dict_path: character_dict_path.into(),
+            text_detection_model: AssertUnwindSafe(text_detection_model),
+            text_recognition_model: AssertUnwindSafe(text_recognition_model),
+            character_dict_path,
             character_dict_content: None,
             stages: PageStages::default(),
             secondary_recognizer: None,
@@ -265,12 +333,15 @@ impl OAROCRBuilder {
     ///
     /// This fills in the registry model names (`pp-ocrv6_{size}_det.onnx`,
     /// `pp-ocrv6_{size}_rec.onnx`), the matching dictionary (tiny ships its
-    /// own reduced one), and the official PP-OCRv6 detection defaults
-    /// (score 0.2, box 0.45 — 0.4 for tiny —, unclip 1.4, up to 3000
-    /// candidates), which behave as defaults: an explicit
+    /// own reduced one), and the detection parameters of the PaddleOCR
+    /// general OCR pipeline (score 0.3, box 0.6, unclip 1.5, up to 3000
+    /// candidates, and a page kept at its own resolution: the short side is
+    /// only raised to 64 pixels and the long side capped at 4000), which
+    /// behave as defaults: an explicit
     /// [`text_detection_config`](Self::text_detection_config) or a
     /// [`text_type`](Self::text_type) like seal or table still replaces
-    /// them. With the
+    /// them. The optional document orientation, rectification and text line
+    /// orientation stages stay off until their models are set. With the
     /// `auto-download` feature the names resolve through the model registry;
     /// without it they resolve as local paths like any other model source.
     /// The returned builder is ordinary, so every setter can still override
@@ -291,7 +362,7 @@ impl OAROCRBuilder {
             size.recognition_model(),
             size.character_dict(),
         )
-        .with_preset_detection_config(pp_ocrv6_detection_config(size))
+        .with_preset_detection_config(pp_ocrv6_detection_config())
     }
 
     /// Build the OpenThai v2.1 preset from registered detector, recognizers and dictionary names.
@@ -336,7 +407,7 @@ impl OAROCRBuilder {
             .thai_nine_classifier(dir.join("judge9.onnx"))
     }
     fn with_openthai_defaults(self, secondary: impl Into<ModelSource>) -> Self {
-        let mut detection = pp_ocrv6_detection_config(PpOcrV6Size::Tiny);
+        let mut detection = pp_ocrv6_tiny_model_detection_config();
         detection.limit_side_len = Some(1280);
         self.with_preset_detection_config(detection)
             .detection_preprocessing(DetectionPreprocessing::PaddedLongSide)
@@ -458,6 +529,13 @@ impl OAROCRBuilder {
     /// Select the detector input border and resize policy.
     pub fn detection_preprocessing(mut self, value: DetectionPreprocessing) -> Self {
         self.stages.detection_preprocessing = value;
+        self
+    }
+    /// Detect text on overlapping tiles of the resized detector input instead of the whole input when its longer side exceeds the tile window.
+    ///
+    /// Off by default. Tiling bounds the detector's peak memory on large pages (Medium on a newspaper scan: process peak from about 3.2 GB to 0.7 GB), at some CPU time and with about the same accuracy; recognition still crops from the original image. It needs [`DetectionPreprocessing::Standard`] with [`DbGeometry::Standard`] or [`DbGeometry::DenseLines`] and a resize that can exceed the window, as in the PP-OCRv6 presets; [`build`](Self::build) fails otherwise, for example with [`new`](Self::new)'s default `Max` 960 limit. See [`DetectionTiling`].
+    pub fn detection_tiling(mut self, value: DetectionTiling) -> Self {
+        self.stages.detection_tiling = Some(value);
         self
     }
     /// Select the polygon scoring and expansion policy for DB detections.
@@ -756,10 +834,23 @@ impl OAROCRBuilder {
             Self::validate_batch_size("region_batch_size", size)?;
         }
 
-        // Resolve required model paths through the auto-download cache when
-        // the feature is enabled. With the feature off these are no-ops.
-        let text_detection_model = resolve_model_source(&self.text_detection_model)?;
-        let text_recognition_model = resolve_model_source(&self.text_recognition_model)?;
+        // Reject incompatible stages before resolving any model files.
+        if self.text_detection_model.onnx().is_none()
+            && (self.stages.detection_tiling.is_some() || self.stages.read_faint_tokens)
+        {
+            return Err(OCRError::config_error(
+                "detection tiling and faint candidates require the built-in DB detector",
+            ));
+        }
+        if self.text_recognition_model.onnx().is_none()
+            && (self.secondary_recognizer.is_some()
+                || self.script_router.is_some()
+                || self.return_word_box)
+        {
+            return Err(OCRError::config_error(
+                "secondary routing, script routing and word boxes require the built-in recognizer",
+            ));
+        }
 
         // CPU operators already fan work out across ORT's intra-op pool. Tiny's
         // much cheaper recognizer benefits from a wider batch, while larger
@@ -767,8 +858,9 @@ impl OAROCRBuilder {
         // throughput-oriented adapter defaults (8 detection / 64 recognition).
         self.ort_session_config = self.ort_session_config.map(OrtSessionConfig::resolve_auto);
         apply_gpu_memory_budget(self.ort_session_config.as_mut(), self.gpu_memory_budget)?;
-        let cpu_region_batch_size =
-            default_cpu_region_batch_size(Some(&text_recognition_model), None);
+        let cpu_region_batch_size = self.text_recognition_model.onnx().map_or(8, |source| {
+            default_cpu_region_batch_size(Some(source), None)
+        });
         let (image_batch_size, region_batch_size) = resolve_device_batch_sizes(
             self.ort_session_config.as_ref(),
             self.image_batch_size,
@@ -779,9 +871,13 @@ impl OAROCRBuilder {
         );
 
         // Load character dictionary for text recognition, one character per entry
-        let char_dict_vec: Vec<String> = match &self.character_dict_content {
-            Some(content) => content.lines().map(str::to_owned).collect(),
-            None => read_character_dict(&self.character_dict_path)?,
+        let char_dict_vec = match (
+            self.text_recognition_model.onnx(),
+            &self.character_dict_content,
+        ) {
+            (None, _) => Vec::new(),
+            (_, Some(content)) => content.lines().map(str::to_owned).collect(),
+            (_, None) => read_character_dict(&self.character_dict_path)?,
         };
 
         // Build document rectification predictor if enabled
@@ -815,6 +911,9 @@ impl OAROCRBuilder {
             .preprocessing(self.stages.detection_preprocessing)
             .geometry(self.stages.db_geometry)
             .with_config(self.effective_text_detection_config());
+        if let Some(tiling) = self.stages.detection_tiling {
+            detection_builder = detection_builder.tiling(tiling);
+        }
 
         if let Some(ref ort_config) = self.ort_session_config {
             detection_builder = detection_builder.with_ort_config(ort_config.clone());
@@ -824,7 +923,12 @@ impl OAROCRBuilder {
             detection_builder = detection_builder.text_type(text_type.clone());
         }
 
-        let text_detection_adapter = detection_builder.build(text_detection_model)?;
+        let text_detection_adapter = match self.text_detection_model.0 {
+            Backend::Onnx(source) => {
+                Backend::Onnx(detection_builder.build(resolve_model_source(&source)?)?)
+            }
+            Backend::External(model) => Backend::External(model),
+        };
 
         // Build text line orientation predictor if enabled
         let text_line_orientation_adapter = self
@@ -884,7 +988,13 @@ impl OAROCRBuilder {
         } else {
             None
         };
-        let text_recognition_adapter = build_recognizer(text_recognition_model, char_dict_vec)?;
+        let text_recognition_adapter = match self.text_recognition_model.0 {
+            Backend::Onnx(source) => Backend::Onnx(build_recognizer(
+                resolve_model_source(&source)?,
+                char_dict_vec,
+            )?),
+            Backend::External(model) => Backend::External(model),
+        };
         let thai_nine = self
             .thai_nine_classifier
             .as_ref()
@@ -986,7 +1096,7 @@ impl OAROCR {
     /// ).build()?;
     ///
     /// let image = load_image(Path::new("document.jpg"))?;
-    /// let results = ocr.predict(vec![image])?;
+    /// let results = ocr.predict(&[image])?;
     ///
     /// for result in results {
     ///     for region in result.text_regions {
@@ -1000,7 +1110,7 @@ impl OAROCR {
     /// ```
     pub fn predict(
         &self,
-        images: Vec<image::RgbImage>,
+        images: &[image::RgbImage],
     ) -> Result<Vec<crate::oarocr::OAROCRResult>, OCRError> {
         Ok(self
             .predict_with_rows(images)?
@@ -1012,7 +1122,7 @@ impl OAROCR {
     /// Return each page with its region-aligned row IDs for joining same-row text with spaces and rows with newlines.
     pub fn predict_with_rows(
         &self,
-        images: Vec<image::RgbImage>,
+        images: &[image::RgbImage],
     ) -> Result<Vec<crate::oarocr::OAROCRPageWithRows>, OCRError> {
         use crate::oarocr::preprocess::DocumentPreprocessor;
         use std::sync::Arc;
@@ -1036,8 +1146,9 @@ impl OAROCR {
             crate::oarocr::preprocess::PreprocessResult,
         )> = Vec::with_capacity(images.len());
 
-        for image in images.into_iter() {
-            let input_img_arc = Arc::new(image);
+        // Each result keeps its page image, so the borrowed input is copied once here.
+        for image in images {
+            let input_img_arc = Arc::new(image.clone());
             let preprocess = preprocessor.preprocess(Arc::clone(&input_img_arc))?;
             prepared.push((input_img_arc, preprocess));
         }
@@ -1047,7 +1158,8 @@ impl OAROCR {
             .unwrap_or_else(|| {
                 self.pipeline
                     .text_detection_adapter
-                    .recommended_batch_size()
+                    .onnx()
+                    .map_or(1, TextDetectionPredictor::recommended_batch_size)
             })
             .max(1);
 
@@ -1093,26 +1205,34 @@ impl OAROCR {
             .iter()
             .map(|(_, p)| &p.image)
             .zip(all_detection_boxes)
-            .map(|(img, (boxes, faint))| (img, self.line_image_fallback(img, boxes), faint));
+            .map(|(img, mut page)| {
+                page.lines = self.line_image_fallback(img, page.lines);
+                (img, page)
+            });
         let pages = if self.stages.needs_page_loop() || self.pipeline.scripts.is_some() {
             inputs
-                .map(|(image, boxes, faint)| self.read_working_page(image, boxes, faint))
+                .map(|(image, page)| self.read_working_page(image, page))
                 .collect::<Result<Vec<_>, _>>()?
         } else {
-            let inputs: Vec<_> = inputs.map(|(image, boxes, _)| (image, boxes)).collect();
+            let inputs: Vec<_> = inputs.collect();
             self.read_batch(&inputs)?
                 .into_iter()
                 .zip(&inputs)
-                .map(|(page, (image, _))| {
-                    self.finish_page(image, page, &reading::IDENTITY)
-                        .map(|(regions, rows)| (regions, rows, 0))
+                .map(|(page, (image, boxes))| {
+                    self.finish_page(image, page, &reading::IDENTITY, &boxes.metadata)
+                        .map(|result| (result, 0))
                 })
                 .collect::<Result<Vec<_>, _>>()?
         };
         let mut results = Vec::with_capacity(prepared.len());
-        for (img_idx, ((input_img_arc, preprocess), (mut text_regions, rows, rotation))) in
+        for (img_idx, ((input_img_arc, preprocess), (page, rotation))) in
             prepared.into_iter().zip(pages).enumerate()
         {
+            let reading::FinishedPage {
+                mut text_regions,
+                rows,
+                detection_scores,
+            } = page;
             if let Some(rot) = preprocess.rotation {
                 Self::rotate_text_regions_back(&mut text_regions, rot);
             }
@@ -1134,6 +1254,7 @@ impl OAROCR {
                     rectified_img: preprocess.rectified_img,
                 },
                 row_ids: rows,
+                detection_scores,
             });
         }
 
@@ -1149,40 +1270,68 @@ impl OAROCR {
             return Ok(Vec::new());
         }
         let image_refs: Vec<_> = images.iter().map(AsRef::as_ref).collect();
+        let detector = match &self.pipeline.text_detection_adapter {
+            Backend::External(model) => {
+                return image_refs
+                    .into_iter()
+                    .map(|img| {
+                        let mut page = PageBoxes::default();
+                        for d in model.detect_lines(img)? {
+                            page.lines.push(BoundingBox::new(d.quad.to_vec()));
+                            page.metadata.push(DetectionInfo {
+                                polygon: Some(d.polygon),
+                                score: d.score,
+                            });
+                        }
+                        Ok(page)
+                    })
+                    .collect();
+            }
+            Backend::Onnx(detector) => detector,
+        };
         if self.stages.read_faint_tokens {
-            let detected = self
-                .pipeline
-                .text_detection_adapter
-                .detect_with_faint(&image_refs)?;
-            return Ok(detected.into_iter().map(|d| (d.lines, d.faint)).collect());
+            let detected = detector.detect_with_faint(&image_refs)?;
+            return Ok(detected
+                .into_iter()
+                .map(|d| PageBoxes {
+                    lines: d.lines,
+                    faint: d.faint,
+                    metadata: Vec::new(),
+                })
+                .collect());
         }
-
-        let det = self
-            .pipeline
-            .text_detection_adapter
-            .predict_refs(&image_refs)?;
-
+        let det = detector.predict_refs(&image_refs)?;
         Ok(det
             .detections
             .into_iter()
-            .map(|detections| (detections.into_iter().map(|d| d.bbox).collect(), Vec::new()))
+            .map(|detections| {
+                let (lines, metadata) = detections
+                    .into_iter()
+                    .map(|d| {
+                        (
+                            d.bbox,
+                            DetectionInfo {
+                                polygon: None,
+                                score: d.score,
+                            },
+                        )
+                    })
+                    .unzip();
+                PageBoxes {
+                    lines,
+                    metadata,
+                    faint: Vec::new(),
+                }
+            })
             .collect())
     }
 
     pub(super) fn detect_text_boxes(
         &self,
         image: &Arc<image::RgbImage>,
-    ) -> Result<Vec<BoundingBox>, OCRError> {
-        let det = self
-            .pipeline
-            .text_detection_adapter
-            .predict_refs(&[image.as_ref()])?;
-        Ok(det
-            .detections
-            .into_iter()
-            .next()
-            .map(|detections| detections.into_iter().map(|d| d.bbox).collect())
-            .unwrap_or_default())
+    ) -> Result<PageBoxes, OCRError> {
+        self.detect_text_boxes_batch(vec![Arc::clone(image)])
+            .map(|mut pages| pages.pop().unwrap_or_default())
     }
 
     pub(super) fn line_orientations(
@@ -1398,37 +1547,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pp_ocrv6_preset_sets_names_and_official_detection_defaults() {
-        for (size, det, rec, dict, box_threshold) in [
+    fn pp_ocrv6_preset_sets_names_and_paddleocr_pipeline_detection_defaults() {
+        for (size, det, rec, dict) in [
             (
                 PpOcrV6Size::Tiny,
                 "pp-ocrv6_tiny_det.onnx",
                 "pp-ocrv6_tiny_rec.onnx",
                 "ppocrv6_tiny_dict.txt",
-                0.4,
             ),
             (
                 PpOcrV6Size::Small,
                 "pp-ocrv6_small_det.onnx",
                 "pp-ocrv6_small_rec.onnx",
                 "ppocrv6_dict.txt",
-                0.45,
             ),
             (
                 PpOcrV6Size::Medium,
                 "pp-ocrv6_medium_det.onnx",
                 "pp-ocrv6_medium_rec.onnx",
                 "ppocrv6_dict.txt",
-                0.45,
             ),
         ] {
             let builder = OAROCRBuilder::pp_ocrv6(size);
             assert_eq!(
-                builder.text_detection_model.as_path(),
+                builder
+                    .text_detection_model
+                    .onnx()
+                    .and_then(ModelSource::as_path),
                 Some(std::path::Path::new(det))
             );
             assert_eq!(
-                builder.text_recognition_model.as_path(),
+                builder
+                    .text_recognition_model
+                    .onnx()
+                    .and_then(ModelSource::as_path),
                 Some(std::path::Path::new(rec))
             );
             assert_eq!(builder.character_dict_path, PathBuf::from(dict));
@@ -1436,10 +1588,23 @@ mod tests {
             // text-type defaults and explicit configs still take over.
             assert!(builder.text_detection_config.is_none());
             let config = builder.preset_text_detection_config.as_ref().unwrap();
-            assert_eq!(config.score_threshold, 0.2);
-            assert_eq!(config.box_threshold, box_threshold);
-            assert_eq!(config.unclip_ratio, 1.4);
+            // The PaddleOCR general OCR pipeline parameters.
+            assert_eq!(
+                (
+                    config.score_threshold,
+                    config.box_threshold,
+                    config.unclip_ratio
+                ),
+                (0.3, 0.6, 1.5)
+            );
             assert_eq!(config.max_candidates, 3000);
+            let effective = builder.effective_text_detection_config();
+            assert_eq!(effective.limit_side_len, Some(64));
+            assert!(matches!(
+                effective.limit_type,
+                Some(crate::processors::LimitType::Min)
+            ));
+            assert_eq!(effective.max_side_len, Some(4000));
             // Text types match case-insensitively: seal/table replace the
             // preset thresholds, anything else keeps them.
             let resolve = |text_type: &str| {
@@ -1449,7 +1614,7 @@ mod tests {
                     .unclip_ratio
             };
             assert_eq!(resolve("Seal"), 0.5);
-            assert_eq!(resolve("GENERAL"), 1.4);
+            assert_eq!(resolve("GENERAL"), 1.5);
         }
     }
 
@@ -1480,11 +1645,17 @@ mod tests {
         let builder = OAROCRBuilder::new("det.onnx", "rec.onnx", "dict.txt");
 
         assert_eq!(
-            builder.text_detection_model.as_path(),
+            builder
+                .text_detection_model
+                .onnx()
+                .and_then(ModelSource::as_path),
             Some(std::path::Path::new("det.onnx"))
         );
         assert_eq!(
-            builder.text_recognition_model.as_path(),
+            builder
+                .text_recognition_model
+                .onnx()
+                .and_then(ModelSource::as_path),
             Some(std::path::Path::new("rec.onnx"))
         );
         assert_eq!(builder.character_dict_path, PathBuf::from("dict.txt"));

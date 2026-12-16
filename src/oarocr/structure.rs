@@ -173,6 +173,7 @@ pub struct OARStructureBuilder {
     table_structure_recognition_config: Option<TableStructureRecognitionConfig>,
     formula_recognition_config: Option<FormulaRecognitionConfig>,
     text_detection_config: Option<TextDetectionConfig>,
+    text_detection_tiling: Option<crate::oarocr::DetectionTiling>,
     text_recognition_config: Option<TextRecognitionConfig>,
     recognition_width_bucketing: bool,
 
@@ -286,6 +287,7 @@ impl OARStructureBuilder {
             table_structure_recognition_config: None,
             formula_recognition_config: None,
             text_detection_config: None,
+            text_detection_tiling: None,
             text_recognition_config: None,
             recognition_width_bucketing: false,
             image_batch_size: None,
@@ -302,7 +304,12 @@ impl OARStructureBuilder {
     /// the tiny recognizer's throughput wins and the larger layout and table
     /// models already dominate memory), PP-LCNet table classification,
     /// SLANeXt wired and SLANet+ wireless table structure recognition, and
-    /// the Chinese table structure dictionary. With the `auto-download` feature
+    /// the Chinese table structure dictionary. Text detection uses the
+    /// parameters of the PaddleX PP-StructureV3 pipeline (score 0.3, box 0.6,
+    /// unclip 1.5, short side raised to 736, long side capped at 4000) with
+    /// the 3000 candidates of the PP-OCRv6 model config; an explicit
+    /// [`text_detection_config`](Self::text_detection_config) replaces them.
+    /// With the `auto-download` feature
     /// the names resolve through
     /// the model registry; without it they resolve as local paths like any
     /// other model source. The returned builder is ordinary, so every setter
@@ -331,6 +338,15 @@ impl OARStructureBuilder {
             .with_wired_table_structure("slanext_wired.onnx")
             .with_wireless_table_structure("slanet_plus.onnx")
             .table_structure_dict_path("table_structure_dict_ch.txt")
+            .text_detection_config(TextDetectionConfig {
+                score_threshold: 0.3,
+                box_threshold: 0.6,
+                unclip_ratio: 1.5,
+                max_candidates: 3000,
+                limit_side_len: Some(736),
+                limit_type: Some(crate::processors::LimitType::Min),
+                max_side_len: Some(4000),
+            })
     }
 
     /// Load the OCRia-nano-1 preset from the upstream file names in a local directory.
@@ -351,6 +367,14 @@ impl OARStructureBuilder {
         let mut builder = Self::new(dir.join("tablenet.onnx"));
         builder.text_layout_dir = Some(dir.to_path_buf());
         builder
+    }
+
+    /// Run text detection on overlapping tiles of the resized detector input when its longer side exceeds the tile window.
+    ///
+    /// Off by default; see [`OAROCRBuilder::detection_tiling`](super::OAROCRBuilder::detection_tiling).
+    pub fn text_detection_tiling(mut self, tiling: crate::oarocr::DetectionTiling) -> Self {
+        self.text_detection_tiling = Some(tiling);
+        self
     }
 
     /// Group dynamic-width CRNN inputs into 64-pixel widths to reuse convolution shapes.
@@ -1121,6 +1145,9 @@ impl OARStructureBuilder {
                 .get_or_insert(crate::processors::LimitType::Min);
             effective_cfg.max_side_len.get_or_insert(4000);
             builder = builder.with_config(effective_cfg);
+            if let Some(tiling) = self.text_detection_tiling {
+                builder = builder.tiling(tiling);
+            }
             if let Some(ort) = ort {
                 builder = builder.with_ort_config(ort.clone());
             }
@@ -1242,34 +1269,36 @@ pub struct StructureDetailedResult {
 }
 
 impl OARStructure {
-    /// Analyzes the structure of a document image from a path.
+    /// Analyzes document page images, returning one result per image in input order.
     ///
-    /// # Arguments
-    ///
-    /// * `image_path` - Path to the input image
-    ///
-    /// # Returns
-    ///
-    /// A `StructureResult` containing detected layout elements, tables, formulas, and text.
-    pub fn predict(&self, image_path: impl Into<PathBuf>) -> Result<StructureResult, OCRError> {
-        self.predict_detailed(image_path)
+    /// This is [`predict_images`](Self::predict_images) stopping at the first page that fails.
+    pub fn predict(&self, images: &[image::RgbImage]) -> Result<Vec<StructureResult>, OCRError> {
+        self.predict_images(images).into_iter().collect()
+    }
+
+    /// Loads an image file and analyzes it, recording the path in the result's `input_path`.
+    pub fn predict_path(
+        &self,
+        image_path: impl Into<PathBuf>,
+    ) -> Result<StructureResult, OCRError> {
+        self.predict_path_detailed(image_path)
             .map(|result| result.structure)
     }
 
-    /// [`predict`](Self::predict), also returning the predicted page deformation.
-    pub fn predict_detailed(
+    /// [`predict_path`](Self::predict_path), also returning the predicted page deformation.
+    pub fn predict_path_detailed(
         &self,
         image_path: impl Into<PathBuf>,
     ) -> Result<StructureDetailedResult, OCRError> {
         let image_path = image_path.into();
         let image = crate::utils::load_image(&image_path)?;
-        let mut result = self.predict_image_detailed(image)?;
+        let mut result = self.predict_image_detailed(&image)?;
         result.structure.input_path = std::sync::Arc::from(image_path.to_string_lossy().as_ref());
         Ok(result)
     }
 
     /// Analyzes the structure of a single document image.
-    pub fn predict_image(&self, image: image::RgbImage) -> Result<StructureResult, OCRError> {
+    pub fn predict_image(&self, image: &image::RgbImage) -> Result<StructureResult, OCRError> {
         self.predict_image_detailed(image)
             .map(|result| result.structure)
     }
@@ -1278,11 +1307,11 @@ impl OARStructure {
     /// page deformation.
     pub fn predict_image_detailed(
         &self,
-        image: image::RgbImage,
+        image: &image::RgbImage,
     ) -> Result<StructureDetailedResult, OCRError> {
         match &self.inner {
             StructureKind::Detection(structure) => structure
-                .predict_images(vec![image], false)
+                .predict_images(std::slice::from_ref(image), false)
                 .pop()
                 .expect("one result per input page"),
             StructureKind::TextLayout(structure) => {
@@ -1308,7 +1337,7 @@ impl OARStructure {
     /// not abort the remaining pages.
     pub fn predict_images(
         &self,
-        images: Vec<image::RgbImage>,
+        images: &[image::RgbImage],
     ) -> Vec<Result<StructureResult, OCRError>> {
         self.predict_images_detailed(images)
             .into_iter()
@@ -1320,12 +1349,12 @@ impl OARStructure {
     /// predicted deformation.
     pub fn predict_images_detailed(
         &self,
-        images: Vec<image::RgbImage>,
+        images: &[image::RgbImage],
     ) -> Vec<Result<StructureDetailedResult, OCRError>> {
         match &self.inner {
             StructureKind::Detection(structure) => structure.predict_images(images, true),
             StructureKind::TextLayout(structure) => images
-                .into_iter()
+                .iter()
                 .enumerate()
                 .map(|(index, image)| {
                     let mut structure = structure.predict_image(image)?;
@@ -1954,8 +1983,6 @@ impl DetectionStructure {
         prepared: PreparedPage,
         mut formulas: Vec<crate::domain::structure::FormulaResult>,
     ) -> Result<StructureResult, OCRError> {
-        use std::sync::Arc;
-
         let PreparedPage {
             original_image,
             current_image,
@@ -2059,22 +2086,14 @@ impl DetectionStructure {
         // `original_image`, so store `original_image` rather than the rotated
         // `current_image`.
         let final_image = rectified_img.unwrap_or(original_image);
-        let mut result = StructureResult {
-            input_path: Arc::from("memory"),
-            index: 0,
-            layout_elements,
-            tables,
-            formulas,
-            text_regions: if text_regions.is_empty() {
-                None
-            } else {
-                Some(text_regions)
-            },
-            orientation_angle,
-            region_blocks: detected_region_blocks,
-            rectified_img: Some(final_image),
-            page_continuation_flags: None,
-        };
+        let mut result = StructureResult::new("memory", 0)
+            .with_rectified_img(final_image)
+            .with_layout_elements(layout_elements)
+            .with_tables(tables)
+            .with_formulas(formulas)
+            .with_orientation_angle(orientation_angle);
+        result.text_regions = (!text_regions.is_empty()).then_some(text_regions);
+        result.region_blocks = detected_region_blocks;
 
         // Stitch text results into layout elements and tables
         // Note: When region_blocks is present, stitching preserves the hierarchical order
@@ -2342,7 +2361,7 @@ impl DetectionStructure {
 
     fn predict_images(
         &self,
-        images: Vec<image::RgbImage>,
+        images: &[image::RgbImage],
         batched: bool,
     ) -> Vec<Result<StructureDetailedResult, OCRError>> {
         use crate::domain::structure::FormulaResult;
@@ -2369,9 +2388,10 @@ impl DetectionStructure {
         // a batched layout call fails.
         // Pages that fail preparation are recorded as Err and skipped in later phases.
         let t_preprocess = Instant::now();
+        // Each result keeps its page image, so the borrowed input is copied once here.
         let mut prepared_pages: Vec<Result<PreparedPage, OCRError>> = images
-            .into_iter()
-            .map(|image| self.preprocess_page(image))
+            .iter()
+            .map(|image| self.preprocess_page(image.clone()))
             .collect();
         let preprocess_ms = t_preprocess.elapsed().as_secs_f64() * 1000.0;
 

@@ -22,6 +22,52 @@ Choose a checkpoint by its Hugging Face repository ID. The [VL quick start](../o
 - V4 uses `LayoutPrediction::quad_polygons` for crops, NMS, large-image, containment and document-overlap filters. `LayoutShapeMode::Rect` uses enclosing rectangles. The deformation head reports roll, quarter-turn confidence, shear and keystone in `LayoutPrediction::page_deformation`.
 - Enable PaddleOCR-VL-1.8's crop rectification with `DocParserOptions::with_layout_deform(LayoutDeformOptions::default().with_enabled(true))`. It undoes a confident quarter turn losslessly. Residual roll, shear or keystone of at least two degrees selects a page homography applied per crop with equal-area scaling. Rectification defaults to off.
 
+## OpenOCRv2
+
+[Yesianrohn/OpenOCRv2](https://huggingface.co/Yesianrohn/OpenOCRv2)
+
+The [publisher's model card at the pinned revision](https://huggingface.co/Yesianrohn/OpenOCRv2/blob/8737eab03a270d2707c0b8ae7ad62b21b55650c7/README.md) lists the weights under [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). Commercial use and modification are permitted. When redistributing the weights or derivatives, include the license, mark changed files and retain applicable attribution and NOTICE information as required by section 4.
+
+- `oar parse --model Yesianrohn/OpenOCRv2 page.png` and `AnyPageParserModel::OpenOcrV2` use CTC by default. Pass `--recognizer ar` for autoregressive line decoding. The pinned Hugging Face download includes the shared detector and only the selected reader's weights and character table. Switching between CTC and AR keeps both readers cached. No separate layout checkpoint or Python runtime is needed.
+- For local loading, pass the repository root containing `det/model.safetensors` and either `rec_ctc/` or `rec_ar/`. Each selected recognizer needs `model.safetensors` and `characters.json`. Use `OpenOcrV2::from_dir` for CTC or `OpenOcrV2::from_dir_with_recognizer(dir, device, OpenOcrV2Recognizer::Ar)` for autoregressive decoding. Both use unquantized F32. Load just one component with `openocrv2::Detector::from_dir(dir, device)` or `openocrv2::LineRecognizer::from_dir(dir, device, recognizer)`.
+- `detect` returns 14-point polygons and quadrilaterals in page pixels. `recognize` accepts upright RGB line crops. `read` rectifies and recognizes detected lines in top-left order and retains both confidence scores. `PageParser` emits one normalized text block per nonempty line and joins lines with newlines.
+- `AnyPageParserOptions::with_region_batch_size` controls the number of crops processed together within each size bucket (default 8). `with_max_new_tokens` can lower the autoregressive limit of 200 tokens per line. CTC uses every output column.
+
+Select the checkpoint when loading the parser. Both `AnyPageParserLoadOptions` and `AnyPageParserPretrainedOptions` accept `with_openocrv2_options`.
+
+```rust
+use oar_ocr_vl::{AnyPageParserLoadOptions, OpenOcrV2LoadOptions, OpenOcrV2Recognizer};
+
+let options = AnyPageParserLoadOptions::default().with_openocrv2_options(
+    OpenOcrV2LoadOptions::default().with_recognizer(OpenOcrV2Recognizer::Ar),
+);
+```
+
+For pixel-level results, the classic builder accepts loaded components through `TextLineDetector` and `TextLineRecognizer`. This example uses a tiled PP-OCRv6 detector with the OpenOCRv2 AR reader. Only the detector comes from the PP-OCRv6 registry.
+
+```rust
+use oar_ocr::oarocr::{DetectionTiling, OAROCRBuilder, PpOcrV6Size};
+use candle_core::Device;
+use oar_ocr_vl::{OpenOcrV2Recognizer, openocrv2::LineRecognizer};
+
+let reader = LineRecognizer::from_dir("OpenOCRv2", Device::Cpu, OpenOcrV2Recognizer::Ar)?;
+let ocr = OAROCRBuilder::pp_ocrv6(PpOcrV6Size::Tiny)
+    .detection_tiling(DetectionTiling::default())
+    .with_line_recognizer(reader)
+    .build()?;
+```
+
+Use `with_line_detector` for the reverse pairing, or `OAROCRBuilder::from_components(detector, reader)` for two preloaded components. The same setters work with `OAROCRBuilder::ocria_nano_from_dir`. Replacing the reader also replaces the preset's script router and disables its faint-token rereads. Check line segmentation on representative pages before changing a preset.
+
+`predict_with_rows` returns detection scores aligned with the final regions. The original contour lives in `dt_poly`, the recognized crop in `rec_poly` and the recognition score in `confidence`. Lines introduced by splitting or fallback can have no detector score.
+
+```bash
+oar parse --model Yesianrohn/OpenOCRv2 --recognizer ar page.png
+oar ocr --preset openocrv2 --recognizer ar --format json page.png
+cargo run --release -p oar-ocr-vl --example openocrv2 -- --model-dir OpenOCRv2 page.png
+cargo run --release -p oar-ocr-vl --example openocrv2 -- --model-dir OpenOCRv2 --ar --lines line.png
+```
+
 ## GLM-OCR
 
 [zai-org/GLM-OCR](https://huggingface.co/zai-org/GLM-OCR)
@@ -58,7 +104,7 @@ Choose a checkpoint by its Hugging Face repository ID. The [VL quick start](../o
 [ATH-MaaS/OvisOCR3](https://huggingface.co/ATH-MaaS/OvisOCR3)
 
 - Select v3 by repo ID or load `OvisOcr3` directly. It shares OvisOCR2's Qwen3.5 engine and image bounds, uses greedy decoding with thinking off, and stops on IDs 248044 and 248046. The v3 prompt is verbatim `document_markdown.txt`. V2's upstream example adds a leading newline.
-- Markdown mode trims the page, strips image blocks unless `with_keep_image_tags(true)`, and cleans repeated tails. Structured mode (`OvisOcr3ParseOptions::default().with_mode(OvisOcr3ParseMode::Structured)`) strips JSON fences, recovers complete objects after truncation, and diagnoses invalid boxes or missing/unknown categories. Invalid boxes cover the whole page. Export normalized coordinates as pixels with `to_json(width, height)`.
+- Markdown mode trims the page, strips image blocks unless `with_keep_image_tags(true)`, and cleans repeated tails. Structured mode (`OvisOcr3ParseOptions::default().with_mode(OvisOcr3ParseMode::Structured)`) strips JSON fences, recovers complete objects after truncation, and diagnoses invalid boxes or missing/unknown categories. Invalid boxes cover the whole page. Export normalized coordinates as pixels with `to_json()`.
 - Structured Markdown uses the default label exclusions. `raw_output` holds the original structured response or the cleaned Markdown, depending on mode. Use raw generation or keep image tags for cross-page reconstruction.
 - Region prompts are `plain_ocr`, `formula_recognition`, `chart_parsing` and, for HTML tables, `document_markdown`. All crop tasks trim repeated tails, and only charts retain image tags. The 18 upstream templates ship as `ovisocr3::prompts` constants. Replace placeholders literally, e.g. `prompts::REGION_OCR.replace("{target_region}", "[0,0,999,999]")`, to preserve JSON and LaTeX braces before `generate_with_prompt`.
 - `parse_page` reads one image. `generate_joint_with_prompt(&images, prompt, max_new_tokens)` reads several in one response. `reconstruct_tables(&two_images, &two_page_markdowns, max_new_tokens)` returns spanning HTML tables with source pages, or an empty vector. For `page_N/images/` references use `reconstruct_tables_with_page_numbers` with `[first_page, second_page]`. For longer runs, work backwards pairwise and re-render between merges.

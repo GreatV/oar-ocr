@@ -46,7 +46,7 @@ pub(crate) struct Common {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
-    /// Recognize text with a PP-OCRv6 preset
+    /// Recognize text with PP-OCRv6, OpenOCRv2 or a language preset
     Ocr(Ocr),
     /// Parse layout, text, and tables with the PP-StructureV3 preset
     Structure(Structure),
@@ -84,32 +84,60 @@ pub(crate) enum PageFormat {
 
 #[derive(Args)]
 pub(crate) struct Ocr {
-    /// Select a recognition pipeline: OpenThai Text (v2.1 or 2.2) or OCRia-nano-1
-    #[arg(long,value_enum,conflicts_with_all=["size","det","rec","dict"])]
+    /// Select a complete OCR pipeline. OpenOCRv2 defaults to CTC
+    #[arg(long, visible_alias="model", value_enum, conflicts_with_all=["size","det","rec","dict","detector"])]
     pub(crate) preset: Option<OcrPreset>,
-    /// Load the preset files using upstream names from this directory
-    #[arg(long, requires = "preset", value_name = "DIR")]
+    /// Select the detector (default pp-ocrv6)
+    #[arg(long, value_enum, conflicts_with_all=["det","rec","dict"])]
+    pub(crate) detector: Option<OcrDetector>,
+    /// Select a line reader. ctc and ar use OpenOCRv2. By default the reader matches the detector
+    #[arg(long, value_enum, conflicts_with_all=["det","rec","dict"])]
+    pub(crate) recognizer: Option<OcrRecognizer>,
+    /// Local preset directory or OpenOCRv2 root for mixed pipelines
+    #[arg(long, value_name = "DIR", conflicts_with_all=["det","rec","dict"])]
     pub(crate) model_dir: Option<PathBuf>,
-    /// PP-OCRv6 preset size
-    #[arg(long, value_enum, default_value = "tiny", conflicts_with_all = ["det", "rec", "dict"])]
-    pub(crate) size: OcrSize,
+    /// PP-OCRv6 preset size (default tiny)
+    #[arg(long, value_enum, conflicts_with_all = ["det", "rec", "dict"])]
+    pub(crate) size: Option<OcrSize>,
     #[command(flatten)]
     pub(crate) models: ClassicModels,
+    /// Detect text on overlapping 960-pixel tiles of the resized page, which bounds detector memory on large pages but is slower on CPU
+    #[arg(long, conflicts_with_all = ["preset", "det", "rec", "dict"])]
+    pub(crate) tile_detection: bool,
     #[arg(long, value_enum, default_value = "text")]
     pub(crate) format: OcrFormat,
     #[arg(required = true, value_name = "INPUTS", num_args = 1..)]
     pub(crate) images: Vec<PathBuf>,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum OcrDetector {
+    #[value(name = "pp-ocrv6")]
+    PpOcrV6,
+    #[value(name = "openocrv2")]
+    OpenOcrV2,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum OcrRecognizer {
+    #[value(name = "pp-ocrv6")]
+    PpOcrV6,
+    Ctc,
+    Ar,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum OcrPreset {
+    #[value(name = "openocrv2", alias = "Yesianrohn/OpenOCRv2")]
+    OpenOcrV2,
     Openthai,
     OcriaNano,
     Openthai22,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, ValueEnum, Default)]
 pub(crate) enum OcrSize {
+    #[default]
     Tiny,
     Small,
     Medium,
@@ -135,6 +163,9 @@ pub(crate) struct Structure {
     pub(crate) model_dir: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) models: ClassicModels,
+    /// Detect text on overlapping 960-pixel tiles of the resized page, which bounds detector memory on large pages but is slower on CPU
+    #[arg(long, conflicts_with = "preset")]
+    pub(crate) tile_detection: bool,
     #[arg(long, value_enum, default_value = "markdown")]
     pub(crate) format: PageFormat,
     #[arg(required = true, value_name = "INPUTS", num_args = 1..)]
@@ -229,6 +260,9 @@ pub(crate) struct Parse {
     /// Hugging Face model ID (default: PaddlePaddle/PaddleOCR-VL-1.8). See --list-models
     #[arg(long, value_parser = model)]
     pub(crate) model: Option<AnyPageParserModel>,
+    /// OpenOCRv2 line checkpoint (default ctc)
+    #[arg(long, value_name = "ctc|ar")]
+    pub(crate) recognizer: Option<oar_ocr_vl::OpenOcrV2Recognizer>,
     /// Load the model from a local checkpoint directory
     #[arg(long, value_name = "DIR")]
     pub(crate) model_dir: Option<PathBuf>,
@@ -244,6 +278,9 @@ pub(crate) struct Parse {
     /// Decoder weight quantization
     #[arg(long, value_enum, default_value = "none")]
     pub(crate) quantization: Quantization,
+    /// KV cache storage for supported single-sequence Metal decoders
+    #[arg(long, default_value = "none", value_name = "none|q8")]
+    pub(crate) kv_cache_quantization: oar_ocr_vl::KvCacheQuantization,
     /// Maximum generated tokens per page or region
     #[arg(long, value_parser = positive)]
     pub(crate) max_tokens: Option<usize>,
@@ -251,7 +288,7 @@ pub(crate) struct Parse {
     #[arg(long, value_parser = positive)]
     pub(crate) region_batch_size: Option<usize>,
     /// Print supported model IDs without loading models
-    #[arg(long, conflicts_with_all = ["model", "images", "model_dir", "layout_dir", "max_tokens", "region_batch_size", "quantization", "dtype"])]
+    #[arg(long, conflicts_with_all = ["model", "recognizer", "images", "model_dir", "layout_dir", "source", "max_tokens", "region_batch_size", "quantization", "kv_cache_quantization", "dtype"])]
     pub(crate) list_models: bool,
     #[arg(long, value_enum, default_value = "markdown")]
     pub(crate) format: PageFormat,
@@ -366,10 +403,38 @@ mod tests {
             assert_eq!(Quantization::from(parse.quantization), expected);
         }
         assert!(Cli::try_parse_from(["oar", "parse", "page.png", "--quantization", "q3"]).is_err());
+        let cli = Cli::try_parse_from([
+            "oar",
+            "parse",
+            "page.png",
+            "--quantization",
+            "q4",
+            "--kv-cache-quantization",
+            "q8",
+        ])
+        .unwrap();
+        let Command::Parse(parse) = cli.command else {
+            unreachable!()
+        };
+        assert_eq!(
+            parse.kv_cache_quantization,
+            oar_ocr_vl::KvCacheQuantization::Q8
+        );
+        assert_eq!(Quantization::from(parse.quantization), Quantization::Q4);
         assert!(
-            Cli::try_parse_from(["oar", "parse", "--list-models", "--quantization", "none"])
+            Cli::try_parse_from(["oar", "parse", "page.png", "--kv-cache-quantization", "q4"])
                 .is_err()
         );
+        for (flag, value) in [
+            ("--quantization", "none"),
+            ("--kv-cache-quantization", "q8"),
+            ("--source", "huggingface"),
+        ] {
+            let error = Cli::try_parse_from(["oar", "parse", "--list-models", flag, value])
+                .err()
+                .expect("listing must be offline");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
     }
 
     #[test]
@@ -456,7 +521,7 @@ mod tests {
             let Command::Ocr(args) = cli.command else {
                 panic!("expected OCR")
             };
-            assert_eq!(PpOcrV6Size::from(args.size), expected);
+            assert_eq!(PpOcrV6Size::from(args.size.unwrap_or_default()), expected);
         }
         let cli = Cli::try_parse_from(["oar", "parse", "page.png"]).unwrap();
         let Command::Parse(args) = cli.command else {

@@ -57,7 +57,8 @@ impl PageParser for HunyuanOcr {
             markdown: Some(clean_output(&raw, self.version())),
             raw_output: Some(raw),
             ..PageDocument::default()
-        })
+        }
+        .with_size(image.width(), image.height()))
     }
 }
 

@@ -115,7 +115,7 @@ pub(crate) fn recognize(
     format: IndraFormat,
 ) -> Result<Vec<Document>> {
     Ok(model
-        .predict(images)?
+        .predict(&images)?
         .into_iter()
         .map(|page| {
             let json = page.to_json();
