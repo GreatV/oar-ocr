@@ -119,6 +119,12 @@ impl DBPostProcess {
             return 0.0;
         }
 
+        // A box quadrilateral is scored as PaddleX does: `cv2.fillPoly` fills the truncated vertices including their boundary pixels, which lowers the mean against a pixel-center fill and decides boxes near the threshold.
+        if let ([a, b, c, d], Some(map)) = (bbox.points.as_slice(), pred.as_slice()) {
+            let quad = [a, b, c, d].map(|p| crate::processors::Vector2::new(p.x, p.y));
+            return crate::processors::db_opencv::score(&quad, map, width, height) as f32;
+        }
+
         // Single-pass axis-aligned bounding box (returns (0,0,0,0) when empty).
         let (min_x, min_y, max_x, max_y) = bbox.aabb();
 

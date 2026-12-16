@@ -15,7 +15,8 @@ impl PageParser for HpdParsing {
             .into_iter()
             .next()
             .ok_or_else(|| Error::invalid_input("HPD-Parsing returned no page result"))??;
-        Ok(parse_output(raw, self.reference_inline_formulas))
+        Ok(parse_output(raw, self.reference_inline_formulas)
+            .with_size(image.width(), image.height()))
     }
 }
 

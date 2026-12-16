@@ -103,7 +103,7 @@ impl DBPostProcess {
         img_shapes: Vec<ImageScaleInfo>,
         config: Option<&DBPostProcessConfig>,
     ) -> (Vec<Vec<BoundingBox>>, Vec<Vec<f32>>) {
-        self.apply_view(preds.view(), &img_shapes, config)
+        self.apply_view(preds.view(), &img_shapes, config, false)
     }
 
     /// Processes a borrowed ORT heatmap with the same arithmetic as `apply`.
@@ -112,6 +112,7 @@ impl DBPostProcess {
         preds: ndarray::ArrayView4<'_, f32>,
         img_shapes: &[ImageScaleInfo],
         config: Option<&DBPostProcessConfig>,
+        recover_lines: bool,
     ) -> (Vec<Vec<BoundingBox>>, Vec<Vec<f32>>) {
         // Use provided config or fall back to stored defaults
         let thresh = config.map(|c| c.thresh).unwrap_or(self.thresh);
@@ -132,8 +133,14 @@ impl DBPostProcess {
             let pred_slice = preds.index_axis(Axis(0), batch_idx);
             let pred_channel = pred_slice.index_axis(Axis(0), 0);
 
-            let (boxes, scores) =
-                self.process(&pred_channel, shape_batch, thresh, box_thresh, unclip_ratio);
+            let (boxes, scores) = self.process(
+                &pred_channel,
+                shape_batch,
+                thresh,
+                box_thresh,
+                unclip_ratio,
+                recover_lines,
+            );
             all_boxes.push(boxes);
             all_scores.push(scores);
         }
@@ -148,6 +155,7 @@ impl DBPostProcess {
         thresh: f32,
         box_thresh: f32,
         unclip_ratio: f32,
+        recover_lines: bool,
     ) -> (Vec<BoundingBox>, Vec<f32>) {
         let src_h = img_shape.src_h as u32;
         let src_w = img_shape.src_w as u32;
@@ -182,9 +190,14 @@ impl DBPostProcess {
             BoxType::Poly => {
                 self.polygons_from_bitmap(pred, &mask_img, src_w, src_h, box_thresh, unclip_ratio)
             }
-            BoxType::Quad => {
-                self.boxes_from_bitmap(pred, &mask_img, src_w, src_h, box_thresh, unclip_ratio)
-            }
+            BoxType::Quad => self.boxes_from_bitmap(
+                pred,
+                &mask_img,
+                (src_w, src_h),
+                box_thresh,
+                unclip_ratio,
+                recover_lines,
+            ),
         }
     }
 

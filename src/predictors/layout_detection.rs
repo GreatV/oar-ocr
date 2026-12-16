@@ -157,6 +157,51 @@ fn doclayout_v2_merge_modes() -> HashMap<String, MergeBboxMode> {
 }
 
 impl LayoutDetectionConfig {
+    /// Sets the default score threshold.
+    pub fn with_score_threshold(mut self, score_threshold: f32) -> Self {
+        self.score_threshold = score_threshold;
+        self
+    }
+
+    /// Sets the maximum number of layout elements per image.
+    pub fn with_max_elements(mut self, max_elements: usize) -> Self {
+        self.max_elements = max_elements;
+        self
+    }
+
+    /// Sets per-class score thresholds, keyed by class label.
+    pub fn with_class_thresholds(mut self, class_thresholds: HashMap<String, f32>) -> Self {
+        self.class_thresholds = Some(class_thresholds);
+        self
+    }
+
+    /// Sets per-class bounding box merge modes, keyed by class label.
+    pub fn with_class_merge_modes(
+        mut self,
+        class_merge_modes: HashMap<String, MergeBboxMode>,
+    ) -> Self {
+        self.class_merge_modes = Some(class_merge_modes);
+        self
+    }
+
+    /// Enables or disables NMS.
+    pub fn with_layout_nms(mut self, layout_nms: bool) -> Self {
+        self.layout_nms = layout_nms;
+        self
+    }
+
+    /// Sets the NMS IoU threshold.
+    pub fn with_nms_threshold(mut self, nms_threshold: f32) -> Self {
+        self.nms_threshold = nms_threshold;
+        self
+    }
+
+    /// Sets the unclip ratio for expanding or shrinking bounding boxes.
+    pub fn with_layout_unclip_ratio(mut self, layout_unclip_ratio: UnclipRatio) -> Self {
+        self.layout_unclip_ratio = Some(layout_unclip_ratio);
+        self
+    }
+
     pub fn validate(&self) -> OcrResult<()> {
         super::validate_unit_range("score_threshold", self.score_threshold)?;
         super::validate_min_usize("max_elements", self.max_elements, 1)

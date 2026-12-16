@@ -39,10 +39,14 @@ pub fn dynamic_to_rgb(img: DynamicImage) -> RgbImage {
 ///
 /// # Errors
 ///
-/// This function will return an `OCRError::ImageLoad` error if the image cannot
-/// be loaded from the specified path, or if there is an error during conversion.
+/// Returns `OCRError::ImageFile`, which names the path, if the file cannot be
+/// opened or decoded.
 pub fn load_image<P: AsRef<Path>>(path: P) -> Result<RgbImage, OCRError> {
-    let img = open_image_any_format(path.as_ref()).map_err(OCRError::ImageLoad)?;
+    let path = path.as_ref();
+    let img = open_image_any_format(path).map_err(|source| OCRError::ImageFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
     Ok(dynamic_to_rgb(img))
 }
 

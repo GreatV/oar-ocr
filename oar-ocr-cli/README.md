@@ -9,6 +9,8 @@ cargo install oar-ocr-cli
 cargo install oar-ocr-cli --features cuda --force
 ```
 
+For Candle CPU acceleration, install with `cargo install oar-ocr-cli --features mkl --force` on x86-64 or `cargo install oar-ocr-cli --features accelerate --force` on macOS.
+
 The default build runs on CPU. With `--device auto`, the ONNX commands (`ocr`, `structure`, and `indra`) try CUDA device 0 when built with `--features cuda`, then DirectML device 0 on Windows with `--features directml`, and fall back to CPU.
 
 On Apple Silicon, `auto` uses CPU for those three commands. To request CoreML explicitly, build with `--features coreml` or `--features metal` and pass `--device coreml` (`--device metal` is also accepted). For vision-language parsing, build with `--features metal`. Then `oar parse --device auto` selects Metal when available, and `oar parse --device metal` requests it explicitly.
@@ -38,6 +40,8 @@ oar indra report.pdf --device cpu --workers 4 --batch-size 16
 
 For a custom OCR pair, pass `--det`, `--rec`, and `--dict` together to `ocr` or `structure`, using paths or registered names (e.g. `--det pp-ocrv5_mobile_det.onnx --rec pp-ocrv5_mobile_rec.onnx --dict ppocrv5_dict.txt`). This selects generic PaddleX v4/v5 thresholds, excludes `--size` and presets, and retains the structure command's layout and table models.
 
+`--tile-detection` makes `ocr` (PP-OCRv6 sizes) and `structure` detect text on overlapping 960-pixel tiles of the resized page, one tile at a time, and decode the stitched probability map once. It lowers detector memory on large pages and is slower on CPU, so it is off by default. Both commands reject it with `--preset`, and `ocr` also rejects it with a custom `--det`/`--rec`/`--dict` pair, whose 960-pixel resize limit leaves nothing to tile.
+
 ## Key Flags and Output Formats
 
 | Flag | Behavior |
@@ -47,6 +51,10 @@ For a custom OCR pair, pass `--det`, `--rec`, and `--dict` together to `ocr` or 
 | `--format` | OCR supports `text` (default) and `json`. Structure and parse support `markdown` (default), `json`, and `doclang`. Indra also accepts `text`. |
 | `-o DIR`, `--output DIR` | Write one file per image or selected page. Existing files are protected. Without this option, results go to stdout and warn-level logs to stderr. Add `-v` for progress. |
 | `--model`, `--model-dir`, `--source` | Select a VL repo ID, local checkpoint, or download source. ModelScope is the usual default. Use `--source huggingface` to select Hugging Face. |
+| `parse --dtype` | Select `auto` (default), `f32`, `f16` or `bf16` for the parser and its layout detector. |
+| `parse --quantization` | Select decoder weight storage on supported models with `none` (default), `q8` or `q4`. |
+| `parse --kv-cache-quantization` | Select `none` (default) or `q8` for supported single-sequence Metal decoders. This is independent of decoder weight storage. |
+| `parse --region-batch-size` | Limit the number of regions decoded together. Omit for the model default. |
 | `--layout-dir`, `--max-tokens` | Local PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, and VenusOCR also require a V2/V3/V4 layout directory. Downloads default to V4. A token limit can yield partial output with warnings. |
 | `--workers`, `--batch-size` | Indra CPU workers and pages per batch, per replica. The default batch is max(8, 4 × workers). Smaller batches can leave workers idle. Accelerators require one worker. |
 

@@ -433,10 +433,8 @@ impl DetResizeForTest {
             resize_w = (resize_w as f32 * limit_ratio) as u32;
         }
 
-        // Ensure dimensions are multiples of 32 and at least 32 pixels
-        // Adding 16 before division ensures proper rounding to nearest multiple of 32
-        resize_h = ((resize_h + 16) / 32 * 32).max(32);
-        resize_w = ((resize_w + 16) / 32 * 32).max(32);
+        resize_h = nearest_multiple_of_32(resize_h);
+        resize_w = nearest_multiple_of_32(resize_w);
 
         // Return original if no resize is needed
         if resize_h == h && resize_w == w {
@@ -582,9 +580,25 @@ impl DetResizeForTest {
     }
 }
 
+/// The multiple of 32 nearest to `side`, at least 32. A side exactly halfway takes the even multiple, as Python's `round` does in PaddleX: 720 becomes 704, not 736.
+fn nearest_multiple_of_32(side: u32) -> u32 {
+    let (quotient, remainder) = (side / 32, side % 32);
+    let round_up = remainder > 16 || (remainder == 16 && quotient % 2 == 1);
+    ((quotient + u32::from(round_up)) * 32).max(32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn halfway_sides_take_the_even_multiple_of_32() {
+        // Python: round(720 / 32) == 22, round(752 / 32) == 24, round(16 / 32) == 0.
+        assert_eq!(
+            [16, 720, 735, 737, 752, 1150].map(nearest_multiple_of_32),
+            [32, 704, 736, 736, 768, 1152]
+        );
+    }
 
     #[test]
     fn borrowed_rgb_matches_owned_resize() {

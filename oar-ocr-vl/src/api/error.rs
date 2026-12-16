@@ -17,6 +17,7 @@ pub type Source = Box<dyn std::error::Error + Send + Sync>;
 
 /// Where in a pipeline a failure happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProcessingStage {
     /// Tensor construction, reshaping or arithmetic.
     TensorOperation,
@@ -58,6 +59,7 @@ impl OpaqueError {
 
 /// Everything that can go wrong loading or running a model in this crate.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// A model configuration or checkpoint layout is unusable.
     #[error("configuration: {message}")]
@@ -104,6 +106,16 @@ pub enum Error {
     /// Decoding an image failed.
     #[error("image load: {0}")]
     ImageLoad(#[from] image::ImageError),
+
+    /// Opening or decoding an image file failed.
+    #[error("failed to load image '{}': {source}", path.display())]
+    ImageFile {
+        /// The image file that could not be loaded.
+        path: std::path::PathBuf,
+        /// The underlying open or decode error.
+        #[source]
+        source: image::ImageError,
+    },
 }
 
 impl Error {
@@ -141,6 +153,9 @@ impl From<oar_ocr_core::core::OCRError> for Error {
             }
             oar_ocr_core::core::OCRError::Io(err) => Self::Io(err),
             oar_ocr_core::core::OCRError::ImageLoad(err) => Self::ImageLoad(err),
+            oar_ocr_core::core::OCRError::ImageFile { path, source } => {
+                Self::ImageFile { path, source }
+            }
             other => Self::Processing {
                 kind: ProcessingStage::ImageProcessing,
                 context: other.to_string(),

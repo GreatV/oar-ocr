@@ -76,6 +76,6 @@ impl PageParser for InfinityParser2 {
         let raw = self.decode_tokens(&tokens)?;
         let mut document = parse_output(options.task, &raw);
         document.raw_output = Some(raw);
-        Ok(document)
+        Ok(document.with_size(image.width(), image.height()))
     }
 }

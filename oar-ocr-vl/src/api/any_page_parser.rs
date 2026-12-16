@@ -333,6 +333,8 @@ impl FromStr for AnyPageParserModel {
 pub struct AnyPageParserLoadOptions {
     /// Decoder weight storage policy.
     pub quantization: crate::Quantization,
+    /// Decoder KV cache storage policy.
+    pub kv_cache_quantization: crate::KvCacheQuantization,
     /// PP-DocLayout checkpoint directory used by the layout-composed models.
     pub layout_dir: Option<PathBuf>,
     /// Granite Docling acceleration options.
@@ -350,6 +352,30 @@ impl AnyPageParserLoadOptions {
     pub fn with_quantization(mut self, quantization: crate::Quantization) -> Self {
         self.quantization = quantization;
         self
+    }
+
+    /// Select KV storage for supported single-sequence Metal decoders.
+    pub fn with_kv_cache_quantization(mut self, kv_quant: crate::KvCacheQuantization) -> Self {
+        self.kv_cache_quantization = kv_quant;
+        self
+    }
+
+    /// Runtime policy for the recognition model. The pattern names every field,
+    /// so a new option cannot be left out of the forwarding unnoticed.
+    fn runtime(&self, device: Device) -> crate::RuntimeConfig {
+        let Self {
+            quantization,
+            kv_cache_quantization,
+            dtype,
+            layout_dir: _,
+            granite_docling: _,
+            glm: _,
+            jina: _,
+        } = self;
+        crate::RuntimeConfig::new(device)
+            .with_dtype_policy(*dtype)
+            .with_quantization(*quantization)
+            .with_kv_cache_quantization(*kv_cache_quantization)
     }
 
     /// Set the Granite Docling acceleration options.
@@ -589,9 +615,7 @@ impl AnyPageParser {
         options: &AnyPageParserLoadOptions,
     ) -> Result<Self, Error> {
         let model_dir = model_dir.as_ref();
-        let runtime = crate::RuntimeConfig::new(device.clone())
-            .with_dtype_policy(options.dtype)
-            .with_quantization(options.quantization);
+        let runtime = options.runtime(device.clone());
         let load_layout = || {
             PpDocLayoutSource::from_dir_with_runtime(
                 required_layout_dir(options, model)?,
@@ -743,18 +767,13 @@ impl AnyPageParser {
             DownloadSource::HuggingFace => options.revision.as_deref().or(release),
             _ => options.revision.as_deref(),
         };
+        let mut load_options = options.load_options();
         let model_dir = match pinned {
             Some((_, files)) if revision == release && source == DownloadSource::HuggingFace => {
                 crate::api::download::snapshot_with_files(source, model.as_str(), revision, files)?
             }
             _ => crate::api::download::snapshot(source, model.as_str(), revision)?,
         };
-        let mut load_options = AnyPageParserLoadOptions::default()
-            .with_quantization(options.quantization)
-            .with_glm_options(options.glm.clone())
-            .with_jina_options(options.jina.clone())
-            .with_granite_docling_options(options.granite_docling.clone())
-            .with_dtype_policy(options.dtype);
         if model.spec().download.layout {
             // The layout checkpoint always uses its source's default
             // revision; a pinned model revision never applies to it.
@@ -1040,6 +1059,31 @@ mod tests {
         assert_eq!(parser.backend().max_new_tokens.get(), 1234);
         parser.parse_page(&image, &custom).unwrap();
         assert_eq!(parser.backend().max_new_tokens.get(), 555);
+    }
+
+    #[test]
+    fn load_options_forward_every_runtime_policy() {
+        let options = AnyPageParserLoadOptions::default()
+            .with_dtype(candle_core::DType::F16)
+            .with_quantization(crate::Quantization::Q8)
+            .with_kv_cache_quantization(crate::KvCacheQuantization::Q8);
+        let runtime = options.runtime(Device::Cpu);
+        assert_eq!(
+            runtime.dtype,
+            crate::DTypePolicy::Fixed(candle_core::DType::F16)
+        );
+        assert_eq!(runtime.quantization, crate::Quantization::Q8);
+        assert_eq!(
+            runtime.kv_cache_quantization,
+            crate::KvCacheQuantization::Q8
+        );
+
+        let default = AnyPageParserLoadOptions::default().runtime(Device::Cpu);
+        assert_eq!(default.quantization, crate::Quantization::None);
+        assert_eq!(
+            default.kv_cache_quantization,
+            crate::KvCacheQuantization::None
+        );
     }
 
     #[test]

@@ -32,6 +32,7 @@ impl PageParser for XiaomiOcr {
     type Options = XiaomiOcrParseOptions;
 
     fn parse_page(&self, image: &RgbImage, options: &Self::Options) -> Result<PageDocument, Error> {
+        let (width, height) = image.dimensions();
         let image = fit_page(image)?;
         let tokens = self
             .generate_tokens(std::slice::from_ref(&image), options.max_new_tokens)?
@@ -46,6 +47,8 @@ impl PageParser for XiaomiOcr {
         Ok(PageDocument {
             markdown: Some(markdown),
             raw_output: Some(raw_output),
+            width,
+            height,
             ..PageDocument::default()
         })
     }

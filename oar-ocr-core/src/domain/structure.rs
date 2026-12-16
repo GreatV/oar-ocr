@@ -322,12 +322,19 @@ impl PageContinuationFlags {
 ///
 /// - **Both orientation and rectification**: Boxes are in the rectified coordinate system
 ///   (rectification takes precedence since it's applied after orientation correction).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct StructureResult {
     /// Path to the input image file
     pub input_path: Arc<str>,
     /// Index of the image in a batch (0 for single image processing)
     pub index: usize,
+    /// Pixel width of the image the boxes are in: the input image, or the rectified image when document rectification ran. Zero when the result was not produced from an image.
+    #[serde(default)]
+    pub width: u32,
+    /// Pixel height of the image the boxes are in.
+    #[serde(default)]
+    pub height: u32,
     /// Detected layout elements (text regions, tables, figures, etc.)
     pub layout_elements: Vec<LayoutElement>,
     /// Recognized tables with their structure and content
@@ -359,15 +366,29 @@ impl StructureResult {
         Self {
             input_path: input_path.into(),
             index,
-            layout_elements: Vec::new(),
-            tables: Vec::new(),
-            formulas: Vec::new(),
-            text_regions: None,
-            orientation_angle: None,
-            region_blocks: None,
-            rectified_img: None,
-            page_continuation_flags: None,
+            ..Self::default()
         }
+    }
+
+    /// Set the document orientation in degrees, or clear it with `None`.
+    pub fn with_orientation_angle(mut self, angle: impl Into<Option<f32>>) -> Self {
+        self.orientation_angle = angle.into();
+        self
+    }
+
+    /// Attach the image in the result's coordinate frame and use its pixel dimensions for export.
+    pub fn with_rectified_img(mut self, image: impl Into<Arc<RgbImage>>) -> Self {
+        let image = image.into();
+        (self.width, self.height) = image.dimensions();
+        self.rectified_img = Some(image);
+        self
+    }
+
+    /// Sets the pixel size of the image the boxes are in.
+    pub fn with_size(mut self, width: u32, height: u32) -> Self {
+        self.width = width;
+        self.height = height;
+        self
     }
 
     /// Adds layout elements to the result.
@@ -721,11 +742,12 @@ impl StructureResult {
             .replace('\'', "&#39;")
     }
 
-    /// Export layout, recognized text, tables and formulas as DocLang in reading order.
-    pub fn to_doclang(&self, width: u32, height: u32) -> String {
+    /// Export layout, recognized text, tables and formulas as DocLang in reading order, with boxes normalized to [`width`](Self::width) by [`height`](Self::height).
+    pub fn to_doclang(&self) -> String {
         let mut xml = String::from("<doclang>");
         for element in &self.layout_elements {
-            let bbox = super::doclang::normalize(element.bbox.aabb().into(), width, height);
+            let bbox =
+                super::doclang::normalize(element.bbox.aabb().into(), self.width, self.height);
             super::doclang::push_block(
                 &mut xml,
                 element.export_label(),
@@ -750,14 +772,15 @@ impl StructureResult {
     /// the result's `Serialize` output (`serde_json::to_value`), and `markdown` is the
     /// [`to_markdown`](Self::to_markdown) rendering.
     ///
-    /// `width` and `height` are the pixel dimensions of the coordinate space
-    /// the boxes are in: the input image, whose coordinates orientation
-    /// correction maps boxes back to, or the rectified image when document
-    /// rectification (UVDoc) is enabled, since rectification cannot be
-    /// inverted. Table content comes from the paired [`TableResult`]
-    /// HTML (the plain table, without the exporters' border and centering
-    /// styling), because stitching leaves table element text empty.
-    pub fn to_json(&self, width: u32, height: u32) -> serde_json::Value {
+    /// The page size is [`width`](Self::width) by [`height`](Self::height),
+    /// the pixel dimensions of the coordinate space the boxes are in: the
+    /// input image, whose coordinates orientation correction maps boxes back
+    /// to, or the rectified image when document rectification (UVDoc) is
+    /// enabled, since rectification cannot be inverted. Table content comes
+    /// from the paired [`TableResult`] HTML (the plain table, without the
+    /// exporters' border and centering styling), because stitching leaves
+    /// table element text empty.
+    pub fn to_json(&self) -> serde_json::Value {
         let blocks = self
             .layout_elements
             .iter()
@@ -786,8 +809,8 @@ impl StructureResult {
             "pipeline": "classic",
             "page": {
                 "index": self.index,
-                "width": width,
-                "height": height,
+                "width": self.width,
+                "height": self.height,
                 "angle": self.orientation_angle,
             },
             "blocks": blocks,
@@ -1944,6 +1967,7 @@ mod tests {
         table.html_structure =
             Some("<html><body><table><tr><td>cell</td></tr></table></body></html>".to_string());
         let result = StructureResult::new("page.png", 0)
+            .with_size(1000, 2000)
             .with_layout_elements(vec![element, table_element])
             .with_tables(vec![table]);
         let expected = serde_json::json!({
@@ -1973,7 +1997,7 @@ mod tests {
             "raw_output": null,
             "diagnostics": []
         });
-        let page = result.to_json(1000, 2000);
+        let page = result.to_json();
         // The markdown wiring is pinned to the exporter rather than a
         // literal string; the renderer has its own tests.
         assert_eq!(page, expected);
@@ -1984,6 +2008,23 @@ mod tests {
         assert_eq!(LayoutElementType::Text.as_str(), "text");
         assert_eq!(LayoutElementType::Table.as_str(), "table");
         assert_eq!(LayoutElementType::Formula.as_str(), "formula");
+    }
+
+    #[test]
+    fn attaching_the_coordinate_frame_updates_legacy_export_dimensions() {
+        let mut legacy = serde_json::to_value(StructureResult::new("scan.png", 1)).unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        fields.remove("width");
+        fields.remove("height");
+        let page: StructureResult = serde_json::from_value(legacy).unwrap();
+        assert_eq!((page.width, page.height), (0, 0));
+        let result = page
+            .with_rectified_img(RgbImage::new(40, 20))
+            .with_orientation_angle(90.0);
+        let json = result.to_json();
+        assert_eq!(json["page"]["width"], 40);
+        assert_eq!(json["page"]["height"], 20);
+        assert_eq!(json["page"]["angle"], 90.0);
     }
 
     #[test]

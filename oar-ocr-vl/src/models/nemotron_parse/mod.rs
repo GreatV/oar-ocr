@@ -413,7 +413,9 @@ impl PageParser for NemotronParse {
     fn parse_page(&self, image: &RgbImage, options: &Self::Options) -> Result<PageDocument, Error> {
         let openthai = self.output == NemotronParseOutput::OpenThai;
         if openthai && processing::is_blank_page(image)? {
-            return Ok(parser::parse(String::new(), "", true));
+            return Ok(
+                parser::parse(String::new(), "", true).with_size(image.width(), image.height())
+            );
         }
         let ids = self.generate(
             image,
@@ -428,5 +430,6 @@ impl PageParser for NemotronParse {
             &self.generation,
             openthai,
         )
+        .map(|page| page.with_size(image.width(), image.height()))
     }
 }

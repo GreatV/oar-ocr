@@ -97,7 +97,7 @@ impl PageParser for MinerUDiffusion {
             ..PageDocument::default()
         };
         page.markdown = Some(page.render_markdown());
-        Ok(page)
+        Ok(page.with_size(image.width(), image.height()))
     }
 }
 

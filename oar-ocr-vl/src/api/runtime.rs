@@ -78,6 +78,7 @@ impl std::str::FromStr for KvCacheQuantization {
 
 /// Compute dtype selection for model loading.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DTypePolicy {
     /// Probe the device and select the best supported dtype.
     #[default]

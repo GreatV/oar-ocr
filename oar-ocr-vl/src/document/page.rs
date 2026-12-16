@@ -30,6 +30,7 @@ pub struct ParseDiagnostic {
 
 /// Unified high-level output for a parsed page.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PageDocument {
     /// Structured page blocks, when the model exposes layout.
     pub blocks: Vec<DocumentBlock>,
@@ -39,6 +40,12 @@ pub struct PageDocument {
     pub raw_output: Option<String>,
     /// Non-fatal block or post-processing failures.
     pub diagnostics: Vec<ParseDiagnostic>,
+    /// Pixel width of the parsed image, which the normalized block boxes scale to. Zero when the page was not parsed from an image.
+    #[serde(default)]
+    pub width: u32,
+    /// Pixel height of the parsed image.
+    #[serde(default)]
+    pub height: u32,
 }
 
 /// A complete document, retaining joint model output and cross-page Markdown.
@@ -99,6 +106,37 @@ pub(crate) fn canonical_alias(label: &str) -> &str {
 }
 
 impl PageDocument {
+    /// Set the structured blocks in reading order.
+    pub fn with_blocks(mut self, blocks: Vec<DocumentBlock>) -> Self {
+        self.blocks = blocks;
+        self
+    }
+
+    /// Set the ready-to-render Markdown.
+    pub fn with_markdown(mut self, markdown: impl Into<String>) -> Self {
+        self.markdown = Some(markdown.into());
+        self
+    }
+
+    /// Keep the original model response alongside the parsed page.
+    pub fn with_raw_output(mut self, raw_output: impl Into<String>) -> Self {
+        self.raw_output = Some(raw_output.into());
+        self
+    }
+
+    /// Record non-fatal issues encountered while parsing the page.
+    pub fn with_diagnostics(mut self, diagnostics: Vec<ParseDiagnostic>) -> Self {
+        self.diagnostics = diagnostics;
+        self
+    }
+
+    /// Sets the pixel size of the parsed image.
+    pub fn with_size(mut self, width: u32, height: u32) -> Self {
+        self.width = width;
+        self.height = height;
+        self
+    }
+
     /// Export the page as DocLang, preserving native model XML verbatim.
     pub fn to_doclang(&self) -> String {
         crate::render::doclang::serialize(self)
@@ -153,13 +191,15 @@ impl PageDocument {
     /// repository's `docs/page-format.md`, emitted identically by the
     /// classic pipeline's `StructureResult::to_json`, so consumers get
     /// one shape from either pipeline. Normalized block boxes become pixel
-    /// coordinates against `width` and `height` (the parsed image's
-    /// dimensions, which callers have at hand), model-native labels map to
+    /// coordinates against [`width`](Self::width) and
+    /// [`height`](Self::height), which every parser sets to the parsed
+    /// image's dimensions, model-native labels map to
     /// the canonical `type` vocabulary with the original kept in `label`
     /// when it differs, and blocks get sequential `order` indices because
     /// the document stores them in reading order.
-    pub fn to_json(&self, width: u32, height: u32) -> serde_json::Value {
+    pub fn to_json(&self) -> serde_json::Value {
         use crate::document::structure::LayoutElementType;
+        let (width, height) = (self.width, self.height);
         let scale_x = width.max(1) as f32;
         let scale_y = height.max(1) as f32;
         let mut source_boxes = self
@@ -277,6 +317,8 @@ impl PageDocument {
             markdown: Some(markdown),
             raw_output: None,
             diagnostics: Vec::new(),
+            width: image_width,
+            height: image_height,
         }
     }
 }
@@ -364,6 +406,8 @@ mod tests {
             markdown: None,
             raw_output: None,
             diagnostics: Vec::new(),
+            width: 1000,
+            height: 2000,
         };
         let expected = serde_json::json!({
             "version": 1,
@@ -383,7 +427,7 @@ mod tests {
             "raw_output": null,
             "diagnostics": []
         });
-        assert_eq!(page.to_json(1000, 2000), expected);
+        assert_eq!(page.to_json(), expected);
     }
 
     #[test]
