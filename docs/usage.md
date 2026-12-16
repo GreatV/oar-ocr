@@ -63,6 +63,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Loading Images
+
+Use `load_image(path)` for files and `load_image_from_memory(bytes)` for encoded bytes. Both detect the format from the contents, so a JPEG with a `.png` suffix still uses the JPEG decoder. The CLI and benchmark runner use the same loader for image files.
+
+When comparing OCR results with PaddleX, use the same model size and preprocessing settings. To isolate JPEG decoding differences, decode the image once and feed both pipelines the same lossless PNG. Small differences in RGB values can change whether the detector groups adjacent marks into a single text box.
+
 ### Batch Processing
 
 ```rust

@@ -23,3 +23,9 @@ cargo add oar-ocr-core
 - `domain::ocr` provides `LineDetection`, `TextLineDetector` and `TextLineRecognizer` for composing page detectors and line readers across inference backends.
 - `processors`: geometric primitives (`Point`, `BoundingBox`, `MinAreaRect`) and layout overlap helpers.
 - `utils`: content-sniffing image loading (`load_image`, `load_image_from_memory`, `load_images`, `open_image_any_format`), resize-and-pad, and region masking.
+
+## JPEG decoding
+
+The loaders use the `image` crate's pure-Rust JPEG backend. The direct `zune-jpeg` dependency sets a minimum version of 0.5.17 for libjpeg-compatible inverse DCT and chroma upsampling. Cargo shares this decoder with `image`. No system JPEG library or OpenCV installation is required.
+
+Run `cargo test -p oar-ocr-core --test jpeg` from the workspace to check the file and memory loaders against RGB bytes recorded with OpenCV.

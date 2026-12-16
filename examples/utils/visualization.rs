@@ -1027,7 +1027,7 @@ pub fn create_structure_visualization(
     let base_img = if let Some(ref rectified) = result.rectified_img {
         image::DynamicImage::ImageRgb8((**rectified).clone()).to_rgba8()
     } else {
-        image::open(Path::new(result.input_path.as_ref()))?.to_rgba8()
+        oar_ocr::utils::open_image_any_format(Path::new(result.input_path.as_ref()))?.into_rgba8()
     };
 
     let mut img = base_img;
