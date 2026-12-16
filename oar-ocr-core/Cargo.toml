@@ -32,6 +32,8 @@ sha2 = { version = "0.11", optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 ureq = { version = "3.0", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
+# Require libjpeg-compatible IDCT and chroma upsampling in the JPEG backend used by image.
+zune-jpeg = { version = "0.5.17", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true

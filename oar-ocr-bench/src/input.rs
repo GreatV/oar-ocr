@@ -65,11 +65,8 @@ pub(crate) fn load(root: &Path, inputs: &Inputs) -> Result<Vec<Page>> {
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let image = image::ImageReader::open(&path)?
-                .with_guessed_format()?
-                .decode()
-                .with_context(|| format!("decode {id}"))?
-                .to_rgb8();
+            let image =
+                oar_ocr::utils::load_image(&path).with_context(|| format!("decode {id}"))?;
             Ok(Page { id, image })
         })
         .collect::<Result<Vec<_>>>()?;

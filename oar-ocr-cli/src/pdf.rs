@@ -108,10 +108,7 @@ impl Input {
 
     pub(crate) fn render(&self, number: usize, dpi: f32) -> Result<RgbImage> {
         let Some(pdf) = &self.pdf else {
-            return image::ImageReader::open(&self.path)?
-                .with_guessed_format()?
-                .decode()
-                .map(|image| image.to_rgb8())
+            return oar_ocr::utils::load_image(&self.path)
                 .with_context(|| format!("could not decode image {}", self.path.display()));
         };
         let page = &pdf.pages()[number - 1];

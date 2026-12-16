@@ -43,6 +43,7 @@ The following `OCRError` helpers were removed.
 
 ## Geometry and preprocessing
 
+- `oar-ocr-core` now requires at least version 0.5.17 of `zune-jpeg`, the JPEG decoder used by `image`. This improves agreement with OpenCV. Small pixel changes can affect detection boxes and recognized text, so check JPEG-based regression fixtures when upgrading. If you pass decoded `RgbImage` values to `predict`, your application still controls decoding.
 - The shared geometry types no longer depend on `imageproc`. Replace `Point::from_imageproc_point` and `Point::to_imageproc_point` with explicit coordinate conversion using `Point::new`, `x` and `y`. Replace `BoundingBox::from_contour` with `BoundingBox::from_contour_points` for unsigned coordinate pairs or `BoundingBox::new` for a vector of points.
 - To reproduce the removed `BoundingBox::overlaps_with` test, call `aabb()` on each box and compare both the intersection width and the intersection height to the threshold using strict `>`. The threshold is in pixels.
 - Replace `OCRResizePadConfig::with_padding_strategy` and `with_filter_type` by assigning `padding_strategy` and `filter_type` on a mutable `OCRResizePadConfig::new(height, max_width)`.

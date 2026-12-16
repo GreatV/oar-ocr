@@ -62,7 +62,7 @@ For a custom OCR pair, pass `--det`, `--rec`, and `--dict` together to `ocr` or 
 
 ### Images and PDFs
 
-Pass individual files. All commands recognize PDFs by the `%PDF-` signature and render selected pages on white as needed. Images keep their original resolution. Directory recursion and service modes are unsupported. For model-specific rendering sizes, weight terms, and multi-page context, see the [VL model reference](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md).
+Pass individual files. All commands recognize PDFs by the `%PDF-` signature and render selected pages on white as needed. The CLI uses the same image loader as the Rust library. It detects the format from the file contents and keeps the original resolution, even when a JPEG has a `.png` extension. Directory recursion and service modes are unsupported. For model-specific rendering sizes, weight terms, and multi-page context, see the [VL model reference](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md).
 
 - **Files.** An image produces `<stem>.md`, `.json`, or `.doclang`. A PDF uses `<stem>_p<N>` with the original 1-based page number. Plain text also uses `.md`. Writes are incremental, so earlier output can survive a later error.
 - **Stdout.** Image text has no header. PDF text and Markdown include `<!-- filename: page N -->`. DocLang is one document with `<page_break/>` between pages. Granite preserves its native single-page XML. Other parsers convert blocks or Markdown.
