@@ -148,8 +148,8 @@ pub mod indra;
 pub mod prelude {
     // High-level builder APIs
     pub use crate::oarocr::{
-        OAROCR, OAROCRBuilder, OAROCRPageWithRows, OAROCRResult, OARStructure, OARStructureBuilder,
-        PpOcrV6Size, TextRegion,
+        LineDetection, OAROCR, OAROCRBuilder, OAROCRPageWithRows, OAROCRResult, OARStructure,
+        OARStructureBuilder, PpOcrV6Size, TextLineDetector, TextLineRecognizer, TextRegion,
     };
 
     // Error Handling

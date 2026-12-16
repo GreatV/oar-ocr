@@ -43,7 +43,7 @@ impl OAROCR {
     ) -> Result<Vec<Reading>, OCRError> {
         let Some((model, visual_rtl)) = group.checked_sub(1).map(|g| &scripts.recognizers[g])
         else {
-            return self.recognize(crops, &self.pipeline.text_recognition_adapter);
+            return self.recognize_primary(crops);
         };
         let mut reads = self.recognize(crops, model)?;
         if *visual_rtl {

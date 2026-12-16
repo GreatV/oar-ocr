@@ -5,15 +5,15 @@
 
 use super::config::{PpDocLayoutConfig, PpDocLayoutVersion};
 use super::decoder::{Decoder, LevelShape, MlpPredictionHead, SharedHeads, inverse_sigmoid};
-use super::dw_conv2d::FastConv2d;
 use super::encoder::HybridEncoder;
 use super::err::{InferenceResult, MODEL_NAME};
-use super::hgnetv2::HGNetV2;
 use super::layers::input_projections;
 use super::mask_head::mask_to_box_coordinate;
 use super::order::order_sequence;
 use super::processing::{PreprocessedImage, preprocess};
 use super::reading_order::{GlobalPointer, ReadingOrder};
+use crate::backbones::hgnetv2::FastConv2d;
+use crate::backbones::hgnetv2::HGNetV2;
 use crate::error::Error;
 use crate::geometry::BoundingBox;
 use crate::pipeline::geometry::layout_filter::{LayoutCandidate, filter_candidates};

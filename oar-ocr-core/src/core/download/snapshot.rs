@@ -4,7 +4,9 @@
 //! defaults to `~/.oar`). Each requested revision is resolved to an immutable
 //! commit first, staged into `<commit>.partial` (cleaned up on drop if any
 //! step fails), verified against the hash and byte size advertised by the
-//! source API, and atomically published via `fs::rename`.
+//! source API, and atomically published via `fs::rename`. Inference subsets
+//! can extend an existing commit with additional verified files. A subset
+//! becomes usable once all of its requested paths are present.
 
 use super::{TempFileGuard, cache_dir, encode_hex};
 use crate::core::errors::OCRError;
@@ -310,6 +312,27 @@ pub fn download_snapshot(
     download_snapshot_from(source, repo, repo, revision, &[])
 }
 
+/// Different inference variants can share one immutable commit. A directory
+/// alone does not establish that the requested variant has been downloaded.
+fn snapshot_ready(dir: &Path, required: &[&str]) -> bool {
+    dir.is_dir() && required.iter().all(|path| dir.join(path).is_file())
+}
+
+// The snapshot lock serializes writers. New variants only add verified files,
+// so existing readers can continue using their subset throughout publication.
+fn publish_subset(staging: &Path, dir: &Path, required: &[&str]) -> io::Result<()> {
+    for name in required {
+        let target = dir.join(name);
+        if !target.is_file() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::rename(staging.join(name), target)?;
+        }
+    }
+    Ok(())
+}
+
 /// Download a repository snapshot from `remote_repo` on `source` and cache it
 /// under `cache_repo`. When `required` is non-empty, only those relative paths
 /// are fetched and cached under an `inference/` subdirectory unless a full
@@ -322,10 +345,13 @@ pub fn download_snapshot_from(
     required: &[&str],
 ) -> Result<PathBuf, OCRError> {
     validate_repo_id(remote_repo)?;
+    for name in required {
+        validate_listed_path(name)?;
+    }
     let revision = revision.unwrap_or_else(|| source.default_revision());
     let mut base = snapshot_base(&cache_dir(), cache_repo)?;
     if !required.is_empty() {
-        if validate_commit(revision).is_ok() && base.join(revision).is_dir() {
+        if validate_commit(revision).is_ok() && snapshot_ready(&base.join(revision), required) {
             return Ok(base.join(revision));
         }
         base = base.join("inference");
@@ -343,7 +369,7 @@ pub fn download_snapshot_from(
         .build()
         .new_agent();
 
-    if validate_commit(revision).is_ok() && base.join(revision).is_dir() {
+    if validate_commit(revision).is_ok() && snapshot_ready(&base.join(revision), required) {
         record_commit(&base, source, revision, revision);
         return Ok(base.join(revision));
     }
@@ -351,7 +377,7 @@ pub fn download_snapshot_from(
         Ok(commit) => commit,
         Err(error) => {
             if let Some(recorded) = recorded_commit(&base, source, revision)
-                && base.join(&recorded).is_dir()
+                && snapshot_ready(&base.join(&recorded), required)
             {
                 tracing::warn!(
                     repo = cache_repo,
@@ -365,12 +391,12 @@ pub fn download_snapshot_from(
         }
     };
     let dir = base.join(&commit);
-    if dir.is_dir() {
+    if snapshot_ready(&dir, required) {
         record_commit(&base, source, revision, &commit);
         return Ok(dir);
     }
     let _lock = SnapshotLock::acquire(&base)?;
-    if dir.is_dir() {
+    if snapshot_ready(&dir, required) {
         record_commit(&base, source, revision, &commit);
         return Ok(dir);
     }
@@ -407,6 +433,9 @@ pub fn download_snapshot_from(
         }
     }
     for file in &files {
+        if !required.is_empty() && dir.join(&file.path).is_file() {
+            continue;
+        }
         ensure_file(
             &agent,
             source,
@@ -416,18 +445,22 @@ pub fn download_snapshot_from(
             file,
         )?;
     }
-    fs::rename(staging_guard.path(), &dir).map_err(|error| {
-        OCRError::Io(io::Error::new(
-            error.kind(),
-            format!(
-                "publish `{}` -> `{}`: {}",
-                staging_guard.path().display(),
-                dir.display(),
-                error
-            ),
-        ))
-    })?;
-    staging_guard.disarm();
+    if !required.is_empty() && dir.is_dir() {
+        publish_subset(staging_guard.path(), &dir, required).map_err(OCRError::Io)?;
+    } else {
+        fs::rename(staging_guard.path(), &dir).map_err(|error| {
+            OCRError::Io(io::Error::new(
+                error.kind(),
+                format!(
+                    "publish `{}` -> `{}`: {}",
+                    staging_guard.path().display(),
+                    dir.display(),
+                    error
+                ),
+            ))
+        })?;
+        staging_guard.disarm();
+    }
 
     record_commit(&base, source, revision, &commit);
     Ok(dir)
@@ -778,6 +811,30 @@ fn download_attempt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inference_variants_extend_a_cached_commit_without_replacing_shared_weights() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("commit");
+        let staging = root.path().join("partial");
+        let ctc = ["det", "ctc"];
+        let ar = ["det", "ar/model", "ar/dict"];
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir_all(staging.join("ar")).unwrap();
+        for path in ctc {
+            fs::write(dir.join(path), "original").unwrap();
+        }
+        assert!(snapshot_ready(&dir, &ctc));
+        assert!(!snapshot_ready(&dir, &ar));
+        fs::write(staging.join("ar/model"), "weights").unwrap();
+        assert!(publish_subset(&staging, &dir, &ar).is_err());
+        assert!(!snapshot_ready(&dir, &ar));
+        fs::write(staging.join("ar/dict"), "dict").unwrap();
+        publish_subset(&staging, &dir, &ar).unwrap();
+        assert!(snapshot_ready(&dir, &ar));
+        assert!(snapshot_ready(&dir, &ctc));
+        assert_eq!(fs::read_to_string(dir.join("det")).unwrap(), "original");
+    }
 
     #[test]
     fn snapshot_bases_and_ids_are_validated() {

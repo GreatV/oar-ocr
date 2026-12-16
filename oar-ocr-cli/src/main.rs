@@ -1,18 +1,19 @@
 mod args;
 mod indra;
+mod ocr;
 mod ocria;
 mod openthai;
 mod parallel;
 mod pdf;
 
 use anyhow::{Context, Result, bail, ensure};
-use args::{Cli, Command, Common, IndraFormat, OcrFormat, OcrPreset, PageFormat, StructurePreset};
+use args::{Cli, Command, Common, IndraFormat, OcrFormat, PageFormat, StructurePreset};
 use clap::Parser;
 use image::RgbImage;
 use oar_ocr::{
     core::config::{OrtExecutionProvider, OrtSessionConfig},
     indra::IndraOcrBuilder,
-    oarocr::{DetectionTiling, OAROCR, OAROCRBuilder, OARStructure, OARStructureBuilder},
+    oarocr::{DetectionTiling, OAROCR, OARStructure, OARStructureBuilder},
 };
 use oar_ocr_vl::{
     AnyPageParser, AnyPageParserLoadOptions, AnyPageParserModel, AnyPageParserOptions, PageParser,
@@ -154,33 +155,8 @@ fn run(cli: Cli) -> Result<()> {
             )
         }
         Command::Ocr(args) => {
-            let build = |device: &str| -> Result<_> {
-                let builder = match (&args.models.det, &args.models.rec, &args.models.dict) {
-                    (Some(det), Some(rec), Some(dict)) => OAROCRBuilder::new(det, rec, dict),
-                    (None, None, None) => match (args.preset, &args.model_dir) {
-                        (Some(OcrPreset::Openthai), Some(dir)) => {
-                            OAROCRBuilder::openthai_from_dir(dir)
-                        }
-                        (Some(OcrPreset::Openthai), None) => OAROCRBuilder::openthai(),
-                        (Some(OcrPreset::Openthai22), dir) => OAROCRBuilder::openthai_2_2_from_dir(
-                            openthai::model_dir(dir.as_deref())?,
-                        ),
-                        (Some(OcrPreset::OcriaNano), dir) => {
-                            OAROCRBuilder::ocria_nano_from_dir(ocria::model_dir(dir.as_deref())?)
-                        }
-                        (None, _) => OAROCRBuilder::pp_ocrv6(args.size.into()),
-                    },
-                    _ => bail!("custom OCR models require --det, --rec, and --dict together"),
-                };
-                let builder = if args.tile_detection {
-                    builder.detection_tiling(DetectionTiling::default())
-                } else {
-                    builder
-                };
-                builder
-                    .ort_session(classic_device(device, cli.verbose)?)
-                    .build().context("could not load OCR models; check the network or provide local --det, --rec, and --dict files")
-            };
+            let pipeline = ocr::select(args)?;
+            let build = |device: &str| ocr::load(args, pipeline, device, cli.verbose);
             if multi {
                 let make_replica = replica_factory(&devices, build);
                 tracing::info!(
@@ -209,13 +185,7 @@ fn run(cli: Cli) -> Result<()> {
                             .zip(pages.iter().map(|(input, number)| (&**input, *number)))
                             .enumerate()
                             .map(|(offset, (prediction, (input, _)))| {
-                                let mut page = prediction.page;
-                                page.input_path = input.path.to_string_lossy().into_owned().into();
-                                page.index = first_index + offset;
-                                Ok(Document {
-                                    text: page.text_by_rows(&prediction.row_ids)?,
-                                    json: serde_json::to_value(page)?,
-                                })
+                                ocr::document(prediction, input, first_index + offset)
                             })
                             .collect()
                     },
@@ -237,13 +207,7 @@ fn run(cli: Cli) -> Result<()> {
                         .zip(pages)
                         .enumerate()
                         .map(|(offset, (prediction, (input, _)))| {
-                            let mut page = prediction.page;
-                            page.input_path = input.path.to_string_lossy().into_owned().into();
-                            page.index = first_index + offset;
-                            Ok(Document {
-                                text: page.text_by_rows(&prediction.row_ids)?,
-                                json: serde_json::to_value(page)?,
-                            })
+                            ocr::document(prediction, input, first_index + offset)
                         })
                         .collect()
                 },
@@ -558,6 +522,12 @@ fn load_parser(
     model: AnyPageParserModel,
     device: &str,
 ) -> Result<AnyPageParser> {
+    ensure!(
+        args.recognizer.is_none() || model == AnyPageParserModel::OpenOcrV2,
+        "--recognizer requires --model Yesianrohn/OpenOCRv2"
+    );
+    let openocrv2 = oar_ocr_vl::OpenOcrV2LoadOptions::default()
+        .with_recognizer(args.recognizer.unwrap_or_default());
     validate_candle_inputs(device, args.model_dir.as_deref())?;
     if let Some(dir) = &args.layout_dir {
         ensure!(
@@ -574,6 +544,7 @@ fn load_parser(
     );
     if let Some(dir) = &args.model_dir {
         let mut options = AnyPageParserLoadOptions::default()
+            .with_openocrv2_options(openocrv2)
             .with_dtype_policy(args.dtype.into())
             .with_quantization(args.quantization.into())
             .with_kv_cache_quantization(args.kv_cache_quantization);
@@ -587,6 +558,7 @@ fn load_parser(
     {
         use oar_ocr_vl::{AnyPageParserPretrainedOptions, DownloadSource};
         let mut options = AnyPageParserPretrainedOptions::default()
+            .with_openocrv2_options(openocrv2)
             .with_dtype_policy(args.dtype.into())
             .with_quantization(args.quantization.into())
             .with_kv_cache_quantization(args.kv_cache_quantization);
@@ -947,6 +919,19 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_rejects_recognizer_for_other_models_before_loading() {
+        let cli = Cli::try_parse_from(["oar", "parse", "--recognizer", "ar", "page.png"]).unwrap();
+        let Command::Parse(args) = cli.command else {
+            unreachable!()
+        };
+        assert_eq!(args.recognizer, Some(oar_ocr_vl::OpenOcrV2Recognizer::Ar));
+        let Err(error) = load_parser(&args, AnyPageParserModel::PaddleOcrVl1_8, "cpu") else {
+            panic!("expected an unsupported option error")
+        };
+        assert!(error.to_string().contains("Yesianrohn/OpenOCRv2"));
+    }
 
     #[test]
     fn parse_rejects_q8_cache_on_cpu_before_loading_weights() {

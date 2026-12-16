@@ -11,15 +11,16 @@ cargo install oar-ocr-cli --features cuda --force
 
 For Candle CPU acceleration, install with `cargo install oar-ocr-cli --features mkl --force` on x86-64 or `cargo install oar-ocr-cli --features accelerate --force` on macOS.
 
-The default build runs on CPU. With `--device auto`, the ONNX commands (`ocr`, `structure`, and `indra`) try CUDA device 0 when built with `--features cuda`, then DirectML device 0 on Windows with `--features directml`, and fall back to CPU.
+The default build runs on CPU. With `--device auto`, the ONNX components of `ocr`, `structure` and `indra` try CUDA device 0 when built with `--features cuda`, then DirectML device 0 on Windows with `--features directml`, and fall back to CPU.
 
-On Apple Silicon, `auto` uses CPU for those three commands. To request CoreML explicitly, build with `--features coreml` or `--features metal` and pass `--device coreml` (`--device metal` is also accepted). For vision-language parsing, build with `--features metal`. Then `oar parse --device auto` selects Metal when available, and `oar parse --device metal` requests it explicitly.
+On Apple Silicon, `auto` uses CPU for ONNX components. To request CoreML explicitly, build with `--features coreml` or `--features metal` and pass `--device coreml` (`--device metal` is also accepted). For Candle models, including OpenOCRv2, build with `--features metal`. Then `oar parse --device auto` selects Metal when available, and `oar parse --device metal` requests it explicitly.
 
 ## Quick Start
 
 ```bash
 oar ocr page.png
 oar ocr --preset openthai22 thai-page.png
+oar ocr --preset openocrv2 --recognizer ar --format json page.png
 oar structure --preset ocria-nano scan.pdf --format json
 oar structure report.pdf --pages 1-3,5 --dpi 144 -o pages
 oar parse page.png
@@ -35,6 +36,7 @@ oar indra report.pdf --device cpu --workers 4 --batch-size 16
 | `structure` | PP-StructureV3 with PP-DocLayoutV4, PP-OCRv6 Tiny, and wired and wireless table models. |
 | `parse` | PaddleOCR-VL-1.8 with PP-DocLayoutV4 by default. List the supported checkpoint IDs with `oar parse --list-models`. |
 | `indra` | Multilingual OCR with reading order, tables, and optional math. Text joins lines in reading order. |
+| `ocr --preset openocrv2` | Text lines with 14-point detection contours and rectified quadrilaterals. Choose `--recognizer ctc` (default) or `ar`. |
 | `ocr --preset openthai` or `openthai22` | Thai and English in reading order. JSON adds confidence and original-image line and word boxes. |
 | `ocr --preset ocria-nano` or `structure --preset ocria-nano` | Multiscript text lines. Structure adds LayoutNet headings, paragraphs, lists, and tables. |
 
@@ -51,10 +53,10 @@ For a custom OCR pair, pass `--det`, `--rec`, and `--dict` together to `ocr` or 
 | `--format` | OCR supports `text` (default) and `json`. Structure and parse support `markdown` (default), `json`, and `doclang`. Indra also accepts `text`. |
 | `-o DIR`, `--output DIR` | Write one file per image or selected page. Existing files are protected. Without this option, results go to stdout and warn-level logs to stderr. Add `-v` for progress. |
 | `--model`, `--model-dir`, `--source` | Select a VL repo ID, local checkpoint, or download source. ModelScope is the usual default. Use `--source huggingface` to select Hugging Face. |
-| `parse --dtype` | Select `auto` (default), `f32`, `f16` or `bf16` for the parser and its layout detector. |
+| `parse --dtype` | Select `auto` (default), `f32`, `f16` or `bf16` for the parser and its layout detector. OpenOCRv2 requires unquantized F32. |
 | `parse --quantization` | Select decoder weight storage on supported models with `none` (default), `q8` or `q4`. |
 | `parse --kv-cache-quantization` | Select `none` (default) or `q8` for supported single-sequence Metal decoders. This is independent of decoder weight storage. |
-| `parse --region-batch-size` | Limit the number of regions decoded together. Omit for the model default. |
+| `parse --region-batch-size` | Limit the number of regions decoded together. Omit for the model default. OpenOCRv2 batches up to eight crops per size bucket by default. |
 | `--layout-dir`, `--max-tokens` | Local PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, and VenusOCR also require a V2/V3/V4 layout directory. Downloads default to V4. A token limit can yield partial output with warnings. |
 | `--workers`, `--batch-size` | Indra CPU workers and pages per batch, per replica. The default batch is max(8, 4 × workers). Smaller batches can leave workers idle. Accelerators require one worker. |
 
@@ -67,6 +69,21 @@ Pass individual files. All commands recognize PDFs by the `%PDF-` signature and 
 - **JSON.** One image produces an object. Multiple images or any PDF produce an array, even for one selected PDF page. Structure, Indra, and parse add `source` to the [page schema](https://github.com/GreatV/oar-ocr/blob/main/docs/page-format.md). Dimensions are rendered pixels and `page.index` is the original zero-based page (0 for an image). Indra uses the upright page. OCR uses pixel regions and confidence, with `page_number` and `input_path` for PDFs.
 - **Batching.** PP-OCR, OpenThai, and PP-Structure process up to eight pages across inputs. Ordered dispatch bounds rendered-image memory across replicas. VL processes one page at a time except for Unlimited-OCR-2, which groups up to ten pages from one input. Each page still gets its own output.
 - **Threads.** Classic PP-OCR and structure use up to eight available cores on CPU and four threads on accelerators. Versus four CPU threads, confidences can differ by about `1e-6` with the same text, boxes, and order. Parse uses up to eight available cores by default and honors `RAYON_NUM_THREADS`.
+
+### OpenOCRv2
+
+Use `parse` for Markdown, DocLang or the shared page JSON schema. Use `ocr` for plain text or pixel coordinates. With `ocr --format json`, each line in `text_regions` retains its original contour in `dt_poly`, crop quadrilateral in `rec_poly`, detector score in `detection_score` and recognition score in `confidence`.
+
+```bash
+oar parse --model Yesianrohn/OpenOCRv2 --recognizer ar --region-batch-size 4 report.pdf
+oar ocr --preset openocrv2 --model-dir OpenOCRv2 --format json page.png
+oar ocr --detector pp-ocrv6 --size small --tile-detection --recognizer ar page.png
+oar ocr --detector openocrv2 --recognizer pp-ocrv6 --size tiny page.png
+```
+
+CTC is the default for the full OpenOCRv2 pipeline. AR uses a separate checkpoint. The first download fetches the selected components from the pinned Hugging Face revision. Switching recognizers reuses the detector. For local weights, point `--model-dir` at the repository root containing the relevant `det`, `rec_ctc` or `rec_ar` directories. OpenOCRv2 uses unquantized F32 on Candle. On macOS, use `--device metal` with a Metal build for acceleration.
+
+For mixed pipelines, `--size` selects the PP-OCRv6 component and `--model-dir` applies to the OpenOCRv2 component. PP-OCRv6 files still use the model registry cache. With no preset or detector flag, `ocr` defaults to PP-OCRv6 detection. Only this detector supports `--tile-detection` in mixed pipelines.
 
 ### OpenThai Text and OCRia-nano-1
 

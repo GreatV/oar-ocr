@@ -575,6 +575,14 @@ struct Cv2CubicTap {
     weights: [i32; 4],
 }
 
+pub(crate) fn cv2_cubic_weights(x: f32) -> [f32; 4] {
+    let a = -0.75f32;
+    let c0 = ((a * (x + 1.) - 5. * a) * (x + 1.) + 8. * a) * (x + 1.) - 4. * a;
+    let c1 = ((a + 2.) * x - (a + 3.)) * x * x + 1.;
+    let c2 = ((a + 2.) * (1. - x) - (a + 3.)) * (1. - x) * (1. - x) + 1.;
+    [c0, c1, c2, 1. - c0 - c1 - c2]
+}
+
 fn cv2_cubic_taps(input: u32, output: u32) -> Vec<Cv2CubicTap> {
     // Adapted from OpenCV 4.13.0 imgproc/src/resize.cpp (Apache-2.0):
     // interpolateCubic, HResizeCubic and FixedPtCast. Coefficients are f32,
@@ -585,15 +593,11 @@ fn cv2_cubic_taps(input: u32, output: u32) -> Vec<Cv2CubicTap> {
             let center = ((position as f64 + 0.5) * scale - 0.5) as f32;
             let base = center.floor() as i64;
             let x = center - base as f32;
-            let a = -0.75f32;
-            let c0 = ((a * (x + 1.) - 5. * a) * (x + 1.) + 8. * a) * (x + 1.) - 4. * a;
-            let c1 = ((a + 2.) * x - (a + 3.)) * x * x + 1.;
-            let c2 = ((a + 2.) * (1. - x) - (a + 3.)) * (1. - x) * (1. - x) + 1.;
             Cv2CubicTap {
                 indices: std::array::from_fn(|k| {
                     (base + k as i64 - 1).clamp(0, input as i64 - 1) as usize
                 }),
-                weights: [c0, c1, c2, 1. - c0 - c1 - c2]
+                weights: cv2_cubic_weights(x)
                     .map(|weight| (weight * 2048.).round_ties_even() as i32),
             }
         })

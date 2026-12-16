@@ -8,12 +8,12 @@
 
 use super::config::PpDocLayoutV4Config;
 use super::d2ro::reading_order_ranks;
-use super::dw_conv2d::FastConv2d;
 use super::err::InferenceResult;
 use super::model::{
     Detection, Detector, TrunkOutput, clip_bbox, limit_candidates, load_weights, sigmoid,
 };
 use super::processing::{PreprocessedImage, preprocess};
+use crate::backbones::hgnetv2::FastConv2d;
 use crate::error::Error;
 use crate::geometry::{BoundingBox, Point};
 use crate::pipeline::geometry::layout_filter::{LayoutCandidate, Quad, filter_candidates};

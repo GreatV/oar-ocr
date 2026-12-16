@@ -46,6 +46,11 @@ impl VlModel {
             .context("VL requires model")?
             .parse::<AnyPageParserModel>()?;
         let mut options = AnyPageParserLoadOptions::default();
+        if let Some(recognizer) = case.options.recognizer {
+            options = options.with_openocrv2_options(
+                oar_ocr_vl::OpenOcrV2LoadOptions::default().with_recognizer(recognizer),
+            );
+        }
         if let Some(layout_path) = &case.layout_path {
             options = options.with_layout_dir(root.join(layout_path));
         }

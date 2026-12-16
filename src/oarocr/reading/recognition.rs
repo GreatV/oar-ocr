@@ -14,6 +14,37 @@ use image::{RgbImage, imageops};
 use std::sync::Arc;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 impl OAROCR {
+    pub(super) fn recognize_primary(
+        &self,
+        crops: &[Arc<RgbImage>],
+    ) -> Result<Vec<Reading>, OCRError> {
+        use crate::oarocr::components::Backend;
+        match &self.pipeline.text_recognition_adapter {
+            Backend::Onnx(model) => self.recognize(crops, model),
+            Backend::External(model) => {
+                let refs: Vec<_> = crops.iter().map(AsRef::as_ref).collect();
+                let result = model.recognize_lines(&refs, self.region_batch_size.unwrap_or(8))?;
+                if result.len() != crops.len() {
+                    return Err(OCRError::validation_error(
+                        "line recognizer",
+                        "result count",
+                        &crops.len().to_string(),
+                        &result.len().to_string(),
+                    ));
+                }
+                Ok(result
+                    .into_iter()
+                    .map(|(text, confidence)| Reading {
+                        text,
+                        confidence: confidence.into(),
+                        available: true,
+                        ..Default::default()
+                    })
+                    .collect())
+            }
+        }
+    }
+
     pub(super) fn recognize(
         &self,
         crops: &[Arc<RgbImage>],
@@ -76,14 +107,31 @@ impl OAROCR {
         Ok(readings)
     }
     pub(super) fn crop_line(&self, img: &RgbImage, q: &Quad) -> Result<RgbImage, OCRError> {
-        match self.stages.crop_strategy {
-            CropStrategy::PerspectiveCubic => Ok(geometry::crop(img, q)),
-            CropStrategy::UprightCubic => Ok(super::lines::crop(img, q)),
-            CropStrategy::Standard => {
-                crate::utils::get_rotate_crop_image(img, &super::as_bbox(q).points)
+        self.try_crop_line(img, q)?
+            .ok_or_else(|| OCRError::image_processing_error("degenerate text line"))
+    }
+
+    pub(super) fn try_crop_line(
+        &self,
+        img: &RgbImage,
+        q: &Quad,
+    ) -> Result<Option<RgbImage>, OCRError> {
+        use crate::oarocr::components::Backend;
+        match (
+            self.stages.crop_strategy,
+            &self.pipeline.text_detection_adapter,
+        ) {
+            (CropStrategy::PerspectiveCubic, _) => Ok(Some(geometry::crop(img, q))),
+            (CropStrategy::UprightCubic, _) => Ok(Some(super::lines::crop(img, q))),
+            (CropStrategy::Standard, Backend::External(model)) => {
+                model.crop_line(img, q.map(|p| crate::processors::Point::new(p.x, p.y)))
+            }
+            (CropStrategy::Standard, _) => {
+                crate::utils::get_rotate_crop_image(img, &super::as_bbox(q).points).map(Some)
             }
         }
     }
+
     pub(super) fn read_boxes(
         &self,
         img: &RgbImage,
@@ -132,7 +180,7 @@ impl OAROCR {
         for &i in &tall {
             raw.push(Arc::new(imageops::rotate90(raw[i].as_ref())));
         }
-        let mut out = self.recognize(&raw, &self.pipeline.text_recognition_adapter)?;
+        let mut out = self.recognize_primary(&raw)?;
         let alternatives = out.split_off(n);
         for (&i, (ccw, cw)) in tall.iter().zip(
             alternatives

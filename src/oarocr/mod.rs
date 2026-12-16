@@ -10,6 +10,8 @@
 //! - [`OARStructureBuilder`] - For document structure analysis (layout, tables, formulas)
 
 pub(crate) mod builder_utils;
+mod components;
+pub use components::{LineDetection, TextLineDetector, TextLineRecognizer};
 pub mod ocr;
 pub(crate) mod preprocess;
 pub mod processors;

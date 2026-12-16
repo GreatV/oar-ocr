@@ -3,6 +3,7 @@
 use crate::document::geometry::BoundingBox;
 use image::RgbImage;
 mod calipers;
+pub(crate) use calipers::minimum_quad;
 pub(crate) mod layout_filter;
 pub(crate) mod polygon;
 mod raster;
