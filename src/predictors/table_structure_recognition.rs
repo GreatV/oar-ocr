@@ -64,14 +64,12 @@ impl TableStructureModelFamily {
         }
     }
 
-    fn detect_from_path(path: &Path) -> Option<Self> {
+    fn architecture_from_path(path: &Path) -> Option<Self> {
         let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
         if stem.contains("slanext") {
             Some(Self::Wired)
-        } else if stem.contains("slanet_plus") || stem.contains("slanet") {
+        } else if stem.contains("slanet") {
             Some(Self::Wireless)
-        } else if stem.contains("wired") {
-            Some(Self::Wired)
         } else {
             None
         }
@@ -227,6 +225,7 @@ pub struct TableStructureRecognitionPredictorBuilder {
     model_name: Option<String>,
     input_shape: Option<(u32, u32)>,
     family_override: Option<TableStructureModelFamily>,
+    box_normalization: Option<TableBoxNormalization>,
 }
 
 impl TableStructureRecognitionPredictorBuilder {
@@ -241,15 +240,18 @@ impl TableStructureRecognitionPredictorBuilder {
             model_name: None,
             input_shape: None,
             family_override: None,
+            box_normalization: None,
         }
     }
 
+    /// Use SLANeXt defaults when neither the model name nor the filename identifies the architecture.
     pub fn wired() -> Self {
         let mut b = Self::new();
         b.family_override = Some(TableStructureModelFamily::Wired);
         b
     }
 
+    /// Use SLANet defaults when neither the model name nor the filename identifies the architecture.
     pub fn wireless() -> Self {
         let mut b = Self::new();
         b.family_override = Some(TableStructureModelFamily::Wireless);
@@ -276,6 +278,7 @@ impl TableStructureRecognitionPredictorBuilder {
         self
     }
 
+    /// Select the architecture explicitly, overriding the filename and table type.
     pub fn model_name(mut self, name: impl Into<String>) -> Self {
         self.model_name = Some(name.into());
         self
@@ -286,16 +289,17 @@ impl TableStructureRecognitionPredictorBuilder {
         self
     }
 
-    pub fn build(
-        self,
-        model_source: impl Into<ModelSource>,
-    ) -> OcrResult<TableStructureRecognitionPredictor> {
-        self.config.validate()?;
-        let dict_path = self.dict_path.ok_or_else(|| {
-            OCRError::missing_field("dict_path", "TableStructureRecognitionPredictor")
-        })?;
-        let model_source = super::resolve_model_source(model_source.into())?;
+    /// Override the model's cell box normalization without changing its input shape.
+    /// Useful for renamed or in-memory weights with a custom coordinate convention.
+    pub fn box_normalization(mut self, box_normalization: TableBoxNormalization) -> Self {
+        self.box_normalization = Some(box_normalization);
+        self
+    }
 
+    fn resolve_model_settings(
+        &self,
+        model_source: &ModelSource,
+    ) -> OcrResult<(TableStructureModelFamily, TableBoxNormalization)> {
         let family = if let Some(name) = self.model_name.as_deref() {
             TableStructureModelFamily::from_model_name(name).ok_or_else(|| {
                 OCRError::ConfigError {
@@ -306,15 +310,32 @@ impl TableStructureRecognitionPredictorBuilder {
                     ),
                 }
             })?
-        } else if let Some(family) = self.family_override {
-            family
         } else {
+            // A table type describes the ruling lines. SLANeXt_wireless still uses SLANeXt.
+            // A bare "wired" hint has the same fallback as an unrecognized filename.
             model_source
                 .as_path()
-                .and_then(TableStructureModelFamily::detect_from_path)
+                .and_then(TableStructureModelFamily::architecture_from_path)
+                .or(self.family_override)
                 .unwrap_or(TableStructureModelFamily::Wired)
         };
+        let normalization = self
+            .box_normalization
+            .unwrap_or_else(|| family.box_normalization());
+        Ok((family, normalization))
+    }
 
+    pub fn build(
+        self,
+        model_source: impl Into<ModelSource>,
+    ) -> OcrResult<TableStructureRecognitionPredictor> {
+        self.config.validate()?;
+        let model_source = model_source.into();
+        let (family, normalization) = self.resolve_model_settings(&model_source)?;
+        let dict_path = self.dict_path.ok_or_else(|| {
+            OCRError::missing_field("dict_path", "TableStructureRecognitionPredictor")
+        })?;
+        let model_source = super::resolve_model_source(model_source)?;
         let dict_path = super::resolve_asset_path(&dict_path)?;
         let input_size = self
             .input_shape
@@ -326,8 +347,8 @@ impl TableStructureRecognitionPredictorBuilder {
                 model_builder.with_ort_config(super::prefer_heuristic_cudnn_search(ort_cfg));
         }
         let model = model_builder.build(model_source)?;
-        let decoder = TableStructureDecode::from_dict_path(&dict_path)?
-            .with_box_normalization(family.box_normalization());
+        let decoder =
+            TableStructureDecode::from_dict_path(&dict_path)?.with_box_normalization(normalization);
 
         Ok(TableStructureRecognitionPredictor {
             model,
@@ -345,43 +366,95 @@ impl Default for TableStructureRecognitionPredictorBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::{TableBoxNormalization, TableStructureModelFamily};
-    use std::path::Path;
+    use super::{
+        ModelSource, OCRError,
+        TableBoxNormalization::{ImageSize, PaddedSquare},
+        TableStructureModelFamily::{Wired, Wireless},
+        TableStructureRecognitionPredictorBuilder as Builder,
+    };
 
     #[test]
-    fn test_model_family_resolution() {
-        assert_eq!(
-            TableStructureModelFamily::from_model_name("SLANeXt_wired"),
-            Some(TableStructureModelFamily::Wired)
-        );
-        assert_eq!(
-            TableStructureModelFamily::from_model_name("SLANeXt_wireless"),
-            Some(TableStructureModelFamily::Wired)
-        );
-        assert_eq!(
-            TableStructureModelFamily::from_model_name("SLANet_plus"),
-            Some(TableStructureModelFamily::Wireless)
-        );
-        assert_eq!(TableStructureModelFamily::from_model_name("unknown"), None);
-        assert_eq!(
-            TableStructureModelFamily::Wired.box_normalization(),
-            TableBoxNormalization::ImageSize
-        );
-        assert_eq!(
-            TableStructureModelFamily::Wireless.box_normalization(),
-            TableBoxNormalization::PaddedSquare
-        );
-        assert_eq!(
-            TableStructureModelFamily::detect_from_path(Path::new("slanet_plus.onnx")),
-            Some(TableStructureModelFamily::Wireless)
-        );
-        assert_eq!(
-            TableStructureModelFamily::detect_from_path(Path::new("slanext_wired.onnx")),
-            Some(TableStructureModelFamily::Wired)
-        );
-        assert_eq!(
-            TableStructureModelFamily::detect_from_path(Path::new("custom.onnx")),
-            None
-        );
+    fn explicit_model_name_takes_precedence_and_must_be_known() {
+        for name in ["SLANeXt_wired", "SLANeXt_wireless"] {
+            let builder = Builder::wireless().model_name(name);
+            assert_eq!(
+                builder
+                    .resolve_model_settings(&"slanet_plus.onnx".into())
+                    .unwrap(),
+                (Wired, ImageSize)
+            );
+        }
+        for name in ["SLANet", "SLANet_plus"] {
+            let builder = Builder::wired().model_name(name);
+            assert_eq!(
+                builder
+                    .resolve_model_settings(&"slanext_wired.onnx".into())
+                    .unwrap(),
+                (Wireless, PaddedSquare)
+            );
+        }
+        assert!(matches!(
+            Builder::wireless()
+                .model_name("unknown")
+                .resolve_model_settings(&"slanext_wireless.onnx".into()),
+            Err(OCRError::ConfigError { .. })
+        ));
+    }
+
+    #[test]
+    fn architecture_in_filename_beats_table_type() {
+        for (builder, path, size, normalization) in [
+            (
+                Builder::wireless(),
+                "slanext_wireless.onnx",
+                (512, 512),
+                ImageSize,
+            ),
+            (
+                Builder::wired(),
+                "slanet_plus.onnx",
+                (488, 488),
+                PaddedSquare,
+            ),
+            (
+                Builder::wired(),
+                "slanext/export_SLANet.onnx",
+                (488, 488),
+                PaddedSquare,
+            ),
+        ] {
+            let (family, mode) = builder.resolve_model_settings(&path.into()).unwrap();
+            assert_eq!(
+                (family.default_input_shape(), mode),
+                (size, normalization),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn table_type_is_a_fallback_and_box_normalization_is_independent() {
+        let memory = ModelSource::from(vec![0u8]);
+        for source in [
+            ModelSource::from("custom.onnx"),
+            "custom_wired.onnx".into(),
+            memory,
+        ] {
+            assert_eq!(
+                Builder::new().resolve_model_settings(&source).unwrap(),
+                (Wired, ImageSize)
+            );
+            assert_eq!(
+                Builder::wireless().resolve_model_settings(&source).unwrap(),
+                (Wireless, PaddedSquare)
+            );
+            assert_eq!(
+                Builder::wireless()
+                    .box_normalization(ImageSize)
+                    .resolve_model_settings(&source)
+                    .unwrap(),
+                (Wireless, ImageSize)
+            );
+        }
     }
 }

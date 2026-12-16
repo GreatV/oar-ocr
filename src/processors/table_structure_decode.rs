@@ -391,6 +391,7 @@ pub struct TableStructureDecodeOutput {
 /// How a table structure model normalises its cell boxes, so how [`TableStructureDecode`] scales them back
 /// to the original image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum TableBoxNormalization {
     /// To the padded square input: both axes are scaled by the image's longest side (`SLANet_plus`, as
     /// PaddleX's `TableLabelDecode._get_bbox_scales`).
@@ -718,11 +719,13 @@ impl TableStructureDecode {
         if let Some(shape) = shape_info.get(batch_idx) {
             let [orig_h, orig_w, scale, _pad_h, _pad_w, target_size] = *shape;
 
-            if scale <= 0.0 || target_size <= 0.0 {
+            if [orig_h, orig_w, scale, target_size]
+                .into_iter()
+                .any(|value| !value.is_finite() || value <= 0.0)
+            {
                 return Err(OCRError::InvalidInput {
                     message: format!(
-                        "Invalid shape info for batch {}: scale={} target_size={}",
-                        batch_idx, scale, target_size
+                        "Invalid shape info for batch {batch_idx}: orig_h={orig_h} orig_w={orig_w} scale={scale} target_size={target_size}"
                     ),
                 });
             }
@@ -1007,15 +1010,43 @@ mod tests {
         assert_eq!(parse_span_attr("<td>", "rowspan"), None);
     }
 
-    #[test]
-    fn test_extract_bbox_longest_side_scaling_matches_standard() -> Result<(), OCRError> {
-        let decoder = TableStructureDecode {
+    fn bbox_decoder(box_normalization: TableBoxNormalization) -> TableStructureDecode {
+        TableStructureDecode {
             character_dict: Vec::new(),
             ignored_tokens: Vec::new(),
             td_token_indices: Vec::new(),
             end_idx: 0,
-            box_normalization: TableBoxNormalization::PaddedSquare,
-        };
+            box_normalization,
+        }
+    }
+
+    #[test]
+    fn extract_bbox_rejects_invalid_dimensions_before_scaling() {
+        let preds = ndarray::Array3::zeros((1, 1, 8));
+        for mode in [
+            TableBoxNormalization::ImageSize,
+            TableBoxNormalization::PaddedSquare,
+        ] {
+            let decoder = bbox_decoder(mode);
+            for index in [0, 1, 2, 5] {
+                for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+                    let mut shape = [128.0, 512.0, 1.0, 384.0, 0.0, 512.0];
+                    shape[index] = invalid;
+                    assert!(
+                        matches!(
+                            decoder.extract_bbox(&preds, 0, 0, &[shape]),
+                            Err(OCRError::InvalidInput { .. })
+                        ),
+                        "{mode:?} accepted invalid shape {shape:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_extract_bbox_longest_side_scaling_matches_standard() -> Result<(), OCRError> {
+        let decoder = bbox_decoder(TableBoxNormalization::PaddedSquare);
 
         // Simulate normalized bbox predictions for a portrait image (orig 300x600)
         let mut bbox_preds = ndarray::Array3::<f32>::zeros((1, 1, 8));
@@ -1034,7 +1065,7 @@ mod tests {
 
         let bbox = decoder.extract_bbox(&bbox_preds, 0, 0, &shape_info)?;
 
-        // TableLabelDecode _get_bbox_scales for SLANeXt/SLANet_plus:
+        // TableLabelDecode _get_bbox_scales for SLANet_plus:
         // ratio = target_size / max(orig_w, orig_h) => denorm factor = max dim.
         let longest_side = orig_h.max(orig_w);
         let expected = [
@@ -1062,13 +1093,7 @@ mod tests {
 
     #[test]
     fn test_extract_bbox_image_size_scaling_for_slanext() -> Result<(), OCRError> {
-        let decoder = TableStructureDecode {
-            character_dict: Vec::new(),
-            ignored_tokens: Vec::new(),
-            td_token_indices: Vec::new(),
-            end_idx: 0,
-            box_normalization: TableBoxNormalization::ImageSize,
-        };
+        let decoder = bbox_decoder(TableBoxNormalization::ImageSize);
 
         // The bottom-right cell of a wide table (orig 551x132), as SLANeXt_wired predicts it: its y
         // coordinates are fractions of the image's height.
