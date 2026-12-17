@@ -3,6 +3,7 @@
 //! This module implements the specific preprocessing logic for UniMERNet model,
 //! which differs significantly from PP-FormulaNet's preprocessing.
 
+use super::formula_preprocess::resize_and_pad_formula;
 use crate::core::OCRError;
 use image::{ImageBuffer, Luma, Rgb, RgbImage, imageops};
 use ndarray::{Array4, s};
@@ -120,85 +121,14 @@ impl UniMERNetPreprocessor {
         Ok(cropped.to_image())
     }
 
-    /// Resize image following UniMERNet's specific logic
-    /// This matches Python's resize and thumbnail logic
-    fn resize_unimernet(&self, img: &RgbImage) -> RgbImage {
-        let (width, height) = img.dimensions();
-        let (target_w, target_h) = self.params.target_size;
-
-        // First, resize to have minimum dimension match the smaller of target dimensions
-        let min_target = target_h.min(target_w);
-        let scale = if width <= height {
-            min_target as f32 / width as f32
-        } else {
-            min_target as f32 / height as f32
-        };
-
-        let new_width = (width as f32 * scale) as u32;
-        let new_height = (height as f32 * scale) as u32;
-
-        let mut resized = imageops::resize(
-            img,
-            new_width,
-            new_height,
-            imageops::FilterType::Triangle, // Bilinear
-        );
-
-        // Then apply thumbnail logic (don't exceed target dimensions)
-        let (curr_w, curr_h) = resized.dimensions();
-        if curr_w > target_w || curr_h > target_h {
-            let scale_w = target_w as f32 / curr_w as f32;
-            let scale_h = target_h as f32 / curr_h as f32;
-            let scale = scale_w.min(scale_h);
-
-            let final_w = (curr_w as f32 * scale) as u32;
-            let final_h = (curr_h as f32 * scale) as u32;
-
-            resized = imageops::resize(&resized, final_w, final_h, imageops::FilterType::Triangle);
-        }
-
-        resized
-    }
-
-    /// Add padding to reach target size
-    fn add_padding(&self, img: &RgbImage) -> RgbImage {
-        let (width, height) = img.dimensions();
-        let (target_w, target_h) = self.params.target_size;
-
-        let delta_width = target_w.saturating_sub(width);
-        let delta_height = target_h.saturating_sub(height);
-
-        // Center padding (matching Python's delta_width // 2)
-        let pad_left = delta_width / 2;
-        let pad_top = delta_height / 2;
-        let _pad_right = delta_width - pad_left;
-        let _pad_bottom = delta_height - pad_top;
-
-        // Create a new image with target size, filled with white
-        let mut padded = ImageBuffer::from_pixel(target_w, target_h, Rgb([255u8, 255u8, 255u8]));
-
-        // Copy original image to the padded image
-        for (x, y, pixel) in img.enumerate_pixels() {
-            if x + pad_left < target_w && y + pad_top < target_h {
-                padded.put_pixel(x + pad_left, y + pad_top, *pixel);
-            }
-        }
-
-        padded
-    }
-
-    /// Process a single image following UniMERNet's preprocessing pipeline
+    /// Crop margins, resize and center the formula on a white background.
     pub fn preprocess_single(&self, img: &RgbImage) -> Result<RgbImage, OCRError> {
-        // Step 1: Crop margins
         let cropped = self.crop_margin(img)?;
-
-        // Step 2: Resize with UniMERNet logic
-        let resized = self.resize_unimernet(&cropped);
-
-        // Step 3: Add padding to reach target size
-        let padded = self.add_padding(&resized);
-
-        Ok(padded)
+        Ok(resize_and_pad_formula(
+            &cropped,
+            self.params.target_size,
+            Rgb([255; 3]),
+        ))
     }
 
     /// Convert image to tensor and normalize

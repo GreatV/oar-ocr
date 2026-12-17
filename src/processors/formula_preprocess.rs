@@ -5,7 +5,7 @@
 
 use crate::core::OCRError;
 use image::imageops::{FilterType, overlay, resize};
-use image::{DynamicImage, RgbImage};
+use image::{DynamicImage, Rgb, RgbImage};
 use ndarray::{Array2, Array3, Array4};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -134,38 +134,8 @@ impl FormulaPreprocessor {
             .to_image()
     }
 
-    /// Resizes to fit the target size (preserving aspect ratio) and centers the
-    /// result on a black background.
     fn resize_and_pad(&self, img: &RgbImage) -> RgbImage {
-        let (target_width, target_height) = self.params.target_size;
-        let (img_width, img_height) = img.dimensions();
-
-        if img_width == 0 || img_height == 0 {
-            return RgbImage::new(target_width, target_height);
-        }
-
-        // Calculate scale to fit within target size
-        let min_size = target_width.min(target_height);
-        let scale = (min_size as f32) / (img_width.max(img_height) as f32);
-        let new_width = (img_width as f32 * scale) as u32;
-        let new_height = (img_height as f32 * scale) as u32;
-
-        let final_width = new_width.min(target_width);
-        let final_height = new_height.min(target_height);
-
-        let resized = resize(img, final_width, final_height, FilterType::Triangle);
-
-        // Calculate padding to center the image
-        let delta_width = target_width - final_width;
-        let delta_height = target_height - final_height;
-        let pad_left = delta_width / 2;
-        let pad_top = delta_height / 2;
-
-        // Create black background and overlay resized image
-        let mut padded = RgbImage::from_pixel(target_width, target_height, image::Rgb([0, 0, 0]));
-        overlay(&mut padded, &resized, pad_left as i64, pad_top as i64);
-
-        padded
+        resize_and_pad_formula(img, self.params.target_size, Rgb([0; 3]))
     }
 
     /// Normalizes and converts to grayscale, following UniMERNet's preprocessing:
@@ -253,6 +223,62 @@ impl FormulaPreprocessor {
 
         Ok(tensor)
     }
+}
+
+/// Compute the short-edge resize without allocating an oversized intermediate image.
+fn short_edge_size((width, height): (u32, u32), short: u32) -> Option<(u32, u32)> {
+    const MAX_INTERMEDIATE_PIXELS: u64 = 32_000_000;
+
+    // PaddleX truncates the long edge before applying the thumbnail step.
+    let long = u64::from(short) * u64::from(width.max(height)) / u64::from(width.min(height));
+    let long = u32::try_from(long).ok()?;
+    if u64::from(long) * u64::from(short) > MAX_INTERMEDIATE_PIXELS {
+        return None;
+    }
+    Some(if width >= height {
+        (long, short)
+    } else {
+        (short, long)
+    })
+}
+
+/// Match UniMERNetImgDecode's short-edge resize, thumbnail and centered padding.
+pub(super) fn resize_and_pad_formula(
+    img: &RgbImage,
+    (target_w, target_h): (u32, u32),
+    background: Rgb<u8>,
+) -> RgbImage {
+    let mut padded = RgbImage::from_pixel(target_w, target_h, background);
+    let short = target_w.min(target_h);
+    if short == 0 || img.width() == 0 || img.height() == 0 {
+        return padded;
+    }
+
+    let fit = |image: &RgbImage| {
+        let scale = (f64::from(target_w) / f64::from(image.width()))
+            .min(f64::from(target_h) / f64::from(image.height()));
+        let width = ((f64::from(image.width()) * scale).round() as u32).clamp(1, target_w);
+        let height = ((f64::from(image.height()) * scale).round() as u32).clamp(1, target_h);
+        resize(image, width, height, FilterType::Triangle)
+    };
+
+    let resized = match short_edge_size(img.dimensions(), short) {
+        Some((width, height)) => {
+            let first = resize(img, width, height, FilterType::Triangle);
+            if width > target_w || height > target_h {
+                fit(&first)
+            } else {
+                first
+            }
+        }
+        // Extreme aspect ratios can make the short-edge resize prohibitively large.
+        None => fit(img),
+    };
+
+    let left = (target_w - resized.width()) / 2;
+    let top = (target_h - resized.height()) / 2;
+    overlay(&mut padded, &resized, i64::from(left), i64::from(top));
+    padded
 }
 
 /// Normalizes decoded LaTeX text to match standard output format.
@@ -369,4 +395,87 @@ pub fn normalize_latex(latex: &str) -> String {
     }
 
     result.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::processors::UniMERNetPreprocessor;
+
+    fn preprocessor(target_size: (u32, u32)) -> FormulaPreprocessor {
+        FormulaPreprocessor::new(FormulaPreprocessParams {
+            target_size,
+            crop_threshold: 200,
+            padding_multiple: 32,
+            normalize_mean: [0.0; 3],
+            normalize_std: [1.0; 3],
+        })
+    }
+
+    #[test]
+    fn formula_content_fills_width_and_is_centered_on_black() {
+        let img = RgbImage::from_pixel(419, 46, Rgb([255; 3]));
+        for (target, first_width, height, top) in [
+            ((384, 384), 3497, 42, 171),
+            ((768, 768), 6995, 84, 342),
+            ((672, 192), 1748, 74, 59),
+        ] {
+            let short = target.1;
+            assert_eq!(
+                short_edge_size(img.dimensions(), short),
+                Some((first_width, short))
+            );
+            let padded = preprocessor(target).resize_and_pad(&img);
+            assert_eq!(padded.dimensions(), target);
+            for (x, y, pixel) in padded.enumerate_pixels() {
+                let value = if (top..top + height).contains(&y) {
+                    255
+                } else {
+                    0
+                };
+                assert_eq!(*pixel, Rgb([value; 3]), "{target:?} at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn formula_resamples_pixels_in_two_passes() {
+        // A single resize can give the same dimensions but different stroke intensities.
+        let img = RgbImage::from_fn(9, 4, |x, _| Rgb([if x == 4 { 255 } else { 0 }; 3]));
+        let first = resize(&img, 18, 8, FilterType::Triangle);
+        let expected = resize(&first, 8, 4, FilterType::Triangle);
+        let padded = preprocessor((8, 8)).resize_and_pad(&img);
+        assert_eq!(
+            image::imageops::crop_imm(&padded, 0, 2, 8, 4).to_image(),
+            expected
+        );
+    }
+
+    #[test]
+    fn extreme_aspect_ratios_fit_directly_with_one_pixel_short_edge() {
+        assert_eq!(short_edge_size((u32::MAX, 1), 384), None);
+        for (width, height) in [(20_000, 1), (1, 20_000)] {
+            assert_eq!(short_edge_size((width, height), 384), None);
+            let img = RgbImage::from_pixel(width, height, Rgb([255; 3]));
+            let padded = preprocessor((384, 384)).resize_and_pad(&img);
+            assert_eq!(padded.dimensions(), (384, 384));
+            for (x, y, pixel) in padded.enumerate_pixels() {
+                let offset = if width > height { y } else { x };
+                assert_eq!(*pixel != Rgb([0; 3]), offset == 191);
+            }
+        }
+    }
+
+    #[test]
+    fn unimernet_centers_on_white_when_first_resize_fits() {
+        let img = RgbImage::new(4, 2);
+        let padded = UniMERNetPreprocessor::new(Default::default())
+            .preprocess_single(&img)
+            .unwrap();
+        assert_eq!(padded.dimensions(), (672, 192));
+        for (x, _, pixel) in padded.enumerate_pixels() {
+            let value = if (144..528).contains(&x) { 0 } else { 255 };
+            assert_eq!(*pixel, Rgb([value; 3]));
+        }
+    }
 }
