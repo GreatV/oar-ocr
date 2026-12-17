@@ -955,7 +955,7 @@ impl Engine {
                 for (&j, (text, conf)) in flagged.iter().zip(math.read(gray, &mboxes)?) {
                     // Only a confident reading with math replaces the line,
                     // as one token that is never split.
-                    if text.contains('$') && conf >= math::MATH_MIN_CONF {
+                    if conf >= math::MATH_MIN_CONF && math::has_math(&text) {
                         let x = (boxes[j][0] + boxes[j][2]) as f64 / 2.0;
                         out[j] = LineText {
                             text: text.clone(),

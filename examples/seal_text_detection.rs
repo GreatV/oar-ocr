@@ -24,7 +24,7 @@
 mod utils;
 
 use clap::Parser;
-use oar_ocr::predictors::SealTextDetectionPredictor;
+use oar_ocr::predictors::{SealTextDetectionConfig, SealTextDetectionPredictor};
 use oar_ocr::utils::load_image;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -100,7 +100,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Build predictor
     let predictor = match SealTextDetectionPredictor::builder()
-        .score_threshold(args.score_threshold)
+        .with_config(SealTextDetectionConfig {
+            score_threshold: args.score_threshold,
+            box_threshold: args.box_threshold,
+            unclip_ratio: args.unclip_ratio,
+            ..Default::default()
+        })
         .with_ort_config(ort_config)
         .build(&model_path)
     {

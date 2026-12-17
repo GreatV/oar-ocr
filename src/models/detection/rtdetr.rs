@@ -3,11 +3,10 @@
 //! This module provides a pure implementation of the RT-DETR model for layout detection.
 //! The model is independent of any specific task and can be reused in different contexts.
 
+use super::scale_aware_detector::{DetectorPreprocessor, ScaleAwareDetectorPreprocessConfig};
 use crate::core::OCRError;
 use crate::core::inference::{OrtInfer, TensorInput};
-use crate::processors::{
-    DetResizeForTest, ImageScaleInfo, LimitType, NormalizeImage, TensorLayout,
-};
+use crate::processors::ImageScaleInfo;
 use image::RgbImage;
 use ndarray::Array2;
 use std::borrow::Cow;
@@ -51,6 +50,22 @@ impl Default for RTDetrPreprocessConfig {
     }
 }
 
+impl RTDetrPreprocessConfig {
+    fn into_preprocessor(self) -> Result<DetectorPreprocessor, OCRError> {
+        let config = ScaleAwareDetectorPreprocessConfig {
+            image_shape: self.image_shape,
+            keep_ratio: self.keep_ratio,
+            limit_side_len: self.limit_side_len,
+            scale: self.scale,
+            mean: self.mean,
+            std: self.std,
+            resize_filter: image::imageops::FilterType::CatmullRom,
+            color_order: crate::processors::types::ColorOrder::RGB,
+        };
+        DetectorPreprocessor::new(config, true)
+    }
+}
+
 /// Postprocessing configuration for RT-DETR model.
 #[derive(Debug, Clone)]
 pub struct RTDetrPostprocessConfig {
@@ -79,9 +94,7 @@ pub struct RTDetrModel {
     primary_output: usize,
     bbox_num_output: Option<usize>,
     inference: OrtInfer,
-    resizer: DetResizeForTest,
-    normalizer: NormalizeImage,
-    _preprocess_config: RTDetrPreprocessConfig,
+    preprocess: DetectorPreprocessor,
 }
 
 impl RTDetrModel {
@@ -90,30 +103,7 @@ impl RTDetrModel {
         inference: OrtInfer,
         preprocess_config: RTDetrPreprocessConfig,
     ) -> Result<Self, OCRError> {
-        // Create resizer
-        let resizer = DetResizeForTest::new(
-            None,
-            Some((
-                preprocess_config.image_shape.0,
-                preprocess_config.image_shape.1,
-            )),
-            Some(preprocess_config.keep_ratio),
-            Some(preprocess_config.limit_side_len),
-            Some(LimitType::Max),
-            None,
-            None,
-        );
-
-        // Create normalizer.
-        // Paddle models expect BGR input; treat config mean/std as RGB and reorder.
-        let normalizer = NormalizeImage::with_color_order_from_rgb_stats(
-            Some(preprocess_config.scale),
-            preprocess_config.mean.clone(),
-            preprocess_config.std.clone(),
-            Some(TensorLayout::CHW),
-            crate::processors::types::ColorOrder::BGR,
-        )?;
-
+        let preprocess = preprocess_config.into_preprocessor()?;
         let (primary_output, bbox_num_output) = {
             let session = inference.get_session()?;
             let outputs = session.outputs();
@@ -131,9 +121,7 @@ impl RTDetrModel {
             primary_output,
             bbox_num_output,
             inference,
-            resizer,
-            normalizer,
-            _preprocess_config: preprocess_config,
+            preprocess,
         })
     }
 
@@ -145,25 +133,8 @@ impl RTDetrModel {
     /// - Original shapes [h, w]
     /// - Resized shapes [h, w]
     pub fn preprocess(&self, images: Vec<RgbImage>) -> RTDetrPreprocessResult {
-        self.preprocess_rgb(images.into_iter().map(Cow::Owned).collect())
-    }
-
-    fn preprocess_rgb(&self, images: Vec<Cow<'_, RgbImage>>) -> RTDetrPreprocessResult {
-        // Store original dimensions
-        let orig_shapes: Vec<[f32; 2]> = images
-            .iter()
-            .map(|img| [img.height() as f32, img.width() as f32])
-            .collect();
-
-        let (resized, img_shapes): (Vec<_>, Vec<_>) =
-            self.resizer.apply_rgb(images).into_iter().unzip();
-        let resized_shapes = resized
-            .iter()
-            .map(|img| [img.height() as f32, img.width() as f32])
-            .collect();
-        let refs: Vec<_> = resized.iter().map(AsRef::as_ref).collect();
-        let batch_tensor = self.normalizer.normalize_batch_refs(&refs)?;
-        Ok((batch_tensor, img_shapes, orig_shapes, resized_shapes))
+        self.preprocess
+            .apply(images.into_iter().map(Cow::Owned).collect())
     }
 
     /// Runs inference on the preprocessed batch tensor.
@@ -263,7 +234,7 @@ impl RTDetrModel {
         config: &RTDetrPostprocessConfig,
     ) -> Result<(RTDetrModelOutput, Vec<ImageScaleInfo>), OCRError> {
         let (batch_tensor, img_shapes, _orig_shapes, resized_shapes) =
-            self.preprocess_rgb(images)?;
+            self.preprocess.apply(images)?;
 
         let batch_size = batch_tensor.shape()[0];
 
@@ -428,6 +399,28 @@ fn pack_rtdetr_2d_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtdetr_preprocessing_matches_cubic_rgb_pixels() {
+        let preprocess = RTDetrPreprocessConfig {
+            image_shape: (2, 3),
+            ..Default::default()
+        }
+        .into_preprocessor()
+        .unwrap();
+        let image = RgbImage::from_fn(64, 48, |x, y| {
+            image::Rgb(std::array::from_fn(|channel| {
+                let i = ((y * 64 + x) * 3) as usize + channel;
+                ((i * 37 + i / 11 * 19) % 256) as u8
+            }))
+        });
+        let (batch, _, _, shapes) = preprocess.apply(vec![Cow::Borrowed(&image)]).unwrap();
+        assert_eq!(shapes, [[2.0, 3.0]]);
+        // First RGB pixel after OpenCV INTER_CUBIC resize.
+        for (c, byte) in [131.0, 52.0, 88.0].into_iter().enumerate() {
+            assert!((batch[[0, c, 0, 0]] - byte / 255.0).abs() < 1e-6);
+        }
+    }
 
     #[test]
     fn pack_2d_splits_ragged_and_fixed_batches() {

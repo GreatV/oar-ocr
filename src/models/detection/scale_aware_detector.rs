@@ -61,8 +61,8 @@ impl ScaleAwareDetectorPreprocessConfig {
             scale: 1.0 / 255.0,
             mean: vec![0.485, 0.456, 0.406],
             std: vec![0.229, 0.224, 0.225],
-            resize_filter: FilterType::Lanczos3,
-            color_order: ColorOrder::BGR,
+            resize_filter: FilterType::CatmullRom,
+            color_order: ColorOrder::RGB,
         }
     }
 
@@ -142,19 +142,22 @@ type ScaleAwareDetectorPreprocessResult = Result<ScaleAwareDetectorPreprocessArt
 #[derive(Debug)]
 pub struct ScaleAwareDetectorModel {
     inference: OrtInfer,
+    preprocess: DetectorPreprocessor,
+    inference_mode: ScaleAwareDetectorInferenceMode,
+}
+
+/// Shared RGB resize and normalization for the layout and table cell detectors.
+#[derive(Debug)]
+pub(super) struct DetectorPreprocessor {
     resizer: DetResizeForTest,
     cv2_cubic_resize: bool,
     normalizer: NormalizeImage,
-    inference_mode: ScaleAwareDetectorInferenceMode,
-    _preprocess_config: ScaleAwareDetectorPreprocessConfig,
 }
 
-impl ScaleAwareDetectorModel {
-    /// Creates a new scale-aware detector model.
-    pub fn new(
-        inference: OrtInfer,
+impl DetectorPreprocessor {
+    pub(super) fn new(
         preprocess_config: ScaleAwareDetectorPreprocessConfig,
-        inference_mode: ScaleAwareDetectorInferenceMode,
+        cv2_cubic_resize: bool,
     ) -> Result<Self, OCRError> {
         // Validate configuration before proceeding
         preprocess_config.validate()?;
@@ -162,10 +165,7 @@ impl ScaleAwareDetectorModel {
         // Create resizer
         let resizer = DetResizeForTest::new(
             None,
-            Some((
-                preprocess_config.image_shape.0,
-                preprocess_config.image_shape.1,
-            )),
+            Some(preprocess_config.image_shape),
             Some(preprocess_config.keep_ratio),
             Some(preprocess_config.limit_side_len),
             Some(LimitType::Max),
@@ -177,34 +177,20 @@ impl ScaleAwareDetectorModel {
         // Create normalizer using the configured output color order.
         let normalizer = NormalizeImage::with_color_order_from_rgb_stats(
             Some(preprocess_config.scale),
-            preprocess_config.mean.clone(),
-            preprocess_config.std.clone(),
+            preprocess_config.mean,
+            preprocess_config.std,
             Some(TensorLayout::CHW),
             preprocess_config.color_order,
         )?;
 
         Ok(Self {
-            inference,
             resizer,
-            cv2_cubic_resize: false,
+            cv2_cubic_resize,
             normalizer,
-            inference_mode,
-            _preprocess_config: preprocess_config,
         })
     }
 
-    /// Preprocesses images for object detection.
-    ///
-    /// Returns:
-    /// - Batch tensor ready for inference
-    /// - Image shapes after resizing [h, w, ratio_h, ratio_w]
-    /// - Original shapes [h, w]
-    /// - Resized shapes [h, w]
-    pub fn preprocess(&self, images: Vec<RgbImage>) -> ScaleAwareDetectorPreprocessResult {
-        self.preprocess_rgb(images.into_iter().map(std::borrow::Cow::Owned).collect())
-    }
-
-    fn preprocess_rgb(
+    pub(super) fn apply(
         &self,
         images: Vec<std::borrow::Cow<'_, RgbImage>>,
     ) -> ScaleAwareDetectorPreprocessResult {
@@ -248,9 +234,7 @@ impl ScaleAwareDetectorModel {
 
     /// Resizes with the cv2 cubic kernel straight into the NCHW batch through
     /// per-channel lookup tables, skipping the intermediate images and the
-    /// separate normalization pass. PP-DocLayout's fixed 800x800 input and
-    /// zero-offset normalization qualify; anything else returns `None` and
-    /// takes the general path.
+    /// separate normalization pass for fixed-size inputs.
     fn preprocess_fused(
         &self,
         images: &[impl std::borrow::Borrow<RgbImage> + Sync],
@@ -258,19 +242,19 @@ impl ScaleAwareDetectorModel {
         let Some((height, width)) = self.resizer.fixed_output_shape() else {
             return Ok(None);
         };
-        // A zero offset keeps `v * alpha` bit-identical to the SIMD kernel's
-        // `v * alpha + beta`, fused or not.
         if !self.cv2_cubic_resize
             || !matches!(self.normalizer.order, TensorLayout::CHW)
-            || self.normalizer.beta.iter().any(|&beta| beta != 0.0)
             || images
                 .iter()
                 .any(|image| image.borrow().width() + image.borrow().height() < 64)
         {
             return Ok(None);
         }
-        let lut: [[f32; 256]; 3] =
-            std::array::from_fn(|c| std::array::from_fn(|v| v as f32 * self.normalizer.alpha[c]));
+        // Match the CHW normalizer, including ImageNet's per-channel offsets.
+        let lut: [[f32; 256]; 3] = std::array::from_fn(|c| {
+            let (alpha, beta) = (self.normalizer.alpha[c], self.normalizer.beta[c]);
+            std::array::from_fn(|v| v as f32 * alpha + beta)
+        });
         let src_channels = self.normalizer.src_channels();
         let plane = 3 * height as usize * width as usize;
         let mut batch =
@@ -300,6 +284,33 @@ impl ScaleAwareDetectorModel {
             .collect();
         let resized_shapes = vec![[height as f32, width as f32]; images.len()];
         Ok(Some((batch, infos, orig_shapes, resized_shapes)))
+    }
+}
+
+impl ScaleAwareDetectorModel {
+    /// Creates a new scale-aware detector model.
+    pub fn new(
+        inference: OrtInfer,
+        preprocess_config: ScaleAwareDetectorPreprocessConfig,
+        inference_mode: ScaleAwareDetectorInferenceMode,
+    ) -> Result<Self, OCRError> {
+        Ok(Self {
+            inference,
+            preprocess: DetectorPreprocessor::new(preprocess_config, false)?,
+            inference_mode,
+        })
+    }
+
+    /// Preprocesses images for object detection.
+    ///
+    /// Returns:
+    /// - Batch tensor ready for inference
+    /// - Image shapes after resizing [h, w, ratio_h, ratio_w]
+    /// - Original shapes [h, w]
+    /// - Resized shapes [h, w]
+    pub fn preprocess(&self, images: Vec<RgbImage>) -> ScaleAwareDetectorPreprocessResult {
+        self.preprocess
+            .apply(images.into_iter().map(std::borrow::Cow::Owned).collect())
     }
 
     /// Runs inference on the preprocessed batch tensor.
@@ -530,7 +541,7 @@ impl ScaleAwareDetectorModel {
         config: &ScaleAwareDetectorPostprocessConfig,
     ) -> Result<(ScaleAwareDetectorModelOutput, Vec<ImageScaleInfo>), OCRError> {
         let (batch_tensor, img_shapes, orig_shapes, resized_shapes) =
-            self.preprocess_rgb(images)?;
+            self.preprocess.apply(images)?;
         let predictions = self.infer(&batch_tensor, &orig_shapes, &resized_shapes)?;
         let output = self.postprocess(predictions, config)?;
         Ok((output, img_shapes))
@@ -557,7 +568,7 @@ impl ScaleAwareDetectorModel {
         f: impl FnOnce(&PpDocLayoutV4Outputs<'_>, &[ImageScaleInfo]) -> Result<R, OCRError>,
     ) -> Result<R, OCRError> {
         let (batch_tensor, img_shapes, orig_shapes, resized_shapes) =
-            self.preprocess_rgb(images)?;
+            self.preprocess.apply(images)?;
         let batch_size = batch_tensor.shape()[0];
         let scale_factor = Self::scale_factor(&orig_shapes, &resized_shapes)?;
         let image_shape = Self::image_shape_input(&resized_shapes)?;
@@ -753,7 +764,7 @@ impl ScaleAwareDetectorModelBuilder {
     /// Configures as PicoDet model (ScaleFactorOnly mode).
     pub fn picodet() -> Self {
         Self {
-            cv2_cubic_resize: false,
+            cv2_cubic_resize: true,
             preprocess_config: Some(ScaleAwareDetectorPreprocessConfig::picodet()),
             inference_mode: Some(ScaleAwareDetectorInferenceMode::ScaleFactorOnly),
         }
@@ -768,7 +779,7 @@ impl ScaleAwareDetectorModelBuilder {
         }
     }
 
-    /// Set whether to resize with OpenCV's generic cubic kernel. PP-DocLayout enables it by default.
+    /// Set whether to resize with OpenCV's generic cubic kernel. PicoDet and PP-DocLayout enable it by default.
     pub fn with_cv2_cubic_resize(mut self, enabled: bool) -> Self {
         self.cv2_cubic_resize = enabled;
         self
@@ -806,8 +817,34 @@ impl ScaleAwareDetectorModelBuilder {
             .inference_mode
             .unwrap_or(ScaleAwareDetectorInferenceMode::ScaleFactorOnly);
 
-        let mut model = ScaleAwareDetectorModel::new(inference, preprocess_config, inference_mode)?;
-        model.cv2_cubic_resize = self.cv2_cubic_resize;
-        Ok(model)
+        Ok(ScaleAwareDetectorModel {
+            inference,
+            preprocess: DetectorPreprocessor::new(preprocess_config, self.cv2_cubic_resize)?,
+            inference_mode,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picodet_fused_resize_matches_cubic_then_imagenet_normalization() {
+        let builder = ScaleAwareDetectorModelBuilder::picodet().image_shape(13, 17);
+        let config = builder.preprocess_config.unwrap();
+        assert_eq!(config.color_order, ColorOrder::RGB);
+        assert_eq!(config.resize_filter, FilterType::CatmullRom);
+        let preprocess = DetectorPreprocessor::new(config, builder.cv2_cubic_resize).unwrap();
+        let image = RgbImage::from_fn(64, 48, |x, y| image::Rgb([x as u8, y as u8, (x * y) as u8]));
+        let (batch, _, _, _) = preprocess
+            .preprocess_fused(std::slice::from_ref(&image))
+            .unwrap()
+            .unwrap();
+        let (resized, _) = preprocess
+            .resizer
+            .apply_with_cv2_cubic(vec![DynamicImage::ImageRgb8(image)]);
+        let reference = preprocess.normalizer.normalize_batch_to(resized).unwrap();
+        assert_eq!(batch, reference);
     }
 }

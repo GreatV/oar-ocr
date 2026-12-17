@@ -49,17 +49,19 @@ pub struct TableStructureRecognitionResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::enum_variant_names, reason = "Sla is part of each model name")]
 enum TableStructureModelFamily {
-    Wired,
-    Wireless,
+    SlaNext,
+    SlaNetPlus,
+    SlaNet,
 }
 
 impl TableStructureModelFamily {
-    /// `Wired` carries the 512x512 default (SLANeXt); `Wireless` carries 488x488 (SLANet/SLANet_plus).
     fn from_model_name(model_name: &str) -> Option<Self> {
         match model_name {
-            "SLANeXt_wired" | "SLANeXt_wireless" => Some(Self::Wired),
-            "SLANet" | "SLANet_plus" => Some(Self::Wireless),
+            "SLANeXt_wired" | "SLANeXt_wireless" => Some(Self::SlaNext),
+            "SLANet_plus" => Some(Self::SlaNetPlus),
+            "SLANet" => Some(Self::SlaNet),
             _ => None,
         }
     }
@@ -67,28 +69,33 @@ impl TableStructureModelFamily {
     fn architecture_from_path(path: &Path) -> Option<Self> {
         let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
         if stem.contains("slanext") {
-            Some(Self::Wired)
+            Some(Self::SlaNext)
+        } else if stem.contains("slanet_plus")
+            || stem.contains("slanet-plus")
+            || stem.contains("slanetplus")
+        {
+            Some(Self::SlaNetPlus)
         } else if stem.contains("slanet") {
-            Some(Self::Wireless)
+            Some(Self::SlaNet)
         } else {
             None
         }
     }
 
-    /// How the family's models normalise their cell boxes: SLANeXt by the image's width and height,
-    /// SLANet_plus by the padded square (PaddleX's `TableLabelDecode` scales every model but SLANet by the
-    /// longest side, which puts SLANeXt's boxes of a wide table below the image).
+    /// Only SLANet_plus predicts coordinates relative to the padded square.
     fn box_normalization(self) -> TableBoxNormalization {
         match self {
-            Self::Wired => TableBoxNormalization::ImageSize,
-            Self::Wireless => TableBoxNormalization::PaddedSquare,
+            Self::SlaNext | Self::SlaNet => TableBoxNormalization::ImageSize,
+            Self::SlaNetPlus => TableBoxNormalization::PaddedSquare,
         }
     }
 
     fn default_input_shape(self) -> (u32, u32) {
         match self {
-            Self::Wired => TableStructureRecognitionPredictor::DEFAULT_INPUT_SHAPE,
-            Self::Wireless => TableStructureRecognitionPredictor::DEFAULT_WIRELESS_INPUT_SHAPE,
+            Self::SlaNext => TableStructureRecognitionPredictor::DEFAULT_INPUT_SHAPE,
+            Self::SlaNet | Self::SlaNetPlus => {
+                TableStructureRecognitionPredictor::DEFAULT_WIRELESS_INPUT_SHAPE
+            }
         }
     }
 }
@@ -247,14 +254,14 @@ impl TableStructureRecognitionPredictorBuilder {
     /// Use SLANeXt defaults when neither the model name nor the filename identifies the architecture.
     pub fn wired() -> Self {
         let mut b = Self::new();
-        b.family_override = Some(TableStructureModelFamily::Wired);
+        b.family_override = Some(TableStructureModelFamily::SlaNext);
         b
     }
 
-    /// Use SLANet defaults when neither the model name nor the filename identifies the architecture.
+    /// Use SLANet_plus defaults when neither the model name nor the filename identifies the architecture.
     pub fn wireless() -> Self {
         let mut b = Self::new();
-        b.family_override = Some(TableStructureModelFamily::Wireless);
+        b.family_override = Some(TableStructureModelFamily::SlaNetPlus);
         b
     }
 
@@ -317,7 +324,7 @@ impl TableStructureRecognitionPredictorBuilder {
                 .as_path()
                 .and_then(TableStructureModelFamily::architecture_from_path)
                 .or(self.family_override)
-                .unwrap_or(TableStructureModelFamily::Wired)
+                .unwrap_or(TableStructureModelFamily::SlaNext)
         };
         let normalization = self
             .box_normalization
@@ -369,7 +376,7 @@ mod tests {
     use super::{
         ModelSource, OCRError,
         TableBoxNormalization::{ImageSize, PaddedSquare},
-        TableStructureModelFamily::{Wired, Wireless},
+        TableStructureModelFamily::{SlaNet, SlaNetPlus, SlaNext},
         TableStructureRecognitionPredictorBuilder as Builder,
     };
 
@@ -381,16 +388,19 @@ mod tests {
                 builder
                     .resolve_model_settings(&"slanet_plus.onnx".into())
                     .unwrap(),
-                (Wired, ImageSize)
+                (SlaNext, ImageSize)
             );
         }
-        for name in ["SLANet", "SLANet_plus"] {
+        for (name, expected) in [
+            ("SLANet", (SlaNet, ImageSize)),
+            ("SLANet_plus", (SlaNetPlus, PaddedSquare)),
+        ] {
             let builder = Builder::wired().model_name(name);
             assert_eq!(
                 builder
                     .resolve_model_settings(&"slanext_wired.onnx".into())
                     .unwrap(),
-                (Wireless, PaddedSquare)
+                expected
             );
         }
         assert!(matches!(
@@ -403,33 +413,24 @@ mod tests {
 
     #[test]
     fn architecture_in_filename_beats_table_type() {
-        for (builder, path, size, normalization) in [
-            (
-                Builder::wireless(),
-                "slanext_wireless.onnx",
-                (512, 512),
-                ImageSize,
-            ),
-            (
-                Builder::wired(),
-                "slanet_plus.onnx",
-                (488, 488),
-                PaddedSquare,
-            ),
-            (
-                Builder::wired(),
-                "slanext/export_SLANet.onnx",
-                (488, 488),
-                PaddedSquare,
-            ),
+        for (path, expected) in [
+            ("slanext_wireless.onnx", (SlaNext, ImageSize)),
+            ("slanet_plus.onnx", (SlaNetPlus, PaddedSquare)),
+            ("slanet-plus.onnx", (SlaNetPlus, PaddedSquare)),
+            ("SLANetPlus.onnx", (SlaNetPlus, PaddedSquare)),
+            ("slanext/export_SLANet.onnx", (SlaNet, ImageSize)),
         ] {
-            let (family, mode) = builder.resolve_model_settings(&path.into()).unwrap();
-            assert_eq!(
-                (family.default_input_shape(), mode),
-                (size, normalization),
-                "{path}"
-            );
+            let builder = if expected.0 == SlaNext {
+                Builder::wireless()
+            } else {
+                Builder::wired()
+            };
+            let settings = builder.resolve_model_settings(&path.into()).unwrap();
+            assert_eq!(settings, expected, "{path}");
         }
+        assert_eq!(SlaNext.default_input_shape(), (512, 512));
+        assert_eq!(SlaNet.default_input_shape(), (488, 488));
+        assert_eq!(SlaNetPlus.default_input_shape(), (488, 488));
     }
 
     #[test]
@@ -442,18 +443,18 @@ mod tests {
         ] {
             assert_eq!(
                 Builder::new().resolve_model_settings(&source).unwrap(),
-                (Wired, ImageSize)
+                (SlaNext, ImageSize)
             );
             assert_eq!(
                 Builder::wireless().resolve_model_settings(&source).unwrap(),
-                (Wireless, PaddedSquare)
+                (SlaNetPlus, PaddedSquare)
             );
             assert_eq!(
                 Builder::wireless()
                     .box_normalization(ImageSize)
                     .resolve_model_settings(&source)
                     .unwrap(),
-                (Wireless, ImageSize)
+                (SlaNetPlus, ImageSize)
             );
         }
     }
