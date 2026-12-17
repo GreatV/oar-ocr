@@ -3,7 +3,7 @@ members = [".", "oar-ocr-core", "oar-ocr-vl", "oar-ocr-bench", "oar-ocr-cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.11.2"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -11,9 +11,9 @@ authors = ["Wang Xin <xinwang614@gmail.com>"]
 repository = "https://github.com/greatv/oar-ocr"
 
 [workspace.dependencies]
-oar-ocr = { version = "0.11.2", path = ".", default-features = false }
-oar-ocr-core = { version = "0.11.2", path = "oar-ocr-core", default-features = false }
-oar-ocr-vl = { version = "0.11.2", path = "oar-ocr-vl", default-features = false }
+oar-ocr = { version = "0.12.0", path = ".", default-features = false }
+oar-ocr-core = { version = "0.12.0", path = "oar-ocr-core", default-features = false }
+oar-ocr-vl = { version = "0.12.0", path = "oar-ocr-vl", default-features = false }
 
 # Shared third-party dependencies (kept in sync via workspace inheritance).
 clap = { version = "4.5.42", features = ["derive"] }
