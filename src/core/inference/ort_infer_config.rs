@@ -19,7 +19,7 @@ impl OrtInfer {
     ) -> ort::Result<()> {
         let environment = initialize_ort_environment()?;
         let providers =
-            Self::build_execution_providers(std::slice::from_ref(provider), coreml_config)?;
+            Self::build_execution_providers(std::slice::from_ref(provider), coreml_config, true)?;
         let providers: Vec<_> = providers
             .into_iter()
             .map(ExecutionProviderDispatch::error_on_failure)
@@ -95,7 +95,21 @@ impl OrtInfer {
             }
         }
         if let Some(eps) = &cfg.execution_providers {
-            let providers = Self::build_execution_providers(eps, cfg.coreml_config())?;
+            let cpu_only =
+                !eps.is_empty() && eps.iter().all(|ep| matches!(ep, OrtExecutionProvider::CPU));
+            if cpu_only {
+                builder = builder
+                    .with_no_environment_execution_providers()?
+                    .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)?;
+            }
+            let cpu_arena = cfg
+                .session_config_entries
+                .as_ref()
+                .and_then(|entries| entries.get("session.enable_cpu_mem_arena"))
+                .map(|value| value != "0")
+                .unwrap_or(true);
+            let providers =
+                Self::build_execution_providers(eps, cfg.coreml_config(), cpu_arena)?;
             if !providers.is_empty() {
                 builder = builder.with_execution_providers(providers)?;
             }
@@ -106,6 +120,7 @@ impl OrtInfer {
     fn build_execution_providers(
         eps: &[OrtExecutionProvider],
         _coreml_config: Option<&OrtCoreMLConfig>,
+        cpu_arena: bool,
     ) -> Result<Vec<ExecutionProviderDispatch>, ort::Error> {
         use crate::core::config::OrtExecutionProvider as EP;
         let mut providers = Vec::new();
@@ -113,7 +128,12 @@ impl OrtInfer {
         for ep in eps {
             match ep {
                 EP::CPU => {
-                    providers.push(ort::ep::CPU::default().build());
+                    providers.push(
+                        ort::ep::CPU::default()
+                            .with_arena_allocator(cpu_arena)
+                            .build()
+                            .error_on_failure(),
+                    );
                 }
                 #[cfg(feature = "cuda")]
                 EP::CUDA {
