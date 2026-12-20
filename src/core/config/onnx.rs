@@ -159,6 +159,19 @@ fn auto_signature(providers: &[OrtExecutionProvider]) -> String {
             }
             OrtExecutionProvider::CoreML { .. } => "coreml".to_string(),
             OrtExecutionProvider::WebGPU => "webgpu".to_string(),
+            OrtExecutionProvider::Plugin {
+                ep_name,
+                device_type,
+                device_index,
+                ..
+            } => format!(
+                "plugin:{ep_name}:{}:{}",
+                device_type
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
+                device_index.unwrap_or(0)
+            ),
         })
         .collect::<Vec<_>>()
         .join(",")
@@ -233,6 +246,32 @@ pub enum OrtExecutionProvider {
     },
     /// WebGPU execution provider
     WebGPU,
+    /// Dynamically registered ONNX Runtime V2 plugin attached via `SessionBuilder::with_devices`.
+    Plugin {
+        /// Exact name reported by `ort::device::Device::ep`, e.g. `WebGpuExecutionProvider`.
+        ep_name: String,
+        /// Case-insensitive hardware filter (`gpu`, `cpu`, or `npu`). `None` matches any hardware type for this EP.
+        #[serde(default)]
+        device_type: Option<String>,
+        /// Zero-based index among matching devices (defaults to `0`, attaching one device).
+        #[serde(default)]
+        device_index: Option<usize>,
+        /// Provider options. Keys are automatically prefixed with `<ep_name>.` if needed.
+        #[serde(default)]
+        options: Vec<(String, String)>,
+    },
+}
+
+impl OrtExecutionProvider {
+    /// Selects the first registered device for a V2 plugin with its default options.
+    pub fn plugin(ep_name: impl Into<String>) -> Self {
+        Self::Plugin {
+            ep_name: ep_name.into(),
+            device_type: None,
+            device_index: None,
+            options: Vec::new(),
+        }
+    }
 }
 
 /// Configuration for ONNX Runtime sessions.
@@ -252,6 +291,9 @@ pub struct OrtSessionConfig {
     pub optimization_level: Option<OrtGraphOptimizationLevel>,
     /// Execution providers in order of preference
     pub execution_providers: Option<Vec<OrtExecutionProvider>>,
+    /// Fail session creation if any operation would require implicit CPU fallback.
+    #[serde(default)]
+    pub disable_cpu_fallback: Option<bool>,
     /// Enable memory pattern optimization
     pub enable_mem_pattern: Option<bool>,
     /// Log severity level (0=Verbose, 1=Info, 2=Warning, 3=Error, 4=Fatal)
@@ -454,6 +496,12 @@ impl OrtSessionConfig {
         self
     }
 
+    /// Disables implicit CPU fallback when `true`. Omit the CPU provider in this mode.
+    pub fn with_disable_cpu_fallback(mut self, disable: bool) -> Self {
+        self.disable_cpu_fallback = Some(disable);
+        self
+    }
+
     /// Appends a single execution provider.
     pub fn add_execution_provider(mut self, provider: OrtExecutionProvider) -> Self {
         self.clear_auto_selection();
@@ -562,6 +610,42 @@ impl OrtSessionConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disable_cpu_fallback_round_trips_and_defaults_to_unset() {
+        let legacy: OrtSessionConfig =
+            serde_json::from_str(r#"{"execution_providers":["CPU"]}"#).unwrap();
+        assert_eq!(legacy.disable_cpu_fallback, None);
+        for disable in [true, false] {
+            let config = OrtSessionConfig::new().with_disable_cpu_fallback(disable);
+            assert_eq!(config.disable_cpu_fallback, Some(disable));
+            let json = serde_json::to_string(&config).unwrap();
+            let restored: OrtSessionConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored.disable_cpu_fallback, Some(disable));
+        }
+    }
+
+    #[test]
+    fn plugin_provider_round_trips_with_optional_settings() {
+        let name = "WebGpuExecutionProvider";
+        let plugin = OrtExecutionProvider::Plugin {
+            ep_name: name.into(),
+            device_type: Some("Gpu".into()),
+            device_index: Some(1),
+            options: vec![("storageBufferCacheMode".into(), "bucket".into())],
+        };
+        let json = serde_json::to_string(&plugin).unwrap();
+        assert_eq!(
+            serde_json::from_str::<OrtExecutionProvider>(&json).unwrap(),
+            plugin
+        );
+
+        let minimal = serde_json::json!({"Plugin": {"ep_name": name}});
+        assert_eq!(
+            serde_json::from_value::<OrtExecutionProvider>(minimal).unwrap(),
+            OrtExecutionProvider::plugin(name)
+        );
+    }
 
     fn auto_candidates() -> Vec<OrtExecutionProvider> {
         vec![

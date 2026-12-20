@@ -84,7 +84,7 @@ ndarray = "0.17"
 oar-ocr-core.workspace = true
 # Pinned exactly because `ort` is pre-release and later release candidates may
 # make source-incompatible API changes on a fresh resolve.
-ort = { workspace = true, features = ["ndarray", "tracing", "copy-dylibs"] }
+ort = { workspace = true, features = ["ndarray", "tracing", "copy-dylibs", "api-22"] }
 rayon.workspace = true
 regex.workspace = true
 serde.workspace = true

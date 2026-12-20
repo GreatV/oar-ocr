@@ -2,9 +2,65 @@ use super::*;
 use crate::core::config::{
     OrtCoreMLConfig, OrtExecutionProvider, OrtGraphOptimizationLevel as OG, OrtSessionConfig,
 };
+use ort::environment::Environment;
 use ort::ep::ExecutionProviderDispatch;
 use ort::logging::LogLevel;
+use ort::memory::DeviceType;
 use ort::session::builder::{GraphOptimizationLevel as GOL, SessionBuilder};
+
+fn parse_plugin_device_type(value: &str) -> Result<DeviceType, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "gpu" => Ok(DeviceType::GPU),
+        "cpu" => Ok(DeviceType::CPU),
+        "npu" => Ok(DeviceType::NPU),
+        _ => Err(format!(
+            "invalid plugin device type '{value}', expected gpu, cpu, or npu"
+        )),
+    }
+}
+
+fn prefixed_plugin_options(ep_name: &str, options: &[(String, String)]) -> Vec<(String, String)> {
+    let prefix = format!("{ep_name}.");
+    let mut prefixed = options.to_vec();
+    for (key, _) in &mut prefixed {
+        if !key.starts_with(&prefix) {
+            key.insert_str(0, &prefix);
+        }
+    }
+    prefixed
+}
+
+fn attach_plugin(
+    builder: SessionBuilder,
+    env: &Environment,
+    ep_name: &str,
+    device_type: Option<&str>,
+    device_index: Option<usize>,
+    options: &[(String, String)],
+) -> ort::Result<SessionBuilder> {
+    let device_type = device_type
+        .map(parse_plugin_device_type)
+        .transpose()
+        .map_err(ort::Error::new)?;
+    let target_index = device_index.unwrap_or(0);
+    let device = env
+        .devices()
+        .filter(|dev| {
+            dev.ep().ok() == Some(ep_name)
+                && device_type.is_none_or(|ty| dev.hardware_device().ty() == ty)
+        })
+        .nth(target_index)
+        .ok_or_else(|| {
+            ort::Error::new(format!(
+                "plugin execution provider '{ep_name}' has no matching registered device"
+            ))
+        })?;
+    let prefixed = prefixed_plugin_options(ep_name, options);
+    Ok(builder.with_devices(
+        [device],
+        (!prefixed.is_empty()).then_some(prefixed.as_slice()),
+    )?)
+}
 
 /// Verifies that `provider` can register with ONNX Runtime instead of silently
 /// falling back to CPU.
@@ -18,17 +74,37 @@ impl OrtInfer {
         coreml_config: Option<&OrtCoreMLConfig>,
     ) -> ort::Result<()> {
         let environment = initialize_ort_environment()?;
+        // DirectML requires sequential execution and disabled memory patterns.
+        let builder = SessionBuilder::new(&environment)?
+            .with_intra_threads(1)?
+            .with_parallel_execution(false)?
+            .with_memory_pattern(false)?;
+        if let OrtExecutionProvider::Plugin {
+            ep_name,
+            device_type,
+            device_index,
+            options,
+        } = provider
+        {
+            let builder = builder
+                .with_no_environment_execution_providers()?
+                .with_disable_cpu_fallback()?;
+            attach_plugin(
+                builder,
+                &environment,
+                ep_name,
+                device_type.as_deref(),
+                *device_index,
+                options,
+            )?;
+            return Ok(());
+        }
         let providers =
             Self::build_execution_providers(std::slice::from_ref(provider), coreml_config, true)?;
         let providers: Vec<_> = providers
             .into_iter()
             .map(ExecutionProviderDispatch::error_on_failure)
             .collect();
-        // DirectML requires sequential execution and disabled memory patterns.
-        let builder = SessionBuilder::new(&environment)?
-            .with_intra_threads(1)?
-            .with_parallel_execution(false)?
-            .with_memory_pattern(false)?;
         builder.with_execution_providers(providers)?;
         Ok(())
     }
@@ -94,6 +170,9 @@ impl OrtInfer {
                 builder = builder.with_config_entry(key, value)?;
             }
         }
+        if cfg.disable_cpu_fallback == Some(true) {
+            builder = builder.with_disable_cpu_fallback()?;
+        }
         if let Some(eps) = &cfg.execution_providers {
             let cpu_only =
                 !eps.is_empty() && eps.iter().all(|ep| matches!(ep, OrtExecutionProvider::CPU));
@@ -108,8 +187,44 @@ impl OrtInfer {
                 .and_then(|entries| entries.get("session.enable_cpu_mem_arena"))
                 .map(|value| value != "0")
                 .unwrap_or(true);
-            let providers =
-                Self::build_execution_providers(eps, cfg.coreml_config(), cpu_arena)?;
+            let coreml_config = cfg.coreml_config();
+            if eps
+                .iter()
+                .any(|ep| matches!(ep, OrtExecutionProvider::Plugin { .. }))
+            {
+                builder = builder
+                    .with_no_environment_execution_providers()?
+                    .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)?;
+                let env = initialize_ort_environment()?;
+                // Interleave V2 devices and legacy providers in the caller's priority order.
+                for ep in eps {
+                    builder = match ep {
+                        OrtExecutionProvider::Plugin {
+                            ep_name,
+                            device_type,
+                            device_index,
+                            options,
+                        } => attach_plugin(
+                            builder,
+                            &env,
+                            ep_name,
+                            device_type.as_deref(),
+                            *device_index,
+                            options,
+                        )?,
+                        _ => {
+                            let providers = Self::build_execution_providers(
+                                std::slice::from_ref(ep),
+                                coreml_config,
+                                cpu_arena,
+                            )?;
+                            builder.with_execution_providers(providers)?
+                        }
+                    };
+                }
+                return Ok(builder);
+            }
+            let providers = Self::build_execution_providers(eps, coreml_config, cpu_arena)?;
             if !providers.is_empty() {
                 builder = builder.with_execution_providers(providers)?;
             }
@@ -127,6 +242,11 @@ impl OrtInfer {
 
         for ep in eps {
             match ep {
+                EP::Plugin { ep_name, .. } => {
+                    return Err(ort::Error::new(format!(
+                        "plugin execution provider '{ep_name}' requires SessionBuilder::with_devices"
+                    )));
+                }
                 EP::CPU => {
                     providers.push(
                         ort::ep::CPU::default()
@@ -367,5 +487,64 @@ impl OrtInfer {
         }
 
         Ok(providers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_device_type_is_case_insensitive_and_rejects_unknown_types() {
+        for (name, ty) in [
+            ("gpu", DeviceType::GPU),
+            ("CPU", DeviceType::CPU),
+            ("NpU", DeviceType::NPU),
+        ] {
+            assert_eq!(parse_plugin_device_type(name), Ok(ty));
+        }
+        assert!(parse_plugin_device_type("fpga").is_err());
+        assert!(parse_plugin_device_type("").is_err());
+    }
+
+    #[test]
+    fn plugin_option_keys_are_prefixed_once() {
+        let options = [
+            ("storageBufferCacheMode".into(), "bucket".into()),
+            (
+                "WebGpuExecutionProvider.validationMode".into(),
+                "basic".into(),
+            ),
+        ];
+        let prefixed = prefixed_plugin_options("WebGpuExecutionProvider", &options);
+        assert_eq!(
+            prefixed[0],
+            (
+                "WebGpuExecutionProvider.storageBufferCacheMode".into(),
+                "bucket".into()
+            )
+        );
+        assert_eq!(prefixed[1], options[1]);
+    }
+
+    #[test]
+    fn missing_plugin_fails_even_with_a_trailing_cpu_provider() -> ort::Result<()> {
+        let plugin = OrtExecutionProvider::plugin("MissingTestExecutionProvider");
+        let expected = "plugin execution provider 'MissingTestExecutionProvider' has no matching registered device";
+        assert_eq!(
+            OrtInfer::probe_execution_provider(&plugin)
+                .unwrap_err()
+                .message(),
+            expected
+        );
+
+        let config = OrtSessionConfig::new()
+            .with_execution_providers(vec![plugin, OrtExecutionProvider::CPU]);
+        let builder = SessionBuilder::new(&initialize_ort_environment()?)?;
+        let Err(err) = OrtInfer::apply_ort_config(builder, &config) else {
+            panic!("a missing plugin must prevent session creation");
+        };
+        assert_eq!(err.message(), expected);
+        Ok(())
     }
 }
