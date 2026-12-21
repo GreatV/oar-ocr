@@ -5,6 +5,28 @@ use crate::core::config::{
 use ort::ep::ExecutionProviderDispatch;
 use ort::logging::LogLevel;
 use ort::session::builder::{GraphOptimizationLevel as GOL, SessionBuilder};
+use std::collections::HashMap;
+
+const CPU_MEM_ARENA_CONFIG_KEY: &str = "session.enable_cpu_mem_arena";
+
+/// Parses an explicit `session.enable_cpu_mem_arena` entry using ONNX Runtime
+/// boolean spellings (`0`/`1`/`false`/`true`, case-insensitive).
+fn parse_cpu_mem_arena_entry(
+    entries: Option<&HashMap<String, String>>,
+) -> ort::Result<Option<bool>> {
+    let Some(raw) = entries.and_then(|map| map.get(CPU_MEM_ARENA_CONFIG_KEY)) else {
+        return Ok(None);
+    };
+    match raw.trim() {
+        "1" => Ok(Some(true)),
+        "0" => Ok(Some(false)),
+        value if value.eq_ignore_ascii_case("true") => Ok(Some(true)),
+        value if value.eq_ignore_ascii_case("false") => Ok(Some(false)),
+        _ => Err(ort::Error::new(format!(
+            "invalid {CPU_MEM_ARENA_CONFIG_KEY} value '{raw}', expected 0, 1, false, or true"
+        ))),
+    }
+}
 
 /// Verifies that `provider` can register with ONNX Runtime instead of silently
 /// falling back to CPU.
@@ -19,13 +41,13 @@ impl OrtInfer {
     ) -> ort::Result<()> {
         let environment = initialize_ort_environment()?;
         let providers =
-            Self::build_execution_providers(std::slice::from_ref(provider), coreml_config)?;
+            Self::build_execution_providers(std::slice::from_ref(provider), coreml_config, None)?;
         let providers: Vec<_> = providers
             .into_iter()
             .map(ExecutionProviderDispatch::error_on_failure)
             .collect();
         // DirectML requires sequential execution and disabled memory patterns.
-        let builder = SessionBuilder::new(&environment)?
+        let builder = session::new_session_builder(&environment)?
             .with_intra_threads(1)?
             .with_parallel_execution(false)?
             .with_memory_pattern(false)?;
@@ -89,16 +111,34 @@ impl OrtInfer {
         if let Some(enable) = cfg.enable_mem_pattern {
             builder = builder.with_memory_pattern(enable)?;
         }
+        let cpu_arena = parse_cpu_mem_arena_entry(cfg.session_config_entries.as_ref())?;
         if let Some(entries) = &cfg.session_config_entries {
             for (key, value) in entries {
                 builder = builder.with_config_entry(key, value)?;
             }
         }
+        let mut applied_cpu_arena = false;
         if let Some(eps) = &cfg.execution_providers {
-            let providers = Self::build_execution_providers(eps, cfg.coreml_config())?;
+            let cpu_only =
+                !eps.is_empty() && eps.iter().all(|ep| matches!(ep, OrtExecutionProvider::CPU));
+            if cpu_only {
+                builder = builder.with_no_environment_execution_providers()?;
+                #[cfg(feature = "ort-api-22")]
+                {
+                    builder = builder
+                        .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)?;
+                }
+            }
+            applied_cpu_arena = eps.iter().any(|ep| matches!(ep, OrtExecutionProvider::CPU));
+            let providers = Self::build_execution_providers(eps, cfg.coreml_config(), cpu_arena)?;
             if !providers.is_empty() {
                 builder = builder.with_execution_providers(providers)?;
             }
+        }
+        if !applied_cpu_arena && let Some(enable) = cpu_arena {
+            builder = builder.with_execution_providers([ort::ep::CPU::default()
+                .with_arena_allocator(enable)
+                .build()])?;
         }
         Ok(builder)
     }
@@ -106,6 +146,7 @@ impl OrtInfer {
     fn build_execution_providers(
         eps: &[OrtExecutionProvider],
         _coreml_config: Option<&OrtCoreMLConfig>,
+        cpu_arena: Option<bool>,
     ) -> Result<Vec<ExecutionProviderDispatch>, ort::Error> {
         use crate::core::config::OrtExecutionProvider as EP;
         let mut providers = Vec::new();
@@ -113,7 +154,11 @@ impl OrtInfer {
         for ep in eps {
             match ep {
                 EP::CPU => {
-                    providers.push(ort::ep::CPU::default().build());
+                    let mut cpu = ort::ep::CPU::default();
+                    if let Some(enable) = cpu_arena {
+                        cpu = cpu.with_arena_allocator(enable);
+                    }
+                    providers.push(cpu.build());
                 }
                 #[cfg(feature = "cuda")]
                 EP::CUDA {
@@ -347,5 +392,79 @@ impl OrtInfer {
         }
 
         Ok(providers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries_with(value: &str) -> HashMap<String, String> {
+        HashMap::from([(CPU_MEM_ARENA_CONFIG_KEY.to_string(), value.to_string())])
+    }
+
+    #[test]
+    fn parse_cpu_mem_arena_entry_handles_ort_booleans_and_rejects_invalid() {
+        assert_eq!(parse_cpu_mem_arena_entry(None).unwrap(), None);
+        assert_eq!(
+            parse_cpu_mem_arena_entry(Some(&HashMap::new())).unwrap(),
+            None
+        );
+
+        for truthy in ["1", "true", "TRUE", " True "] {
+            assert_eq!(
+                parse_cpu_mem_arena_entry(Some(&entries_with(truthy))).unwrap(),
+                Some(true),
+                "expected '{truthy}' to parse as true"
+            );
+        }
+
+        for falsy in ["0", "false", "FALSE", " False "] {
+            assert_eq!(
+                parse_cpu_mem_arena_entry(Some(&entries_with(falsy))).unwrap(),
+                Some(false),
+                "expected '{falsy}' to parse as false"
+            );
+        }
+
+        for invalid in ["", " ", "yes", "no", "2", "on"] {
+            assert!(
+                parse_cpu_mem_arena_entry(Some(&entries_with(invalid))).is_err(),
+                "expected '{invalid}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_ort_config_supports_cpu_only_isolation_and_explicit_arena_values() -> ort::Result<()> {
+        let env = initialize_ort_environment()?;
+
+        for value in ["0", "1", "false", "true"] {
+            let cpu_only = OrtSessionConfig::new()
+                .with_execution_providers(vec![OrtExecutionProvider::CPU])
+                .add_config_entry(CPU_MEM_ARENA_CONFIG_KEY, value);
+            let builder = session::new_session_builder(&env)?;
+            OrtInfer::apply_ort_config(builder, &cpu_only)?;
+
+            let default_eps =
+                OrtSessionConfig::new().add_config_entry(CPU_MEM_ARENA_CONFIG_KEY, value);
+            let builder = session::new_session_builder(&env)?;
+            OrtInfer::apply_ort_config(builder, &default_eps)?;
+        }
+
+        let invalid = OrtSessionConfig::new()
+            .with_execution_providers(vec![OrtExecutionProvider::CPU])
+            .add_config_entry(CPU_MEM_ARENA_CONFIG_KEY, "maybe");
+        let builder = session::new_session_builder(&env)?;
+        assert!(OrtInfer::apply_ort_config(builder, &invalid).is_err());
+
+        let no_fallback = OrtSessionConfig::new()
+            .with_execution_providers(vec![OrtExecutionProvider::CPU])
+            .with_disable_cpu_fallback(true)
+            .with_disable_cpu_fallback(false);
+        let builder = session::new_session_builder(&env)?;
+        OrtInfer::apply_ort_config(builder, &no_fallback)?;
+
+        Ok(())
     }
 }

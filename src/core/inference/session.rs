@@ -18,6 +18,23 @@ pub fn load_session(model_source: impl Into<ModelSource>) -> Result<Session, OCR
     )
 }
 
+/// Creates a [`SessionBuilder`] with a deterministic CPU baseline when
+/// `ort/api-22` is enabled.
+///
+/// Under `ort/api-22`, `SessionBuilder::new()` defaults to
+/// `AutoDevicePolicy::MaxEfficiency`, which automatically registers CoreML on
+/// macOS even when no accelerator was requested. Resetting the policy to
+/// `AutoDevicePolicy::PreferCPU` keeps default and CPU-only sessions on CPU
+/// without interfering with explicitly registered execution providers.
+pub(super) fn new_session_builder(
+    environment: &ort::environment::Environment,
+) -> ort::Result<SessionBuilder> {
+    let builder = Session::builder(environment)?;
+    #[cfg(feature = "ort-api-22")]
+    let builder = builder.with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)?;
+    Ok(builder)
+}
+
 /// Builds a session using a caller-provided builder configuration.
 pub(crate) fn load_session_with<F>(
     model_source: impl Into<ModelSource>,
@@ -29,7 +46,7 @@ where
 {
     let source = model_source.into();
     let environment = initialize_ort_environment().map_err(OCRError::session)?;
-    let builder = Session::builder(&environment).map_err(OCRError::session)?;
+    let builder = new_session_builder(&environment).map_err(OCRError::session)?;
     let mut builder = configure_builder(builder).map_err(OCRError::session)?;
     let session = match &source {
         ModelSource::Path(path) => builder.commit_from_file(path).map_err(|e| {

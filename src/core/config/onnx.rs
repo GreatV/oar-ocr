@@ -502,6 +502,19 @@ impl OrtSessionConfig {
         self
     }
 
+    /// Enables or disables implicit CPU fallback for operations unsupported by
+    /// other configured execution providers.
+    ///
+    /// Writes `"1"` (disable fallback) or `"0"` (allow fallback) to the
+    /// `session.disable_cpu_ep_fallback` session configuration entry so this
+    /// setter and [`Self::add_config_entry`] share a single source of truth.
+    pub fn with_disable_cpu_fallback(self, disable: bool) -> Self {
+        self.add_config_entry(
+            "session.disable_cpu_ep_fallback",
+            if disable { "1" } else { "0" },
+        )
+    }
+
     /// Sets advanced options for any CoreML execution provider in this session.
     pub fn with_coreml_config(mut self, config: OrtCoreMLConfig) -> Self {
         self.coreml_config = Some(config);
@@ -862,5 +875,51 @@ mod tests {
             .with_model_cache_dir("cache");
         let config = OrtSessionConfig::new().with_coreml_config(expected.clone());
         assert_eq!(config.coreml_config(), Some(&expected));
+    }
+
+    #[test]
+    fn disable_cpu_fallback_uses_session_config_entry_and_overrides() {
+        let disabled = OrtSessionConfig::new().with_disable_cpu_fallback(true);
+        assert_eq!(
+            disabled
+                .session_config_entries
+                .as_ref()
+                .and_then(|entries| entries.get("session.disable_cpu_ep_fallback"))
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let overridden = disabled.with_disable_cpu_fallback(false);
+        assert_eq!(
+            overridden
+                .session_config_entries
+                .as_ref()
+                .and_then(|entries| entries.get("session.disable_cpu_ep_fallback"))
+                .map(String::as_str),
+            Some("0")
+        );
+
+        let from_entry = OrtSessionConfig::new()
+            .add_config_entry("session.disable_cpu_ep_fallback", "1")
+            .with_disable_cpu_fallback(false);
+        assert_eq!(
+            from_entry
+                .session_config_entries
+                .as_ref()
+                .and_then(|entries| entries.get("session.disable_cpu_ep_fallback"))
+                .map(String::as_str),
+            Some("0")
+        );
+
+        let json = serde_json::to_string(&from_entry).unwrap();
+        let restored: OrtSessionConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            restored
+                .session_config_entries
+                .as_ref()
+                .and_then(|entries| entries.get("session.disable_cpu_ep_fallback"))
+                .map(String::as_str),
+            Some("0")
+        );
     }
 }
