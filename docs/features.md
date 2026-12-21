@@ -15,6 +15,7 @@ The Cargo feature named `default` is not an additional capability. It is a featu
 | `coreml` | No | Execution provider | Enables the Core ML provider on macOS and iOS |
 | `webgpu` | No | Execution provider | Enables the WebGPU provider on supported ONNX Runtime targets |
 | `openvino` | No | Execution provider | Enables the Intel OpenVINO provider |
+| `ort-api-22` | No | Runtime configuration | Enables ONNX Runtime API 22 and sets the default device policy to `PreferCPU` |
 | `download-binaries` | Yes | Build setup | Downloads a compatible ONNX Runtime distribution during the build |
 | `auto-download` | No | Model management | Downloads registered OCR model files and checkpoint snapshots when first used |
 | `indra` | No | Optional pipeline | Enables `oar_ocr::indra` (Datalab Indra OCR ONNX page reader and `.npz` n-gram language models) |
@@ -143,6 +144,18 @@ Enables the Intel OpenVINO execution provider on supported Linux and Windows tar
 ```bash
 cargo add oar-ocr --features openvino
 ```
+
+## Runtime Configuration
+
+### `ort-api-22`
+
+Enable `ort-api-22` when another dependency enables `ort/api-22` or a newer API feature on the same version of `ort`. Cargo unifies those dependency features without enabling `oar-ocr/ort-api-22` automatically. With API 22 or later, `ort` defaults to `MaxEfficiency`, which can select Core ML on Apple Silicon even when you request CPU inference.
+
+```bash
+cargo add oar-ocr --features ort-api-22
+```
+
+This feature forwards to `ort/api-22` and sets `AutoDevicePolicy::PreferCPU` on session builders created by `oar-ocr`. Explicitly registered execution providers still take precedence. The runtime must support at least ONNX Runtime 1.22, or the highest API version enabled in your dependency graph.
 
 ## Runtime and Model Downloads
 
