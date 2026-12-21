@@ -5,13 +5,67 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  workflow_dispatch:
+
+concurrency:
+  # Give every push and manual run its own group so pending runs also survive.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    name: Classify changes
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.diff.outputs.docs_only }}
+      os: ${{ steps.diff.outputs.os }}
+    steps:
+      - uses: actions/checkout@v5
+        if: github.event_name == 'pull_request'
+        with:
+          # The PR merge commit and both parents are available even for forks.
+          fetch-depth: 2
+
+      - name: Select PR checks
+        id: diff
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Fall back to the full matrix if the checkout is not the expected merge.
+          if [[ -z "$BASE_SHA" || "$(git rev-parse --verify -q HEAD^1)" != "$BASE_SHA" ]]; then
+            echo "::warning::Could not verify the PR base, running all checks"
+            exit 0
+          fi
+
+          macos_paths=(
+            .github/workflows/ .cargo/ 'rust-toolchain*'
+            Cargo.toml Cargo.lock build.rs '*/Cargo.toml' '*/Cargo.lock' '*/build.rs'
+            oar-ocr-vl/ ':(icase)*metal*' ':(icase)*coreml*'
+            ':(icase)*macos*' ':(icase)*darwin*' ':(icase)*apple*'
+            src/core/config/ src/core/inference/ 'tests/ort_*'
+            src/models/recognition/ctc_cuda.rs src/oarocr/builder_utils.rs
+            src/processors/simd.rs src/indra/cv.rs
+            examples/ocr.rs examples/utils/device_config.rs
+            oar-ocr-cli/src/{args,main,indra,ocr}.rs
+            oar-ocr-bench/src/{main,manifest,memory,pipeline,result}.rs
+          )
+
+          # Check both sides of renames. No Rust target currently includes Markdown.
+          diff=(git diff --quiet --no-renames "$BASE_SHA" HEAD -- ':(exclude)docs/' ':(exclude)*.md')
+          if "${diff[@]}" .; then
+            echo 'docs_only=true' >> "$GITHUB_OUTPUT"
+          elif "${diff[@]}" "${macos_paths[@]}"; then
+            echo 'os=["ubuntu-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
+          fi
+
   preflight:
     name: Preflight
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -68,20 +122,13 @@ jobs:
 
   test:
     name: Test (${{ matrix.os }})
-    needs: preflight
+    needs: [changes, preflight]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            vl_feature_check: ""
-          # Pinned: macos-latest drifts between images, breaking cached
-          # ort-sys linker paths (see #145).
-          - os: macos-26
-            vl_feature_check: "--features metal"
-          - os: windows-latest
-            vl_feature_check: ""
+        # Pushes, manual runs and unclassified PRs run all platforms. Pin macOS for ort-sys (#145).
+        os: ${{ fromJSON(needs.changes.outputs.os || '["ubuntu-latest","windows-latest","macos-26"]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -95,8 +142,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run platform-specific Clippy lints
-        if: matrix.vl_feature_check != ''
-        run: cargo clippy --all-targets -p oar-ocr-vl ${{ matrix.vl_feature_check }} -- -D warnings
+        if: runner.os == 'macOS'
+        run: cargo clippy --all-targets -p oar-ocr-vl --features metal -- -D warnings
 
       - name: Run tests in debug mode
         run: cargo test --verbose --all
