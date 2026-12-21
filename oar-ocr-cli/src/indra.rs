@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 
 use crate::{Document, args::IndraFormat};
 
-// datalab-to/indra-ocr revision validated by the CPU/CUDA parity run.
+// datalab-to/indra-ocr v1.1.0 revision validated against oar_ocr::indra.
 #[cfg(feature = "auto-download")]
-const MODEL_REVISION: &str = "5993a956d7ea1d43c0d40d409962bb0b033ac1e8";
+const MODEL_REVISION: &str = "bd02167fdf2005a19962cc15188f8496a2c87d3b";
 
 const REQUIRED: &[&str] = &["meta.json", "det.onnx", "rec.onnx", "order.onnx"];
 const MATH: &[&str] = &[
