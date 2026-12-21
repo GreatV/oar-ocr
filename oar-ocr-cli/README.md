@@ -91,7 +91,7 @@ For mixed pipelines, `--size` selects the PP-OCRv6 component and `--model-dir` a
 
 ### Indra OCR
 
-The CLI requests pinned revision `5993a956` from the [publisher's Hugging Face repository](https://huggingface.co/datalab-to/indra-ocr) for its immutable cache. If that revision is unavailable, supply a compatible checkpoint with `--model-dir DIR`. This option uses the directory as supplied and is required without auto-download. The weights use a modified OpenRAIL-M license.
+The CLI requests pinned revision `bd02167f` (v1.1.0) from the [publisher's Hugging Face repository](https://huggingface.co/datalab-to/indra-ocr) for its immutable cache. If that revision is unavailable, supply a compatible checkpoint with `--model-dir DIR`. This option uses the directory as supplied and is required without auto-download. The weights use a modified OpenRAIL-M license.
 
 A local checkpoint must contain `meta.json`, `det.onnx`, `rec.onnx`, and `order.onnx`. Optional orientation, script recognizers, and language models load when present.
 
