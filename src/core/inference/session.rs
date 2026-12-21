@@ -18,8 +18,7 @@ pub fn load_session(model_source: impl Into<ModelSource>) -> Result<Session, OCR
     )
 }
 
-/// Creates a [`SessionBuilder`] with a deterministic CPU baseline when
-/// `ort/api-22` is enabled.
+/// Creates a [`SessionBuilder`] with a deterministic CPU baseline.
 ///
 /// Under `ort/api-22`, `SessionBuilder::new()` defaults to
 /// `AutoDevicePolicy::MaxEfficiency`, which automatically registers CoreML on
@@ -29,9 +28,8 @@ pub fn load_session(model_source: impl Into<ModelSource>) -> Result<Session, OCR
 pub(super) fn new_session_builder(
     environment: &ort::environment::Environment,
 ) -> ort::Result<SessionBuilder> {
-    let builder = Session::builder(environment)?;
-    #[cfg(feature = "ort-api-22")]
-    let builder = builder.with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)?;
+    let builder = Session::builder(environment)?
+        .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)?;
     Ok(builder)
 }
 
