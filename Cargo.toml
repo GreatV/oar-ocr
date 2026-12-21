@@ -61,6 +61,12 @@ directml = ["ort/directml"]
 coreml = ["ort/coreml"]
 webgpu = ["ort/webgpu"]
 openvino = ["ort/openvino"]
+# Opt into ONNX Runtime API v22 (`ort/api-22`) so `oar-ocr` explicitly sets
+# `AutoDevicePolicy::PreferCPU` on every session builder it creates. Enable this
+# when another crate in your workspace activates `ort/api-22` or newer (e.g.
+# `ort/api-31`), which otherwise causes `ort::SessionBuilder::new()` to default
+# to `AutoDevicePolicy::MaxEfficiency` (auto-selecting CoreML on macOS).
+ort-api-22 = ["ort/api-22"]
 # Auto-download ONNX Runtime binaries during build (enabled by default).
 # Set ORT_LIB_LOCATION to use a custom installation (skips download).
 # Use --no-default-features for offline/enterprise environments.
