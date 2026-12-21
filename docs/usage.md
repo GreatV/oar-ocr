@@ -231,6 +231,8 @@ let structure = OARStructureBuilder::new("pp-doclayoutv4.onnx")
 | `.formula_recognition_config(config)` | Set formula score threshold, max length, and batch size |
 | `.formula_ort_session(config)` | Apply ONNX Runtime configuration only to formula recognition |
 | `.with_ocr(det, rec, dict)` | Add integrated OCR pipeline |
+| `.with_line_recognizer(reader)` | Replace the preset's recognizer and dictionary with a [`TextLineRecognizer`](vl-models.md#openocrv2) |
+| `.with_text_detection(det)` | Pair a custom ONNX detector with `.with_line_recognizer(reader)` |
 | `.with_seal_text_detection(path)` | Add seal/stamp text detection |
 | `.image_batch_size(n)` | Set batch size for image processing |
 | `.region_batch_size(n)` | Set batch size for region processing |

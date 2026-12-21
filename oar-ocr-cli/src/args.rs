@@ -24,7 +24,7 @@ pub(crate) struct Cli {
 #[derive(Args)]
 pub(crate) struct Common {
     /// Device for inference (auto, cpu, cuda:N, metal, or coreml). On macOS, use coreml
-    /// for ONNX pipelines or metal for VL parsing. A comma-separated list of cpu or
+    /// for ONNX-only pipelines or metal for Candle and mixed pipelines. A comma-separated list of cpu or
     /// cuda:N entries runs one replica per entry (duplicates allowed).
     #[arg(
         long,
@@ -156,10 +156,13 @@ impl From<OcrSize> for PpOcrV6Size {
 #[derive(Args)]
 pub(crate) struct Structure {
     /// Read lines with OCRia-nano-1 and group them with LayoutNet
-    #[arg(long, value_enum, conflicts_with_all = ["det", "rec", "dict"])]
+    #[arg(long, value_enum, group = "ocr_source", conflicts_with_all = ["det", "rec", "dict"])]
     pub(crate) preset: Option<StructurePreset>,
-    /// Load the preset files using upstream names from this directory
-    #[arg(long, requires = "preset", value_name = "DIR")]
+    /// Replace the PP-StructureV3 line reader with OpenOCRv2
+    #[arg(long, value_name = "ctc|ar", group = "ocr_source", conflicts_with_all = ["det", "rec", "dict"])]
+    pub(crate) recognizer: Option<oar_ocr_vl::OpenOcrV2Recognizer>,
+    /// Local preset directory or OpenOCRv2 root containing rec_ctc or rec_ar
+    #[arg(long, requires = "ocr_source", value_name = "DIR", conflicts_with_all = ["det", "rec", "dict"])]
     pub(crate) model_dir: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) models: ClassicModels,
@@ -358,6 +361,50 @@ pub(crate) fn split_devices(devices: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structure_selects_one_ocr_source_for_local_weights() {
+        use clap::error::ErrorKind;
+        use oar_ocr_vl::OpenOcrV2Recognizer::{Ar, Ctc};
+
+        let parse = |flags: &[&str]| {
+            Cli::try_parse_from(
+                ["oar", "structure", "page.png"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+            .map(|cli| cli.command)
+            .map_err(|error| error.kind())
+        };
+        for (name, variant) in [("ctc", Ctc), ("ar", Ar)] {
+            let Command::Structure(args) = parse(&[
+                "--recognizer",
+                name,
+                "--model-dir",
+                "weights",
+                "--tile-detection",
+            ])
+            .unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(args.recognizer, Some(variant));
+            assert_eq!(args.model_dir, Some("weights".into()));
+        }
+        assert!(parse(&["--recognizer", "ar"]).is_ok());
+        assert!(parse(&["--preset", "ocria-nano", "--model-dir", "weights"]).is_ok());
+        assert_eq!(
+            parse(&["--model-dir", "weights"]).err(),
+            Some(ErrorKind::MissingRequiredArgument)
+        );
+        assert!(parse(&["--recognizer", "pp-ocrv6"]).is_err());
+        for flag in ["--preset", "--det", "--rec", "--dict"] {
+            assert_eq!(
+                parse(&["--recognizer", "ctc", flag, "ocria-nano"]).err(),
+                Some(ErrorKind::ArgumentConflict),
+                "{flag}"
+            );
+        }
+    }
 
     #[test]
     fn parse_compute_dtype() {

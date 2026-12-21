@@ -61,9 +61,23 @@ Use `with_line_detector` for the reverse pairing, or `OAROCRBuilder::from_compon
 
 `predict_with_rows` returns detection scores aligned with the final regions. The original contour lives in `dt_poly`, the recognized crop in `rec_poly` and the recognition score in `confidence`. Lines introduced by splitting or fallback can have no detector score.
 
+For structured documents, keep PP-StructureV3's layout, text detection and table models and replace its line reader. The preset's ONNX recognizer and dictionary are skipped.
+
+```rust
+use candle_core::Device;
+use oar_ocr::oarocr::OARStructureBuilder;
+use oar_ocr_vl::{OpenOcrV2Recognizer, openocrv2::LineRecognizer};
+
+let reader = LineRecognizer::from_dir("OpenOCRv2", Device::Cpu, OpenOcrV2Recognizer::Ctc)?;
+let structure = OARStructureBuilder::pp_structurev3()
+    .with_line_recognizer(reader)
+    .build()?;
+```
+
 ```bash
 oar parse --model Yesianrohn/OpenOCRv2 --recognizer ar page.png
 oar ocr --preset openocrv2 --recognizer ar --format json page.png
+oar structure --recognizer ctc --model-dir OpenOCRv2 page.png
 cargo run --release -p oar-ocr-vl --example openocrv2 -- --model-dir OpenOCRv2 page.png
 cargo run --release -p oar-ocr-vl --example openocrv2 -- --model-dir OpenOCRv2 --ar --lines line.png
 ```

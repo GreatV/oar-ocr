@@ -79,11 +79,17 @@ oar parse --model Yesianrohn/OpenOCRv2 --recognizer ar --region-batch-size 4 rep
 oar ocr --preset openocrv2 --model-dir OpenOCRv2 --format json page.png
 oar ocr --detector pp-ocrv6 --size small --tile-detection --recognizer ar page.png
 oar ocr --detector openocrv2 --recognizer pp-ocrv6 --size tiny page.png
+oar structure --recognizer ctc report.pdf
+oar structure --recognizer ar --model-dir OpenOCRv2 --tile-detection page.png
 ```
 
 CTC is the default for the full OpenOCRv2 pipeline. AR uses a separate checkpoint. The first download fetches the selected components from the pinned Hugging Face revision. Switching recognizers reuses the detector. For local weights, point `--model-dir` at the repository root containing the relevant `det`, `rec_ctc` or `rec_ar` directories. OpenOCRv2 uses unquantized F32 on Candle. On macOS, use `--device metal` with a Metal build for acceleration.
 
-For mixed pipelines, `--size` selects the PP-OCRv6 component and `--model-dir` applies to the OpenOCRv2 component. PP-OCRv6 files still use the model registry cache. With no preset or detector flag, `ocr` defaults to PP-OCRv6 detection. Only this detector supports `--tile-detection` in mixed pipelines.
+For mixed `ocr` pipelines, `--size` selects the PP-OCRv6 component and `--model-dir` applies to the OpenOCRv2 component. PP-OCRv6 files still use the model registry cache. With no preset or detector flag, `ocr` defaults to PP-OCRv6 detection. Only this detector supports `--tile-detection` in mixed pipelines.
+
+With `structure`, choose `--recognizer ctc` or `--recognizer ar` to replace only the line reader. PP-StructureV3 keeps its layout, text detection and table models. Omit `--model-dir` to download the reader, or point it at the root containing `rec_ctc` or `rec_ar`. The other models still use the registry cache. `--recognizer` conflicts with `--preset`, `--det`, `--rec` and `--dict`. Without `--recognizer`, `--model-dir` requires `--preset`.
+
+Mixed pipelines select devices independently for ONNX Runtime and Candle with `--device auto`. On macOS, `--device metal` with a Metal build requests CoreML for ONNX and Metal for OpenOCRv2. `--device coreml` is only available for ONNX-only pipelines.
 
 ### OpenThai Text and OCRia-nano-1
 
