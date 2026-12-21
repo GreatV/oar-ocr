@@ -122,12 +122,9 @@ impl OrtInfer {
             let cpu_only =
                 !eps.is_empty() && eps.iter().all(|ep| matches!(ep, OrtExecutionProvider::CPU));
             if cpu_only {
-                builder = builder.with_no_environment_execution_providers()?;
-                #[cfg(feature = "ort-api-22")]
-                {
-                    builder = builder
-                        .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)?;
-                }
+                builder = builder
+                    .with_no_environment_execution_providers()?
+                    .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)?;
             }
             applied_cpu_arena = eps.iter().any(|ep| matches!(ep, OrtExecutionProvider::CPU));
             let providers = Self::build_execution_providers(eps, cfg.coreml_config(), cpu_arena)?;
