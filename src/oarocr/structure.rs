@@ -4,6 +4,7 @@
 //! analysis pipelines that can detect layout elements, recognize tables, extract formulas,
 //! and optionally integrate OCR for text extraction.
 
+use super::TextLineRecognizer;
 use super::builder_utils::{
     apply_gpu_memory_budget, default_cpu_region_batch_size, resolve_device_batch_sizes,
     resolve_model_path, resolve_model_source,
@@ -46,6 +47,114 @@ const REGION_MEMBERSHIP_IOA_THRESHOLD: f32 = 0.1;
 /// A moderate threshold (0.3 = 30%) balances precision with avoiding over-splitting.
 const TEXT_BOX_SPLIT_IOA_THRESHOLD: f32 = 0.3;
 
+/// Pending external line recognizer held on [`OARStructureBuilder`].
+///
+/// External models are opaque until `build` consumes the builder; no builder
+/// method invokes them or exposes their state across an unwind. Keep this
+/// assertion local to the builder slot, never the running pipeline.
+#[derive(Clone)]
+struct PendingLineRecognizer(Arc<dyn TextLineRecognizer>);
+
+impl std::fmt::Debug for PendingLineRecognizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("External")
+    }
+}
+
+impl std::panic::UnwindSafe for PendingLineRecognizer {}
+impl std::panic::RefUnwindSafe for PendingLineRecognizer {}
+
+impl TextLineRecognizer for PendingLineRecognizer {
+    fn recognize_lines(
+        &self,
+        crops: &[&image::RgbImage],
+        batch_size: usize,
+    ) -> Result<Vec<(String, f32)>, OCRError> {
+        self.0.recognize_lines(crops, batch_size)
+    }
+}
+
+enum StructureTextRecognizer {
+    Onnx(Box<TextRecognitionPredictor>),
+    External(Arc<dyn TextLineRecognizer>),
+}
+
+impl std::fmt::Debug for StructureTextRecognizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Onnx(predictor) => predictor.fmt(f),
+            Self::External(_) => f.write_str("External"),
+        }
+    }
+}
+
+impl StructureTextRecognizer {
+    fn recommended_batch_size(&self) -> usize {
+        match self {
+            Self::Onnx(predictor) => predictor.recommended_batch_size(),
+            Self::External(_) => 8,
+        }
+    }
+
+    fn recognize_external(
+        recognizer: &dyn TextLineRecognizer,
+        crops: &[&image::RgbImage],
+        batch_size: usize,
+    ) -> Result<Vec<(String, f32)>, OCRError> {
+        if crops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let readings = recognizer.recognize_lines(crops, batch_size.max(1))?;
+        if readings.len() != crops.len() {
+            return Err(OCRError::validation_error(
+                "line recognizer",
+                "result count",
+                &crops.len().to_string(),
+                &readings.len().to_string(),
+            ));
+        }
+        Ok(readings)
+    }
+
+    fn recognize_independent(
+        &self,
+        crops: &[Arc<image::RgbImage>],
+        batch_size: usize,
+    ) -> Result<Vec<(String, f32)>, OCRError> {
+        match self {
+            Self::Onnx(predictor) => predictor.recognize_independent(crops, batch_size),
+            Self::External(recognizer) => {
+                let refs: Vec<_> = crops.iter().map(AsRef::as_ref).collect();
+                Self::recognize_external(recognizer.as_ref(), &refs, batch_size)
+            }
+        }
+    }
+
+    fn recognize_slice(
+        &self,
+        crops: &[image::RgbImage],
+        batch_size: usize,
+    ) -> Result<(Vec<String>, Vec<f32>), OCRError> {
+        match self {
+            Self::Onnx(predictor) => {
+                let mut texts = Vec::with_capacity(crops.len());
+                let mut scores = Vec::with_capacity(crops.len());
+                for chunk in crops.chunks(batch_size.max(1)) {
+                    let rec_result = predictor.predict(chunk)?;
+                    texts.extend(rec_result.texts);
+                    scores.extend(rec_result.scores);
+                }
+                Ok((texts, scores))
+            }
+            Self::External(recognizer) => {
+                let refs: Vec<_> = crops.iter().collect();
+                let readings = Self::recognize_external(recognizer.as_ref(), &refs, batch_size)?;
+                Ok(readings.into_iter().unzip())
+            }
+        }
+    }
+}
+
 /// Internal structure holding the structure analysis pipeline adapters.
 #[derive(Debug)]
 struct StructurePipeline {
@@ -68,7 +177,7 @@ struct StructurePipeline {
     // OCR integration (optional)
     text_detection_adapter: Option<TextDetectionPredictor>,
     text_line_orientation_adapter: Option<TextLineOrientationPredictor>,
-    text_recognition_adapter: Option<TextRecognitionPredictor>,
+    text_recognition_adapter: Option<StructureTextRecognizer>,
 
     // Batch sizes for image-level and region-level processing.
     image_batch_size: Option<usize>,
@@ -159,6 +268,7 @@ pub struct OARStructureBuilder {
     text_line_orientation_model: Option<ModelSource>,
     text_recognition_model: Option<ModelSource>,
     character_dict_path: Option<PathBuf>,
+    line_recognizer: Option<PendingLineRecognizer>,
 
     // Model name presets for loading correct pre/post processors
     wired_table_structure_model_name: Option<String>,
@@ -277,6 +387,7 @@ impl OARStructureBuilder {
             text_line_orientation_model: None,
             text_recognition_model: None,
             character_dict_path: None,
+            line_recognizer: None,
             wired_table_structure_model_name: None,
             wireless_table_structure_model_name: None,
             wired_table_cell_model_name: None,
@@ -521,6 +632,21 @@ impl OARStructureBuilder {
         self.text_detection_model = Some(text_detection_model.into());
         self.text_recognition_model = Some(text_recognition_model.into());
         self.character_dict_path = Some(character_dict_path.into());
+        self.line_recognizer = None;
+        self
+    }
+
+    /// Replaces the text recognition stage with an external [`TextLineRecognizer`].
+    ///
+    /// The external recognizer supplies its own preprocessing, inference, and
+    /// decoding. Any previously configured ONNX recognition model and character
+    /// dictionary are cleared and will not be loaded. Pair with a preset such as
+    /// [`Self::pp_structurev3`] or configure a detector via
+    /// [`Self::with_text_detection`].
+    pub fn with_line_recognizer(mut self, recognizer: impl TextLineRecognizer + 'static) -> Self {
+        self.line_recognizer = Some(PendingLineRecognizer(Arc::new(recognizer)));
+        self.text_recognition_model = None;
+        self.character_dict_path = None;
         self
     }
 
@@ -694,6 +820,11 @@ impl OARStructureBuilder {
         /// Sets an ONNX Runtime session configuration only for formula recognition.
         formula_ort_session(config: OrtSessionConfig) => formula_ort_session_config;
 
+        /// Adds text detection to the OCR pipeline without selecting an ONNX
+        /// recognizer. Combine with [`Self::with_line_recognizer`] to pair a
+        /// classic detector with an external line recognizer.
+        with_text_detection(model_source: impl Into<ModelSource>) => text_detection_model;
+
         /// Adds text line orientation detection to the OCR pipeline.
         ///
         /// This component detects whether text lines are upright (0°) or inverted (180°),
@@ -719,6 +850,9 @@ impl OARStructureBuilder {
     pub fn build(mut self) -> Result<OARStructure, OCRError> {
         if let Some(dir) = &self.text_layout_dir {
             let mut ocr = super::ocr::OAROCRBuilder::ocria_nano_from_dir(dir);
+            if let Some(recognizer) = self.line_recognizer.take() {
+                ocr = ocr.with_line_recognizer(recognizer);
+            }
             if let Some(config) = &self.ort_session_config {
                 ocr = ocr.ort_session(config.clone());
             }
@@ -860,10 +994,14 @@ impl OARStructureBuilder {
         resolve_opt_source(&mut self.text_recognition_model)?;
         resolve_opt_path(&mut self.character_dict_path)?;
 
-        let cpu_region_batch_size = default_cpu_region_batch_size(
-            self.text_recognition_model.as_ref(),
-            self.text_recognition_model_name.as_deref(),
-        );
+        let cpu_region_batch_size = if self.line_recognizer.is_some() {
+            8
+        } else {
+            default_cpu_region_batch_size(
+                self.text_recognition_model.as_ref(),
+                self.text_recognition_model_name.as_deref(),
+            )
+        };
         (self.image_batch_size, self.region_batch_size) = resolve_device_batch_sizes(
             self.ort_session_config.as_ref(),
             self.image_batch_size,
@@ -1168,7 +1306,9 @@ impl OARStructureBuilder {
             .transpose()?;
 
         // Build text recognition predictor if enabled
-        let text_recognition_adapter = if let Some(ref model_path) = self.text_recognition_model {
+        let text_recognition_adapter = if let Some(recognizer) = self.line_recognizer.take() {
+            Some(StructureTextRecognizer::External(recognizer.0))
+        } else if let Some(ref model_path) = self.text_recognition_model {
             let dict = char_dict.ok_or_else(|| OCRError::InvalidInput {
                 message: "Character dictionary is required for text recognition".to_string(),
             })?;
@@ -1185,7 +1325,9 @@ impl OARStructureBuilder {
                 builder = builder.with_ort_config(ort.clone());
             }
 
-            Some(builder.build(model_path)?)
+            Some(StructureTextRecognizer::Onnx(Box::new(
+                builder.build(model_path)?,
+            )))
         } else {
             None
         };
@@ -1444,7 +1586,7 @@ impl DetectionStructure {
         text_regions: &mut Vec<crate::oarocr::TextRegion>,
         layout_elements: &[crate::domain::structure::LayoutElement],
         page_image: &image::RgbImage,
-        text_recognition_adapter: &TextRecognitionPredictor,
+        text_recognition_adapter: &StructureTextRecognizer,
         region_batch_size: usize,
     ) -> Result<(), OCRError> {
         use crate::domain::structure::LayoutElementType;
@@ -1462,16 +1604,7 @@ impl DetectionStructure {
                 text_regions,
                 layout_elements,
                 page_image,
-                |crops| {
-                    let mut texts = Vec::with_capacity(crops.len());
-                    let mut scores = Vec::with_capacity(crops.len());
-                    for chunk in crops.chunks(region_batch_size.max(1)) {
-                        let rec_result = text_recognition_adapter.predict(chunk)?;
-                        texts.extend(rec_result.texts);
-                        scores.extend(rec_result.scores);
-                    }
-                    Ok((texts, scores))
-                },
+                |crops| text_recognition_adapter.recognize_slice(crops, region_batch_size),
             )?;
 
         // Recognize a layout box only if it still lacks overlapping text.
@@ -1750,7 +1883,7 @@ impl DetectionStructure {
         tables: &[TableResult],
         text_regions: &mut Vec<crate::oarocr::TextRegion>,
         page_image: &image::RgbImage,
-        text_recognition_adapter: &TextRecognitionPredictor,
+        text_recognition_adapter: &StructureTextRecognizer,
         batch_size: usize,
     ) -> Result<(), OCRError> {
         use crate::processors::BoundingBox;
@@ -2356,24 +2489,56 @@ impl DetectionStructure {
             }
 
             let t_recognition = Instant::now();
-            for (indices, _) in text_recognition_adapter.recognition_batches(&crops, batch_size) {
-                let refs: Vec<_> = indices.iter().map(|&i| crops[i].as_ref()).collect();
-                match text_recognition_adapter.predict_refs(&refs) {
-                    Ok(output) => {
-                        for (i, (text, score)) in indices
-                            .into_iter()
-                            .zip(output.texts.into_iter().zip(output.scores))
-                        {
-                            if !text.is_empty() {
-                                readings[i] = Some((text, score));
+            match text_recognition_adapter {
+                StructureTextRecognizer::Onnx(predictor) => {
+                    for (indices, _) in predictor.recognition_batches(&crops, batch_size) {
+                        let refs: Vec<_> = indices.iter().map(|&i| crops[i].as_ref()).collect();
+                        match predictor.predict_refs(&refs) {
+                            Ok(output) => {
+                                for (i, (text, score)) in indices
+                                    .into_iter()
+                                    .zip(output.texts.into_iter().zip(output.scores))
+                                {
+                                    if !text.is_empty() {
+                                        readings[i] = Some((text, score));
+                                    }
+                                }
+                            }
+                            Err(err) => tracing::warn!(
+                                "Text recognition batch failed for {} crops and will be skipped: {}",
+                                indices.len(),
+                                err
+                            ),
+                        }
+                    }
+                }
+                StructureTextRecognizer::External(recognizer) => {
+                    let refs: Vec<_> = crops.iter().map(AsRef::as_ref).collect();
+                    match StructureTextRecognizer::recognize_external(
+                        recognizer.as_ref(),
+                        &refs,
+                        batch_size,
+                    ) {
+                        Ok(output) => {
+                            for (slot, (text, score)) in readings.iter_mut().zip(output) {
+                                if !text.is_empty() {
+                                    *slot = Some((text, score));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let mut err = Some(err);
+                            let message = err.as_ref().map(ToString::to_string).unwrap_or_default();
+                            let mut failed = std::collections::HashSet::new();
+                            for &(page, _) in &crop_locations {
+                                if failed.insert(page) && prepared_pages[page].is_ok() {
+                                    prepared_pages[page] = Err(err
+                                        .take()
+                                        .unwrap_or_else(|| OCRError::invalid_input(&message)));
+                                }
                             }
                         }
                     }
-                    Err(err) => tracing::warn!(
-                        "Text recognition batch failed for {} crops and will be skipped: {}",
-                        indices.len(),
-                        err
-                    ),
                 }
             }
             recognition_ms = t_recognition.elapsed().as_secs_f64() * 1000.0;
@@ -3043,6 +3208,154 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("table_cell_detection"));
         assert!(message.contains("border-ish"));
+    }
+
+    #[test]
+    fn with_line_recognizer_replaces_onnx_rec_and_preserves_builder_traits() {
+        struct DummyReader;
+        impl TextLineRecognizer for DummyReader {
+            fn recognize_lines(
+                &self,
+                crops: &[&image::RgbImage],
+                _: usize,
+            ) -> Result<Vec<(String, f32)>, OCRError> {
+                Ok(vec![("ok".to_string(), 0.9); crops.len()])
+            }
+        }
+        fn assert_builder_traits<
+            T: Clone + std::fmt::Debug + Send + Sync + std::panic::UnwindSafe,
+        >() {
+        }
+        assert_builder_traits::<OARStructureBuilder>();
+
+        let builder = OARStructureBuilder::pp_structurev3().with_line_recognizer(DummyReader);
+        assert!(builder.text_detection_model.is_some());
+        assert!(builder.text_recognition_model.is_none());
+        assert!(builder.character_dict_path.is_none());
+        assert!(builder.line_recognizer.is_some());
+
+        let cloned = builder.clone();
+        assert!(cloned.line_recognizer.is_some());
+
+        let overridden = builder.with_ocr("det.onnx", "rec.onnx", "dict.txt");
+        assert!(overridden.line_recognizer.is_none());
+        assert!(overridden.text_recognition_model.is_some());
+        assert!(overridden.character_dict_path.is_some());
+
+        let custom = OARStructureBuilder::new("layout.onnx")
+            .with_text_detection("det.onnx")
+            .with_line_recognizer(DummyReader);
+        assert_eq!(
+            custom
+                .text_detection_model
+                .as_ref()
+                .and_then(|m| m.as_path()),
+            Some(std::path::Path::new("det.onnx"))
+        );
+        assert!(custom.line_recognizer.is_some());
+    }
+
+    #[test]
+    fn external_line_recognizer_runs_refinement_table_split_and_validates_count() {
+        use crate::domain::structure::{LayoutElement, LayoutElementType, TableCell};
+
+        struct WidthReader;
+        impl TextLineRecognizer for WidthReader {
+            fn recognize_lines(
+                &self,
+                crops: &[&image::RgbImage],
+                batch_size: usize,
+            ) -> Result<Vec<(String, f32)>, OCRError> {
+                assert_eq!(batch_size, 4);
+                Ok(crops
+                    .iter()
+                    .map(|c| (format!("w={}", c.width()), 0.95))
+                    .collect())
+            }
+        }
+
+        struct ShortReader;
+        impl TextLineRecognizer for ShortReader {
+            fn recognize_lines(
+                &self,
+                _: &[&image::RgbImage],
+                _: usize,
+            ) -> Result<Vec<(String, f32)>, OCRError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let page = image::RgbImage::new(200, 120);
+        let recognizer = StructureTextRecognizer::External(Arc::new(WidthReader));
+
+        // 1. Multi-layout split + unmatched fallback block.
+        let mut regions = vec![DetectionStructure::recognized_region(
+            BoundingBox::from_coords(10.0, 10.0, 190.0, 30.0),
+            "spanning".to_string(),
+            0.9,
+        )];
+        let layout = vec![
+            LayoutElement::new(
+                BoundingBox::from_coords(10.0, 5.0, 90.0, 40.0),
+                LayoutElementType::Text,
+                0.9,
+            ),
+            LayoutElement::new(
+                BoundingBox::from_coords(100.0, 5.0, 190.0, 40.0),
+                LayoutElementType::Text,
+                0.9,
+            ),
+            LayoutElement::new(
+                BoundingBox::from_coords(10.0, 60.0, 70.0, 90.0),
+                LayoutElementType::Text,
+                0.9,
+            ),
+        ];
+        DetectionStructure::refine_overall_ocr_with_layout(
+            &mut regions,
+            &layout,
+            &page,
+            &recognizer,
+            4,
+        )
+        .unwrap();
+        let texts: Vec<&str> = regions.iter().filter_map(|r| r.text.as_deref()).collect();
+        assert_eq!(texts, ["w=80", "w=90", "w=60"]);
+
+        // 2. Table-cell horizontal split re-recognition.
+        let mut table_regions = vec![DetectionStructure::recognized_region(
+            BoundingBox::from_coords(10.0, 10.0, 170.0, 30.0),
+            "merged cells".to_string(),
+            0.9,
+        )];
+        let mut table = TableResult::new(
+            BoundingBox::from_coords(0.0, 0.0, 180.0, 40.0),
+            TableType::Wired,
+        );
+        table.cells = vec![
+            TableCell::new(BoundingBox::from_coords(10.0, 10.0, 80.0, 30.0), 0.9),
+            TableCell::new(BoundingBox::from_coords(90.0, 10.0, 170.0, 30.0), 0.9),
+        ];
+        DetectionStructure::split_ocr_bboxes_by_table_cells(
+            &[table],
+            &mut table_regions,
+            &page,
+            &recognizer,
+            4,
+        )
+        .unwrap();
+        let split_texts: Vec<&str> = table_regions
+            .iter()
+            .filter_map(|r| r.text.as_deref())
+            .collect();
+        assert_eq!(split_texts, ["w=70", "w=10", "w=80"]);
+
+        // 3. Result count mismatch must return a validation error.
+        let bad = StructureTextRecognizer::External(Arc::new(ShortReader));
+        let err = bad
+            .recognize_independent(&[Arc::new(image::RgbImage::new(20, 10))], 4)
+            .unwrap_err();
+        assert!(err.to_string().contains("result count"), "{err}");
     }
 
     #[test]
