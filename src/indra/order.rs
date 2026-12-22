@@ -254,10 +254,22 @@ pub(super) fn decode_order(a: &Square, sweeps: usize) -> Vec<usize> {
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&i, &j| score[i].total_cmp(&score[j]));
     let mut gains = vec![0f32; n];
+    let mut snapshot = Vec::with_capacity(n);
+    let mut rest = Vec::with_capacity(n - 1);
     for _ in 0..sweeps {
         let mut improved = false;
-        for x in order.clone() {
-            let rest: Vec<usize> = order.iter().copied().filter(|&v| v != x).collect();
+        snapshot.clear();
+        snapshot.extend_from_slice(&order);
+        for &x in &snapshot {
+            rest.clear();
+            let mut cur = 0;
+            for (idx, &v) in order.iter().enumerate() {
+                if v == x {
+                    cur = idx;
+                } else {
+                    rest.push(v);
+                }
+            }
             // gains[k] = sum(lp[rest[..k], x]) + sum(lp[x, rest[k..]])
             let mut acc = 0f32;
             gains[0] = 0.0;
@@ -271,14 +283,11 @@ pub(super) fn decode_order(a: &Square, sweeps: usize) -> Vec<usize> {
                 gains[k] += acc;
             }
             let k = argmax(&gains[..n]);
-            let cur = order
-                .iter()
-                .position(|&v| v == x)
-                .expect("x is in the order");
             if gains[k] > gains[cur] + 1e-6 {
-                let mut next = rest;
-                next.insert(k, x);
-                order = next;
+                order.clear();
+                order.extend_from_slice(&rest[..k]);
+                order.push(x);
+                order.extend_from_slice(&rest[k..]);
                 improved = true;
             }
         }
@@ -546,4 +555,37 @@ pub(super) fn thumbnails(gray: &image::GrayImage, boxes: &[[f32; 4]], linear: bo
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_order_reuses_buffers_and_improves_skewed_rankings() {
+        // Construct a 5-element pairwise matrix where element 4 strongly belongs at index 0
+        // and 2 before 1, exercising multiple insertion moves across sweeps.
+        let n = 5;
+        let desired = [4usize, 0, 2, 1, 3];
+        let mut pos = [0usize; 5];
+        for (rank, &item) in desired.iter().enumerate() {
+            pos[item] = rank;
+        }
+        let mut data = vec![0.0f32; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                if i != j {
+                    data[i * n + j] = if pos[i] < pos[j] { 3.0 } else { -3.0 };
+                }
+            }
+        }
+        // Perturb non-adjacent pairs so the row-sum ranking ([4, 2, 0, 3, 1]) requires
+        // multiple insertion moves across sweeps ([4, 2, 3, 0, 1] -> [2, 4, 3, 0, 1]).
+        data[2 * n + 4] = 2.5;
+        data[4 * n + 2] = -2.5;
+        data[3 * n] = 4.0;
+        data[3] = -4.0;
+        let ordered = decode_order(&Square { n, data: &data }, 4);
+        assert_eq!(ordered, [2, 4, 3, 0, 1]);
+    }
 }

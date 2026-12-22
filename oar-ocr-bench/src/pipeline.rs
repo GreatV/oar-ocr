@@ -1,15 +1,36 @@
-use crate::manifest::{Case, Kind, model_source};
+use crate::manifest::{Case, Kind, Preset, model_source};
 use anyhow::{Context, Result, bail, ensure};
 use image::RgbImage;
 use oar_ocr::{
     core::config::{OrtExecutionProvider, OrtSessionConfig},
     oarocr::{OAROCR, OAROCRBuilder, OARStructure, OARStructureBuilder},
+    predictors::TextDetectionConfig,
+    processors::LimitType,
 };
 use oar_ocr_vl::{
     AnyPageParser, AnyPageParserLoadOptions, AnyPageParserModel, AnyPageParserOptions,
     PageDocument, PageParser,
 };
 use std::path::Path;
+
+impl Preset {
+    // Mirror OAROCRBuilder::pp_ocrv6 and OARStructureBuilder::pp_structurev3
+    // without replacing the model sources specified by the case.
+    fn detection_config(self) -> TextDetectionConfig {
+        TextDetectionConfig {
+            score_threshold: 0.3,
+            box_threshold: 0.6,
+            unclip_ratio: 1.5,
+            max_candidates: 3000,
+            limit_side_len: Some(match self {
+                Self::PpOcrV6 => 64,
+                Self::PpStructureV3 => 736,
+            }),
+            limit_type: Some(LimitType::Min),
+            max_side_len: Some(4000),
+        }
+    }
+}
 
 /// Text used for the VL output-rate metric: Markdown, else block content, else
 /// the raw model output that some native parsers return exclusively.
@@ -150,6 +171,9 @@ impl Pipeline {
                     source(m.dictionary.as_deref().context("missing dictionary")?),
                 )
                 .ort_session(config);
+                if let Some(preset) = case.preset {
+                    builder = builder.text_detection_config(preset.detection_config());
+                }
                 if let Some(bytes) = case.options.gpu_memory_budget {
                     builder = builder.gpu_memory_budget(bytes);
                 }
@@ -163,6 +187,9 @@ impl Pipeline {
                     m.layout.as_deref().context("missing layout")?,
                 ))
                 .ort_session(config);
+                if let Some(preset) = case.preset {
+                    builder = builder.text_detection_config(preset.detection_config());
+                }
                 if let Some(bytes) = case.options.gpu_memory_budget {
                     builder = builder.gpu_memory_budget(bytes);
                 }

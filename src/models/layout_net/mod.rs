@@ -270,37 +270,34 @@ impl LayoutNetModel {
             "boxes" => Tensor::from_array(([1, n, 4], boxes)).map_err(input)?,
             "valid" => Tensor::from_array(([1, 2], vec![img.valid.0, img.valid.1])).map_err(input)?,
         ];
-        let mut session = self.inference.get_session()?;
-        let outputs = session
-            .run(inputs)
+        let [node_val, pair_val, cls_val] = {
+            let mut session = self.inference.get_session()?;
+            let mut outputs = match self.inference.run_options() {
+                Some(options) => session.run_with_options(inputs, options),
+                None => session.run(inputs),
+            }
             .map_err(|e| failed(&format!("failed to run on {n} units"), e))?;
-        let read = |name: &str| {
-            outputs
-                .get(name)
-                .ok_or_else(|| {
+            let take = |outputs: &mut ort::session::SessionOutputs<'_>, name: &str| {
+                outputs.remove(name).ok_or_else(|| {
                     OCRError::invalid_input(format!("LayoutNet has no `{name}` output"))
-                })?
+                })
+            };
+            [
+                take(&mut outputs, "node")?,
+                take(&mut outputs, "pair")?,
+                take(&mut outputs, "cls")?,
+            ]
+        };
+        let extract = |value: ort::value::DynValue| {
+            value
                 .try_extract_tensor::<f32>()
                 .map(|(shape, data)| (shape.to_vec(), data.to_vec()))
                 .map_err(|e| failed("failed to read an output", e))
         };
-        let (_, node) = read("node")?;
-        let (pair_shape, pair) = read("pair")?;
-        let (cls_shape, cls) = read("cls")?;
-        let (n_pair, n_cls) = (pair_shape[1] as usize, cls_shape[2] as usize);
-        if node.len() != n * 2 || pair.len() != n_pair * n * n || cls.len() != n * n_cls {
-            return Err(OCRError::invalid_input(format!(
-                "unexpected LayoutNet outputs {pair_shape:?} and {cls_shape:?} for {n} units"
-            )));
-        }
-        Ok(Logits {
-            n,
-            node,
-            pair,
-            cls,
-            n_cls,
-            n_pair,
-        })
+        let (node_shape, node) = extract(node_val)?;
+        let (pair_shape, pair) = extract(pair_val)?;
+        let (cls_shape, cls) = extract(cls_val)?;
+        parse_layout_logits(n, &node_shape, node, &pair_shape, pair, &cls_shape, cls)
     }
 
     /// Find the tables and layout blocks of a page from its recognized lines.
@@ -858,6 +855,57 @@ fn is_chart(grid: &Grid) -> bool {
         })
 }
 
+fn parse_layout_logits(
+    n: usize,
+    node_shape: &[i64],
+    node: Vec<f32>,
+    pair_shape: &[i64],
+    pair: Vec<f32>,
+    cls_shape: &[i64],
+    cls: Vec<f32>,
+) -> Result<Logits, OCRError> {
+    let unexpected = || {
+        OCRError::invalid_input(format!(
+            "unexpected LayoutNet outputs node={node_shape:?}, pair={pair_shape:?}, cls={cls_shape:?} for {n} units"
+        ))
+    };
+    let n_i64 = i64::try_from(n).map_err(|_| unexpected())?;
+    let &[1, node_n, 2] = node_shape else {
+        return Err(unexpected());
+    };
+    let &[1, pair_ch, pair_h, pair_w] = pair_shape else {
+        return Err(unexpected());
+    };
+    let &[1, cls_n, cls_ch] = cls_shape else {
+        return Err(unexpected());
+    };
+    if node_n != n_i64 || pair_h != n_i64 || pair_w != n_i64 || cls_n != n_i64 {
+        return Err(unexpected());
+    }
+    let n_pair = usize::try_from(pair_ch).map_err(|_| unexpected())?;
+    let n_cls = usize::try_from(cls_ch).map_err(|_| unexpected())?;
+    if n_pair < 4 || n_cls == 0 {
+        return Err(unexpected());
+    }
+    let expected_node = n.checked_mul(2).ok_or_else(unexpected)?;
+    let expected_pair = n_pair
+        .checked_mul(n)
+        .and_then(|v| v.checked_mul(n))
+        .ok_or_else(unexpected)?;
+    let expected_cls = n.checked_mul(n_cls).ok_or_else(unexpected)?;
+    if node.len() != expected_node || pair.len() != expected_pair || cls.len() != expected_cls {
+        return Err(unexpected());
+    }
+    Ok(Logits {
+        n,
+        node,
+        pair,
+        cls,
+        n_cls,
+        n_pair,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -923,5 +971,85 @@ mod tests {
         };
         assert!(is_toc(&grid));
         assert!(!is_chart(&grid) && !is_prose(&grid));
+    }
+
+    #[test]
+    fn parse_layout_logits_rejects_invalid_ranks_dims_and_channel_counts() {
+        // Short ranks
+        assert!(
+            parse_layout_logits(
+                2,
+                &[1, 2, 2],
+                vec![0.0; 4],
+                &[1],
+                vec![],
+                &[1, 2, 3],
+                vec![0.0; 6]
+            )
+            .is_err()
+        );
+        assert!(
+            parse_layout_logits(
+                2,
+                &[1, 2, 2],
+                vec![0.0; 4],
+                &[1, 4, 2, 2],
+                vec![0.0; 16],
+                &[1, 2],
+                vec![]
+            )
+            .is_err()
+        );
+        // Negative dimension
+        assert!(
+            parse_layout_logits(
+                2,
+                &[1, 2, 2],
+                vec![0.0; 4],
+                &[1, -1, 2, 2],
+                vec![],
+                &[1, 2, 3],
+                vec![0.0; 6]
+            )
+            .is_err()
+        );
+        // Too few pair channels (decode accesses channels 0..=3)
+        assert!(
+            parse_layout_logits(
+                2,
+                &[1, 2, 2],
+                vec![0.0; 4],
+                &[1, 3, 2, 2],
+                vec![0.0; 12],
+                &[1, 2, 3],
+                vec![0.0; 6]
+            )
+            .is_err()
+        );
+        // Same total element count (16) but wrong batch/spatial shape
+        assert!(
+            parse_layout_logits(
+                2,
+                &[1, 2, 2],
+                vec![0.0; 4],
+                &[2, 4, 2, 1],
+                vec![0.0; 16],
+                &[1, 2, 3],
+                vec![0.0; 6]
+            )
+            .is_err()
+        );
+        // Valid shapes
+        let ok = parse_layout_logits(
+            2,
+            &[1, 2, 2],
+            vec![0.0; 4],
+            &[1, 4, 2, 2],
+            vec![0.0; 16],
+            &[1, 2, 3],
+            vec![0.0; 6],
+        )
+        .unwrap();
+        assert_eq!((ok.n, ok.n_pair, ok.n_cls), (2, 4, 3));
     }
 }
