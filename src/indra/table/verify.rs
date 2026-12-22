@@ -18,6 +18,7 @@ pub(in crate::indra) struct Verifier {
 pub(in crate::indra) struct Candidate<'a> {
     pub gray: &'a GrayImage,
     pub boxes: &'a [[f32; 4]],
+    pub img_bbox: [f32; 4],
     pub ids: &'a [usize],
     pub texts: &'a [String],
     pub layout: &'a Layout,
@@ -315,7 +316,54 @@ impl Verifier {
         {
             result
         } else {
-            decision(ruling(c.gray, bbox))
+            decision(ruling(c.gray, c.img_bbox))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtl_verifier_samples_ruling_from_unmirrored_image_bbox() {
+        let mut gray = GrayImage::from_pixel(200, 80, image::Luma([255]));
+        for y in (12..70).step_by(4) {
+            for x in 120..190 {
+                gray.put_pixel(x, y, image::Luma([0]));
+            }
+        }
+        let verifier = Verifier {
+            features: vec!["rule_h".to_string()],
+            mean: vec![0.0],
+            scale: vec![1.0],
+            weights: vec![-10.0],
+            bias: 1.0,
+            threshold: 0.5,
+        };
+        // Mirrored RTL boxes lie on the left while the table pixels sit on the right.
+        let geo_boxes = [[10.0, 10.0, 80.0, 35.0], [10.0, 45.0, 80.0, 70.0]];
+        let img_boxes = [[120.0, 10.0, 190.0, 35.0], [120.0, 45.0, 190.0, 70.0]];
+        let ids = [0, 1];
+        let texts = [String::from("a"), String::from("b")];
+        let layout = Layout {
+            order: vec![0, 1],
+            cls: vec![0.0; 2 * order::BLOCK_CLASSES.len()],
+            same: vec![0.0; 4],
+            tab: None,
+        };
+        let make = |img_bbox| Candidate {
+            gray: &gray,
+            boxes: &geo_boxes,
+            img_bbox,
+            ids: &ids,
+            texts: &texts,
+            layout: &layout,
+            table_count: 1,
+            html: "<table><tr><td>a</td></tr><tr><td>b</td></tr></table>",
+            learned: true,
+        };
+        assert!(!verifier.reject(&make(layout::bounds(&ids, &img_boxes))));
+        assert!(verifier.reject(&make(layout::bounds(&ids, &geo_boxes))));
     }
 }

@@ -1330,6 +1330,7 @@ impl Engine {
                 && verifier.reject(&table::Candidate {
                     gray,
                     boxes: &geo_boxes,
+                    img_bbox: layout::bounds(ids, &boxes),
                     ids,
                     texts: &order_texts,
                     layout: &layout,
