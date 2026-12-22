@@ -10,6 +10,7 @@ use oar_ocr_vl::{
     OpenOcrV2, OpenOcrV2Recognizer,
     openocrv2::{Detector, LineRecognizer},
 };
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pipeline {
@@ -51,10 +52,28 @@ pub(crate) fn select(args: &Ocr) -> Result<Pipeline> {
     Ok(pipeline)
 }
 
+/// Initialize Candle up front, but defer the weights until a worker needs them.
+pub(crate) fn prepare_reader(
+    variant: OpenOcrV2Recognizer,
+    dir: Option<&Path>,
+    device: &str,
+) -> Result<impl Fn() -> Result<LineRecognizer>> {
+    crate::validate_candle_inputs(device, dir)?;
+    let candle =
+        oar_ocr_vl::utils::parse_device(device).context("could not initialize OpenOCRv2 device")?;
+    Ok(move || match dir {
+        Some(dir) => Ok(LineRecognizer::from_dir(dir, candle.clone(), variant)?),
+        #[cfg(feature = "auto-download")]
+        None => Ok(LineRecognizer::from_pretrained(candle.clone(), variant)?),
+        #[cfg(not(feature = "auto-download"))]
+        None => bail!("provide --model-dir for OpenOCRv2 or enable auto-download"),
+    })
+}
+
 pub(crate) fn load(args: &Ocr, pipeline: Pipeline, device: &str, verbose: bool) -> Result<OAROCR> {
     let dir = args.model_dir.as_deref();
     let pp = || OAROCRBuilder::pp_ocrv6(args.size.unwrap_or_default().into());
-    if pipeline != Pipeline::Classic {
+    if matches!(pipeline, Pipeline::OpenOcrV2(_) | Pipeline::OpenDetector) {
         crate::validate_candle_inputs(device, dir)?;
     }
     let candle =
@@ -78,13 +97,10 @@ pub(crate) fn load(args: &Ocr, pipeline: Pipeline, device: &str, verbose: bool) 
             #[cfg(not(feature = "auto-download"))]
             None => bail!("provide --model-dir for OpenOCRv2 or enable auto-download"),
         }),
-        Pipeline::OpenRecognizer(variant) => pp().with_line_recognizer(match dir {
-            Some(dir) => LineRecognizer::from_dir(dir, candle()?, variant)?,
-            #[cfg(feature = "auto-download")]
-            None => LineRecognizer::from_pretrained(candle()?, variant)?,
-            #[cfg(not(feature = "auto-download"))]
-            None => bail!("provide --model-dir for OpenOCRv2 or enable auto-download"),
-        }),
+        Pipeline::OpenRecognizer(variant) => {
+            let load = prepare_reader(variant, dir, device)?;
+            pp().with_line_recognizer(load()?)
+        }
         Pipeline::Classic => match (&args.models.det, &args.models.rec, &args.models.dict) {
             (Some(det), Some(rec), Some(dict)) => OAROCRBuilder::new(det, rec, dict),
             (None, None, None) => match (args.preset, dir) {

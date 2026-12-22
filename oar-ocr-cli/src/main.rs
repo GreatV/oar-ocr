@@ -156,9 +156,9 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Ocr(args) => {
             let pipeline = ocr::select(args)?;
-            let build = |device: &str| ocr::load(args, pipeline, device, cli.verbose);
+            let build = |index: usize| ocr::load(args, pipeline, &devices[index], cli.verbose);
             if multi {
-                let make_replica = replica_factory(&devices, build);
+                let make_replica = replica_factory(devices.len(), build);
                 tracing::info!(
                     "OCR models loading on {} device(s); recognizing {total_pages} page(s)",
                     devices.len()
@@ -191,7 +191,7 @@ fn run(cli: Cli) -> Result<()> {
                     },
                 );
             }
-            let model = build(&devices[0])?;
+            let model = build(0)?;
             tracing::info!("OCR models loaded; recognizing {total_pages} page(s)");
             process_inputs(
                 inputs,
@@ -214,31 +214,8 @@ fn run(cli: Cli) -> Result<()> {
             )
         }
         Command::Structure(args) => {
-            let build = |device: &str| -> Result<_> {
-                let builder = OARStructureBuilder::pp_structurev3();
-                let builder = match (&args.models.det, &args.models.rec, &args.models.dict) {
-                    (Some(det), Some(rec), Some(dict)) => builder.with_ocr(det, rec, dict),
-                    (None, None, None) => match (args.preset, &args.model_dir) {
-                        (Some(StructurePreset::OcriaNano), dir) => {
-                            OARStructureBuilder::ocria_nano_from_dir(ocria::model_dir(
-                                dir.as_deref(),
-                            )?)
-                        }
-                        (None, _) => builder,
-                    },
-                    _ => bail!("custom OCR models require --det, --rec, and --dict together"),
-                };
-                let builder = if args.tile_detection {
-                    builder.text_detection_tiling(DetectionTiling::default())
-                } else {
-                    builder
-                };
-                builder
-                    .ort_session(classic_device(device, cli.verbose)?)
-                    .build().context("could not load structure models; check model-download connectivity and try again")
-            };
+            let make_replica = structure_factory(args, &devices, cli.verbose)?;
             if multi {
-                let make_replica = replica_factory(&devices, build);
                 tracing::info!(
                     "Structure models loading on {} device(s); parsing {total_pages} page(s)",
                     devices.len()
@@ -281,7 +258,7 @@ fn run(cli: Cli) -> Result<()> {
                     },
                 );
             }
-            let model = build(&devices[0])?;
+            let model = make_replica()?;
             tracing::info!("Structure models loaded; parsing {total_pages} page(s)");
             process_inputs(
                 inputs,
@@ -324,8 +301,9 @@ fn run(cli: Cli) -> Result<()> {
                 options = options.with_max_new_tokens(tokens);
             }
             if multi {
-                let make_replica =
-                    replica_factory(&devices, |device: &str| load_parser(args, model, device));
+                let make_replica = replica_factory(devices.len(), |index| {
+                    load_parser(args, model, &devices[index])
+                });
                 tracing::info!(
                     "Page parsers loading on {} device(s); parsing {total_pages} page(s)",
                     devices.len()
@@ -407,17 +385,56 @@ fn parse_documents(
         .collect())
 }
 
-/// Hand each worker one of the requested devices, in order.
-fn replica_factory<M, B>(devices: &[String], build: B) -> impl Fn() -> Result<M> + Send + Sync
+/// Assign each worker a device index, preserving repeated entries.
+fn replica_factory<M, B>(count: usize, build: B) -> impl Fn() -> Result<M> + Send + Sync
 where
-    B: Fn(&str) -> Result<M> + Send + Sync,
+    B: Fn(usize) -> Result<M> + Send + Sync,
 {
-    let devices = devices.to_vec();
     let next = AtomicUsize::new(0);
-    move || {
-        let index = next.fetch_add(1, Ordering::SeqCst);
-        build(&devices[index % devices.len()])
+    move || build(next.fetch_add(1, Ordering::SeqCst) % count)
+}
+
+fn structure_factory(
+    args: &args::Structure,
+    devices: &[String],
+    verbose: bool,
+) -> Result<impl Fn() -> Result<OARStructure>> {
+    let dir = args.model_dir.as_deref();
+    // A single batch may use only the first replica. Check both backends for every
+    // requested device before any worker starts loading weights.
+    let mut readers = Vec::new();
+    if let Some(variant) = args.recognizer {
+        for device in devices {
+            let load = ocr::prepare_reader(variant, dir, device)?;
+            readers.push((classic_device(device, verbose)?, load));
+        }
     }
+    Ok(replica_factory(devices.len(), move |index| {
+        let builder = OARStructureBuilder::pp_structurev3();
+        let mut builder = if let Some((config, load)) = readers.get(index) {
+            builder
+                .with_line_recognizer(load()?)
+                .ort_session(config.clone())
+        } else {
+            let builder = match (&args.models.det, &args.models.rec, &args.models.dict) {
+                (Some(det), Some(rec), Some(dict)) => builder.with_ocr(det, rec, dict),
+                (None, None, None) => match args.preset {
+                    Some(StructurePreset::OcriaNano) => {
+                        OARStructureBuilder::ocria_nano_from_dir(ocria::model_dir(dir)?)
+                    }
+                    None => builder,
+                },
+                _ => bail!("custom OCR models require --det, --rec, and --dict together"),
+            };
+            builder.ort_session(classic_device(&devices[index], verbose)?)
+        };
+        if args.tile_detection {
+            builder = builder.text_detection_tiling(DetectionTiling::default());
+        }
+        builder.build().context(
+            "could not load structure models; check model-download connectivity and try again",
+        )
+    }))
 }
 
 fn default_cpu_threads() -> usize {
@@ -919,6 +936,37 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structure_checks_every_openocr_device_and_directory_before_loading() {
+        let prepare = |device, dir| {
+            let cli = Cli::try_parse_from([
+                "oar",
+                "structure",
+                "page.png",
+                "--recognizer",
+                "ar",
+                "--device",
+                device,
+                "--model-dir",
+                dir,
+            ])
+            .unwrap();
+            let Command::Structure(args) = cli.command else {
+                unreachable!()
+            };
+            let devices = args::split_devices(&cli.common.device);
+            structure_factory(&args, &devices, false).map(|_| ())
+        };
+        prepare("cpu,cpu", ".").unwrap();
+        let message = |device, dir| prepare(device, dir).unwrap_err().to_string();
+        assert!(message("cpu", "Cargo.toml").contains("model directory Cargo.toml"));
+        assert!(message("coreml", ".").contains("--device metal"));
+        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        assert!(message("metal", ".").contains("--features metal"));
+        #[cfg(not(feature = "cuda"))]
+        assert!(message("cpu,cuda:0", ".").contains("--features cuda"));
+    }
 
     #[test]
     fn parse_rejects_recognizer_for_other_models_before_loading() {
