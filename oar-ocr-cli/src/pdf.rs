@@ -140,21 +140,30 @@ impl Input {
             &render_settings,
             &pixmap_settings,
         );
-        let data = pixmap
-            .data_as_u8_slice()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|rgba| rgba[..3].iter().copied())
-            .collect();
+        let data = rgba_to_rgb(pixmap.data_as_u8_slice());
         RgbImage::from_raw(u32::from(pixmap.width()), u32::from(pixmap.height()), data)
             .context("could not convert rendered PDF page to RGB")
     }
 }
 
+fn rgba_to_rgb(rgba: &[u8]) -> Vec<u8> {
+    let pixels = rgba.as_chunks::<4>().0;
+    let mut rgb = Vec::with_capacity(pixels.len() * 3);
+    for pixel in pixels {
+        rgb.extend_from_slice(&pixel[..3]);
+    }
+    rgb
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgba_to_rgb_drops_alpha_without_reordering() {
+        let rgb = rgba_to_rgb(&[10, 20, 30, 255, 40, 50, 60, 0]);
+        assert_eq!(rgb, [10, 20, 30, 40, 50, 60]);
+    }
 
     #[test]
     fn page_ranges_validate_and_select_in_document_order() {

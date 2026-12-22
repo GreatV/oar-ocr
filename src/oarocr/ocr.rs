@@ -1336,7 +1336,7 @@ impl OAROCR {
 
     pub(super) fn line_orientations(
         &self,
-        images: Vec<Arc<image::RgbImage>>,
+        images: &[Arc<image::RgbImage>],
     ) -> Result<Vec<Option<f32>>, OCRError> {
         let Some(adapter) = &self.pipeline.text_line_orientation_adapter else {
             return Ok(vec![None; images.len()]);
@@ -1344,15 +1344,24 @@ impl OAROCR {
         if images.is_empty() {
             return Ok(Vec::new());
         }
-        let n = images.len();
-        let refs: Vec<_> = images.iter().map(AsRef::as_ref).collect();
-        let orient = adapter.predict_refs(&refs)?;
-        let mut angles: Vec<_> = orient
-            .orientations
-            .iter()
-            .map(|classes| classes.first().map(|c| c.class_id as f32 * 180.))
-            .collect();
-        angles.resize(n, None);
+        let batch_size = self
+            .region_batch_size
+            .unwrap_or_else(|| adapter.recommended_batch_size())
+            .max(1);
+        let mut angles = Vec::with_capacity(images.len());
+        for chunk in images.chunks(batch_size) {
+            let refs: Vec<_> = chunk.iter().map(AsRef::as_ref).collect();
+            let orient = adapter.predict_refs(&refs)?;
+            let target_len = angles.len() + chunk.len();
+            angles.extend(
+                orient
+                    .orientations
+                    .iter()
+                    .take(chunk.len())
+                    .map(|classes| classes.first().map(|c| c.class_id as f32 * 180.)),
+            );
+            angles.resize(target_len, None);
+        }
         Ok(angles)
     }
 

@@ -63,7 +63,7 @@ impl TextLineRecognizer for TextRecognitionPredictor {
         batch_size: usize,
     ) -> Result<Vec<(String, f32)>, OCRError> {
         let mut lines = Vec::with_capacity(crops.len());
-        for batch in crops.chunks(batch_size.max(1)) {
+        for batch in crops.chunks(self.effective_batch_limit(batch_size)) {
             let result = self.predict_refs(batch)?;
             lines.extend(result.texts.into_iter().zip(result.scores));
         }

@@ -366,6 +366,14 @@ impl DBModel {
                         message: format!("DB: expected 4D output, got shape {shape:?}"),
                     });
                 };
+                if batch != img_shapes.len() || channels == 0 || height == 0 || width == 0 {
+                    return Err(OCRError::InvalidInput {
+                        message: format!(
+                            "DB: unexpected output shape {shape:?} for batch size {}",
+                            img_shapes.len()
+                        ),
+                    });
+                }
                 let predictions =
                     ndarray::ArrayView4::from_shape((batch, channels, height, width), data)
                         .map_err(|e| OCRError::InvalidInput {
@@ -388,17 +396,12 @@ impl DBModel {
                 source: Box::new(e),
             })?;
 
-        for (group_idx, original_idx) in original_indices.into_iter().enumerate() {
-            boxes_by_image[original_idx] = group_output
-                .boxes
-                .get(group_idx)
-                .cloned()
-                .unwrap_or_default();
-            scores_by_image[original_idx] = group_output
-                .scores
-                .get(group_idx)
-                .cloned()
-                .unwrap_or_default();
+        for (original_idx, (boxes, scores)) in original_indices
+            .into_iter()
+            .zip(group_output.boxes.into_iter().zip(group_output.scores))
+        {
+            boxes_by_image[original_idx] = boxes;
+            scores_by_image[original_idx] = scores;
         }
 
         Ok(())

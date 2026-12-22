@@ -175,9 +175,13 @@ pub fn ocr_resize_and_pad(
         }
     };
 
-    // Resize the image
+    // Resize the image. When no right-side padding is needed, return the resized
+    // buffer directly (preserving its pixel values and color-space metadata).
     let resized_image =
         image::imageops::resize(image, resized_w, config.target_height, config.filter_type);
+    if resized_w == target_w {
+        return Ok((resized_image, target_w));
+    }
 
     // Create padded image with target dimensions
     let padding_color = match config.padding_strategy {
