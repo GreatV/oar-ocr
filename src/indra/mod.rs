@@ -14,11 +14,10 @@
 //! repository: `det.onnx`, `rec.onnx`, `order.onnx` and `meta.json`, with
 //! `orient.onnx`, `script.onnx`, the group recognizers `rec_<group>.onnx`
 //! and the language models `lm.npz` and `lm_<group>.npz` used when present.
-//! It reproduces the reference pipeline's OCR mode (`indra-ocr` 1.1.2;
-//! the earlier v3.1 model set loads too) with two fixes: token positions
-//! of a tall-window recognizer map back through the crop it read, and a
-//! table built from the table heads never spans over a neighbouring cell. Reading a PDF's own text layer is
-//! not supported: render PDF pages to images first.
+//! The image pipeline follows `indra-ocr` 1.3.0 with v1.2.0 weights,
+//! including optional handwriting and word-level table recognition.
+//! Earlier v1.1.0 and v3.1 checkpoints also load. Render PDF pages to
+//! images first. The reader does not use a PDF's own text layer.
 //!
 //! [`IndraOcrBuilder::workers`] enables CPU page concurrency with separate
 //! model sessions and shared language models. Select execution providers
@@ -42,6 +41,7 @@
 //! # }
 //! ```
 
+mod ctc;
 mod cv;
 mod detect;
 mod layout;
@@ -49,7 +49,9 @@ mod lm;
 mod math;
 mod order;
 mod recognize;
+mod rotated;
 mod rtl;
+mod table;
 
 use crate::core::OCRError;
 use crate::core::config::{ModelInferenceConfig, OrtSessionConfig};
@@ -112,6 +114,7 @@ const LM_CAND_FLOOR: f64 = 3e-3;
 /// Builder for [`IndraOcr`].
 #[derive(Debug, Clone)]
 pub struct IndraOcrBuilder {
+    rot_gate: bool,
     model_dir: PathBuf,
     math: bool,
     keep_furniture: bool,
@@ -127,6 +130,7 @@ impl IndraOcrBuilder {
         Self {
             model_dir: model_dir.into(),
             math: false,
+            rot_gate: false,
             keep_furniture: false,
             table_heads: false,
             workers: 1,
@@ -136,9 +140,17 @@ impl IndraOcrBuilder {
 
     /// Reads lines that hold math as text with inline LaTeX (off by default;
     /// slower on math pages). Needs `mathcls.onnx`, `math_enc.onnx`,
-    /// `math_dec_init.onnx`, `math_dec_step.onnx` and `math_meta.json`.
+    /// `math_dec_init.onnx`, `math_meta.json` and `math_dec_step_kv.onnx`
+    /// (`math_dec_step.onnx` in older checkpoints).
     pub fn math(mut self, enable: bool) -> Self {
         self.math = enable;
+        self
+    }
+
+    /// Look for quarter-turned labels left over after upright OCR (off by default).
+    /// Uses `rotcls.onnx` when present to filter candidate columns before rereading.
+    pub fn rot_gate(mut self, enable: bool) -> Self {
+        self.rot_gate = enable;
         self
     }
 
@@ -149,12 +161,9 @@ impl IndraOcrBuilder {
         self
     }
 
-    /// Builds tables from the order model's row, column and cell heads
-    /// instead of from line geometry (off by default, as in the reference).
-    /// Table lines are first split into cells and the order model runs
-    /// again; a table whose cell head joins side-by-side lines falls back
-    /// to geometry. Needs an `order.onnx` with the `tab` output; without
-    /// it, tables come from geometry.
+    /// Enables the order model's optional table heads as a fallback for
+    /// word-level table recognition (off by default). Tables that neither
+    /// model can read use line geometry.
     pub fn table_heads(mut self, enable: bool) -> Self {
         self.table_heads = enable;
         self
@@ -234,10 +243,12 @@ impl IndraOcrBuilder {
             let model = model(dir, file, &common)?;
             let lm_path = dir.join(lm_file);
             let outputs: Vec<String> = model.output_shapes().into_iter().map(|o| o.0).collect();
-            let lm = if lm_path.exists()
-                && ["blank", "topv", "topi"]
-                    .iter()
-                    .all(|o| outputs.iter().any(|n| n == o))
+            let logits = outputs.iter().any(|name| name == "logits");
+            let lm = if lm_path.is_file()
+                && (logits
+                    || ["blank", "topv", "topi"]
+                        .iter()
+                        .all(|o| outputs.iter().any(|n| n == o)))
             {
                 let params = &meta["lm_params"][name];
                 let param = |key: &str, default: f64| params[key].as_f64().unwrap_or(default);
@@ -254,11 +265,19 @@ impl IndraOcrBuilder {
             } else {
                 None
             };
+            let scale = meta[format!("rec_xscale_{name}")].as_f64().unwrap_or(1.);
+            if !(0.0..=8.0).contains(&scale) || scale == 0.0 {
+                return Err(OCRError::config_error(
+                    "Invalid Indra recognition width scale",
+                ));
+            }
             let jamo = vocab.iter().any(|c| c == "\u{1100}");
             Ok::<_, OCRError>(Recognizer {
                 model,
                 vocab: vocab.into(),
                 jamo,
+                logits,
+                scale,
                 lm,
             })
         };
@@ -295,22 +314,59 @@ impl IndraOcrBuilder {
                 Ok(None)
             }
         };
+        let rec_height = size("rec_height", None)?;
+        let window = size("rec_window", Some(1))?;
+        let base = recognizer("base", "rec.onnx", "lm.npz", vocab("vocab")?)?;
+        let handwriting = if dir.join("hw.onnx").is_file() && dir.join("rec_hw.onnx").is_file() {
+            let reader = model(dir, "rec_hw.onnx", &common)?;
+            let outputs: Vec<String> = reader.output_shapes().into_iter().map(|o| o.0).collect();
+            let logits = outputs.iter().any(|name| name == "logits");
+            let lm_ready = logits
+                || ["blank", "topv", "topi"]
+                    .iter()
+                    .all(|o| outputs.iter().any(|n| n == o));
+            Some(Handwriting {
+                classifier: model(dir, "hw.onnx", &common)?,
+                reader: Recognizer {
+                    logits,
+                    model: reader,
+                    vocab: base.vocab.clone(),
+                    lm: lm_ready.then(|| base.lm.clone()).flatten(),
+                    jamo: base.jamo,
+                    scale: 1.,
+                },
+                height: size("rec_hw_height", Some(rec_height))?,
+                window: size("rec_hw_window", Some(window))?,
+                threshold: meta["hw_route_min"].as_f64().unwrap_or(0.5) as f32,
+            })
+        } else {
+            None
+        };
         let first = Engine {
+            handwriting,
+            rot_gate: self.rot_gate,
+            rot_cls: if self.rot_gate {
+                optional("rotcls.onnx")?
+            } else {
+                None
+            },
+            tables: table::Reader::load(dir, &meta, &common)?,
+            linear_thumbs: meta["order_thumbs_interp"] == "linear",
             det: model(dir, "det.onnx", &common)?,
-            base: recognizer("base", "rec.onnx", "lm.npz", vocab("vocab")?)?,
+            base,
             order: model(dir, "order.onnx", &common)?,
             orient: optional("orient.onnx")?,
             groups,
             script,
             script_groups,
             math: if self.math {
-                Some(math::MathReader::load(dir, &common)?)
+                math::MathReader::load(dir, &common)?
             } else {
                 None
             },
             long_side: size("det_long_side", None)?,
-            rec_height: size("rec_height", None)?,
-            window: size("rec_window", Some(1))?,
+            rec_height,
+            window,
             keep_furniture: self.keep_furniture,
             table_heads: self.table_heads,
         };
@@ -330,6 +386,8 @@ struct Recognizer {
     vocab: Arc<[String]>,
     /// The vocabulary reads Hangul as jamo, composed back into syllables.
     jamo: bool,
+    logits: bool,
+    scale: f64,
     lm: Option<Arc<Lm>>,
 }
 
@@ -339,6 +397,8 @@ impl Recognizer {
             model: reload_model(&self.model, common)?,
             vocab: Arc::clone(&self.vocab),
             jamo: self.jamo,
+            logits: self.logits,
+            scale: self.scale,
             lm: self.lm.clone(),
         })
     }
@@ -362,7 +422,21 @@ pub struct IndraOcr {
 
 /// One worker's ONNX sessions and shared recognition data.
 #[derive(Debug)]
+struct Handwriting {
+    classifier: OrtInfer,
+    reader: Recognizer,
+    height: usize,
+    window: usize,
+    threshold: f32,
+}
+
+#[derive(Debug)]
 struct Engine {
+    rot_gate: bool,
+    rot_cls: Option<OrtInfer>,
+    handwriting: Option<Handwriting>,
+    linear_thumbs: bool,
+    tables: table::Reader,
     det: OrtInfer,
     /// `rec.onnx`: Latin, Cyrillic and Greek, and every line no group
     /// recognizer reads.
@@ -599,6 +673,21 @@ impl Engine {
         let optional =
             |model: &Option<OrtInfer>| model.as_ref().map(|m| reload_model(m, common)).transpose();
         Ok(Self {
+            rot_gate: self.rot_gate,
+            rot_cls: optional(&self.rot_cls)?,
+            handwriting: self
+                .handwriting
+                .as_ref()
+                .map(|hw| {
+                    Ok::<_, OCRError>(Handwriting {
+                        classifier: reload_model(&hw.classifier, common)?,
+                        reader: hw.reader.new_worker(common)?,
+                        ..*hw
+                    })
+                })
+                .transpose()?,
+            linear_thumbs: self.linear_thumbs,
+            tables: self.tables.new_worker(common)?,
             det: reload_model(&self.det, common)?,
             base: self.base.new_worker(common)?,
             order: reload_model(&self.order, common)?,
@@ -628,11 +717,12 @@ impl Engine {
         let a = estimate_skew(&small);
         // The orientation model reads the page straightened by its row
         // angle (a tilted page could read as turned).
-        let k = if a.abs() >= DESKEW_MIN {
+        let p = if a.abs() >= DESKEW_MIN {
             self.orientation(&cv::rotate(&small, a, true))?
         } else {
             self.orientation(&small)?
         };
+        let k = self.choose_turn(&gray, &small, a, &p)?;
         let vertical = k == VERTICAL;
         // Quarter turns clockwise to read the page in: a vertical page
         // turns a quarter counter-clockwise, so its columns become lines,
@@ -656,9 +746,13 @@ impl Engine {
             skew = 0.0;
             gray
         };
-        let boxes = self.detect(&gray)?;
-        let lines = self.recognize(&gray, &boxes, vertical)?;
-        let mut page = self.assemble(gray.dimensions(), boxes, lines, vertical)?;
+        let mut detection = self.detect(&gray)?;
+        let mut boxes = std::mem::take(&mut detection.boxes);
+        let mut lines = self.recognize(&gray, &boxes, vertical)?;
+        if self.rot_gate && !vertical && !boxes.is_empty() {
+            rotated::read(self, &gray, &mut boxes, &mut lines, &detection)?;
+        }
+        let mut page = self.assemble(&gray, boxes, lines, vertical)?;
         page.rotation = if vertical { 0 } else { 90 * turns };
         page.skew = ((skew * 100.0).round_ties_even() / 100.0) as f32;
         if skew == 0.0 && !vertical {
@@ -697,9 +791,9 @@ impl Engine {
 
     /// Quarter turns (counter-clockwise) the page content is turned by, or
     /// [`VERTICAL`] for a page set in vertical columns.
-    fn orientation(&self, gray: &GrayImage) -> Result<u32, OCRError> {
+    fn orientation(&self, gray: &GrayImage) -> Result<Vec<f32>, OCRError> {
         let Some(orient) = &self.orient else {
-            return Ok(0);
+            return Ok(Vec::new());
         };
         let small = thumbnail(gray, ORIENT_SIDE as f64);
         let sw = small.width() as usize;
@@ -714,30 +808,110 @@ impl Engine {
             ort::inputs!["x" => Tensor::from_array(([1, 1, ORIENT_SIDE, ORIENT_SIDE], x)).map_err(input_error)?],
             |o| Ok(o["p"].try_extract_tensor::<f32>()?.1.to_vec()),
         )?;
-        let k = argmax(&p);
-        Ok(if p[k] > ORIENT_MIN { k as u32 } else { 0 })
+        Ok(p)
     }
 
-    fn detect_at(
+    /// Check uncertain sideways pages and predicted half turns against
+    /// recognition confidence on up to eight long lines per direction.
+    fn choose_turn(
         &self,
         gray: &GrayImage,
-        long_side: usize,
-    ) -> Result<(Vec<[f32; 5]>, f64), OCRError> {
+        small: &GrayImage,
+        a: f64,
+        p: &[f32],
+    ) -> Result<u32, OCRError> {
+        if p.is_empty() {
+            return Ok(0);
+        }
+        let k = argmax(p);
+        let confident = p[k] > ORIENT_MIN;
+        if confident && k != 2 {
+            return Ok(k as u32);
+        }
+        let prob = |i: usize| p.get(i).copied().unwrap_or_default();
+        if !confident && prob(1) + prob(3) + prob(4) < 0.8 {
+            return Ok(0);
+        }
+        fn deskew(g: &GrayImage, angle: f64) -> Cow<'_, GrayImage> {
+            if angle.abs() >= DESKEW_MIN {
+                Cow::Owned(cv::rotate(g, angle, true))
+            } else {
+                Cow::Borrowed(g)
+            }
+        }
+        let longest = |img: &GrayImage| -> Result<_, OCRError> {
+            let mut boxes = self.detect(img)?.boxes;
+            boxes.sort_by(|a, b| (b[2] - b[0]).total_cmp(&(a[2] - a[0])));
+            boxes.truncate(8);
+            Ok(boxes)
+        };
+        let score = |img: &GrayImage, b: &[[f32; 5]]| -> Result<f64, OCRError> {
+            Ok(self
+                .recognize(img, b, false)?
+                .iter()
+                .map(|l| l.conf)
+                .sum::<f64>()
+                / b.len().max(1) as f64)
+        };
+        let up = deskew(gray, a);
+        let initial = score(&up, &longest(&up)?)?;
+        if confident {
+            let down = cv::rot90_cw(gray, 2);
+            let down = deskew(&down, a);
+            return Ok(if score(&down, &longest(&down)?)? > initial {
+                2
+            } else {
+                0
+            });
+        }
+        let ccw = cv::rot90_cw(gray, 3);
+        let ccw = deskew(&ccw, estimate_skew(&cv::rot90_cw(small, 3)));
+        let mut b = longest(&ccw)?;
+        let left = score(&ccw, &b)?;
+        let (w, h) = (ccw.width() as f32, ccw.height() as f32);
+        for r in &mut b {
+            *r = [w - r[2], h - r[3], w - r[0], h - r[1], r[4]];
+        }
+        let right = score(&cv::rot90_cw(&ccw, 2), &b)?;
+        Ok([0, 1, if prob(4) > prob(3) { VERTICAL } else { 3 }][argmax(&[initial, right, left])])
+    }
+
+    fn detect_at(&self, gray: &GrayImage, long_side: usize) -> Result<detect::Pass, OCRError> {
         let (x, h, w, scale) = detect::page_to_input(gray, long_side);
-        let boxes = run(
+        let preview = self.rot_gate.then(|| {
+            let [nw, nh] = [gray.width(), gray.height()]
+                .map(|d| (d as f64 * scale).round_ties_even().max(1.) as u32);
+            GrayImage::from_fn(nw, nh, |i, j| {
+                image::Luma([(255. * (1. - x[j as usize * w + i as usize])) as u8])
+            })
+        });
+        run(
             &self.det,
             ort::inputs!["x" => Tensor::from_array(([1, 1, h, w], x)).map_err(input_error)?],
             |o| {
                 let (shape, out) = o["out"].try_extract_tensor::<f32>()?;
-                Ok(detect::decode(out, shape[2] as usize, shape[3] as usize))
+                let (h, w) = (shape[2] as usize, shape[3] as usize);
+                let region = (gray.width().max(gray.height()) > 4096).then(|| {
+                    GrayImage::from_fn(w as u32, h as u32, |x, y| {
+                        image::Luma([u8::from(
+                            out[y as usize * w + x as usize] > (0.15f32 / 0.85).ln(),
+                        )])
+                    })
+                });
+                Ok(detect::Pass {
+                    boxes: detect::decode(out, h, w),
+                    scale,
+                    region,
+                    preview,
+                })
             },
-        )?;
-        Ok((boxes, scale))
+        )
     }
 
     /// Line boxes `[x0, y0, x1, y1, score]` in page pixels.
-    fn detect(&self, gray: &GrayImage) -> Result<Vec<[f32; 5]>, OCRError> {
-        let (mut boxes, mut scale) = self.detect_at(gray, self.long_side)?;
+    fn detect(&self, gray: &GrayImage) -> Result<detect::Pass, OCRError> {
+        let mut pass = self.detect_at(gray, self.long_side)?;
+        let boxes = &pass.boxes;
         if boxes.len() >= 8 {
             let mut heights: Vec<f32> = boxes.iter().map(|b| b[3] - b[1]).collect();
             let med_h = order::median_f32(&mut heights);
@@ -745,19 +919,29 @@ impl Engine {
                 let target = (self.long_side as f32 * ADAPTIVE_TARGET_H / med_h.max(1.0)) as f64;
                 let ls = (target.min(ADAPTIVE_MAX_SIDE as f64) as usize) / 32 * 32;
                 if ls > self.long_side {
-                    (boxes, scale) = self.detect_at(gray, ls)?;
+                    pass = self.detect_at(gray, ls)?;
                 }
             }
         }
         let (w, h) = (gray.width() as f32, gray.height() as f32);
-        let s = scale as f32;
-        for b in &mut boxes {
+        let scale = pass.scale;
+        let boxes = &mut pass.boxes;
+        let mut s = scale as f32;
+        if let Some(region) = pass.region.take()
+            && boxes.len() >= 8
+            && order::median_f32(&mut boxes.iter().map(|b| b[3] - b[1]).collect::<Vec<_>>())
+                < ADAPTIVE_MIN_H
+        {
+            *boxes = detect::tiles(self, gray, &region, scale)?;
+            s = 1.;
+        }
+        for b in boxes {
             b[0] = (b[0] / s).clamp(0.0, w);
             b[1] = (b[1] / s).clamp(0.0, h);
             b[2] = (b[2] / s).clamp(0.0, w);
             b[3] = (b[3] / s).clamp(0.0, h);
         }
-        Ok(boxes)
+        Ok(pass)
     }
 
     /// Text, confidence and tokens per line; each token's x is its CTC peak
@@ -784,7 +968,7 @@ impl Engine {
             .collect();
         let n = crops.len();
         let cjk = self.groups.iter().find(|(name, _)| name == "cjk");
-        let routes: Vec<(&Recognizer, Vec<usize>)> = if vertical && let Some((_, rec)) = cjk {
+        let mut routes: Vec<(&Recognizer, Vec<usize>)> = if vertical && let Some((_, rec)) = cjk {
             vec![(rec, (0..n).collect())]
         } else if let Some(script) = &self.script
             && n > 0
@@ -799,15 +983,43 @@ impl Engine {
         } else {
             vec![(&self.base, (0..n).collect())]
         };
+        if let Some(hw) = &self.handwriting
+            && !vertical
+            && !routes[0].1.is_empty()
+        {
+            let probs =
+                recognize::classify(&hw.classifier, &crops, &(0..n).collect::<Vec<_>>(), height)?;
+            let (moved, printed) = routes[0]
+                .1
+                .iter()
+                .copied()
+                .partition(|&j| probs[j] >= hw.threshold);
+            routes[0].1 = printed;
+            routes.push((&hw.reader, moved));
+        }
         let mut out = vec![LineText::default(); n];
         let mut best_conf = vec![-1.0; n];
         for (rec, sel) in routes {
-            let char_tokens = !std::ptr::eq(rec, &self.base);
-            let window = if char_tokens { 1 } else { self.window };
-            let widths: Vec<usize> = sel.iter().map(|&j| crops[j].width).collect();
+            let hw = self
+                .handwriting
+                .as_ref()
+                .filter(|hw| std::ptr::eq(rec, &hw.reader));
+            let char_tokens = hw.is_none() && !std::ptr::eq(rec, &self.base);
+            let height = hw.map_or(height, |h| h.height);
+            let window = hw.map_or(if char_tokens { 1 } else { self.window }, |h| h.window);
+            let widths: Vec<usize> = sel
+                .iter()
+                .map(|&j| {
+                    if hw.is_some() {
+                        recognize::line_width(b4(&boxes[j]), height)
+                    } else {
+                        crops[j].width
+                    }
+                })
+                .collect();
             for part in recognize::width_batches(&widths, REC_BATCH, 1.3, 64 * 640) {
                 let idx: Vec<usize> = part.iter().map(|&i| sel[i]).collect();
-                let tall = (window > 1).then(|| {
+                let tall = (window > 1 || hw.is_some()).then(|| {
                     idx.par_iter()
                         .map(|&j| {
                             recognize::crop_line(gray, b4(&boxes[j]), height, window, crops[j].dark)
@@ -818,78 +1030,24 @@ impl Engine {
                     Some(crops) => crops.iter().collect(),
                     None => idx.iter().map(|&j| &crops[j]).collect(),
                 };
-                let (wm, inputs) = recognize::batch_inputs(&batch, height * window)?;
-                let ([ids, conf, lengths], lm_tensors) = run(&rec.model, inputs, |mut o| {
-                    let lm = rec
-                        .lm
-                        .as_ref()
-                        .map(|_| outputs(&mut o, ["blank", "topv", "topi"]))
-                        .transpose()?;
-                    Ok((outputs(&mut o, ["ids", "conf", "lengths"])?, lm))
-                })?;
-                // Release the session before parallel LM decoding. ORT owns the batch buffers.
-                let read_error =
-                    |e| OCRError::inference_error(rec.model.model_name(), "reading outputs", e);
-                let (shape, ids) = ids.try_extract_tensor::<i64>().map_err(read_error)?;
-                let (_, conf) = conf.try_extract_tensor::<f32>().map_err(read_error)?;
-                let (_, lengths) = lengths.try_extract_tensor::<i64>().map_err(read_error)?;
-                let lm_outputs = if let Some([blank, topv, topi]) = &lm_tensors {
-                    let (_, blank) = blank.try_extract_tensor::<f32>().map_err(read_error)?;
-                    let (shape, topv) = topv.try_extract_tensor::<f32>().map_err(read_error)?;
-                    let (_, topi) = topi.try_extract_tensor::<i64>().map_err(read_error)?;
-                    Some((blank, topv, topi, shape[2] as usize))
-                } else {
-                    None
-                };
-                let t_len = shape[1] as usize;
-                let reads = (0..batch.len())
-                    .into_par_iter()
-                    .map(|k| {
-                        let len = (lengths[k].max(0) as usize).min(t_len);
-                        let row = k * t_len;
-                        let seq = &ids[row..row + len];
-                        let pm = &conf[row..row + len];
-                        let keep: Vec<usize> = (0..len)
-                            .filter(|&t| seq[t] != 0 && (t == 0 || seq[t] != seq[t - 1]))
-                            .collect();
-                        let confidence = if keep.is_empty() {
-                            0.0
-                        } else {
-                            mean_f32(&keep.iter().map(|&t| pm[t]).collect::<Vec<_>>())
-                        };
-                        let (ids, steps) = match (&rec.lm, lm_outputs) {
-                            (Some(lm), Some((blank, topv, topi, k)))
-                                if (MIN_CONF..lm.gate).contains(&confidence) =>
-                            {
-                                lm::beam_search(
-                                    &lm::Steps {
-                                        blank: &blank[row..row + len],
-                                        topv: &topv[row * k..(row + len) * k],
-                                        topi: &topi[row * k..(row + len) * k],
-                                        k,
-                                    },
-                                    &lm.model,
-                                    lm.weights,
-                                )
-                            }
-                            _ => (keep.iter().map(|&t| seq[t]).collect(), keep),
-                        };
-                        (ids, steps, confidence)
-                    })
-                    .collect::<Vec<_>>();
+                let (wm, inputs) = recognize::scaled_inputs(&batch, height * window, rec.scale)?;
+                let (t_len, reads) = ctc::read(rec, inputs)?;
                 let stride = wm as f64 / t_len.max(1) as f64;
-                for (((line_ids, keep, line_conf), &j), crop) in
-                    reads.into_iter().zip(&idx).zip(batch)
+                for (k, (((line_ids, keep, line_conf), &j), crop)) in
+                    reads.into_iter().zip(&idx).zip(batch).enumerate()
                 {
                     let [x0, y0, x1, _] =
                         [boxes[j][0], boxes[j][1], boxes[j][2], boxes[j][3]].map(f64::from);
                     let h = (boxes[j][3] as f64 - y0).max(1.0);
                     let ix0 = (x0 - recognize::PAD_X * h).floor();
                     let cw = (x1 + recognize::PAD_X * h).ceil() - ix0;
-                    // Timesteps map back through the crop the recognizer
-                    // read (the reference scales by the one-band crop even
-                    // for a tall window, which stretches token positions).
-                    let f = cw / crop.width as f64;
+                    // Match the single-band positions used by the new table reader.
+                    // Preserve the tall-window correction for legacy graphs.
+                    let f = if rec.logits {
+                        cw / (widths[part[k]] as f64 * rec.scale)
+                    } else {
+                        cw / crop.width as f64
+                    };
                     if line_conf <= best_conf[j] {
                         continue;
                     }
@@ -911,6 +1069,7 @@ impl Engine {
                                     ))
                                 })?;
                             Ok(Token {
+                                original: None,
                                 text: text.clone(),
                                 x: ix0 + (t as f64 + 0.5) * stride * f,
                             })
@@ -927,6 +1086,7 @@ impl Engine {
                         };
                         LineText {
                             text,
+                            draft: None,
                             conf: line_conf,
                             tokens,
                             char_tokens,
@@ -944,28 +1104,7 @@ impl Engine {
         if let Some(math) = &self.math
             && !crops.is_empty()
         {
-            let flagged: Vec<usize> = math
-                .flags(&crops, height)?
-                .iter()
-                .enumerate()
-                .filter_map(|(j, &f)| f.then_some(j))
-                .collect();
-            if !flagged.is_empty() {
-                let mboxes: Vec<[f32; 4]> = flagged.iter().map(|&j| b4(&boxes[j])).collect();
-                for (&j, (text, conf)) in flagged.iter().zip(math.read(gray, &mboxes)?) {
-                    // Only a confident reading with math replaces the line,
-                    // as one token that is never split.
-                    if conf >= math::MATH_MIN_CONF && math::has_math(&text) {
-                        let x = (boxes[j][0] + boxes[j][2]) as f64 / 2.0;
-                        out[j] = LineText {
-                            text: text.clone(),
-                            conf: 1.0,
-                            tokens: vec![Token { text, x }],
-                            char_tokens: true,
-                        };
-                    }
-                }
-            }
+            math.apply(gray, boxes, &mut out, &crops, height, vertical)?;
         }
         Ok(out)
     }
@@ -1019,11 +1158,12 @@ impl Engine {
     /// right, so the first column is the right one.
     fn assemble(
         &self,
-        (pw, ph): (u32, u32),
+        gray: &GrayImage,
         boxes: Vec<[f32; 5]>,
         lines: Vec<LineText>,
         vertical: bool,
     ) -> Result<IndraPage, OCRError> {
+        let (pw, ph) = gray.dimensions();
         let boxes: Vec<[f32; 4]> = boxes.iter().map(|b| [b[0], b[1], b[2], b[3]]).collect();
         let (letters, n_rtl) = lines
             .iter()
@@ -1048,7 +1188,7 @@ impl Engine {
             .unzip();
         let space = self.base.vocab.iter().any(|c| c == " ");
         let (mut boxes, mut lines) = recognize::tidy_lines(nb, nl, page_rtl, space);
-        let mut texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
+        let mut texts: Vec<String> = lines.iter().map(|l| l.order_text(page_rtl)).collect();
         let round1 = |v: f32| ((v as f64 * 10.0).round_ties_even() / 10.0) as f32;
         let page_line = |bbox: [f32; 4], line: &LineText| IndraLine {
             bbox: bbox.map(round1),
@@ -1072,11 +1212,33 @@ impl Engine {
                 .zip(&lines)
                 .map(|(&b, line)| page_line(b, line))
                 .collect();
-            page.markdown = texts.join("\n");
+            page.markdown = page
+                .lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
             return Ok(page);
         }
         let mut geo_boxes: Vec<[f32; 4]> = boxes.iter().map(|&b| geo(b)).collect();
-        let mut layout = self.layout(&geo_boxes, &texts, (pw, ph))?;
+        let mut layout = self.layout(&geo_boxes, &texts, gray, &boxes)?;
+        // Some accepted math readings no longer pass the gate inside a table.
+        let mut restored = false;
+        for (line, row) in lines
+            .iter_mut()
+            .zip(layout.cls.as_chunks::<{ order::BLOCK_CLASSES.len() }>().0)
+        {
+            if argmax(row) == layout::TABLE
+                && let Some(original) = line.draft.take()
+            {
+                *line = *original;
+                restored = true;
+            }
+        }
+        if restored {
+            texts = lines.iter().map(|l| l.order_text(page_rtl)).collect();
+            layout = self.layout(&geo_boxes, &texts, gray, &boxes)?;
+        }
         let n = boxes.len();
         let blocks = if vertical {
             // The order model saw no vertical pages: turned, their columns
@@ -1118,9 +1280,9 @@ impl Engine {
                         .unzip();
                     if nb.len() != n {
                         (boxes, lines) = (nb, nl);
-                        texts = lines.iter().map(|l| l.text.clone()).collect();
+                        texts = lines.iter().map(|l| l.order_text(page_rtl)).collect();
                         geo_boxes = boxes.iter().map(|&b| geo(b)).collect();
-                        layout = self.layout(&geo_boxes, &texts, (pw, ph))?;
+                        layout = self.layout(&geo_boxes, &texts, gray, &boxes)?;
                     }
                 }
             }
@@ -1137,20 +1299,65 @@ impl Engine {
             .iter()
             .map(|&i| page_line(boxes[i], &lines[i]))
             .collect();
+        let order_texts = texts;
+        // Only spliced formulas need a separate set of display strings.
+        let texts: Cow<'_, [String]> = if lines.iter().zip(&order_texts).any(|(l, t)| l.text != *t)
+        {
+            Cow::Owned(lines.iter().map(|l| l.text.clone()).collect())
+        } else {
+            Cow::Borrowed(&order_texts)
+        };
         // Inside tables, cells split at smaller gaps.
-        let blocks = layout::page_blocks(
+        let cells = |i: usize| {
+            recognize::split_line(boxes[i], &lines[i], CELL_GAP, &[], page_rtl)
+                .into_iter()
+                .map(|(bx, line)| (geo(bx), line.text))
+                .collect()
+        };
+        let mut blocks = layout::page_blocks(
             &geo_boxes,
             &texts,
             &layout,
             blocks,
             self.keep_furniture,
-            |i| {
-                recognize::split_line(boxes[i], &lines[i], CELL_GAP, &[], page_rtl)
-                    .into_iter()
-                    .map(|(bx, line)| (geo(bx), line.text))
-                    .collect()
-            },
+            cells,
         );
+        let table_count = blocks.iter().filter(|b| b.class == layout::TABLE).count();
+        for block in blocks.iter_mut().filter(|b| b.class == layout::TABLE) {
+            let ids = &block.lines;
+            let learned = self.tables.read(gray, &boxes, &lines, ids, page_rtl)?;
+            if let Some(verifier) = &self.tables.verifier
+                && verifier.reject(&table::Candidate {
+                    gray,
+                    boxes: &geo_boxes,
+                    ids,
+                    texts: &order_texts,
+                    layout: &layout,
+                    table_count,
+                    html: learned
+                        .as_deref()
+                        .or(block.markdown.as_deref())
+                        .unwrap_or_default(),
+                    learned: learned.is_some(),
+                })
+            {
+                for &i in ids {
+                    layout.cls[i * order::BLOCK_CLASSES.len() + layout::TABLE] = -1e4;
+                }
+                *block = layout::page_blocks(
+                    &geo_boxes,
+                    &texts,
+                    &layout,
+                    vec![ids.clone()],
+                    self.keep_furniture,
+                    cells,
+                )
+                .remove(0);
+            } else if let Some(html) = learned {
+                block.markdown = Some(html.clone());
+                block.html = Some(html);
+            }
+        }
         page.markdown = layout::page_markdown(&blocks);
         let round = |v: f32| (v as f64 * 10.0).round_ties_even() / 10.0;
         page.blocks = blocks
@@ -1197,29 +1404,44 @@ impl Engine {
         &self,
         boxes: &[[f32; 4]],
         texts: &[String],
-        wh: (u32, u32),
+        gray: &GrayImage,
+        img_boxes: &[[f32; 4]],
     ) -> Result<Layout, OCRError> {
         let n = boxes.len();
-        let feats = order::line_features(boxes, wh, texts);
-        let (a, cls, same, tab) = run(
-            &self.order,
-            ort::inputs![
-                "feats" => Tensor::from_array(([1, n, order::N_FEATS], feats)).map_err(input_error)?,
-                "mask" => Tensor::from_array(([1, n], vec![true; n])).map_err(input_error)?,
-            ],
-            |o| {
-                let (_, a) = o["a"].try_extract_tensor::<f32>()?;
-                let (_, cls) = o["cls"].try_extract_tensor::<f32>()?;
-                let (_, same) = o["same"].try_extract_tensor::<f32>()?;
-                let tab = match o.get("tab") {
-                    Some(tab) if self.table_heads => {
-                        Some(tab.try_extract_tensor::<f32>()?.1.to_vec())
-                    }
-                    _ => None,
-                };
-                Ok((a.to_vec(), cls.to_vec(), same.to_vec(), tab))
-            },
-        )?;
+        let feats = order::line_features(boxes, gray.dimensions(), texts);
+        let mut inputs = ort::inputs![
+            "feats" => Tensor::from_array(([1, n, order::N_FEATS], feats)).map_err(input_error)?,
+            "mask" => Tensor::from_array(([1, n], vec![true; n])).map_err(input_error)?,
+        ];
+        if self
+            .order
+            .input_names_from_model()
+            .iter()
+            .any(|s| s == "thumbs")
+        {
+            let thumbs = order::thumbnails(gray, img_boxes, self.linear_thumbs);
+            inputs.extend(ort::inputs![
+                "thumbs"=>Tensor::from_array(([1,n,1,12,48],thumbs)).map_err(input_error)?,
+                "has_img"=>Tensor::from_array(([1,n],vec![1f32;n])).map_err(input_error)?,
+            ]);
+        }
+        let (a, cls, same, tab) = run(&self.order, inputs, |o| {
+            let (_, a) = o["a"].try_extract_tensor::<f32>()?;
+            let (_, cls) = o["cls"].try_extract_tensor::<f32>()?;
+            let (_, same) = o["same"].try_extract_tensor::<f32>()?;
+            let tab = match o.get("tab") {
+                Some(tab) if self.table_heads => Some(tab.try_extract_tensor::<f32>()?.1.to_vec()),
+                _ => None,
+            };
+            if a.len() != n * n
+                || same.len() != n * n
+                || cls.len() != n * order::BLOCK_CLASSES.len()
+                || tab.as_ref().is_some_and(|t| t.len() != 3 * n * n)
+            {
+                return Err(ort::Error::new("Inconsistent Indra order output shapes"));
+            }
+            Ok((a.to_vec(), cls.to_vec(), same.to_vec(), tab))
+        })?;
         let order = order::decode_blocks_order(
             &order::Square { n, data: &a },
             &order::Square { n, data: &same },
@@ -1246,32 +1468,32 @@ fn argmax<T: PartialOrd>(values: &[T]) -> usize {
     k
 }
 
-/// numpy's mean of float32 values: a pairwise sum and a division in
-/// float32.
-fn mean_f32(values: &[f32]) -> f64 {
-    fn pairwise(a: &[f32]) -> f32 {
-        let n = a.len();
-        if n < 8 {
-            a.iter().fold(0.0, |s, &v| s + v)
-        } else if n <= 128 {
-            let mut r: [f32; 8] = a[..8].try_into().expect("8 values");
-            let full = n - n % 8;
-            for chunk in a[8..full].as_chunks::<8>().0 {
-                for (r, v) in r.iter_mut().zip(chunk) {
-                    *r += v;
-                }
+/// NumPy-style pairwise float32 sum for confidence and softmax.
+fn pairwise(a: &[f32]) -> f32 {
+    let n = a.len();
+    if n < 8 {
+        a.iter().fold(0.0, |s, &v| s + v)
+    } else if n <= 128 {
+        let mut r: [f32; 8] = a[..8].try_into().expect("8 values");
+        let full = n - n % 8;
+        for chunk in a[8..full].as_chunks::<8>().0 {
+            for (r, v) in r.iter_mut().zip(chunk) {
+                *r += v;
             }
-            let mut res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
-            for v in &a[full..] {
-                res += v;
-            }
-            res
-        } else {
-            let half = n / 2;
-            let half = half - half % 8;
-            pairwise(&a[..half]) + pairwise(&a[half..])
         }
+        let mut res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+        for v in &a[full..] {
+            res += v;
+        }
+        res
+    } else {
+        let half = n / 2;
+        let half = half - half % 8;
+        pairwise(&a[..half]) + pairwise(&a[half..])
     }
+}
+
+fn mean_f32(values: &[f32]) -> f64 {
     (pairwise(values) / values.len() as f32) as f64
 }
 

@@ -69,8 +69,8 @@ download-binaries = ["ort/download-binaries", "ort/tls-native"]
 # (default `~/.oar`). When enabled, builder methods that take a model path
 # accept either a filesystem path or a bare registered file name.
 auto-download = ["oar-ocr-core/auto-download"]
-# Optional Indra OCR ONNX page reader pipeline (adds `.npz` n-gram LM zip support).
-indra = ["dep:zip"]
+# Optional Indra OCR ONNX page reader pipeline (zipped n-gram LMs and CRC32 table word IDs).
+indra = ["dep:zip", "dep:crc32fast"]
 
 [[example]]
 name = "indra"
@@ -99,6 +99,7 @@ unicode-normalization = "0.1.25"
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 wide = { version = "1.8", optional = true }
 # Indra OCR n-gram language models (.npz archives), enabled via feature `indra`.
+crc32fast = { version = "1", optional = true }
 zip = { version = "9.5", default-features = false, features = ["deflate-flate2"], optional = true }
 
 [dev-dependencies]

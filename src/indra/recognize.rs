@@ -76,18 +76,7 @@ pub(super) fn is_dark_line(gray: &GrayImage, b: [f32; 4]) -> bool {
     hi - med > 2.0 * (med - lo) + 8.0
 }
 
-/// Crops one line: the box padded by `PAD_X` line heights across and, for a
-/// window of `window` line bands, enough above and below that its middle
-/// band is the one-band crop; scaled to `window * height` rows at its aspect
-/// ratio. A `dark` line (see [`is_dark_line`]) is read inverted, with a dark
-/// ground outside the page.
-pub(super) fn crop_line(
-    gray: &GrayImage,
-    b: [f32; 4],
-    height: usize,
-    window: usize,
-    dark: bool,
-) -> Crop {
+fn crop_geometry(b: [f32; 4], height: usize, window: usize) -> ([i64; 4], usize) {
     let pad_y = (window as f64 * (1.0 + 2.0 * PAD_Y) - 1.0) / 2.0;
     let height = height * window;
     let [x0, y0, x1, y1] = b.map(f64::from);
@@ -102,6 +91,31 @@ pub(super) fn crop_line(
     );
     let cw = (ix1 - ix0).max(1);
     let ch = (iy1 - iy0).max(1);
+    let out_w = ((cw as f64 * height as f64 / ch as f64).round_ties_even() as usize)
+        .clamp(WIDTH_MULTIPLE, MAX_WIDTH);
+    ([ix0, iy0, ix1, iy1], out_w)
+}
+
+pub(super) fn line_width(b: [f32; 4], height: usize) -> usize {
+    crop_geometry(b, height, 1).1
+}
+
+/// Crops one line: the box padded by `PAD_X` line heights across and, for a
+/// window of `window` line bands, enough above and below that its middle
+/// band is the one-band crop; scaled to `window * height` rows at its aspect
+/// ratio. A `dark` line (see [`is_dark_line`]) is read inverted, with a dark
+/// ground outside the page.
+pub(super) fn crop_line(
+    gray: &GrayImage,
+    b: [f32; 4],
+    height: usize,
+    window: usize,
+    dark: bool,
+) -> Crop {
+    let ([ix0, iy0, ix1, iy1], out_w) = crop_geometry(b, height, window);
+    let cw = (ix1 - ix0).max(1);
+    let ch = (iy1 - iy0).max(1);
+    let height = height * window;
     let (pw, ph) = (gray.width() as i64, gray.height() as i64);
     let ground = if dark { 0 } else { 255 };
     let mut crop = GrayImage::from_pixel(cw as u32, ch as u32, image::Luma([ground]));
@@ -116,8 +130,6 @@ pub(super) fn crop_line(
             dst[d..d + n].copy_from_slice(&src[s..s + n]);
         }
     }
-    let out_w = ((cw as f64 * height as f64 / ch as f64).round_ties_even() as usize)
-        .clamp(WIDTH_MULTIPLE, MAX_WIDTH);
     let interp = if ch as usize > height {
         Interp::Area
     } else {
@@ -137,24 +149,49 @@ pub(super) fn batch_inputs(
     crops: &[&Crop],
     height: usize,
 ) -> Result<(usize, Inputs<'static>), OCRError> {
-    let max = crops.iter().map(|c| c.width).max().unwrap_or(0);
+    scaled_inputs(crops, height, 1.0)
+}
+
+pub(super) fn scaled_inputs(
+    crops: &[&Crop],
+    height: usize,
+    scale: f64,
+) -> Result<(usize, Inputs<'static>), OCRError> {
+    let widths: Vec<_> = crops
+        .iter()
+        .map(|c| ((c.width as f64 * scale).round_ties_even() as usize).max(WIDTH_MULTIPLE))
+        .collect();
+    let max = widths.iter().copied().max().unwrap_or(0).max(32);
     let wm = max.div_ceil(WIDTH_MULTIPLE) * WIDTH_MULTIPLE;
     let mut out = vec![0f32; crops.len() * height * wm];
     out.par_chunks_mut((height * wm).max(1))
         .zip(crops)
-        .for_each(|(plane, c)| {
+        .zip(&widths)
+        .for_each(|((plane, c), &width)| {
             for (row, pixels) in plane
                 .chunks_exact_mut(wm)
                 .zip(c.pixels.chunks_exact(c.width))
             {
-                for (dst, &v) in row.iter_mut().zip(pixels) {
-                    let ink = v as f32 / 255.0;
-                    *dst = if c.dark { ink } else { 1.0 - ink };
+                let ink = |i: usize| {
+                    let value = pixels[i] as f32 / 255.0;
+                    if c.dark { value } else { 1.0 - value }
+                };
+                for (x, dst) in row[..width].iter_mut().enumerate() {
+                    if width == c.width {
+                        *dst = ink(x);
+                        continue;
+                    }
+                    // Widen the float ink map, after grayscale quantization.
+                    let src = (((x as f64 + 0.5) * c.width as f64 / width as f64 - 0.5) as f32)
+                        .clamp(0., (c.width - 1) as f32);
+                    let i = src as usize;
+                    let a = src - i as f32;
+                    *dst = ink(i) * (1. - a) + ink((i + 1).min(c.width - 1)) * a;
                 }
             }
         });
     let b = crops.len();
-    let widths: Vec<_> = crops.iter().map(|c| c.width as i64).collect();
+    let widths: Vec<i64> = widths.into_iter().map(|w| w as i64).collect();
     let inputs = ort::inputs![
         "x" => Tensor::from_array(([b, 1, height, wm], out)).map_err(input_error)?,
         "widths" => Tensor::from_array(([b], widths)).map_err(input_error)?,
@@ -203,6 +240,15 @@ pub(super) fn line_batches(crops: &[Crop]) -> Vec<Vec<usize>> {
 pub(super) struct Token {
     pub text: String,
     pub x: f64,
+    // A hidden glyph retains its original text. Inserted spans and padding
+    // have an empty original so they disappear from layout features.
+    pub original: Option<Box<str>>,
+}
+
+impl Token {
+    fn formula(&self) -> bool {
+        self.original.is_some() && self.text.starts_with('$')
+    }
 }
 
 /// A recognized line: text, mean CTC peak confidence, and tokens.
@@ -215,6 +261,36 @@ pub(super) struct LineText {
     pub conf: f64,
     pub tokens: Vec<Token>,
     pub char_tokens: bool,
+    pub draft: Option<Box<LineText>>,
+}
+
+impl LineText {
+    pub fn unspliced(&self) -> std::borrow::Cow<'_, [Token]> {
+        if !self.tokens.iter().any(Token::formula) {
+            return std::borrow::Cow::Borrowed(&self.tokens);
+        }
+        let tokens = self
+            .tokens
+            .iter()
+            .filter_map(|t| match t.original.as_deref() {
+                None => Some(t.clone()),
+                Some("") => None,
+                Some(s) => Some(Token {
+                    text: s.to_string(),
+                    x: t.x,
+                    original: None,
+                }),
+            })
+            .collect();
+        std::borrow::Cow::Owned(tokens)
+    }
+
+    pub fn order_text(&self, rtl: bool) -> String {
+        match self.unspliced() {
+            std::borrow::Cow::Borrowed(_) => self.text.clone(),
+            std::borrow::Cow::Owned(tokens) => decode(&tokens, true, rtl),
+        }
+    }
 }
 
 /// Joins tokens as the main vocabulary decodes them: a LaTeX command followed
@@ -239,18 +315,33 @@ pub(super) fn join_tokens<S: AsRef<str>>(tokens: &[S]) -> String {
 /// order (in the page's direction on a right-to-left page).
 pub(super) fn decode(tokens: &[Token], char_tokens: bool, page_rtl: bool) -> String {
     if char_tokens {
-        let joined: String = tokens.iter().map(|t| t.text.as_str()).collect();
+        // Treat each formula as one LTR character during bidirectional reordering.
+        let mut forms = Vec::new();
+        let mut joined = String::new();
+        for token in tokens {
+            if token.formula() {
+                let key = char::from_u32(0xe000 + forms.len() as u32).expect("bounded crop width");
+                forms.push((key, token.text.as_str()));
+                joined.push(key);
+            } else {
+                joined.push_str(&token.text);
+            }
+        }
         let text: String = joined
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .nfc()
             .collect();
-        if has_rtl(&text) {
+        let mut text = if has_rtl(&text) {
             flip(&text, page_rtl.then_some(true))
         } else {
             text
+        };
+        for (key, formula) in forms {
+            text = text.replace(key, formula);
         }
+        text
     } else {
         join_tokens(&tokens.iter().map(|t| t.text.as_str()).collect::<Vec<_>>())
     }
@@ -304,6 +395,7 @@ pub(super) fn split_line(
                     text,
                     tokens: tokens.to_vec(),
                     char_tokens: line.char_tokens,
+                    draft: line.draft.clone(),
                     conf: line.conf,
                 },
             ))
@@ -442,6 +534,7 @@ pub(super) fn tidy_lines(
             let x = (boxes[i][2] + boxes[j][0]) as f64 / 2.0;
             let mut tokens = marker;
             tokens.push(Token {
+                original: None,
                 text: " ".to_string(),
                 x,
             });
@@ -464,4 +557,26 @@ pub(super) fn tidy_lines(
         .zip(keep)
         .filter_map(|(line, k)| k.then_some(line))
         .unzip()
+}
+
+pub(super) fn classify(
+    model: &super::OrtInfer,
+    crops: &[Crop],
+    indices: &[usize],
+    height: usize,
+) -> Result<Vec<f32>, OCRError> {
+    let mut out = vec![0.; crops.len()];
+    let widths: Vec<_> = indices.iter().map(|&i| crops[i].width).collect();
+    for idx in width_batches(&widths, 64, 1.3, 64 * 640) {
+        let batch: Vec<_> = idx.iter().map(|&j| &crops[indices[j]]).collect();
+        let (_, inputs) = batch_inputs(&batch, height)?;
+        super::run(model, inputs, |o| {
+            let (_, p) = o["p"].try_extract_tensor::<f32>()?;
+            for (&j, &prob) in idx.iter().zip(p) {
+                out[indices[j]] = prob;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(out)
 }

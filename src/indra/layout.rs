@@ -66,14 +66,14 @@ pub(super) fn split_blocks(order: &[usize], same: &Square) -> Vec<Vec<usize>> {
         .collect()
 }
 
-fn escape_html(text: &str) -> String {
+pub(super) fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
 /// Cell lines grouped into rows by vertical center, each row left to right.
-fn rows(boxes: &[[f32; 4]]) -> Vec<Vec<usize>> {
+pub(super) fn rows(boxes: &[[f32; 4]]) -> Vec<Vec<usize>> {
     let cy: Vec<f32> = boxes.iter().map(|b| (b[1] + b[3]) / 2.0).collect();
     let h = median_height(boxes);
     let mut idx: Vec<usize> = (0..boxes.len()).collect();
@@ -232,7 +232,7 @@ impl TableHeads<'_> {
 /// The lines of one cell are stacked (they overlap horizontally). When the
 /// cell head joins side-by-side lines in more than 10% of its cells, it has
 /// failed on this table and the geometric assembly is used instead.
-fn heads_plausible(boxes: &[[f32; 4]], cells: &[Vec<usize>]) -> bool {
+pub(super) fn heads_plausible(boxes: &[[f32; 4]], cells: &[Vec<usize>]) -> bool {
     let bad = cells
         .iter()
         .filter(|c| {

@@ -91,10 +91,12 @@ For mixed pipelines, `--size` selects the PP-OCRv6 component and `--model-dir` a
 
 ### Indra OCR
 
-The CLI requests pinned revision `bd02167f` (v1.1.0) from the [publisher's Hugging Face repository](https://huggingface.co/datalab-to/indra-ocr) for its immutable cache. If that revision is unavailable, supply a compatible checkpoint with `--model-dir DIR`. This option uses the directory as supplied and is required without auto-download. The weights use a modified OpenRAIL-M license.
+The CLI downloads [Indra OCR v1.2.0](https://huggingface.co/datalab-to/indra-ocr/tree/a04fa100e778192aa54d040a983983c6d3ee4ce5) at pinned revision `a04fa100`. Check the [weight license](https://huggingface.co/datalab-to/indra-ocr/blob/v1.2.0/LICENSE) before deployment. Use `--model-dir DIR` for local checkpoints, including v1.1.0 and v3.1. This option is required without auto-download.
 
-A local checkpoint must contain `meta.json`, `det.onnx`, `rec.onnx`, and `order.onnx`. Optional orientation, script recognizers, and language models load when present.
+A local checkpoint must contain `meta.json`, `det.onnx`, `rec.onnx`, and `order.onnx`. Optional orientation, script and handwriting models, language models, and word-level table models load when present.
 
-- `--keep-furniture` includes headers and footers in Markdown. `--table-heads` enables the optional reading-order table heads. Indra JSON identifies the pipeline as `"indra"`.
-- `--math` reads math lines as inline LaTeX and requires `math_meta.json`, `mathcls.onnx`, `math_enc.onnx`, `math_dec_init.onnx`, and `math_dec_step.onnx`.
+- `--keep-furniture` includes headers and footers in Markdown. Indra JSON identifies the pipeline as `"indra"`.
+- `--rot-gate` searches for sideways labels after upright OCR, using `rotcls.onnx` when present.
+- `--table-heads` enables the order model's table heads as a fallback before line geometry.
+- `--math` reads formulas as inline LaTeX. Use matching `math_meta.json`, `mathcls.onnx`, `math_enc.onnx`, `math_dec_init.onnx`, and `math_dec_step_kv.onnx` (legacy checkpoints use `math_dec_step.onnx`). The v1.2.0 image span model can also read formulas embedded in non-Latin text.
 - CPU workers own model sessions and share language models within each replica. Multiple workers default to one intra- and inter-op thread each. Duplicate CPU entries multiply workers and memory. CPU and CUDA text matched in testing, with occasional near-tie reading-order or table-column differences. See the [Indra usage guide](https://github.com/GreatV/oar-ocr/blob/main/docs/usage.md#indraocrbuilder---indra-ocr) for measured throughput and memory use.

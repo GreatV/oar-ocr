@@ -129,6 +129,112 @@ fn sigmoid(v: f32) -> f32 {
     1.0 / (1.0 + (-v).exp())
 }
 
+pub(super) struct Pass {
+    pub boxes: Vec<[f32; 5]>,
+    pub scale: f64,
+    pub region: Option<GrayImage>,
+    pub preview: Option<GrayImage>,
+}
+
+/// Small print on very large drawings can remain unreadable even at the
+/// adaptive limit. Keep the centre of each overlapping tile, then join
+/// fragments from adjacent tiles along a common baseline.
+pub(super) fn tiles(
+    engine: &super::Engine,
+    gray: &GrayImage,
+    region: &GrayImage,
+    scale: f64,
+) -> Result<Vec<[f32; 5]>, super::OCRError> {
+    const TILE: usize = 1024;
+    const OVERLAP: usize = 128;
+    const STEP: usize = TILE - OVERLAP;
+    const SCALE: f64 = 0.75;
+    let axis = |size: u32| {
+        let end = ((size as f64 * SCALE).ceil() as usize)
+            .saturating_sub(OVERLAP)
+            .max(1);
+        (0..end).step_by(STEP).map(move |pos| {
+            let lo = pos as f64 / SCALE;
+            let hi = ((pos + TILE) as f64 / SCALE).min(size as f64);
+            let margin = OVERLAP as f64 * 0.5 / SCALE;
+            let from = if pos == 0 {
+                f32::NEG_INFINITY
+            } else {
+                (lo + margin) as f32
+            };
+            let to = if pos + STEP >= end {
+                f32::INFINITY
+            } else {
+                (hi - margin) as f32
+            };
+            (lo, hi, from, to)
+        })
+    };
+    let mut boxes = Vec::new();
+    let mut edge = Vec::new();
+    let mut tile = 0;
+    for (y, b, top, bottom) in axis(gray.height()) {
+        for (x, r, left, right) in axis(gray.width()) {
+            // A 5x5 dilation of the coarse detection mask is equivalent to
+            // expanding the region queried here by two pixels on each side.
+            let span = |a: f64, z: f64, max: u32| {
+                let k = scale / OUT_STRIDE as f64;
+                ((a * k) as u32).saturating_sub(2)..((z * k).ceil() as u32 + 3).min(max)
+            };
+            if !span(y, b, region.height())
+                .any(|j| span(x, r, region.width()).any(|i| region[(i, j)][0] != 0))
+            {
+                continue;
+            }
+            let w = r.ceil() as u32 - x as u32;
+            let h = b.ceil() as u32 - y as u32;
+            let crop = image::imageops::crop_imm(gray, x as u32, y as u32, w, h).to_image();
+            let pass =
+                engine.detect_at(&crop, (w.max(h) as f64 * SCALE).round_ties_even() as usize)?;
+            for mut rect in pass.boxes {
+                for (i, v) in rect[..4].iter_mut().enumerate() {
+                    *v = *v / pass.scale as f32 + if i % 2 == 0 { x as f32 } else { y as f32 };
+                }
+                let [x0, y0, x1, y1, _] = rect;
+                if !(left..right).contains(&((x0 + x1) / 2.))
+                    || !(top..bottom).contains(&((y0 + y1) / 2.))
+                {
+                    continue;
+                }
+                let lh = y1 - y0;
+                if x0 < left + lh || x1 > right - lh || y0 < top + lh || y1 > bottom - lh {
+                    edge.push((boxes.len(), tile));
+                }
+                boxes.push(rect);
+            }
+            tile += 1;
+        }
+    }
+    let mut alive = vec![true; boxes.len()];
+    for &(i, a) in &edge {
+        if !alive[i] {
+            continue;
+        }
+        for &(j, b) in &edge {
+            if a == b || !alive[j] {
+                continue;
+            }
+            let [l, t, r, z, p] = boxes[i];
+            let [x, y, u, v, q] = boxes[j];
+            let h = (z - t).min(v - y);
+            if h > 0. && z.min(v) - t.max(y) > 0.5 * h && l.max(x) - r.min(u) < h {
+                boxes[i] = [l.min(x), t.min(y), r.max(u), z.max(v), p.max(q)];
+                alive[j] = false;
+            }
+        }
+    }
+    Ok(boxes
+        .into_iter()
+        .zip(alive)
+        .filter_map(|(b, keep)| keep.then_some(b))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

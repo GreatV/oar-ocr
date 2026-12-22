@@ -14,8 +14,9 @@
 //! * `--model-dir` - Local copy of the `datalab-to/indra-ocr` Hugging Face repository
 //! * `--format` - `markdown` (default), `json` (the shared page JSON), or `text` (one line per detected line)
 //! * `--math` - Write lines with math as inline LaTeX (needs the math models)
+//! * `--rot-gate` - Search for sideways labels after upright OCR
 //! * `--keep-furniture` - Keep page headers and footers in the Markdown
-//! * `--table-heads` - Build tables from the order model's row, column and cell heads
+//! * `--table-heads` - Enable the order model's table heads as a fallback before line geometry
 //! * `--device` - Device to use (`cpu`, `auto`, `cuda:0`, ...)
 //! * `--workers` - CPU page workers, each with its own model sessions (default: 1)
 //! * `<IMAGES>...` - One or more page images
@@ -23,7 +24,7 @@
 //! # Example
 //!
 //! ```bash
-//! hf download datalab-to/indra-ocr --local-dir models/datalab-to/indra-ocr
+//! hf download datalab-to/indra-ocr --revision v1.2.0 --local-dir models/datalab-to/indra-ocr
 //! cargo run --release --example indra -- --model-dir models/datalab-to/indra-ocr page.png
 //! ```
 
@@ -65,11 +66,15 @@ struct Args {
     #[arg(long)]
     math: bool,
 
+    /// Search for sideways labels after upright OCR
+    #[arg(long)]
+    rot_gate: bool,
+
     /// Keep page headers and footers in the Markdown
     #[arg(long)]
     keep_furniture: bool,
 
-    /// Build tables from the order model's row, column and cell heads
+    /// Enable the order model's table heads as a fallback before line geometry
     #[arg(long)]
     table_heads: bool,
 
@@ -88,6 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut builder = IndraOcrBuilder::new(&args.model_dir)
         .math(args.math)
+        .rot_gate(args.rot_gate)
         .keep_furniture(args.keep_furniture)
         .table_heads(args.table_heads)
         .workers(args.workers);

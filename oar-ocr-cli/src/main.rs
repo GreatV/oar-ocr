@@ -124,6 +124,7 @@ fn run(cli: Cli) -> Result<()> {
                 IndraOcrBuilder::new(&model_dir)
                     .workers(args.workers)
                     .math(args.math)
+                    .rot_gate(args.rot_gate)
                     .keep_furniture(args.keep_furniture)
                     .table_heads(args.table_heads)
                     .ort_session(configs[index].clone())

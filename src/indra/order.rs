@@ -511,3 +511,39 @@ pub(super) fn decode_blocks_order(
         .flat_map(|k| inner[k].clone())
         .collect()
 }
+
+/// Ink thumbnails use original image coordinates even for mirrored RTL layout.
+pub(super) fn thumbnails(gray: &image::GrayImage, boxes: &[[f32; 4]], linear: bool) -> Vec<f32> {
+    use super::cv::{Interp, resize};
+    let mut out = vec![0.; boxes.len() * 12 * 48];
+    for (plane, b) in out.as_chunks_mut::<{ 12 * 48 }>().0.iter_mut().zip(boxes) {
+        let [x0, y0, x1, y1] = b.map(f64::from);
+        let pad = (y1 - y0).max(2.) * 0.25;
+        let x = x0 as u32;
+        let y = (y0 - pad) as u32;
+        let w = (x1 as u32).min(gray.width()).saturating_sub(x);
+        let h = ((y1 + pad) as u32).min(gray.height()).saturating_sub(y);
+        if w < 1 || h < 2 {
+            continue;
+        }
+        let width = (w as f64 * 12. / h as f64).round_ties_even().clamp(1., 48.) as u32;
+        let crop = image::imageops::crop_imm(gray, x, y, w, h).to_image();
+        let thumb = resize(
+            &crop,
+            width,
+            12,
+            if linear { Interp::Linear } else { Interp::Area },
+        );
+        for (row, pixels) in plane
+            .as_chunks_mut::<48>()
+            .0
+            .iter_mut()
+            .zip(thumb.as_raw().chunks_exact(width as usize))
+        {
+            for (dst, &v) in row.iter_mut().zip(pixels) {
+                *dst = (255 - v) as f32 / 255.;
+            }
+        }
+    }
+    out
+}

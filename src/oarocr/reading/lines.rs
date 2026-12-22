@@ -2,7 +2,7 @@
 //!
 //! Adapted from LiteParse's ocria-nano runtime (Apache-2.0). See the NOTICE beside this file.
 use super::geometry::{Point, Quad};
-use crate::processors::raster::scalar;
+use crate::processors::raster::{otsu, scalar};
 use image::{GrayImage, Luma, RgbImage, imageops};
 use std::collections::HashSet;
 
@@ -61,33 +61,6 @@ pub(super) fn long_lines(boxes: &[Quad]) -> usize {
 /// Detector boxes of a page scanned on its side: many boxes, almost none of them horizontal lines.
 pub(super) fn looks_sideways(boxes: &[Quad]) -> bool {
     boxes.len() >= 15 && (long_lines(boxes) as f64) < 0.25 * boxes.len() as f64
-}
-
-/// The first level maximising Otsu's between-class variance.
-fn otsu(values: impl Iterator<Item = u8>) -> u8 {
-    let mut hist = [0f64; 256];
-    let mut n = 0f64;
-    for v in values {
-        hist[v as usize] += 1.0;
-        n += 1.0;
-    }
-    let n = n.max(1.0);
-    let (mut w, mut mu) = (0f64, 0f64);
-    let mut cum = [(0f64, 0f64); 256];
-    for i in 0..256 {
-        w += hist[i] / n;
-        mu += hist[i] / n * i as f64;
-        cum[i] = (w, mu);
-    }
-    let total = cum[255].1;
-    let mut best = (f64::NEG_INFINITY, 0u8);
-    for (i, &(w, mu)) in cum.iter().enumerate() {
-        let s = (total * w - mu).powi(2) / (w * (1.0 - w));
-        if s.is_finite() && s > best.0 {
-            best = (s, i as u8);
-        }
-    }
-    best.1
 }
 
 /// Minimum blank-run width of a column gutter, in line heights.

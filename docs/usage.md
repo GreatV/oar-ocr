@@ -238,7 +238,9 @@ let structure = OARStructureBuilder::new("pp-doclayoutv4.onnx")
 
 ### IndraOcrBuilder - Indra OCR
 
-[Indra OCR](https://huggingface.co/datalab-to/indra-ocr) is Datalab's CPU-first page reader: small ONNX models (about 76 MB, 46 MB of them n-gram language models for lines a recognizer is unsure of) that turn a page into lines with boxes, layout blocks in reading order (text, section headers, lists, tables, captions, footnotes, page headers and footers), and Markdown with tables as HTML. A script classifier sends each line to one of four recognizers: Latin, Cyrillic, and Greek (including handwriting); Chinese, Japanese, and Korean; Arabic, Persian, Urdu, and Hebrew (read into logical order, with right-to-left pages read right column first); and Indic, Thai, Lao, Khmer, Georgian, Armenian, and other scripts. It turns quarter-turned pages upright, straightens tilts up to 45 degrees, reads light text on dark ground, and reads Chinese and Japanese pages set in vertical columns. `oar_ocr::indra` reproduces the reference pipeline's OCR mode (`indra-ocr` 1.1.2 with the v1.1.0 models; the earlier v3.1 model set still loads), with two fixes: token positions from the tall-window recognizer are no longer stretched, which moves some split-line boxes, and tables built from the table heads no longer drop a cell that a neighbour's span would cover. Reading a PDF's own text layer is not supported, so render PDF pages to images first. Download the models from Hugging Face; they are not part of the auto-download registry, and their weights use a modified OpenRAIL-M license.
+[Indra OCR](https://huggingface.co/datalab-to/indra-ocr) turns page images into lines with boxes, layout blocks in reading order, and Markdown with HTML tables. The CPU-first ONNX pipeline follows [indra-ocr 1.3.0](https://github.com/datalab-to/indra/tree/v1.3.0) in image mode with the v1.2.0 weights. It corrects page rotation and skew, handles light text on dark backgrounds, and reads right-to-left scripts and vertical Chinese and Japanese. PDF text layers are ignored.
+
+The v1.2.0 checkpoint adds a dedicated handwriting recognizer, image features for reading order, and word-level table reconstruction with merged cells. Optional models are discovered in the checkpoint directory. Older v1.1.0 and v3.1 directories still work with their own recognition, table and math models. Review the [weight license](https://huggingface.co/datalab-to/indra-ocr/blob/v1.2.0/LICENSE) before deployment.
 
 The `oar_ocr::indra` module is gated behind the optional `indra` Cargo feature on `oar-ocr` (`oar-ocr-cli` enables it automatically). The [`oar indra` command](../oar-ocr-cli/README.md#indra-ocr) downloads its checkpoint directly from Hugging Face and accepts images or rasterized PDF pages. Use `--model-dir` for an existing local checkpoint.
 
@@ -248,7 +250,7 @@ oar indra page.png --device cuda:0 --format json
 ```
 
 ```bash
-hf download datalab-to/indra-ocr --local-dir models/datalab-to/indra-ocr
+hf download datalab-to/indra-ocr --revision v1.2.0 --local-dir models/datalab-to/indra-ocr
 ```
 
 ```rust,no_run
@@ -269,9 +271,10 @@ let json = page.to_json(); // the shared page JSON, with pipeline "indra"
 
 | Method | Description |
 |--------|-------------|
-| `.math(bool)` | Read lines with math as text with inline LaTeX (off by default; needs the `math_*` model files) |
+| `.math(bool)` | Read lines with math as text with inline LaTeX (off by default; needs the math models from the same checkpoint) |
+| `.rot_gate(bool)` | Search for sideways labels after upright OCR (off by default). Uses `rotcls.onnx` when available |
 | `.keep_furniture(bool)` | Keep page headers and footers in the Markdown (left out by default; always listed in `blocks`) |
-| `.table_heads(bool)` | Build tables from the order model's row, column and cell heads instead of from line geometry (off by default, as in the reference; a table the heads fail on falls back to geometry) |
+| `.table_heads(bool)` | Enable the optional order-model table heads as a fallback when word-level table reconstruction is unavailable or fails (off by default). The final fallback uses line geometry |
 | `.workers(usize)` | CPU page workers (default: 1); each has its own ONNX sessions and shares vocabularies and language models |
 | `.ort_session(config)` | Apply ONNX Runtime configuration to every model |
 

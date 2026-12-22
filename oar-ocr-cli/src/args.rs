@@ -201,6 +201,9 @@ pub(crate) struct Indra {
     /// Read math lines as inline LaTeX; requires the optional math models
     #[arg(long)]
     pub(crate) math: bool,
+    /// Reread quarter-turned text such as axis labels and vertical table headers
+    #[arg(long)]
+    pub(crate) rot_gate: bool,
     /// Keep page headers and footers in Markdown
     #[arg(long)]
     pub(crate) keep_furniture: bool,
