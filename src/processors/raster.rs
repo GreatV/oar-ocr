@@ -5,6 +5,33 @@ use rayon::prelude::*;
 #[path = "raster_scalar.rs"]
 pub mod scalar;
 
+/// The first level maximising Otsu's between-class variance.
+pub(crate) fn otsu(values: impl Iterator<Item = u8>) -> u8 {
+    let mut hist = [0f64; 256];
+    let mut n = 0f64;
+    for v in values {
+        hist[v as usize] += 1.0;
+        n += 1.0;
+    }
+    let n = n.max(1.0);
+    let (mut w, mut mu) = (0f64, 0f64);
+    let mut cum = [(0f64, 0f64); 256];
+    for i in 0..256 {
+        w += hist[i] / n;
+        mu += hist[i] / n * i as f64;
+        cum[i] = (w, mu);
+    }
+    let total = cum[255].1;
+    let mut best = (f64::NEG_INFINITY, 0u8);
+    for (i, &(w, mu)) in cum.iter().enumerate() {
+        let s = (total * w - mu).powi(2) / (w * (1.0 - w));
+        if s.is_finite() && s > best.0 {
+            best = (s, i as u8);
+        }
+    }
+    best.1
+}
+
 /// Interpolation of [`resize`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interp {
@@ -245,6 +272,23 @@ fn area_tab(ssize: usize, dsize: usize, scale: f64) -> Vec<(usize, usize, f32)> 
         }
     }
     tab
+}
+
+/// INTER_AREA with an explicit scale factor (OpenCV fx/fy). Rounding the
+/// output dimensions must not change the boundaries of the sampling cells.
+#[cfg(feature = "indra")]
+pub(crate) fn shrink_gray(src: &GrayImage, factor: f64) -> GrayImage {
+    let [w, h] =
+        [src.width(), src.height()].map(|v| (v as f64 * factor).round_ties_even().max(1.) as usize);
+    let scale = 1. / factor;
+    let data = resize_area(
+        src.as_raw(),
+        (src.width() as usize, src.height() as usize),
+        (w, h),
+        1,
+        (scale, scale),
+    );
+    GrayImage::from_raw(w as u32, h as u32, data).expect("buffer matches dimensions")
 }
 
 fn resize_area(

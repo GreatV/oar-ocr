@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 
 use crate::{Document, args::IndraFormat};
 
-// datalab-to/indra-ocr v1.1.0 revision validated against oar_ocr::indra.
+// datalab-to/indra-ocr v1.2.0 revision validated against oar_ocr::indra.
 #[cfg(feature = "auto-download")]
-const MODEL_REVISION: &str = "bd02167fdf2005a19962cc15188f8496a2c87d3b";
+const MODEL_REVISION: &str = "a04fa100e778192aa54d040a983983c6d3ee4ce5";
 
 const REQUIRED: &[&str] = &["meta.json", "det.onnx", "rec.onnx", "order.onnx"];
 const MATH: &[&str] = &[
@@ -20,7 +20,6 @@ const MATH: &[&str] = &[
     "mathcls.onnx",
     "math_enc.onnx",
     "math_dec_init.onnx",
-    "math_dec_step.onnx",
 ];
 
 pub(crate) fn devices(
@@ -105,6 +104,14 @@ fn resolve_dir(
         "Indra model directory {} is missing {}; provide a complete --model-dir or omit it to download the models",
         dir.display(),
         missing.join(", ")
+    );
+    ensure!(
+        !math
+            || ["math_dec_step_kv.onnx", "math_dec_step.onnx"]
+                .iter()
+                .any(|name| dir.join(name).is_file()),
+        "Indra math needs math_dec_step_kv.onnx or math_dec_step.onnx in {}",
+        dir.display()
     );
     Ok(dir)
 }
@@ -192,7 +199,18 @@ mod tests {
         for file in MATH {
             std::fs::write(dir.join(file), []).unwrap();
         }
-        assert_eq!(local(true).unwrap(), dir);
+        assert!(
+            local(true)
+                .unwrap_err()
+                .to_string()
+                .contains("math_dec_step_kv.onnx")
+        );
+        for step in ["math_dec_step.onnx", "math_dec_step_kv.onnx"] {
+            std::fs::write(dir.join(step), []).unwrap();
+            assert_eq!(local(true).unwrap(), dir);
+            std::fs::remove_file(dir.join(step)).unwrap();
+        }
+        std::fs::write(dir.join("math_dec_step_kv.onnx"), []).unwrap();
         assert_eq!(resolve_dir(None, true, || Ok(dir.clone())).unwrap(), dir);
         std::fs::remove_dir_all(dir).unwrap();
     }
