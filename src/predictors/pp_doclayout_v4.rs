@@ -679,6 +679,52 @@ fn topological_sort(m: usize, edges: &[(usize, usize)], rel: &[f32]) -> Vec<usiz
 mod tests {
     use super::*;
 
+    fn matrix(n: usize, entries: &[(usize, usize, f32)], fill: f32) -> Vec<f32> {
+        let mut m = vec![fill; n * n];
+        for &(i, j, v) in entries {
+            m[i * n + j] = v;
+        }
+        m
+    }
+
+    // Keep these D²RO fixtures in sync across the classic and VL predictors.
+    #[test]
+    fn d2ro_boundary_ranks() {
+        let rank =
+            |queries: &[usize], n, rel: &[(usize, usize, f32)], succ: &[(usize, usize, f32)]| {
+                let relative = matrix(n, rel, 0.0);
+                let successor = matrix(n, succ, 0.0);
+                reading_order(queries, &relative, &successor, n)
+            };
+        // Equal cycle weights drop the first DFS edge, 0 -> 1.
+        let cycle = [(0, 1, 2.0), (1, 2, 2.0), (2, 0, 2.0)];
+        assert_eq!(rank(&[0, 1, 2], 3, &[], &cycle), [2, 0, 1]);
+        // Only the retained subgraph contributes, even with repeated queries.
+        assert_eq!(rank(&[0, 2, 0, 2], 3, &[], &cycle), [1, 0, 1, 0]);
+
+        let components = [(0, 1, 1.0), (3, 2, 1.0)];
+        let all = [0, 1, 2, 3];
+        assert_eq!(rank(&all, 4, &[], &components), [0, 1, 3, 2]);
+        assert_eq!(rank(&all, 4, &[(2, 0, 1e-6)], &components), [2, 3, 1, 0]);
+
+        let diagonal = [
+            (0, 0, f32::INFINITY),
+            (1, 1, f32::NEG_INFINITY),
+            (2, 2, 2.0),
+        ];
+        assert_eq!(rank(&[0, 1, 2], 3, &diagonal, &diagonal), [0, 1, 2]);
+        let edges = [
+            (0, 2, f32::INFINITY),
+            (1, 2, 1.0),
+            (0, 1, f32::NAN),
+            (1, 0, f32::NEG_INFINITY),
+        ];
+        let votes = [(0, 1, f32::NEG_INFINITY), (1, 0, f32::INFINITY)];
+        assert_eq!(rank(&[0, 1, 2], 3, &votes, &edges), [1, 0, 2]);
+        // NaN makes the two ready nodes' scores unordered. Classic keeps the first.
+        assert_eq!(rank(&[0, 1, 2], 3, &[(0, 1, f32::NAN)], &edges), [0, 1, 2]);
+    }
+
     /// A successor cycle 0 -> 1 -> 2 -> 0 loses its weakest edge (2 -> 0), and
     /// the unlinked query 3 is placed by its relative-order votes: it reads
     /// before the chain because every other query "comes after" it.

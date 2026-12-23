@@ -2,19 +2,20 @@
 //!
 //! Snapshots live under `$OAR_HOME/models/<org>/<name>/<commit>` (`$OAR_HOME`
 //! defaults to `~/.oar`). Each requested revision is resolved to an immutable
-//! commit first, staged into `<commit>.partial` (cleaned up on drop if any
-//! step fails), verified against the hash and byte size advertised by the
-//! source API, and atomically published via `fs::rename`. Inference subsets
+//! commit first, staged into `<commit>.partial` across retries, verified
+//! against the hash and byte size advertised by the source API, and
+//! atomically published via `fs::rename`. Inference subsets
 //! can extend an existing commit with additional verified files. A subset
 //! becomes usable once all of its requested paths are present.
 
-use super::{TempFileGuard, cache_dir, encode_hex};
+use super::{cache_dir, encode_hex, sha256_file};
 use crate::core::errors::OCRError;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Where model repository snapshots are downloaded from.
@@ -400,27 +401,6 @@ pub fn download_snapshot_from(
         record_commit(&base, source, revision, &commit);
         return Ok(dir);
     }
-    let staging = base.join(format!("{commit}.partial"));
-    fs::remove_dir_all(&staging)
-        .or_else(|error| match error.kind() {
-            io::ErrorKind::NotFound => Ok(()),
-            _ => Err(error),
-        })
-        .map_err(|error| {
-            OCRError::Io(io::Error::new(
-                error.kind(),
-                format!("clean staging `{}`: {}", staging.display(), error),
-            ))
-        })?;
-    fs::create_dir_all(&staging).map_err(|error| {
-        OCRError::Io(io::Error::new(
-            error.kind(),
-            format!("create staging `{}`: {}", staging.display(), error),
-        ))
-    })?;
-    // Any failure before `fs::rename` cleans up the partial staging directory.
-    let staging_guard = TempDirGuard::new(staging);
-
     let mut files = list_files(&agent, source, remote_repo, &commit)?;
     if !required.is_empty() {
         files.retain(|file| required.contains(&file.path.as_str()));
@@ -432,38 +412,79 @@ pub fn download_snapshot_from(
             }
         }
     }
-    for file in &files {
+    stage_snapshot(&agent, remote_repo, &dir, &files, required, |path| {
+        source.file_url(remote_repo, &commit, path)
+    })?;
+    record_commit(&base, source, revision, &commit);
+    Ok(dir)
+}
+
+/// Called under SnapshotLock. Only files verified for the current listing
+/// may travel with a directory rename, even after a different subset failed.
+fn stage_snapshot(
+    agent: &ureq::Agent,
+    repo: &str,
+    dir: &Path,
+    files: &[SnapshotFile],
+    required: &[&str],
+    file_url: impl Fn(&str) -> String,
+) -> Result<(), OCRError> {
+    let staging = dir.with_extension("partial");
+    let mut listed = HashSet::new();
+    for file in files {
+        validate_listed_path(&file.path)?;
+        listed.insert(staging.join(&file.path));
+    }
+    fs::create_dir_all(&staging)?;
+    if staging.is_symlink() {
+        return Err(OCRError::config_error(
+            "snapshot staging directory is a symlink",
+        ));
+    }
+    clean_staging(&staging, &listed)?;
+    for file in files {
         if !required.is_empty() && dir.join(&file.path).is_file() {
             continue;
         }
-        ensure_file(
-            &agent,
-            source,
-            remote_repo,
-            &commit,
-            staging_guard.path(),
-            file,
-        )?;
+        ensure_file(agent, repo, &file_url(&file.path), &staging, file)?;
     }
     if !required.is_empty() && dir.is_dir() {
-        publish_subset(staging_guard.path(), &dir, required).map_err(OCRError::Io)?;
+        let guard = TempDirGuard::new(staging);
+        if let Err(error) = publish_subset(guard.path(), dir, required) {
+            guard.disarm();
+            return Err(error.into());
+        }
     } else {
-        fs::rename(staging_guard.path(), &dir).map_err(|error| {
+        fs::rename(&staging, dir).map_err(|error| {
             OCRError::Io(io::Error::new(
                 error.kind(),
                 format!(
                     "publish `{}` -> `{}`: {}",
-                    staging_guard.path().display(),
+                    staging.display(),
                     dir.display(),
                     error
                 ),
             ))
         })?;
-        staging_guard.disarm();
     }
+    Ok(())
+}
 
-    record_commit(&base, source, revision, &commit);
-    Ok(dir)
+fn clean_staging(dir: &Path, listed: &HashSet<PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            clean_staging(&path, listed)?;
+            if path.read_dir()?.next().is_none() {
+                fs::remove_dir(path)?;
+            }
+        } else if !kind.is_file() || !listed.contains(&path) {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
 }
 
 fn recorded_commit(base: &Path, source: DownloadSource, revision: &str) -> Option<String> {
@@ -599,14 +620,21 @@ fn listing_error(source: DownloadSource, repo: &str, error: ureq::Error) -> OCRE
 
 fn ensure_file(
     agent: &ureq::Agent,
-    source: DownloadSource,
     repo: &str,
-    revision: &str,
+    url: &str,
     staging: &Path,
     file: &SnapshotFile,
 ) -> Result<(), OCRError> {
-    validate_listed_path(&file.path)?;
     let target = staging.join(&file.path);
+    // Keep transfer files outside the tree that will be published. A repo
+    // can itself contain names such as "weights.part".
+    let part = part_path(staging, file);
+    if target.try_exists()? {
+        if file.reusable(&target)? {
+            return Ok(());
+        }
+        fs::remove_file(&target)?;
+    }
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|error| {
             OCRError::Io(io::Error::new(
@@ -616,11 +644,10 @@ fn ensure_file(
         })?;
     }
 
-    let url = source.file_url(repo, revision, &file.path);
     let mut last_error: Option<OCRError> = None;
     for attempt in 1..=DOWNLOAD_RETRIES {
         tracing::info!(repo, file = %file.path, size = ?file.size, attempt, "downloading checkpoint file");
-        match download_attempt(agent, &url, file, &target) {
+        match download_attempt(agent, url, file, &part, &target) {
             Ok(()) => return Ok(()),
             Err(error) => {
                 tracing::warn!(repo, file = %file.path, attempt, error = %error, "download attempt failed");
@@ -653,16 +680,55 @@ fn validate_listed_path(path: &str) -> Result<(), OCRError> {
     Ok(())
 }
 
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+fn part_path(staging: &Path, file: &SnapshotFile) -> PathBuf {
+    let key = encode_hex(&Sha256::digest(file.path.as_bytes()));
+    staging.with_extension(format!("{key}.part"))
+}
 
-fn unique_tmp_path(target: &Path) -> PathBuf {
-    let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    target.with_file_name(format!(
-        ".{}.{}.{}.part",
-        target.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id(),
-        counter
-    ))
+impl SnapshotFile {
+    fn verifiable(&self) -> bool {
+        self.size.is_some() || self.sha256.is_some()
+    }
+
+    // A mismatch calls for a fresh download. A local I/O error should
+    // leave the existing bytes intact.
+    fn reusable(&self, path: &Path) -> Result<bool, OCRError> {
+        if !self.verifiable() {
+            return Ok(false);
+        }
+        match self.verify(path, None) {
+            Ok(()) => Ok(true),
+            Err(OCRError::ConfigError { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    // A fresh 200 can be hashed inline. Reused and resumed files must
+    // instead be hashed from byte zero, including any previously saved prefix.
+    fn verify(&self, path: &Path, streamed: Option<Sha256>) -> Result<(), OCRError> {
+        if let Some(expected) = self.size {
+            let actual = fs::metadata(path)?.len();
+            if actual != expected {
+                return Err(OCRError::config_error(format!(
+                    "`{}` is {actual} bytes but the source lists {expected}",
+                    self.path
+                )));
+            }
+        }
+        if let Some(expected) = &self.sha256 {
+            let actual = match streamed {
+                Some(hasher) => encode_hex(&hasher.finalize()),
+                None => sha256_file(path)?,
+            };
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(OCRError::config_error(format!(
+                    "sha256 mismatch for `{}`: expected {expected}, got {actual}",
+                    self.path
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 struct SnapshotLock {
@@ -696,7 +762,7 @@ impl Drop for SnapshotLock {
     }
 }
 
-/// Deletes a temporary staging directory on drop unless disarmed after publish.
+/// Cleans up after subset publication. Disarm on failure to retain pending files.
 struct TempDirGuard {
     path: Option<PathBuf>,
 }
@@ -723,32 +789,138 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Exclusive end and full length for a contiguous response. A server may
+/// cap the number of bytes returned by an open-ended range request.
+fn content_range(header: &str, offset: u64, size: Option<u64>) -> Option<(u64, u64)> {
+    let (unit, range) = header.split_once(' ')?;
+    let (range, total) = range.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let end = end.parse::<u64>().ok()?.checked_add(1)?;
+    if !unit.eq_ignore_ascii_case("bytes") || start.parse::<u64>().ok()? != offset || end <= offset
+    {
+        return None;
+    }
+    let total = if total == "*" {
+        size.unwrap_or(end)
+    } else {
+        total.parse::<u64>().ok()?
+    };
+    (end <= total && size.is_none_or(|size| size == total)).then_some((end, total))
+}
+
 fn download_attempt(
     agent: &ureq::Agent,
     url: &str,
     file: &SnapshotFile,
+    part: &Path,
     target: &Path,
 ) -> Result<(), OCRError> {
-    let response = agent
-        .get(url)
-        .call()
-        .map_err(|error| OCRError::Io(io::Error::other(format!("GET {url}: {error}"))))?;
-    let mut body = response.into_body().into_reader();
-
-    let tmp = unique_tmp_path(target);
-    let mut handle = File::create(&tmp).map_err(|error| {
-        OCRError::Io(io::Error::new(
-            error.kind(),
-            format!("create `{}`: {}", tmp.display(), error),
-        ))
-    })?;
-    let guard = TempFileGuard::new(tmp);
-
-    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    let mut offset = match fs::symlink_metadata(part) {
+        // A previous process may have stopped between the last write and rename.
+        Ok(meta) if meta.is_file() && file.size == Some(meta.len()) && file.reusable(part)? => {
+            File::options().write(true).open(part)?.sync_all()?;
+            return Ok(fs::rename(part, target)?);
+        }
+        Ok(meta)
+            if meta.is_file()
+                && file.verifiable()
+                && file.size.is_none_or(|size| meta.len() < size)
+                && meta.len() > 0 =>
+        {
+            meta.len()
+        }
+        Ok(_) => {
+            fs::remove_file(part)?;
+            0
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+    };
     let mut buffer = vec![0u8; READ_BUFFER_BYTES];
-    let mut written: u64 = 0;
+    let mut expected_size = file.size;
+    let hasher = loop {
+        let mut request = agent.get(url).header("Accept-Encoding", "identity");
+        if offset > 0 {
+            request = request.header("Range", format!("bytes={offset}-"));
+        }
+        let response = match request.call() {
+            Ok(response) if response.status() == 200 => {
+                if offset > 0 {
+                    fs::remove_file(part)?;
+                    offset = 0;
+                }
+                Some((response, file.size.map(|size| (size, size))))
+            }
+            Ok(response) if response.status() == 206 && offset > 0 => {
+                let range = response
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| content_range(v, offset, expected_size));
+                range.map(|range| (response, Some(range)))
+            }
+            Err(ureq::Error::StatusCode(416)) if offset > 0 => None,
+            Err(error) => return Err(io::Error::other(format!("GET {url}: {error}")).into()),
+            Ok(response) => {
+                return Err(io::Error::other(format!(
+                    "GET {url}: unexpected {}",
+                    response.status()
+                ))
+                .into());
+            }
+        };
+        let Some((response, range)) = response else {
+            // An unsatisfiable or inconsistent range gets one fresh GET.
+            fs::remove_file(part)?;
+            offset = 0;
+            continue;
+        };
+        let hasher = write_body(
+            response.into_body().into_reader(),
+            file,
+            part,
+            offset,
+            range,
+            &mut buffer,
+        )?;
+        // content_range guarantees end > offset and write_body checks
+        // that we reached end. A capped response costs no error retry.
+        if let Some((end, total)) = range
+            && end < total
+        {
+            offset = end;
+            expected_size = Some(total);
+            continue;
+        }
+        break hasher;
+    };
+    if let Err(error) = file.verify(part, hasher) {
+        if matches!(error, OCRError::ConfigError { .. }) {
+            fs::remove_file(part)?;
+        }
+        return Err(error);
+    }
+    fs::rename(part, target)?;
+    Ok(())
+}
+
+fn write_body(
+    mut body: impl Read,
+    file: &SnapshotFile,
+    part: &Path,
+    offset: u64,
+    range: Option<(u64, u64)>,
+    buffer: &mut [u8],
+) -> Result<Option<Sha256>, OCRError> {
+    let mut handle = if offset > 0 {
+        File::options().append(true).open(part)?
+    } else {
+        File::create_new(part)?
+    };
+    let mut hasher = (offset == 0 && file.sha256.is_some()).then(Sha256::new);
+    let mut written = offset;
     loop {
-        let read = body.read(&mut buffer).map_err(|error| {
+        let read = body.read(buffer).map_err(|error| {
             OCRError::Io(io::Error::other(format!(
                 "read body for `{}`: {}",
                 file.path, error
@@ -757,60 +929,251 @@ fn download_attempt(
         if read == 0 {
             break;
         }
-        sha2::Digest::update(&mut hasher, &buffer[..read]);
-        handle.write_all(&buffer[..read]).map_err(|error| {
-            OCRError::Io(io::Error::new(
-                error.kind(),
-                format!("write `{}`: {}", guard.path().display(), error),
-            ))
-        })?;
         written += read as u64;
-    }
-    handle.sync_all().map_err(|error| {
-        OCRError::Io(io::Error::other(format!(
-            "sync `{}`: {}",
-            guard.path().display(),
-            error
-        )))
-    })?;
-    drop(handle);
-
-    if let Some(expected_size) = file.size
-        && written != expected_size
-    {
-        return Err(OCRError::config_error(format!(
-            "downloaded `{}` is {} bytes but the source lists {}",
-            file.path, written, expected_size
-        )));
-    }
-    if let Some(expected) = &file.sha256 {
-        let actual = encode_hex(&sha2::Digest::finalize(hasher));
-        if actual != *expected {
-            return Err(OCRError::config_error(format!(
-                "sha256 mismatch for `{}`: expected {expected}, got {actual}",
-                file.path
-            )));
+        if range.is_some_and(|(end, _)| written > end) {
+            drop(handle);
+            fs::remove_file(part)?;
+            return Err(io::Error::other(format!("oversized response for `{}`", file.path)).into());
         }
+        if let Some(hasher) = &mut hasher {
+            hasher.update(&buffer[..read]);
+        }
+        handle.write_all(&buffer[..read])?;
     }
-
-    fs::rename(guard.path(), target).map_err(|error| {
-        OCRError::Io(io::Error::new(
-            error.kind(),
-            format!(
-                "move `{}` -> `{}`: {}",
-                guard.path().display(),
-                target.display(),
-                error
-            ),
+    if let Some((end, _)) = range
+        && written < end
+    {
+        return Err(io::Error::other(format!(
+            "incomplete response for `{}` ({written}/{end} bytes)",
+            file.path
         ))
-    })?;
-    guard.disarm();
-    Ok(())
+        .into());
+    }
+    if range.is_none_or(|(end, total)| end == total) {
+        handle.sync_all()?;
+    }
+    Ok(hasher)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    const FULL: &str = "200 OK\r\nContent-Length: 6\r\n\r\nabcdef";
+    const TAIL: &str =
+        "206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\ndef";
+
+    fn shard(name: &str) -> SnapshotFile {
+        SnapshotFile {
+            path: name.into(),
+            size: Some(6),
+            sha256: Some(encode_hex(&Sha256::digest(b"abcdef"))),
+        }
+    }
+
+    // Each expected GET names its path, optional Range offset and raw response.
+    fn with_server(script: &[(&str, Option<u64>, &str)], test: impl FnOnce(&ureq::Agent, &str)) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let timeout = Duration::from_secs(5);
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .timeout_global(Some(timeout))
+            .build()
+            .new_agent();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                for &(path, offset, reply) in script {
+                    let start = Instant::now();
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                assert!(start.elapsed() < timeout, "missing GET {path}");
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(e) => panic!("{e}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(timeout)).unwrap();
+                    let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+                    assert_eq!(lines.next().unwrap(), format!("GET /{path} HTTP/1.1"));
+                    let range = lines.take_while(|line| !line.is_empty()).find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("range")
+                            .then(|| value.trim().to_owned())
+                    });
+                    assert_eq!(range, offset.map(|n| format!("bytes={n}-")));
+                    write!(stream, "HTTP/1.1 {reply}").unwrap();
+                }
+            });
+            test(&agent, &base);
+        });
+    }
+
+    #[test]
+    fn retry_reuses_verified_shards_and_publishes_only_the_listing() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("commit");
+        let staging = dir.with_extension("partial");
+        let files = [shard("sub/a"), shard("b")];
+        let mut script = vec![("sub/a", None, FULL)];
+        for _ in 0..DOWNLOAD_RETRIES {
+            script.push(("b", None, "503 Unavailable\r\nContent-Length: 0\r\n\r\n"));
+        }
+        script.push(("b", None, FULL));
+        with_server(&script, |agent, base| {
+            let run = || {
+                stage_snapshot(agent, "org/repo", &dir, &files, &[], |p| {
+                    format!("{base}/{p}")
+                })
+            };
+            assert!(run().is_err());
+            assert!(!dir.exists());
+            assert_eq!(fs::read(staging.join("sub/a")).unwrap(), b"abcdef");
+            fs::write(staging.join("sub/stale.part"), "unused").unwrap();
+            run().unwrap();
+        });
+        assert!(snapshot_ready(&dir, &["sub/a", "b"]));
+        assert!(!dir.join("sub/stale.part").exists());
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn completed_parts_are_verified_before_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("commit");
+        let staging = dir.with_extension("partial");
+        let files = [shard("complete"), shard("corrupt")];
+        fs::write(part_path(&staging, &files[0]), b"abcdef").unwrap();
+        fs::write(part_path(&staging, &files[1]), b"broken").unwrap();
+        // Only the same-length file whose hash fails should issue a GET.
+        with_server(&[("corrupt", None, FULL)], |agent, base| {
+            stage_snapshot(agent, "org/repo", &dir, &files, &[], |p| {
+                format!("{base}/{p}")
+            })
+            .unwrap();
+        });
+        for file in &files {
+            assert_eq!(fs::read(dir.join(&file.path)).unwrap(), b"abcdef");
+            assert!(!part_path(&staging, file).exists());
+        }
+    }
+
+    #[test]
+    fn interrupted_body_resumes_and_checks_the_entire_file() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("commit");
+        let files = [shard("weights")];
+        let part = part_path(&dir.with_extension("partial"), &files[0]);
+        // One interruption followed by more successful segments than DOWNLOAD_RETRIES.
+        let segments: Vec<_> = "bcdef".chars().zip(1..).map(|(byte, i)| {
+            format!("206 Partial Content\r\nContent-Range: bytes {i}-{i}/6\r\nContent-Length: 1\r\n\r\n{byte}")
+        }).collect();
+        let mut script = vec![("weights", None, "200 OK\r\nContent-Length: 6\r\n\r\na")];
+        script.extend(
+            segments
+                .iter()
+                .zip(1..)
+                .map(|(reply, i)| ("weights", Some(i), reply.as_str())),
+        );
+        with_server(&script, |agent, base| {
+            stage_snapshot(agent, "org/repo", &dir, &files, &[], |p| {
+                format!("{base}/{p}")
+            })
+            .unwrap();
+        });
+        assert_eq!(fs::read(dir.join("weights")).unwrap(), b"abcdef");
+        assert!(!part.exists());
+
+        // A body that stops before its advertised end still costs a retry.
+        let target = root.path().join("bad");
+        fs::write(&part, b"abc").unwrap();
+        let short =
+            "206 Partial Content\r\nContent-Range: bytes 3-4/6\r\nContent-Length: 1\r\n\r\nd";
+        with_server(&[("weights", Some(3), short)], |agent, base| {
+            let err =
+                download_attempt(agent, &format!("{base}/weights"), &files[0], &part, &target)
+                    .unwrap_err();
+            assert!(err.to_string().contains("incomplete response"), "{err}");
+        });
+        assert_eq!(fs::read(&part).unwrap(), b"abcd");
+        assert!(!target.exists());
+
+        // A successful range response cannot validate a corrupt prefix.
+        fs::write(&part, b"bad").unwrap();
+        with_server(&[("weights", Some(3), TAIL)], |agent, base| {
+            let err =
+                download_attempt(agent, &format!("{base}/weights"), &files[0], &part, &target)
+                    .unwrap_err();
+            assert!(err.to_string().contains("sha256 mismatch"), "{err}");
+        });
+        assert!(!target.exists() && !part.exists());
+    }
+
+    #[test]
+    fn ignored_or_invalid_range_restarts_without_appending() {
+        for reply in [
+            FULL,
+            "416 Range Not Satisfiable\r\nContent-Range: bytes */6\r\nContent-Length: 0\r\n\r\n",
+            "206 Partial Content\r\nContent-Range: bytes 2-5/6\r\nContent-Length: 4\r\n\r\ncdef",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("commit");
+            let files = [shard("weights")];
+            let part = part_path(&dir.with_extension("partial"), &files[0]);
+            fs::write(&part, b"abc").unwrap();
+            let mut script = vec![("weights", Some(3), reply)];
+            if reply != FULL {
+                script.push(("weights", None, FULL));
+            }
+            with_server(&script, |agent, base| {
+                stage_snapshot(agent, "org/repo", &dir, &files, &[], |p| {
+                    format!("{base}/{p}")
+                })
+                .unwrap();
+            });
+            assert_eq!(fs::read(dir.join("weights")).unwrap(), b"abcdef");
+            assert!(!part.exists());
+        }
+    }
+
+    #[test]
+    fn staging_rechecks_hash_size_and_missing_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("commit");
+        let staging = dir.with_extension("partial");
+        fs::create_dir(&staging).unwrap();
+        let mut files = ["corrupt", "short", "size-only", "unknown"].map(shard);
+        for file in &mut files[1..] {
+            file.sha256 = None;
+        }
+        files[3].size = None;
+        for file in &files {
+            fs::write(staging.join(&file.path), "oldold").unwrap();
+        }
+        fs::write(staging.join("short"), "old").unwrap();
+        let script = [
+            ("corrupt", None, FULL),
+            ("short", None, FULL),
+            ("unknown", None, FULL),
+        ];
+        with_server(&script, |agent, base| {
+            stage_snapshot(agent, "org/repo", &dir, &files, &[], |p| {
+                format!("{base}/{p}")
+            })
+            .unwrap();
+        });
+        for (path, _, _) in script {
+            assert_eq!(fs::read(dir.join(path)).unwrap(), b"abcdef");
+        }
+        assert_eq!(fs::read(dir.join("size-only")).unwrap(), b"oldold");
+    }
 
     #[test]
     fn inference_variants_extend_a_cached_commit_without_replacing_shared_weights() {

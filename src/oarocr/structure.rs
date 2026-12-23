@@ -1414,6 +1414,17 @@ impl OARStructure {
         self.predict_images(images).into_iter().collect()
     }
 
+    /// Analyzes owned document page images without copying page pixel buffers.
+    ///
+    /// This is [`predict_images_owned`](Self::predict_images_owned) returning the first error in
+    /// input order.
+    pub fn predict_owned(
+        &self,
+        images: Vec<image::RgbImage>,
+    ) -> Result<Vec<StructureResult>, OCRError> {
+        self.predict_images_owned(images).into_iter().collect()
+    }
+
     /// Loads an image file and analyzes it, recording the path in the result's `input_path`.
     pub fn predict_path(
         &self,
@@ -1430,7 +1441,7 @@ impl OARStructure {
     ) -> Result<StructureDetailedResult, OCRError> {
         let image_path = image_path.into();
         let image = crate::utils::load_image(&image_path)?;
-        let mut result = self.predict_image_detailed(&image)?;
+        let mut result = self.predict_image_owned_detailed(image)?;
         result.structure.input_path = std::sync::Arc::from(image_path.to_string_lossy().as_ref());
         Ok(result)
     }
@@ -1438,6 +1449,12 @@ impl OARStructure {
     /// Analyzes the structure of a single document image.
     pub fn predict_image(&self, image: &image::RgbImage) -> Result<StructureResult, OCRError> {
         self.predict_image_detailed(image)
+            .map(|result| result.structure)
+    }
+
+    /// Analyzes the structure of a single owned document image without copying its pixel buffer.
+    pub fn predict_image_owned(&self, image: image::RgbImage) -> Result<StructureResult, OCRError> {
+        self.predict_image_owned_detailed(image)
             .map(|result| result.structure)
     }
 
@@ -1449,12 +1466,34 @@ impl OARStructure {
     ) -> Result<StructureDetailedResult, OCRError> {
         match &self.inner {
             StructureKind::Detection(structure) => structure
-                .predict_images(std::slice::from_ref(image), false)
+                .predict_images_from_iter(std::iter::once(image.clone()), false)
                 .pop()
                 .expect("one result per input page"),
             StructureKind::TextLayout(structure) => {
                 structure
                     .predict_image(image)
+                    .map(|structure| StructureDetailedResult {
+                        structure,
+                        page_deformation: None,
+                    })
+            }
+        }
+    }
+
+    /// [`predict_image_owned`](Self::predict_image_owned), also returning the predicted
+    /// page deformation.
+    pub fn predict_image_owned_detailed(
+        &self,
+        image: image::RgbImage,
+    ) -> Result<StructureDetailedResult, OCRError> {
+        match &self.inner {
+            StructureKind::Detection(structure) => structure
+                .predict_images_from_iter(std::iter::once(image), false)
+                .pop()
+                .expect("one result per input page"),
+            StructureKind::TextLayout(structure) => {
+                structure
+                    .predict_image_owned(image)
                     .map(|structure| StructureDetailedResult {
                         structure,
                         page_deformation: None,
@@ -1484,6 +1523,18 @@ impl OARStructure {
             .collect()
     }
 
+    /// [`predict_images`](Self::predict_images) taking owned page images without copying pixel
+    /// buffers.
+    pub fn predict_images_owned(
+        &self,
+        images: Vec<image::RgbImage>,
+    ) -> Vec<Result<StructureResult, OCRError>> {
+        self.predict_images_owned_detailed(images)
+            .into_iter()
+            .map(|result| result.map(|result| result.structure))
+            .collect()
+    }
+
     /// [`predict_images`](Self::predict_images), also returning each page's
     /// predicted deformation.
     pub fn predict_images_detailed(
@@ -1491,12 +1542,37 @@ impl OARStructure {
         images: &[image::RgbImage],
     ) -> Vec<Result<StructureDetailedResult, OCRError>> {
         match &self.inner {
-            StructureKind::Detection(structure) => structure.predict_images(images, true),
+            StructureKind::Detection(structure) => {
+                structure.predict_images_from_iter(images.iter().cloned(), true)
+            }
             StructureKind::TextLayout(structure) => images
                 .iter()
                 .enumerate()
                 .map(|(index, image)| {
                     let mut structure = structure.predict_image(image)?;
+                    structure.index = index;
+                    Ok(StructureDetailedResult {
+                        structure,
+                        page_deformation: None,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// [`predict_images_owned`](Self::predict_images_owned), also returning each page's
+    /// predicted deformation.
+    pub fn predict_images_owned_detailed(
+        &self,
+        images: Vec<image::RgbImage>,
+    ) -> Vec<Result<StructureDetailedResult, OCRError>> {
+        match &self.inner {
+            StructureKind::Detection(structure) => structure.predict_images_from_iter(images, true),
+            StructureKind::TextLayout(structure) => images
+                .into_iter()
+                .enumerate()
+                .map(|(index, image)| {
+                    let mut structure = structure.predict_image_owned(image)?;
                     structure.index = index;
                     Ok(StructureDetailedResult {
                         structure,
@@ -1745,15 +1821,21 @@ impl DetectionStructure {
         let overlaps = |a: &BoundingBox, b: &BoundingBox| {
             super::stitching::overlap_bounds(a, b, OCR_LAYOUT_MIN_OVERLAP_PIXELS).is_some()
         };
-        // OCR lines matched to each layout box (PaddleX `block_to_ocr_map`).
-        let mut block_to_ocr: Vec<Vec<usize>> = layout_boxes
-            .iter()
-            .map(|layout_box| {
-                (0..original_len)
-                    .filter(|&i| overlaps(&text_regions[i].bounding_box, layout_box))
-                    .collect()
-            })
-            .collect();
+        // OCR lines matched to each layout box (PaddleX `block_to_ocr_map`) and the
+        // reverse map for initial lines. Loop mutations to `block_to_ocr` only touch the
+        // current `ocr_idx` or newly pushed indices (`>= original_len`), so
+        // `ocr_to_blocks[ocr_idx]` remains exact for every not-yet-processed original line
+        // (`ocr_idx < original_len`), and processed lines are never queried here again.
+        let mut block_to_ocr: Vec<Vec<usize>> = vec![Vec::new(); layout_boxes.len()];
+        let mut ocr_to_blocks: Vec<Vec<usize>> = vec![Vec::new(); original_len];
+        for (block_idx, layout_box) in layout_boxes.iter().enumerate() {
+            for (ocr_idx, region) in text_regions.iter().enumerate() {
+                if overlaps(&region.bounding_box, layout_box) {
+                    block_to_ocr[block_idx].push(ocr_idx);
+                    ocr_to_blocks[ocr_idx].push(block_idx);
+                }
+            }
+        }
 
         let suppress_duplicates = |regions: &mut [crate::oarocr::TextRegion],
                                    matches: &[Vec<usize>],
@@ -1786,16 +1868,14 @@ impl DetectionStructure {
             {
                 continue;
             }
-            let blocks: Vec<usize> = (0..layout_boxes.len())
-                .filter(|&b| block_to_ocr[b].contains(&ocr_idx))
-                .collect();
+            let blocks = &ocr_to_blocks[ocr_idx];
             if blocks.len() < 2 {
                 continue;
             }
             multi_layout_ocr_count += 1;
 
             let line_box = &text_regions[ocr_idx].bounding_box;
-            let candidates = Self::distinct_layout_crops(line_box, &layout_boxes, &blocks);
+            let candidates = Self::distinct_layout_crops(line_box, &layout_boxes, blocks);
             if let [(_, crop_box)] = candidates.as_slice()
                 && crop_box.iou(line_box) > OCR_DUPLICATE_OVERLAP
             {
@@ -2582,13 +2662,22 @@ impl DetectionStructure {
         );
     }
 
-    fn predict_images(
+    fn predict_images_from_iter<I>(
         &self,
-        images: &[image::RgbImage],
+        images: I,
         batched: bool,
-    ) -> Vec<Result<StructureDetailedResult, OCRError>> {
+    ) -> Vec<Result<StructureDetailedResult, OCRError>>
+    where
+        I: IntoIterator<Item = image::RgbImage>,
+        I::IntoIter: ExactSizeIterator,
+    {
         use crate::domain::structure::FormulaResult;
         use crate::utils::BBoxCrop;
+
+        let images = images.into_iter();
+        if images.len() == 0 {
+            return Vec::new();
+        }
 
         let image_batch_size = self
             .pipeline
@@ -2600,10 +2689,6 @@ impl DetectionStructure {
             })
             .max(1);
 
-        if images.is_empty() {
-            return Vec::new();
-        }
-
         let t_total = Instant::now();
 
         // Phase 1: Preprocess every page, then run layout/region detection in
@@ -2611,11 +2696,8 @@ impl DetectionStructure {
         // a batched layout call fails.
         // Pages that fail preparation are recorded as Err and skipped in later phases.
         let t_preprocess = Instant::now();
-        // Each result keeps its page image, so the borrowed input is copied once here.
-        let mut prepared_pages: Vec<Result<PreparedPage, OCRError>> = images
-            .iter()
-            .map(|image| self.preprocess_page(image.clone()))
-            .collect();
+        let mut prepared_pages: Vec<Result<PreparedPage, OCRError>> =
+            images.map(|image| self.preprocess_page(image)).collect();
         let preprocess_ms = t_preprocess.elapsed().as_secs_f64() * 1000.0;
 
         let batch_pages: Vec<(usize, std::sync::Arc<image::RgbImage>)> = prepared_pages
@@ -2964,6 +3046,27 @@ mod tests {
             ];
             let texts = refine(&mut regions, &layout, &[]);
             assert_eq!(texts, ["line"]);
+            assert!(regions[1].text.is_none());
+        }
+
+        #[test]
+        fn reverse_index_preserves_multi_line_splitting_and_suppression() {
+            // Line 0 splits across 3 columns (mutating `block_to_ocr` and appending regions),
+            // line 1 is covered and suppressed by line 0's middle crop, line 2 spans 2 columns
+            // after those mutations, and line 3 lies in a single column and stays untouched.
+            let mut regions = vec![
+                line(10.0, 10.0, 290.0, 30.0, "a b c"),
+                line(120.0, 12.0, 180.0, 28.0, "stale b"),
+                line(110.0, 40.0, 290.0, 60.0, "d e"),
+                line(10.0, 70.0, 80.0, 90.0, "solo"),
+            ];
+            let layout = [
+                text_box(0.0, 0.0, 100.0, 95.0),
+                text_box(100.0, 0.0, 200.0, 95.0),
+                text_box(200.0, 0.0, 300.0, 95.0),
+            ];
+            let texts = refine(&mut regions, &layout, &["a", "b", "c", "d", "e"]);
+            assert_eq!(texts, ["a", "d", "solo", "b", "c", "e"]);
             assert!(regions[1].text.is_none());
         }
 

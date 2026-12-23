@@ -181,7 +181,7 @@ fn run(cli: Cli) -> Result<()> {
                      first_index: usize|
                      -> Result<Vec<Document>> {
                         model
-                            .predict_with_rows(&images)?
+                            .predict_owned_with_rows(images)?
                             .into_iter()
                             .zip(pages.iter().map(|(input, number)| (&**input, *number)))
                             .enumerate()
@@ -203,7 +203,7 @@ fn run(cli: Cli) -> Result<()> {
                 false,
                 |images, pages, first_index| {
                     model
-                        .predict_with_rows(&images)?
+                        .predict_owned_with_rows(images)?
                         .into_iter()
                         .zip(pages)
                         .enumerate()
@@ -238,7 +238,7 @@ fn run(cli: Cli) -> Result<()> {
                           first_index: usize|
                           -> Result<Vec<Document>> {
                         model
-                            .predict_images(&images)
+                            .predict_images_owned(images)
                             .into_iter()
                             .zip(pages.iter().map(|(input, number)| (&**input, *number)))
                             .enumerate()
@@ -270,7 +270,7 @@ fn run(cli: Cli) -> Result<()> {
                 false,
                 |images, pages, first_index| {
                     model
-                        .predict_images(&images)
+                        .predict_images_owned(images)
                         .into_iter()
                         .zip(pages)
                         .enumerate()
