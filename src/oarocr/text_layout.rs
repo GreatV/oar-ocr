@@ -47,6 +47,22 @@ impl TextLayoutStructure {
             .predict(std::slice::from_ref(image))?
             .pop()
             .ok_or_else(|| OCRError::invalid_input("OCR returned no page"))?;
+        self.predict_page(page)
+    }
+
+    pub(super) fn predict_image_owned(
+        &self,
+        image: image::RgbImage,
+    ) -> Result<StructureResult, OCRError> {
+        let page = self
+            .ocr
+            .predict_owned(vec![image])?
+            .pop()
+            .ok_or_else(|| OCRError::invalid_input("OCR returned no page"))?;
+        self.predict_page(page)
+    }
+
+    fn predict_page(&self, page: crate::oarocr::OAROCRResult) -> Result<StructureResult, OCRError> {
         let lines: Vec<LayoutUnit> = page
             .text_regions
             .iter()

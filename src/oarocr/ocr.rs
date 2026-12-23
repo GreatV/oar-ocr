@@ -1119,15 +1119,50 @@ impl OAROCR {
             .collect())
     }
 
+    /// Predicts text from owned images without copying page pixel buffers.
+    ///
+    /// This is equivalent to [`predict`](Self::predict), moving each image directly into the
+    /// returned result's shared page buffer.
+    pub fn predict_owned(
+        &self,
+        images: Vec<image::RgbImage>,
+    ) -> Result<Vec<crate::oarocr::OAROCRResult>, OCRError> {
+        Ok(self
+            .predict_owned_with_rows(images)?
+            .into_iter()
+            .map(|prediction| prediction.page)
+            .collect())
+    }
+
     /// Return each page with its region-aligned row IDs for joining same-row text with spaces and rows with newlines.
     pub fn predict_with_rows(
         &self,
         images: &[image::RgbImage],
     ) -> Result<Vec<crate::oarocr::OAROCRPageWithRows>, OCRError> {
-        use crate::oarocr::preprocess::DocumentPreprocessor;
-        use std::sync::Arc;
+        // Each result keeps its page image, so borrowed inputs are copied once lazily per page.
+        self.predict_shared_with_rows(images.iter().map(|image| Arc::new(image.clone())))
+    }
 
-        if images.is_empty() {
+    /// [`predict_with_rows`](Self::predict_with_rows) taking owned page images without copying pixel buffers.
+    pub fn predict_owned_with_rows(
+        &self,
+        images: Vec<image::RgbImage>,
+    ) -> Result<Vec<crate::oarocr::OAROCRPageWithRows>, OCRError> {
+        self.predict_shared_with_rows(images.into_iter().map(Arc::new))
+    }
+
+    fn predict_shared_with_rows<I>(
+        &self,
+        images: I,
+    ) -> Result<Vec<crate::oarocr::OAROCRPageWithRows>, OCRError>
+    where
+        I: IntoIterator<Item = Arc<image::RgbImage>>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        use crate::oarocr::preprocess::DocumentPreprocessor;
+
+        let images = images.into_iter();
+        if images.len() == 0 {
             return Err(OCRError::validation_error(
                 "OCR Pipeline",
                 "images",
@@ -1146,9 +1181,7 @@ impl OAROCR {
             crate::oarocr::preprocess::PreprocessResult,
         )> = Vec::with_capacity(images.len());
 
-        // Each result keeps its page image, so the borrowed input is copied once here.
-        for image in images {
-            let input_img_arc = Arc::new(image.clone());
+        for input_img_arc in images {
             let preprocess = preprocessor.preprocess(Arc::clone(&input_img_arc))?;
             prepared.push((input_img_arc, preprocess));
         }
@@ -1798,5 +1831,100 @@ mod tests {
         assert!((boxes[1].x_max() - 60.0).abs() < 1e-5);
         assert!((boxes[2].x_min() - 60.0).abs() < 1e-5);
         assert!((boxes[2].x_max() - 100.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn predict_owned_reuses_input_buffers_and_matches_borrowed() {
+        use crate::oarocr::LineDetection;
+        use crate::processors::Point;
+
+        struct MockDetector;
+        impl TextLineDetector for MockDetector {
+            fn detect_lines(
+                &self,
+                image: &image::RgbImage,
+            ) -> Result<Vec<LineDetection>, OCRError> {
+                let w = image.width() as f32;
+                let h = image.height() as f32;
+                let quad = [
+                    Point::new(2.0, 2.0),
+                    Point::new(w - 2.0, 2.0),
+                    Point::new(w - 2.0, h - 2.0),
+                    Point::new(2.0, h - 2.0),
+                ];
+                let poly = BoundingBox::new(quad.to_vec());
+                Ok(vec![LineDetection::new(poly, quad, 0.95)])
+            }
+
+            fn crop_line(
+                &self,
+                image: &image::RgbImage,
+                _: [Point; 4],
+            ) -> Result<Option<image::RgbImage>, OCRError> {
+                Ok(Some(image::RgbImage::new(
+                    image.width().saturating_sub(4).max(1),
+                    image.height().saturating_sub(4).max(1),
+                )))
+            }
+        }
+
+        struct MockRecognizer;
+        impl TextLineRecognizer for MockRecognizer {
+            fn recognize_lines(
+                &self,
+                crops: &[&image::RgbImage],
+                _: usize,
+            ) -> Result<Vec<(String, f32)>, OCRError> {
+                Ok(crops
+                    .iter()
+                    .map(|crop| (format!("{}x{}", crop.width(), crop.height()), 0.9))
+                    .collect())
+            }
+        }
+
+        let ocr = OAROCR {
+            rec_score_threshold: 0.0,
+            stages: PageStages::default(),
+            pipeline: OCRPipeline {
+                rectification_adapter: None,
+                document_orientation_adapter: None,
+                text_detection_adapter: Backend::External(Box::new(MockDetector)),
+                text_line_orientation_adapter: None,
+                text_recognition_adapter: Backend::External(Box::new(MockRecognizer)),
+                secondary_recognizer: None,
+                scripts: None,
+                thai_nine: None,
+            },
+            text_type: None,
+            return_word_box: false,
+            image_batch_size: Some(2),
+            region_batch_size: Some(4),
+        };
+
+        let img1 = image::RgbImage::from_pixel(40, 20, image::Rgb([10, 20, 30]));
+        let img2 = image::RgbImage::from_pixel(60, 24, image::Rgb([40, 50, 60]));
+        let borrowed = ocr
+            .predict_with_rows(&[img1.clone(), img2.clone()])
+            .unwrap();
+
+        let ptr1 = img1.as_raw().as_ptr();
+        let ptr2 = img2.as_raw().as_ptr();
+        let owned = ocr.predict_owned_with_rows(vec![img1, img2]).unwrap();
+
+        assert_eq!(owned.len(), borrowed.len());
+        assert_eq!(owned[0].page.input_img.as_raw().as_ptr(), ptr1);
+        assert_eq!(owned[1].page.input_img.as_raw().as_ptr(), ptr2);
+        for (a, b) in owned.iter().zip(&borrowed) {
+            assert_eq!(a.row_ids, b.row_ids);
+            assert_eq!(a.page.text_regions.len(), b.page.text_regions.len());
+            assert_eq!(
+                a.page.text_regions[0].text.as_deref(),
+                b.page.text_regions[0].text.as_deref()
+            );
+        }
+
+        let empty_borrowed = ocr.predict(&[]).unwrap_err();
+        let empty_owned = ocr.predict_owned(Vec::new()).unwrap_err();
+        assert_eq!(empty_owned.to_string(), empty_borrowed.to_string());
     }
 }
