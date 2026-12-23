@@ -1,5 +1,5 @@
-# One case per model architecture. Run from the repository root with
-# --features cuda,nvml; add cases to compare checkpoints of the same family.
+# Run from the repository root with --features cuda,nvml.
+# The original classic cases keep their builder defaults for historical comparisons.
 [inputs]
 image_dirs = ["benchmark-inputs"]
 
@@ -146,3 +146,59 @@ model = "Yesianrohn/OpenOCRv2"
 model_path = "models/Yesianrohn/OpenOCRv2"
 [cases.options]
 recognizer = "ar"
+
+# CLI detection presets with explicit model sources.
+[[cases]]
+name = "ocr-ppv6-tiny"
+kind = "ocr"
+preset = "pp-ocrv6"
+[cases.models]
+detector = "pp-ocrv6_tiny_det.onnx"
+recognizer = "pp-ocrv6_tiny_rec.onnx"
+dictionary = "ppocrv6_tiny_dict.txt"
+
+[[cases]]
+name = "ocr-ppv6-small"
+kind = "ocr"
+preset = "pp-ocrv6"
+[cases.models]
+detector = "pp-ocrv6_small_det.onnx"
+recognizer = "pp-ocrv6_small_rec.onnx"
+dictionary = "ppocrv6_dict.txt"
+
+[[cases]]
+name = "ocr-ppv6-medium"
+kind = "ocr"
+preset = "pp-ocrv6"
+[cases.models]
+detector = "pp-ocrv6_medium_det.onnx"
+recognizer = "pp-ocrv6_medium_rec.onnx"
+dictionary = "ppocrv6_dict.txt"
+
+[[cases]]
+name = "structure-ppv3"
+kind = "structure"
+preset = "pp-structurev3"
+[cases.models]
+layout = "pp-doclayoutv4.onnx"
+layout_name = "PP-DocLayoutV4"
+detector = "pp-ocrv6_tiny_det.onnx"
+recognizer = "pp-ocrv6_tiny_rec.onnx"
+dictionary = "ppocrv6_tiny_dict.txt"
+table_dictionary = "table_structure_dict_ch.txt"
+table_classifier = "pp-lcnet_x1_0_table_cls.onnx"
+wired_table_structure = "slanext_wired.onnx"
+wireless_table_structure = "slanet_plus.onnx"
+
+[[cases]]
+name = "vl-paddleocr-vl-1.8"
+kind = "vl"
+model = "PaddlePaddle/PaddleOCR-VL-1.8"
+model_path = "models/PaddlePaddle/PaddleOCR-VL-1.8"
+layout_path = "models/PaddlePaddle/PP-DocLayoutV4_safetensors"
+
+[[cases]]
+name = "vl-granite-docling"
+kind = "vl"
+model = "ibm-granite/granite-docling-v2-2b"
+model_path = "models/ibm-granite/granite-docling-v2-2b"

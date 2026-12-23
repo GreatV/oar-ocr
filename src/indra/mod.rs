@@ -1221,7 +1221,8 @@ impl Engine {
             return Ok(page);
         }
         let mut geo_boxes: Vec<[f32; 4]> = boxes.iter().map(|&b| geo(b)).collect();
-        let mut layout = self.layout(&geo_boxes, &texts, gray, &boxes)?;
+        let decode_order = !vertical;
+        let mut layout = self.layout(&geo_boxes, &texts, gray, &boxes, decode_order)?;
         // Some accepted math readings no longer pass the gate inside a table.
         let mut restored = false;
         for (line, row) in lines
@@ -1237,7 +1238,8 @@ impl Engine {
         }
         if restored {
             texts = lines.iter().map(|l| l.order_text(page_rtl)).collect();
-            layout = self.layout(&geo_boxes, &texts, gray, &boxes)?;
+            drop(layout);
+            layout = self.layout(&geo_boxes, &texts, gray, &boxes, decode_order)?;
         }
         let n = boxes.len();
         let blocks = if vertical {
@@ -1282,7 +1284,8 @@ impl Engine {
                         (boxes, lines) = (nb, nl);
                         texts = lines.iter().map(|l| l.order_text(page_rtl)).collect();
                         geo_boxes = boxes.iter().map(|&b| geo(b)).collect();
-                        layout = self.layout(&geo_boxes, &texts, gray, &boxes)?;
+                        drop(layout);
+                        layout = self.layout(&geo_boxes, &texts, gray, &boxes, true)?;
                     }
                 }
             }
@@ -1401,12 +1404,17 @@ impl Engine {
     /// Runs the order model on line boxes (two or more) and decodes the
     /// reading order: blocks from the same-block head, lines inside a block
     /// by geometry, blocks by the order head.
+    ///
+    /// When `decode_order` is false (vertical pages whose block order comes
+    /// from XY-cut), skips copying the unused `a`/`same`/`tab` heads and running
+    /// `decode_blocks_order`, while still returning `cls`.
     fn layout(
         &self,
         boxes: &[[f32; 4]],
         texts: &[String],
         gray: &GrayImage,
         img_boxes: &[[f32; 4]],
+        decode_order: bool,
     ) -> Result<Layout, OCRError> {
         let n = boxes.len();
         let feats = order::line_features(boxes, gray.dimensions(), texts);
@@ -1426,29 +1434,52 @@ impl Engine {
                 "has_img"=>Tensor::from_array(([1,n],vec![1f32;n])).map_err(input_error)?,
             ]);
         }
-        let (a, cls, same, tab) = run(&self.order, inputs, |o| {
-            let (_, a) = o["a"].try_extract_tensor::<f32>()?;
-            let (_, cls) = o["cls"].try_extract_tensor::<f32>()?;
-            let (_, same) = o["same"].try_extract_tensor::<f32>()?;
-            let tab = match o.get("tab") {
-                Some(tab) if self.table_heads => Some(tab.try_extract_tensor::<f32>()?.1.to_vec()),
-                _ => None,
+        let (a_val, cls_val, same_val, tab_val) = run(&self.order, inputs, |mut o| {
+            let [cls] = outputs(&mut o, ["cls"])?;
+            let (a, same, tab) = if decode_order {
+                let [a, same] = outputs(&mut o, ["a", "same"])?;
+                let tab = if self.table_heads {
+                    o.remove("tab")
+                } else {
+                    None
+                };
+                (Some(a), Some(same), tab)
+            } else {
+                (None, None, None)
             };
-            if a.len() != n * n
-                || same.len() != n * n
-                || cls.len() != n * order::BLOCK_CLASSES.len()
-                || tab.as_ref().is_some_and(|t| t.len() != 3 * n * n)
-            {
-                return Err(ort::Error::new("Inconsistent Indra order output shapes"));
-            }
-            Ok((a.to_vec(), cls.to_vec(), same.to_vec(), tab))
+            Ok((a, cls, same, tab))
         })?;
-        let order = order::decode_blocks_order(
-            &order::Square { n, data: &a },
-            &order::Square { n, data: &same },
-            boxes,
-            &cls,
-        );
+        let extract = |v: ort::value::DynValue| -> Result<Vec<f32>, OCRError> {
+            v.try_extract_tensor::<f32>()
+                .map(|(_, data)| data.to_vec())
+                .map_err(|e| {
+                    OCRError::inference_error(self.order.model_name(), "reading outputs", e)
+                })
+        };
+        let cls = extract(cls_val)?;
+        let a = a_val.map(extract).transpose()?;
+        let same = same_val.map(extract).transpose()?.unwrap_or_default();
+        let tab = tab_val.map(extract).transpose()?;
+        if a.as_ref().is_some_and(|v| v.len() != n * n)
+            || (decode_order && same.len() != n * n)
+            || cls.len() != n * order::BLOCK_CLASSES.len()
+            || tab.as_ref().is_some_and(|t| t.len() != 3 * n * n)
+        {
+            return Err(OCRError::inference_error(
+                self.order.model_name(),
+                "reading outputs",
+                ort::Error::new("Inconsistent Indra order output shapes"),
+            ));
+        }
+        let order = match a {
+            Some(ref a) => order::decode_blocks_order(
+                &order::Square { n, data: a },
+                &order::Square { n, data: &same },
+                boxes,
+                &cls,
+            ),
+            None => Vec::new(),
+        };
         Ok(Layout {
             order,
             cls,

@@ -10,6 +10,14 @@ pub(crate) enum Kind {
     Vl,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Preset {
+    #[serde(rename = "pp-ocrv6")]
+    PpOcrV6,
+    #[serde(rename = "pp-structurev3")]
+    PpStructureV3,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Inputs {
@@ -99,6 +107,8 @@ impl Default for Defaults {
 struct RawCase {
     name: String,
     kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preset: Option<Preset>,
     device: Option<String>,
     warmup: Option<usize>,
     repetitions: Option<usize>,
@@ -116,6 +126,8 @@ struct RawCase {
 pub(crate) struct Case {
     pub(crate) name: String,
     pub(crate) kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preset: Option<Preset>,
     pub(crate) device: String,
     pub(crate) warmup: usize,
     pub(crate) repetitions: usize,
@@ -181,6 +193,7 @@ impl Manifest {
                 )?,
                 name: row.name,
                 kind: row.kind,
+                preset: row.preset,
                 warmup: row.warmup.unwrap_or(raw.defaults.warmup),
                 repetitions: row.repetitions.unwrap_or(raw.defaults.repetitions),
                 model: row.model,
@@ -208,6 +221,17 @@ impl Manifest {
 impl Case {
     fn validate(&self) -> Result<()> {
         let name = &self.name;
+        match self.preset {
+            Some(Preset::PpOcrV6) => ensure!(
+                self.kind == Kind::Ocr,
+                "{name}: preset 'pp-ocrv6' requires kind 'ocr'"
+            ),
+            Some(Preset::PpStructureV3) => ensure!(
+                self.kind == Kind::Structure,
+                "{name}: preset 'pp-structurev3' requires kind 'structure'"
+            ),
+            None => {}
+        }
         ensure!(
             self.options.gpu_memory_budget != Some(0),
             "{name}: gpu_memory_budget must be positive"
@@ -363,9 +387,84 @@ mod tests {
     }
 
     #[test]
+    fn rejects_presets_for_other_kinds() {
+        for (preset, kind) in [
+            ("pp-ocrv6", "structure"),
+            ("pp-structurev3", "ocr"),
+            ("pp-ocrv6", "vl"),
+            ("pp-structurev3", "vl"),
+        ] {
+            let text = SAMPLE.replace("kind='ocr'", &format!("kind='{kind}'\npreset='{preset}'"));
+            let Err(err) = Manifest::parse(&text, None, None) else {
+                panic!("accepted {preset} for {kind}");
+            };
+            assert!(
+                err.to_string()
+                    .contains(&format!("preset '{preset}' requires kind")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_reports_compare_until_the_preset_changes() {
+        use crate::{compare::compare, result::RunResult};
+        let legacy: RunResult = serde_json::from_value(serde_json::json!({
+            "timestamp_unix_ms": 0,
+            "environment": {"features": [], "release_build": true, "overrides": {}},
+            "cases": [{
+                "case": {
+                    "name": "tiny", "kind": "ocr", "device": "cpu", "warmup": 2, "repetitions": 3,
+                    "models": {"detector": "det.onnx", "recognizer": "rec.onnx", "dictionary": "dict.txt"},
+                    "options": {"batch_size": 1, "cpu_threads": 2}
+                },
+                "measurement": {
+                    "device": "cpu", "pages": ["page.png"], "load_ms": 1.0,
+                    "latency_ms": {"mean": 1.0, "p50": 1.0, "p95": 1.0}, "pages_per_second": 1000.0
+                }
+            }]
+        })).unwrap();
+        let mut current = legacy.clone();
+        current.cases[0].case = Manifest::parse(SAMPLE, None, None).unwrap().cases.remove(0);
+        assert!(
+            serde_json::to_value(&current.cases[0].case)
+                .unwrap()
+                .get("preset")
+                .is_none()
+        );
+        assert!(!compare(&legacy, &current, 0.0).unwrap().failed);
+
+        current.cases[0].case.preset = Some(Preset::PpOcrV6);
+        assert_eq!(
+            serde_json::to_value(&current.cases[0].case).unwrap()["preset"],
+            "pp-ocrv6"
+        );
+        let comparison = compare(&legacy, &current, 0.0).unwrap();
+        assert!(comparison.failed && comparison.markdown.contains("CONFIGURATION DIFFERS"));
+    }
+
+    #[test]
     fn default_manifest_is_valid() {
         let manifest =
             Manifest::parse(include_str!("../manifests/default.toml"), None, None).unwrap();
-        assert!(manifest.cases.iter().any(|c| c.kind == Kind::Vl));
+        let case = |name: &str| manifest.cases.iter().find(|c| c.name == name).unwrap();
+        for size in ["tiny", "small", "medium"] {
+            let old = case(&format!("ocr-{size}"));
+            let new = case(&format!("ocr-ppv6-{size}"));
+            assert_eq!(old.preset, None);
+            assert_eq!(new.preset, Some(Preset::PpOcrV6));
+            assert_eq!(old.models, new.models);
+        }
+        assert_eq!(case("structure-v3").preset, None);
+        assert_eq!(case("structure-ppv3").preset, Some(Preset::PpStructureV3));
+        for c in manifest.cases.iter().filter(|c| c.kind == Kind::Vl) {
+            let id = c.model.as_deref().unwrap();
+            assert_eq!(
+                id.parse::<oar_ocr_vl::AnyPageParserModel>()
+                    .unwrap()
+                    .as_str(),
+                id
+            );
+        }
     }
 }

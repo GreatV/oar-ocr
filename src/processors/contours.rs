@@ -16,8 +16,13 @@ pub(crate) struct Contour {
 
 /// Return borders in scan order, keeping repeated points on thin strokes.
 pub(crate) fn find_contours(mask: &GrayImage) -> Vec<Contour> {
+    find_contours_limited(mask, usize::MAX)
+}
+
+/// Return up to `limit` borders in scan order, stopping once the cap is reached.
+pub(crate) fn find_contours_limited(mask: &GrayImage, limit: usize) -> Vec<Contour> {
     let (width, height) = mask.dimensions();
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || limit == 0 {
         return Vec::new();
     }
     let width = width as usize;
@@ -48,7 +53,7 @@ pub(crate) fn find_contours(mask: &GrayImage) -> Vec<Contour> {
         pitch - 1,
     ];
     let mut contours: Vec<Contour> = Vec::new();
-    for y in 0..height as usize {
+    'scan: for y in 0..height as usize {
         let mut enclosing = 1;
         for x in 0..width {
             let start = (y + 1) * stride + x + 1;
@@ -84,6 +89,9 @@ pub(crate) fn find_contours(mask: &GrayImage) -> Vec<Contour> {
                     border_type,
                     parent,
                 });
+                if contours.len() >= limit {
+                    break 'scan;
+                }
             }
             if labels[start] != 1 {
                 enclosing = labels[start].unsigned_abs() as usize;
@@ -213,5 +221,44 @@ mod tests {
                 (Hole, Some(2), [3, 4], 4)
             ]
         );
+    }
+
+    #[test]
+    fn limited_contours_match_exact_prefix_of_full_scan() {
+        let nested = mask(&[
+            "000000000",
+            "011111110",
+            "010000010",
+            "010111010",
+            "010101010",
+            "010111010",
+            "010000010",
+            "011111110",
+            "000000000",
+        ]);
+        let checkerboard = GrayImage::from_fn(21, 21, |x, y| {
+            Luma([
+                if x > 0 && x < 20 && y > 0 && y < 20 && (x % 2 == 1) && (y % 2 == 1) {
+                    255
+                } else {
+                    0
+                },
+            ])
+        });
+        let mixed_edge = mask(&["1100000", "1101110", "0001010", "0101110", "0000000"]);
+
+        for img in [&nested, &checkerboard, &mixed_edge] {
+            let full = find_contours(img);
+            for limit in [0, 1, 2, 3, 5, full.len(), full.len() + 5] {
+                let limited = find_contours_limited(img, limit);
+                let expected_len = full.len().min(limit);
+                assert_eq!(limited.len(), expected_len);
+                for (a, b) in limited.iter().zip(&full[..expected_len]) {
+                    assert_eq!(a.border_type, b.border_type);
+                    assert_eq!(a.parent, b.parent);
+                    assert_eq!(a.points, b.points);
+                }
+            }
+        }
     }
 }

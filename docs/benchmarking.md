@@ -11,7 +11,7 @@ cargo run --release -p oar-ocr-bench --features cuda,nvml --bin oar-bench -- \
   run --output benchmark-results/base.json
 ```
 
-- `--manifest` selects the case list (default [`oar-ocr-bench/manifests/default.toml`](../oar-ocr-bench/manifests/default.toml), one case per model architecture on `cuda:0`).
+- `--manifest` selects the case list. The [default manifest](../oar-ocr-bench/manifests/default.toml) runs classic and VL cases on `cuda:0`.
 - `--case <NAME>` (repeatable) runs a subset; `--device auto|cpu|cuda:N|metal` overrides every case's device.
 - Classic model names are auto-download registry names; VL checkpoints are local directories under `models/<org>/<name>`. Download them beforehand so loading time does not include network transfers.
 
@@ -38,13 +38,21 @@ cpu_threads = 4          # ORT intra-op threads and the Rayon pool
 # gpu_memory_budget = 4294967296  # classic GPU tuning hint in bytes
 
 [[cases]]
-name = "ocr-tiny"
+name = "ocr-ppv6-tiny"
 kind = "ocr"              # ocr | structure | vl
+preset = "pp-ocrv6"
 [cases.models]
 detector = "pp-ocrv6_tiny_det.onnx"
 recognizer = "pp-ocrv6_tiny_rec.onnx"
 dictionary = "ppocrv6_tiny_dict.txt"
 ```
+
+Set `preset` directly under `[[cases]]` to match the CLI's text detection settings. The case still supplies the model files, thread count and batch options. Both presets use a pixel threshold of 0.3, a box threshold of 0.6, an unclip ratio of 1.5, up to 3000 candidates and a maximum side length of 4000 pixels.
+
+- `preset = "pp-ocrv6"` requires `kind = "ocr"` and uses a minimum short side of 64 pixels, matching `oar ocr` with the built-in PP-OCRv6 models. Select `ocr-ppv6-tiny`, `ocr-ppv6-small` or `ocr-ppv6-medium` for the corresponding size.
+- `preset = "pp-structurev3"` requires `kind = "structure"` and uses a minimum short side of 736 pixels when OCR is enabled. The `structure-ppv3` case pairs this with PP-DocLayoutV4 and the default `oar structure` table models.
+
+Omitting `preset` preserves the original builder defaults. For example, `ocr-tiny` limits the long side to 960 pixels even though it uses the same weights as `ocr-ppv6-tiny`. Historical reports without this field still load. A preset change under the same case name produces `CONFIGURATION DIFFERS`. When comparing with older runs, use repeated `--case` flags to run the same set of cases.
 
 Cases may override `device`, `warmup`, `repetitions`, and `[cases.options]`. `structure` cases take a `layout` model (with `layout_name` such as `PP-DocLayoutV3`), optional OCR models, and optional table models. `vl` cases require `model`, the checkpoint's Hugging Face repo ID (for example `PaddlePaddle/PaddleOCR-VL-1.5` or `SoMarkAI/OXR-1.0`), plus the local `model_path`; layout-composed models such as PaddleOCR-VL, GLM-OCR, TeleOCR, and OXR also need a PP-DocLayout `layout_path`. The ID never comes from the directory: most models are fine-tunes whose configs match their public base models, so the ID says what the directory holds.
 

@@ -1,4 +1,4 @@
-use crate::processors::contours::{BorderType, Contour, find_contours};
+use crate::processors::contours::{BorderType, Contour, find_contours_limited};
 use crate::processors::types::ScoreMode;
 use crate::processors::{BoundingBox, MinAreaRect, Point};
 use clipper2_rust::{
@@ -29,12 +29,12 @@ impl DBPostProcess {
         let dest_w_f = dest_width as f32;
         let dest_h_f = dest_height as f32;
 
-        let contours = find_contours(bitmap);
         let max_candidates = self.max_candidates;
-        let mut boxes: Vec<BoundingBox> = Vec::with_capacity(contours.len().min(max_candidates));
+        let contours = find_contours_limited(bitmap, max_candidates);
+        let mut boxes: Vec<BoundingBox> = Vec::with_capacity(contours.len());
         let mut scores: Vec<f32> = Vec::with_capacity(boxes.capacity());
 
-        for contour in contours.into_iter().take(max_candidates) {
+        for contour in contours {
             if contour.points.len() < 4 {
                 continue;
             }
@@ -97,12 +97,12 @@ impl DBPostProcess {
         let dest_w_f = dest_width as f32;
         let dest_h_f = dest_height as f32;
 
-        let contours = find_contours(bitmap);
         let max_candidates = self.max_candidates;
-        let mut boxes: Vec<BoundingBox> = Vec::with_capacity(contours.len().min(max_candidates));
+        let contours = find_contours_limited(bitmap, max_candidates);
+        let mut boxes: Vec<BoundingBox> = Vec::with_capacity(contours.len());
         let mut scores: Vec<f32> = Vec::with_capacity(boxes.capacity());
 
-        for contour in contours.into_iter().take(max_candidates) {
+        for contour in contours {
             let Some((mini_box_points, min_side)) = self.get_mini_boxes_from_contour(&contour)
             else {
                 continue;
