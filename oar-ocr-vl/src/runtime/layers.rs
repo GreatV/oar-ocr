@@ -1,7 +1,7 @@
 //! Shared decoder projections, feed-forward blocks and convolutional layers.
 
 use crate::Quantization;
-use candle_core::{D, DType, Result, Tensor};
+use candle_core::{D, DType, Device, DeviceLocation, Result, Tensor};
 use candle_nn::{BatchNorm, Conv2d, Conv2dConfig, Linear, Module, ModuleT, VarBuilder};
 
 /// Add a bias along the last dimension of a projection.
@@ -61,6 +61,17 @@ impl LinearLayer {
             && matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
     }
 
+    fn stage_on_cpu(
+        input: usize,
+        dtype: DType,
+        quant: Quantization,
+        target: DeviceLocation,
+    ) -> bool {
+        matches!(target, DeviceLocation::Cuda { .. })
+            && quant != Quantization::None
+            && Self::supports_weight(input, dtype)
+    }
+
     pub(crate) fn from_linear(linear: Linear, quant: Quantization) -> Result<Self> {
         if quant == Quantization::None {
             return Ok(Self::Dense(linear));
@@ -82,7 +93,23 @@ impl LinearLayer {
                 super::metal::quantized::MetalQuantizedLinear::new(linear, quant)?,
             ));
         }
+        // Existing projections (e.g. a tied output head) may already be on
+        // CUDA. Transfer at model precision before widening to F32 on CPU.
+        let target = weight.device().clone();
+        let cpu_weight = weight.to_device(&Device::Cpu)?;
+        let bias = linear.bias().cloned();
+        drop(linear);
+        Self::quantize_onto(cpu_weight, bias, quant, &target)
+    }
+
+    fn quantize_onto(
+        cpu_weight: Tensor,
+        bias: Option<Tensor>,
+        quant: Quantization,
+        target: &Device,
+    ) -> Result<Self> {
         use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
+        let (out_features, in_features) = cpu_weight.dims2()?;
         let dtype = match quant {
             Quantization::Q8 => GgmlDType::Q8_0,
             Quantization::Q4 if in_features.is_multiple_of(256) => GgmlDType::Q4K,
@@ -91,18 +118,59 @@ impl LinearLayer {
         };
         // QTensor quantizes the entire underlying storage. Materialize even a
         // contiguous F32 prefix view, whose backing buffer can have extra rows.
-        let weight = if weight.dtype() == DType::F32 {
-            weight.force_contiguous()?
+        let weight = if cpu_weight.dtype() == DType::F32 {
+            cpu_weight.force_contiguous()?
         } else {
-            weight.to_dtype(DType::F32)?.contiguous()?
+            cpu_weight.to_dtype(DType::F32)?.contiguous()?
         };
-        let matmul = QMatMul::QTensor(std::sync::Arc::new(QTensor::quantize(&weight, dtype)?));
+        drop(cpu_weight);
+        let quantized = QTensor::quantize_onto(&weight, dtype, target)?;
         Ok(Self::CandleQuantized {
-            matmul,
-            bias: linear.bias().cloned(),
+            matmul: QMatMul::QTensor(std::sync::Arc::new(quantized)),
+            bias,
             in_features,
             out_features,
         })
+    }
+
+    // Load at the builder's compute dtype to preserve rounding before
+    // quantization. Only the packed quantized weights and biases reach CUDA.
+    fn load_quantized_onto(
+        input: usize,
+        parts: &[(VarBuilder<'_>, usize)],
+        bias: bool,
+        quant: Quantization,
+        target: &Device,
+    ) -> Result<Self> {
+        let weights = parts
+            .iter()
+            .map(|(vb, output)| {
+                vb.clone().set_device(Device::Cpu).get_with_hints(
+                    (*output, input),
+                    "weight",
+                    candle_nn::init::DEFAULT_KAIMING_NORMAL,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Candle's cat returns a shallow clone for a single projection.
+        let weight = Tensor::cat(&weights, 0)?;
+        drop(weights);
+        let bias = if bias {
+            // Match candle_nn::linear's initialization hints on the target.
+            let bound = 1. / (input as f64).sqrt();
+            let init = candle_nn::Init::Uniform {
+                lo: -bound,
+                up: bound,
+            };
+            let biases = parts
+                .iter()
+                .map(|(vb, output)| vb.get_with_hints(*output, "bias", init))
+                .collect::<Result<Vec<_>>>()?;
+            Some(Tensor::cat(&biases, 0)?)
+        } else {
+            None
+        };
+        Self::quantize_onto(weight, bias, quant, target)
     }
 
     pub(crate) fn load_b(
@@ -112,6 +180,10 @@ impl LinearLayer {
         quant: Quantization,
         vb: VarBuilder,
     ) -> Result<Self> {
+        if Self::stage_on_cpu(input, vb.dtype(), quant, vb.device().location()) {
+            let target = vb.device().clone();
+            return Self::load_quantized_onto(input, &[(vb, output)], bias, quant, &target);
+        }
         Self::from_linear(candle_nn::linear_b(input, output, bias, vb)?, quant)
     }
 
@@ -307,6 +379,19 @@ impl<const N: usize> ParallelLinear<N> {
         quant: Quantization,
         vb: VarBuilder,
     ) -> Result<Self> {
+        if LinearLayer::stage_on_cpu(input, vb.dtype(), quant, vb.device().location()) {
+            let projections = parts.map(|(name, width)| (vb.pp(name), width));
+            return Ok(Self::Packed {
+                linear: LinearLayer::load_quantized_onto(
+                    input,
+                    &projections,
+                    bias,
+                    quant,
+                    vb.device(),
+                )?,
+                widths: parts.map(|(_, width)| width),
+            });
+        }
         let linears = parts
             .iter()
             .map(|(name, width)| candle_nn::linear_b(input, *width, bias, vb.pp(*name)))
@@ -486,9 +571,15 @@ impl SwiGluMlp {
         quant: Quantization,
         vb: VarBuilder,
     ) -> Result<Self> {
-        let fused = candle_nn::linear_no_bias(hidden, intermediate * 2, vb.pp("gate_up_proj"))?;
-        let gate_up =
-            ParallelLinear::from_fused_quantized(fused, [intermediate, intermediate], quant)?;
+        let gate_up = ParallelLinear::Packed {
+            linear: LinearLayer::load_no_bias(
+                hidden,
+                intermediate * 2,
+                quant,
+                vb.pp("gate_up_proj"),
+            )?,
+            widths: [intermediate; 2],
+        };
         let down_proj = LinearLayer::load_no_bias(intermediate, hidden, quant, vb.pp("down_proj"))?;
         Ok(Self {
             gate_up,
@@ -613,7 +704,7 @@ pub(crate) fn add_rms_norm(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_core::{DType, Device};
+    use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
 
     fn projection_values(n: usize) -> Vec<f32> {
         (0..n)
@@ -630,8 +721,155 @@ mod tests {
     }
 
     #[test]
+    fn only_supported_cuda_quantization_stages_weights_on_cpu() {
+        let stage_on_cpu = LinearLayer::stage_on_cpu;
+        let cuda = DeviceLocation::Cuda { gpu_id: 1 };
+        assert!(stage_on_cpu(32, DType::BF16, Quantization::Q8, cuda));
+        assert!(stage_on_cpu(256, DType::F16, Quantization::Q4, cuda));
+        assert!(!stage_on_cpu(32, DType::F32, Quantization::None, cuda));
+        assert!(!stage_on_cpu(32, DType::F64, Quantization::Q8, cuda));
+        for width in [0, 31] {
+            assert!(!stage_on_cpu(width, DType::F32, Quantization::Q4, cuda));
+        }
+        for device in [DeviceLocation::Cpu, DeviceLocation::Metal { gpu_id: 0 }] {
+            assert!(!stage_on_cpu(32, DType::F32, Quantization::Q8, device));
+        }
+    }
+
+    #[test]
+    fn quantize_onto_matches_candle_bytes_for_prefix_views() -> Result<()> {
+        let dev = &Device::Cpu;
+        for (input, quant, format) in [
+            (32, Quantization::Q8, GgmlDType::Q8_0),
+            (32, Quantization::Q4, GgmlDType::Q4_0),
+            (256, Quantization::Q4, GgmlDType::Q4K),
+        ] {
+            // Use values that change when rounded to the model dtype.
+            let values: Vec<_> = (0..6 * input)
+                .map(|i| ((i * 11 % 73) as f32 - 36.) / 137.)
+                .collect();
+            let full = Tensor::from_slice(&values, (6, input), dev)?;
+            for dtype in [DType::F32, DType::F16, DType::BF16] {
+                for output in [0, 5] {
+                    let logical =
+                        Tensor::from_slice(&values[..output * input], (output, input), dev)?
+                            .to_dtype(dtype)?;
+                    let expected = QTensor::quantize(&logical, format)?;
+                    let view = full.to_dtype(dtype)?.narrow(0, 0, output)?;
+                    let existing = LinearLayer::from_linear(Linear::new(view, None), quant)?;
+                    let mut tensors = std::collections::HashMap::new();
+                    tensors.insert("weight".into(), full.narrow(0, 0, output)?);
+                    let vb = VarBuilder::from_tensors(tensors, dtype, dev);
+                    let staged = LinearLayer::load_quantized_onto(
+                        input,
+                        &[(vb, output)],
+                        false,
+                        quant,
+                        dev,
+                    )?;
+                    for layer in [existing, staged] {
+                        let LinearLayer::CandleQuantized {
+                            matmul: QMatMul::QTensor(w),
+                            bias: None,
+                            ..
+                        } = &layer
+                        else {
+                            panic!("expected quantized weight");
+                        };
+                        assert_eq!(w.dtype(), format);
+                        assert_eq!(w.shape(), expected.shape());
+                        assert_eq!(w.data()?, expected.data()?, "{dtype:?} {format:?}");
+                        if output == 0 {
+                            assert_eq!(
+                                layer
+                                    .forward(&Tensor::zeros((2, input), dtype, dev)?)?
+                                    .dims(),
+                                [2, 0]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn staged_projections_match_parallel_weights_and_bias_order() -> Result<()> {
+        let dev = &Device::Cpu;
+        let input = 32;
+        let parts = [("q", 5), ("k", 3), ("v", 2)];
+        let mut tensors = std::collections::HashMap::new();
+        for (name, width) in parts {
+            tensors.insert(
+                format!("{name}.weight"),
+                Tensor::from_vec(projection_values(input * width), (width, input), dev)?,
+            );
+            tensors.insert(
+                format!("{name}.bias"),
+                Tensor::arange(0f32, width as f32, dev)?,
+            );
+        }
+        let vb = VarBuilder::from_tensors(tensors, DType::BF16, dev);
+        let x = Tensor::from_vec(projection_values(2 * input), (2, input), dev)?;
+        let projections = parts.map(|(name, width)| (vb.pp(name), width));
+        for bias in [false, true] {
+            let expected = ParallelLinear::load_with_bias_quantized(
+                input,
+                parts,
+                bias,
+                Quantization::Q8,
+                vb.clone(),
+            )?
+            .forward(&x)?;
+            let staged =
+                LinearLayer::load_quantized_onto(input, &projections, bias, Quantization::Q8, dev)?;
+            let packed = Tensor::cat(&expected, D::Minus1)?;
+            assert_eq!(max_error(&packed, &staged.forward(&x)?)?, 0.);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fused_swiglu_preserves_gate_up_order_and_packing() -> Result<()> {
+        let dev = &Device::Cpu;
+        let (hidden, intermediate) = (32, 64);
+        let fused = Tensor::from_vec(
+            projection_values(hidden * intermediate * 2),
+            (intermediate * 2, hidden),
+            dev,
+        )?;
+        let down = Tensor::from_vec(
+            projection_values(hidden * intermediate),
+            (hidden, intermediate),
+            dev,
+        )?;
+        let tensors = std::collections::HashMap::from([
+            ("gate_proj.weight".into(), fused.narrow(0, 0, intermediate)?),
+            (
+                "up_proj.weight".into(),
+                fused.narrow(0, intermediate, intermediate)?,
+            ),
+            ("gate_up_proj.weight".into(), fused),
+            ("down_proj.weight".into(), down),
+        ]);
+        let vb = VarBuilder::from_tensors(tensors, DType::F32, dev);
+        let x = Tensor::from_vec(projection_values(2 * hidden), (2, hidden), dev)?;
+        for quant in [Quantization::None, Quantization::Q8, Quantization::Q4] {
+            let fused = SwiGluMlp::load_fused_quantized(hidden, intermediate, quant, vb.clone())?;
+            let ParallelLinear::Packed { linear, widths } = &fused.gate_up else {
+                panic!("fused gate/up must stay packed");
+            };
+            assert_eq!(*widths, [intermediate; 2]);
+            assert_eq!(linear.is_quantized(), quant != Quantization::None);
+            let split = SwiGluMlp::load_quantized(hidden, intermediate, quant, vb.clone())?;
+            assert!(max_error(&fused.forward(&x)?, &split.forward(&x)?)? < 1e-6);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn candle_quantized_formats_shapes_and_offsets() -> Result<()> {
-        use candle_core::quantized::{GgmlDType, QMatMul};
         let d = &Device::Cpu;
         for k in [32, 256] {
             let n = 7;
