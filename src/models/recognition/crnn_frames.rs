@@ -70,6 +70,18 @@ impl CRNNModel {
         batch_size: usize,
         return_word_boxes: bool,
     ) -> Result<Vec<CtcReading>, OCRError> {
+        for (idx, crop) in crops.iter().enumerate() {
+            let img = crop.borrow();
+            if img.width() == 0 || img.height() == 0 {
+                return Err(OCRError::InvalidInput {
+                    message: format!(
+                        "CRNN input image {idx} has zero dimension: {}x{}",
+                        img.width(),
+                        img.height()
+                    ),
+                });
+            }
+        }
         if policy == RecognitionPreprocessing::GrayBuckets || decoding == CtcDecoding::GraphArgmax {
             return self.read_gray_lines(crops, batch_size);
         }
@@ -90,7 +102,7 @@ impl CRNNModel {
         let mut order: Vec<_> = (0..crops.len()).collect();
         order.sort_by_key(|&i| width(i));
         let mut result = vec![CtcReading::default(); crops.len()];
-        for ids in order.chunks(batch_size.max(1)) {
+        for ids in order.chunks(self.effective_batch_limit(batch_size)) {
             let flattened = policy == RecognitionPreprocessing::Flatten;
             let w = width(*ids.last().unwrap()).clamp(16, 3200);
             let input = if flattened {
@@ -179,7 +191,7 @@ impl CRNNModel {
         order.sort_by_key(|&i| lines[i].width());
         let chars = self.decoder.get_character_list();
         let mut result = vec![CtcReading::default(); lines.len()];
-        for ids in order.chunks(batch_size.max(1)) {
+        for ids in order.chunks(self.effective_batch_limit(batch_size)) {
             let widest = lines[*ids.last().unwrap()].width() as usize;
             let w = widest.div_ceil(BUCKET) * BUCKET;
             let mut input = Array4::from_elem((ids.len(), 1, height, w), 1f32);

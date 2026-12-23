@@ -72,9 +72,40 @@ impl TextRecognitionPredictor {
         self.predict_refs(&super::slice_refs(images))
     }
 
+    pub(crate) fn effective_batch_limit(&self, limit: usize) -> usize {
+        self.model.effective_batch_limit(limit)
+    }
+
+    pub(crate) fn crop_width_fraction(&self, crop: &RgbImage, batch_max_ratio: f32) -> f32 {
+        self.model.crop_width_fraction(crop, batch_max_ratio)
+    }
+
     /// Predict text for borrowed image references.
     pub fn predict_refs(&self, images: &[&RgbImage]) -> OcrResult<TextRecognitionResult> {
         super::ensure_non_empty(images, "text recognition")?;
+        let chunk_limit = self.effective_batch_limit(images.len());
+        if chunk_limit < images.len() {
+            let mut texts = Vec::with_capacity(images.len());
+            let mut scores = Vec::with_capacity(images.len());
+            let mut char_positions = Vec::with_capacity(images.len());
+            let mut char_col_indices = Vec::with_capacity(images.len());
+            let mut sequence_lengths = Vec::with_capacity(images.len());
+            for chunk in images.chunks(chunk_limit) {
+                let sub = self.predict_refs(chunk)?;
+                texts.extend(sub.texts);
+                scores.extend(sub.scores);
+                char_positions.extend(sub.char_positions);
+                char_col_indices.extend(sub.char_col_indices);
+                sequence_lengths.extend(sub.sequence_lengths);
+            }
+            return Ok(TextRecognitionResult {
+                texts,
+                scores,
+                char_positions,
+                char_col_indices,
+                sequence_lengths,
+            });
+        }
         let model_output = self
             .model
             .forward_refs(images, self.return_word_box)

@@ -85,7 +85,8 @@ impl OAROCR {
         }
         let aspect = |i: usize| crops[i].width() as f32 / crops[i].height().max(1) as f32;
         let mut readings = vec![Reading::default(); crops.len()];
-        for (ids, max_ratio) in model.recognition_batches(crops, batch_size) {
+        for (ids, _) in model.recognition_batches(crops, batch_size) {
+            let batch_max_ratio = aspect(*ids.last().unwrap());
             let refs: Vec<&RgbImage> = ids.iter().map(|&i| crops[i].as_ref()).collect();
             let rec = model.predict_refs(&refs)?;
             for (j, (&i, text)) in ids.iter().zip(rec.texts).enumerate() {
@@ -96,8 +97,8 @@ impl OAROCR {
                         columns: rec.char_col_indices.get(j).cloned().unwrap_or_default(),
                         positions: rec.char_positions.get(j).cloned().unwrap_or_default(),
                         steps: rec.sequence_lengths.get(j).copied().unwrap_or_default(),
-                        ratio: aspect(i),
-                        max_ratio,
+                        ratio: model.crop_width_fraction(&crops[i], batch_max_ratio),
+                        max_ratio: 1.0,
                     }),
                     available: true,
                     ..Default::default()
@@ -156,7 +157,7 @@ impl OAROCR {
         if self.pipeline.text_line_orientation_adapter.is_none() {
             return Ok(vec![None; crops.len()]);
         }
-        let angles = self.line_orientations(crops.to_vec())?;
+        let angles = self.line_orientations(crops)?;
         for (crop, angle) in crops.iter_mut().zip(&angles) {
             if *angle == Some(180.) {
                 *crop = Arc::new(imageops::rotate180(crop.as_ref()));

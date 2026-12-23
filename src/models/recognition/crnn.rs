@@ -109,13 +109,21 @@ impl CRNNModel {
         }
     }
 
+    pub(crate) fn effective_batch_limit(&self, limit: usize) -> usize {
+        if self.fixed_batch_one {
+            1
+        } else {
+            limit.max(1)
+        }
+    }
+
     pub(crate) fn batches(
         &self,
         crops: &[std::sync::Arc<RgbImage>],
         limit: usize,
         independent: bool,
     ) -> Vec<Vec<usize>> {
-        let limit = if self.fixed_batch_one { 1 } else { limit };
+        let limit = self.effective_batch_limit(limit);
         let ratios: Vec<_> = crops
             .iter()
             .map(|img| img.width() as f32 / img.height().max(1) as f32)
@@ -136,12 +144,27 @@ impl CRNNModel {
     }
 
     pub(crate) fn padded_ratio(&self, ratio: f32) -> f32 {
-        let [_, h, w] = self.resizer.rec_image_shape;
-        if self.align_width {
-            self.padded_width(self.tensor_width(ratio)) as f32 / h.max(1) as f32
-        } else {
-            ratio.max(w as f32 / h.max(1) as f32)
+        let [_, h, _] = self.resizer.rec_image_shape;
+        self.padded_width(self.tensor_width(ratio)) as f32 / h.max(1) as f32
+    }
+
+    /// Effective width fraction of `crop` inside a batch whose widest crop has `batch_max_ratio`.
+    ///
+    /// Mirrors `preprocess_refs`'s exact integer resize and padding widths so word-box
+    /// coordinates stay accurate even when a line hits `max_img_w` or width bucketing pads
+    /// the tensor to a multiple of 64.
+    pub(crate) fn crop_width_fraction(&self, crop: &RgbImage, batch_max_ratio: f32) -> f32 {
+        let [_, img_h, _] = self.resizer.rec_image_shape;
+        let content_width = self.tensor_width(batch_max_ratio);
+        let tensor_width = self.padded_width(content_width);
+        if img_h == 0 || content_width == 0 || tensor_width == 0 {
+            return 0.0;
         }
+        let ratio = crop.width() as f32 / crop.height().max(1) as f32;
+        let resized_w = ((img_h as f32 * ratio).ceil() as usize)
+            .max(1)
+            .min(content_width);
+        resized_w as f32 / tensor_width as f32
     }
 
     fn padded_width(&self, width: usize) -> usize {
@@ -186,25 +209,63 @@ impl CRNNModel {
         // 1. Calculate max_wh_ratio to determine final tensor width
         // 2. For each image: resize maintaining aspect ratio, normalize, pad with zeros
         let [_img_c, img_h, img_w] = self.resizer.rec_image_shape;
-        let base_ratio = img_w as f32 / img_h.max(1) as f32;
+        if img_h == 0 || img_w == 0 || self.resizer.max_img_w == 0 {
+            return Err(OCRError::InvalidInput {
+                message: format!(
+                    "CRNN input shape height/width and max_img_w must be positive, got shape={:?}, max_img_w={}",
+                    self.resizer.rec_image_shape, self.resizer.max_img_w
+                ),
+            });
+        }
+        for (idx, img) in images.iter().enumerate() {
+            if img.width() == 0 || img.height() == 0 {
+                return Err(OCRError::InvalidInput {
+                    message: format!(
+                        "CRNN input image {idx} has zero dimension: {}x{}",
+                        img.width(),
+                        img.height()
+                    ),
+                });
+            }
+        }
+        let base_ratio = img_w as f32 / img_h as f32;
         let max_wh_ratio = images
             .iter()
-            .map(|img| img.width() as f32 / img.height().max(1) as f32)
+            .map(|img| img.width() as f32 / img.height() as f32)
             .fold(base_ratio, |acc, r| acc.max(r));
 
         // Calculate final tensor width
         let content_width = self.tensor_width(max_wh_ratio);
         let tensor_width = self.padded_width(content_width);
+        if content_width == 0 || tensor_width == 0 {
+            return Err(OCRError::InvalidInput {
+                message: format!(
+                    "CRNN computed non-positive tensor width: content_width={content_width}, tensor_width={tensor_width}"
+                ),
+            });
+        }
 
         let batch_size = images.len();
-        let plane = img_h * tensor_width;
-        let image_len = 3 * plane;
+        let image_len = img_h
+            .checked_mul(tensor_width)
+            .and_then(|plane| plane.checked_mul(3))
+            .ok_or_else(|| OCRError::InvalidInput {
+                message: format!("CRNN image tensor size overflows for 3x{img_h}x{tensor_width}"),
+            })?;
+        let total_elems = batch_size
+            .checked_mul(image_len)
+            .filter(|&elems| std::alloc::Layout::array::<f32>(elems).is_ok())
+            .ok_or_else(|| OCRError::InvalidInput {
+                message: format!(
+                    "CRNN batch tensor size overflows for {batch_size}x3x{img_h}x{tensor_width}"
+                ),
+            })?;
 
         // Allocate the final contiguous tensor once and let each worker write
         // directly into its non-overlapping batch slice. The previous
         // `Vec<Vec<f32>>` staging allocated once per crop and then copied every
         // normalized float into a second buffer before inference.
-        let mut data = vec![0.0f32; batch_size * image_len];
+        let mut data = vec![0.0f32; total_elems];
         data.par_chunks_mut(image_len)
             .zip(images.par_iter())
             .for_each(|(tensor, img)| {
@@ -378,16 +439,26 @@ impl CRNNModel {
         // ORT buffer without holding the session lock; CTC collapse and string
         // construction happen after this call returns.
         let decode = |shape: &[usize], data: &[f32]| {
-            if shape.len() != 3 {
+            let &[batch, steps, classes] = shape else {
                 return Err(OCRError::InvalidInput {
                     message: format!(
                         "CRNN: expected 3D output (batch, time, vocab), got shape {shape:?}"
                     ),
                 });
+            };
+            if batch != images.len() || steps == 0 || classes == 0 {
+                return Err(OCRError::InvalidInput {
+                    message: format!(
+                        "CRNN: unexpected output shape {shape:?} for batch size {}",
+                        images.len()
+                    ),
+                });
             }
-            let view = ndarray::ArrayView3::from_shape((shape[0], shape[1], shape[2]), data)
-                .map_err(|e| OCRError::InvalidInput {
-                    message: format!("CRNN: failed to view output as 3D array: {e}"),
+            let view =
+                ndarray::ArrayView3::from_shape((batch, steps, classes), data).map_err(|e| {
+                    OCRError::InvalidInput {
+                        message: format!("CRNN: failed to view output as 3D array: {e}"),
+                    }
                 })?;
             Ok(self.decoder.argmax_predictions(&view))
         };
@@ -402,8 +473,20 @@ impl CRNNModel {
                 .map_err(|e| OCRError::tensor_operation("CRNN input", e))?;
             if let Some(predictions) = self.inference.infer_cuda_output(&input)? {
                 match self.cuda_reducer.reduce(&predictions, device) {
-                    Ok(Some(output)) => {
+                    Ok(Some(output))
+                        if output.batch_size == images.len() && output.sequence_length > 0 =>
+                    {
                         return Ok(self.postprocess_argmax(&output, return_positions));
+                    }
+                    Ok(Some(output)) => {
+                        return Err(OCRError::InvalidInput {
+                            message: format!(
+                                "CRNN: unexpected CUDA output batch/time ({}, {}) for batch size {}",
+                                output.batch_size,
+                                output.sequence_length,
+                                images.len()
+                            ),
+                        });
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -525,9 +608,12 @@ impl CRNNModelBuilder {
             OrtInfer::new(model_source, None)?
         };
 
-        if self.preprocess_config.max_img_w == Some(0) {
+        if self.preprocess_config.max_img_w == Some(0)
+            || self.preprocess_config.model_input_shape[1] == 0
+            || self.preprocess_config.model_input_shape[2] == 0
+        {
             return Err(OCRError::InvalidInput {
-                message: "CRNN maximum width must be positive".into(),
+                message: "CRNN input height, width, and maximum width must be positive".into(),
             });
         }
         // Create resizer
@@ -615,5 +701,50 @@ mod batching_tests {
         assert_eq!(aligned, [vec![4, 7, 1, 6], vec![2, 3], vec![0, 5]]);
         let groups = width_batches(&ratios, 4, width, Padding::PerBatch);
         assert_eq!(groups, [vec![4, 7, 1, 6], vec![2, 3, 0, 5]]);
+    }
+
+    #[test]
+    fn ultra_wide_batch_caps_effective_width_fraction_and_rejects_zero_dims() -> Result<(), OCRError>
+    {
+        let session = OrtInfer::new(include_bytes!("ctc_reduce.onnx").as_slice(), None)?;
+        let resizer = OCRResize::with_max_width(Some([3, 48, 320]), None, Some(3200));
+        let mut model = CRNNModel::new(session, resizer, CTCLabelDecode::new(None, true));
+
+        let short = RgbImage::new(400, 10); // aspect ratio 40 -> resized_w = 1920
+        let wide = RgbImage::new(1000, 10); // aspect ratio 100 -> clamped to 3200
+        let batch_max_ratio = 100.0;
+
+        // Without width alignment, tensor width is capped at 3200 (ratio 3200/48), not 100.
+        assert!((model.padded_ratio(batch_max_ratio) - (3200.0 / 48.0)).abs() < 1e-4);
+        assert!((model.crop_width_fraction(&short, batch_max_ratio) - 0.6).abs() < 1e-6);
+        assert!((model.crop_width_fraction(&wide, batch_max_ratio) - 1.0).abs() < 1e-6);
+
+        // With 64-px width alignment, ultra-wide line fraction stays clamped at <= 1.0,
+        // and non-64-aligned widths (e.g. 339 -> 384) divide by the padded tensor width.
+        model.align_width = true;
+        assert!((model.crop_width_fraction(&short, batch_max_ratio) - 0.6).abs() < 1e-6);
+        assert!((model.crop_width_fraction(&wide, batch_max_ratio) - 1.0).abs() < 1e-6);
+        model.resizer.max_img_w = 512;
+        let medium = RgbImage::new(339, 48);
+        assert!((model.crop_width_fraction(&medium, 339.0 / 48.0) - (339.0 / 384.0)).abs() < 1e-6);
+        model.resizer.max_img_w = 3200;
+
+        // Fixed batch=1 models clamp every batch limit to 1 regardless of requested batch size.
+        model.fixed_batch_one = true;
+        assert_eq!(model.effective_batch_limit(4), 1);
+        let crops = [
+            std::sync::Arc::new(short.clone()),
+            std::sync::Arc::new(wide),
+        ];
+        assert_eq!(model.batches(&crops, 4, false), vec![vec![0], vec![1]]);
+
+        // Zero-dimension crop returns InvalidInput instead of panicking in chunks_mut(0).
+        let zero = RgbImage::new(0, 10);
+        assert!(model.preprocess_refs(&[&zero]).is_err());
+
+        // Zero input height returns InvalidInput instead of panicking in chunks_mut(0).
+        model.resizer.rec_image_shape = [3, 0, 320];
+        assert!(model.preprocess_refs(&[&short]).is_err());
+        Ok(())
     }
 }

@@ -108,46 +108,50 @@ pub(super) fn resize_rgb8(
         return image::imageops::resize(image, width, height, filter);
     }
     let source_row = image.width() as usize * 3;
+    let out_row = width as usize * 3;
     let vertical = taps(image.height(), height, filter);
     let horizontal = taps(image.width(), width, filter);
+    let raw = image.as_raw();
     // RGB channels are independent; the generic sampler's fourth channel is
-    // unused. Preserve f32 intermediates until the horizontal pass finishes.
-    let mut intermediate = vec![0f32; source_row * height as usize];
-    intermediate
-        .par_chunks_mut(source_row)
-        .zip(vertical.par_iter())
-        .for_each(|(row, taps)| {
-            for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let mut value = [0.0; 3];
-                for (i, weight) in taps.weights.iter().enumerate() {
-                    let offset = (taps.start + i) * source_row + x * 3;
-                    for (channel, value) in value.iter_mut().enumerate() {
-                        *value += image.as_raw()[offset + channel] as f32 * weight;
-                    }
-                }
-                pixel.copy_from_slice(&value);
-            }
-        });
+    // unused. Fuse each output row's vertical and horizontal passes using a
+    // per-chunk scratch row so large images avoid a full f32 intermediate buffer
+    // while keeping f32 tap accumulation order bit-identical to `image`.
     // This also preserves the source image's color-space metadata.
     let mut out: RgbImage = image.buffer_with_dimensions(width, height);
+    let target_chunks = rayon::current_num_threads().saturating_mul(4).max(1);
+    let rows_per_chunk = (height as usize).div_ceil(target_chunks).max(1);
     out.as_mut()
-        .par_chunks_mut(width as usize * 3)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let source = &intermediate[y * source_row..(y + 1) * source_row];
-            for (pixel, taps) in row.as_chunks_mut::<3>().0.iter_mut().zip(&horizontal) {
-                let mut value = [0.0f32; 3];
-                for (i, weight) in taps.weights.iter().enumerate() {
-                    let offset = (taps.start + i) * 3;
-                    for (channel, value) in value.iter_mut().enumerate() {
-                        *value += source[offset + channel] * weight;
+        .par_chunks_mut(out_row * rows_per_chunk)
+        .zip(vertical.par_chunks(rows_per_chunk))
+        .for_each_init(
+            || vec![0.0f32; source_row],
+            |scratch, (out_chunk, vertical_chunk)| {
+                for (row, vtaps) in out_chunk.chunks_exact_mut(out_row).zip(vertical_chunk) {
+                    for (x, pixel) in scratch.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                        let mut value = [0.0f32; 3];
+                        for (i, weight) in vtaps.weights.iter().enumerate() {
+                            let offset = (vtaps.start + i) * source_row + x * 3;
+                            for (channel, value) in value.iter_mut().enumerate() {
+                                *value += raw[offset + channel] as f32 * weight;
+                            }
+                        }
+                        pixel.copy_from_slice(&value);
+                    }
+                    for (pixel, htaps) in row.as_chunks_mut::<3>().0.iter_mut().zip(&horizontal) {
+                        let mut value = [0.0f32; 3];
+                        for (i, weight) in htaps.weights.iter().enumerate() {
+                            let offset = (htaps.start + i) * 3;
+                            for (channel, value) in value.iter_mut().enumerate() {
+                                *value += scratch[offset + channel] * weight;
+                            }
+                        }
+                        for (pixel, value) in pixel.iter_mut().zip(value) {
+                            *pixel = value.clamp(0.0, 255.0).round() as u8;
+                        }
                     }
                 }
-                for (pixel, value) in pixel.iter_mut().zip(value) {
-                    *pixel = value.clamp(0.0, 255.0).round() as u8;
-                }
-            }
-        });
+            },
+        );
     out
 }
 
@@ -165,6 +169,7 @@ mod tests {
             (19, 1, 3, 7),
             (1, 1, 13, 11),
             (19, 23, 19, 23),
+            (257, 131, 129, 97),
             (0, 7, 3, 9),
             (7, 0, 9, 3),
             (9, 7, 0, 3),

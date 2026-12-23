@@ -301,7 +301,15 @@ impl TableAnalyzer {
         let (table_type, classification_confidence) = self
             .table_classification_adapter
             .as_ref()
-            .and_then(|adapter| adapter.predict_refs(&table_refs).ok())
+            .and_then(|adapter| {
+                adapter
+                    .predict_refs(&table_refs)
+                    .inspect_err(|err| {
+                        tracing::warn!(target: "structure", table_index = idx, error = %err,
+                            "Table classification failed, using unknown table type");
+                    })
+                    .ok()
+            })
             .and_then(|result| {
                 result
                     .classifications
@@ -416,7 +424,15 @@ impl TableAnalyzer {
             };
 
         let detected = cell_adapter
-            .and_then(|adapter| adapter.predict_refs(&table_refs).ok())
+            .and_then(|adapter| {
+                adapter
+                    .predict_refs(&table_refs)
+                    .inspect_err(|err| {
+                        tracing::warn!(target: "structure", table_index = idx, ?table_type, error = %err,
+                            "Cell detection failed, continuing without detected cells");
+                    })
+                    .ok()
+            })
             .and_then(|output| output.cells.into_iter().next())
             .filter(|cells| !cells.is_empty());
         let mut detected_page_bboxes = None;

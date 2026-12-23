@@ -39,12 +39,9 @@ impl OrtInfer {
     ) -> Result<Self, OCRError> {
         let source = model_source.into();
 
-        // Workaround for a non-deterministic data race in ORT's CUDA EP that
-        // corrupts arena buffers reused across `session.run()` calls.
-        // Concretely, PP-FormulaNet's autoregressive Loop produces correct
-        // tokens on the first run and pure garbage (max-trip-count) on every
-        // subsequent run unless CUDA work is serialized at the driver level.
-        Self::ensure_cuda_launch_blocking_if_needed(common);
+        if Self::formulanet_requests_cuda(common) {
+            check_cuda_launch_blocking();
+        }
 
         let session = session::load_session_with(
             source.clone(),
@@ -163,57 +160,80 @@ impl OrtInfer {
         .is_ok()
     }
 
-    fn ensure_cuda_launch_blocking_if_needed(common: &ModelInferenceConfig) {
+    fn formulanet_requests_cuda(common: &ModelInferenceConfig) -> bool {
         use crate::core::config::OrtExecutionProvider;
-        let model_name = common.model_name.as_deref().unwrap_or_default();
-        let needs_formula_workaround = model_name.to_ascii_lowercase().contains("formulanet");
-        if !needs_formula_workaround {
-            return;
+        let (Some(name), Some(config)) = (&common.model_name, &common.ort_session) else {
+            return false;
+        };
+        if !name.to_ascii_lowercase().contains("formulanet") {
+            return false;
         }
 
-        let wants_cuda = common
-            .ort_session
-            .as_ref()
-            .map(|c| c.clone().resolve_auto())
-            .and_then(|c| c.execution_providers)
-            .is_some_and(|eps| {
-                eps.iter().any(|ep| {
-                    matches!(
-                        ep,
-                        OrtExecutionProvider::CUDA { .. } | OrtExecutionProvider::TensorRT { .. }
-                    )
-                })
-            });
-        if !wants_cuda {
-            return;
-        }
-        ensure_cuda_launch_blocking();
+        let resolved;
+        let config = if config.has_pending_auto_selection() {
+            resolved = config.clone().resolve_auto();
+            &resolved
+        } else {
+            config
+        };
+        config.execution_providers.iter().flatten().any(|ep| {
+            matches!(
+                ep,
+                OrtExecutionProvider::CUDA { .. } | OrtExecutionProvider::TensorRT { .. }
+            )
+        })
     }
 }
 
-/// Idempotently sets `CUDA_LAUNCH_BLOCKING=1`, respecting any value already
-/// present in the environment.
+fn check_cuda_launch_blocking() {
+    if std::env::var("CUDA_LAUNCH_BLOCKING").as_deref() == Ok("1") {
+        tracing::debug!("CUDA_LAUNCH_BLOCKING=1 is set in the process environment");
+    } else {
+        tracing::warn!(
+            "PP-FormulaNet can produce incorrect tokens when its CUDA runs interleave with other models. \
+             Use a CPU formula session via .formula_ort_session(OrtSessionConfig::new().with_execution_providers(vec![OrtExecutionProvider::CPU])) \
+             or start a separate formula process with CUDA_LAUNCH_BLOCKING=1. \
+             The requested providers and process environment are unchanged."
+        );
+    }
+}
+
+/// Checks the current `CUDA_LAUNCH_BLOCKING` setting and logs a diagnostic.
 ///
-/// MUST be called before the first CUDA session in the process is created: the
-/// CUDA runtime reads this variable once, at context initialization, so setting
-/// it after another CUDA session already exists has no effect. Pipelines that
-/// build several CUDA models should therefore call this up front (before
-/// building any adapter) rather than relying on a per-model trigger.
-///
-/// Works around onnxruntime#4829: PP-FormulaNet's autoregressive `Loop`
-/// corrupts CUDA-EP arena buffers reused across `session.run()` calls when its
-/// runs interleave with other models', producing garbage tokens. Serializing
-/// CUDA launches avoids the race.
+/// This function no longer modifies the process environment. To isolate
+/// PP-FormulaNet from other CUDA models, use a CPU formula session or set
+/// `CUDA_LAUNCH_BLOCKING=1` before starting a separate formula process.
+#[deprecated(
+    note = "This function only checks the environment. Configure a CPU formula session or set CUDA_LAUNCH_BLOCKING=1 before launching a separate formula process."
+)]
 pub fn ensure_cuda_launch_blocking() {
-    static SET_ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    SET_ONCE.get_or_init(|| {
-        if std::env::var_os("CUDA_LAUNCH_BLOCKING").is_none() {
-            // SAFETY: set_var is not thread-safe in general, but OnceLock
-            // serializes us, and callers must invoke this before any CUDA work.
-            unsafe { std::env::set_var("CUDA_LAUNCH_BLOCKING", "1") };
-            tracing::info!(
-                "set CUDA_LAUNCH_BLOCKING=1 to work around onnxruntime#4829 (PP-FormulaNet CUDA Loop race)"
-            );
-        }
-    });
+    check_cuda_launch_blocking();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::{OrtExecutionProvider, OrtSessionConfig};
+
+    #[test]
+    fn formula_diagnostic_respects_the_model_and_its_session() {
+        let cuda = OrtExecutionProvider::CUDA {
+            device_id: None,
+            gpu_mem_limit: None,
+            arena_extend_strategy: None,
+            cudnn_conv_algo_search: None,
+            cudnn_conv_use_max_workspace: None,
+        };
+        let config = ModelInferenceConfig::new()
+            .model_name("PP-FormulaNet")
+            .ort_session(OrtSessionConfig::new().with_execution_providers(vec![cuda]));
+        assert!(OrtInfer::formulanet_requests_cuda(&config));
+        assert!(!OrtInfer::formulanet_requests_cuda(
+            &config.clone().model_name("UniMERNet")
+        ));
+        let cpu = OrtSessionConfig::new().with_execution_providers(vec![OrtExecutionProvider::CPU]);
+        assert!(!OrtInfer::formulanet_requests_cuda(
+            &config.ort_session(cpu)
+        ));
+    }
 }

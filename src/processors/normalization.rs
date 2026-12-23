@@ -355,8 +355,23 @@ impl NormalizeImage {
     pub fn normalize_to(&self, img: DynamicImage) -> Result<ndarray::Array4<f32>, OCRError> {
         let rgb_img = into_rgb8_no_copy(img);
         let (width, height) = rgb_img.dimensions();
+        if width == 0 || height == 0 {
+            return Err(OCRError::InvalidInput {
+                message: format!(
+                    "Normalization image must have non-zero dimensions, got {width}x{height}"
+                ),
+            });
+        }
         let channels = 3usize;
-        let image_len = Self::image_len(width, height, channels);
+        let image_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(channels))
+            .filter(|&elems| std::alloc::Layout::array::<f32>(elems).is_ok())
+            .ok_or_else(|| OCRError::InvalidInput {
+                message: format!(
+                    "Normalization image dimensions overflow buffer size: {width}x{height}x{channels}"
+                ),
+            })?;
 
         match self.order {
             TensorLayout::CHW => {
@@ -449,9 +464,31 @@ impl NormalizeImage {
         }
 
         let (width, height) = (first_width, first_height);
+        if width == 0 || height == 0 {
+            return Err(OCRError::InvalidInput {
+                message: format!(
+                    "Batch normalization images must have non-zero dimensions, got {width}x{height}"
+                ),
+            });
+        }
         let channels = 3usize;
-        let img_size = Self::image_len(width, height, channels);
-        let mut result = vec![0.0f32; batch_size * img_size];
+        let img_size = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(channels))
+            .ok_or_else(|| OCRError::InvalidInput {
+                message: format!(
+                    "Batch normalization image dimensions overflow buffer size: {width}x{height}x{channels}"
+                ),
+            })?;
+        let total_elems = batch_size
+            .checked_mul(img_size)
+            .filter(|&elems| std::alloc::Layout::array::<f32>(elems).is_ok())
+            .ok_or_else(|| OCRError::InvalidInput {
+                message: format!(
+                    "Batch normalization tensor size overflows for batch={batch_size}, {width}x{height}x{channels}"
+                ),
+            })?;
+        let mut result = vec![0.0f32; total_elems];
 
         // Parallelism is gated by total batch output size (not per-image size)
         // so tiny OCR crops stay serial unless the batch is large enough to
@@ -705,6 +742,21 @@ mod tests {
             .normalize_batch_to(images.into_iter().map(DynamicImage::ImageRgb8).collect())?;
 
         assert_eq!(borrowed, owned);
+        Ok(())
+    }
+
+    #[test]
+    fn normalize_rejects_zero_dimension_images_without_panicking() -> Result<(), OCRError> {
+        let normalizer = NormalizeImage::new(None, None, None, None, None)?;
+        let empty_width = RgbImage::new(0, 10);
+        assert!(normalizer.normalize_batch_refs(&[&empty_width]).is_err());
+        assert!(
+            normalizer
+                .normalize_to(DynamicImage::ImageRgb8(empty_width))
+                .is_err()
+        );
+        // Empty batch slice remains valid and returns an empty 4D tensor.
+        assert_eq!(normalizer.normalize_batch_refs(&[])?.shape(), &[0, 0, 0, 0]);
         Ok(())
     }
 }

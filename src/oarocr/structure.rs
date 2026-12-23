@@ -116,6 +116,35 @@ impl StructureTextRecognizer {
         Ok(readings)
     }
 
+    /// The cropper emits contiguous runs in page order. External recognizers
+    /// may have side effects, so isolate failures without replaying any crops.
+    fn recognize_external_pages(
+        recognizer: &dyn TextLineRecognizer,
+        crops: &[Arc<image::RgbImage>],
+        locations: &[(usize, BoundingBox)],
+        batch_size: usize,
+        pages: &mut [Result<PreparedPage, OCRError>],
+        readings: &mut [Option<(String, f32)>],
+    ) {
+        let mut start = 0;
+        for group in locations.chunk_by(|a, b| a.0 == b.0) {
+            let page = group[0].0;
+            let end = start + group.len();
+            let refs: Vec<_> = crops[start..end].iter().map(AsRef::as_ref).collect();
+            match Self::recognize_external(recognizer, &refs, batch_size) {
+                Ok(output) => {
+                    for (slot, (text, score)) in readings[start..end].iter_mut().zip(output) {
+                        if !text.is_empty() {
+                            *slot = Some((text, score));
+                        }
+                    }
+                }
+                Err(err) => pages[page] = Err(err),
+            }
+            start = end;
+        }
+    }
+
     fn recognize_independent(
         &self,
         crops: &[Arc<image::RgbImage>],
@@ -139,7 +168,7 @@ impl StructureTextRecognizer {
             Self::Onnx(predictor) => {
                 let mut texts = Vec::with_capacity(crops.len());
                 let mut scores = Vec::with_capacity(crops.len());
-                for chunk in crops.chunks(batch_size.max(1)) {
+                for chunk in crops.chunks(predictor.effective_batch_limit(batch_size)) {
                     let rec_result = predictor.predict(chunk)?;
                     texts.extend(rec_result.texts);
                     scores.extend(rec_result.scores);
@@ -909,39 +938,6 @@ impl OARStructureBuilder {
             .formula_ort_session_config
             .map(OrtSessionConfig::resolve_auto);
 
-        // PP-FormulaNet's CUDA autoregressive Loop races on EP arena buffers when
-        // its `session.run()`s interleave with other models' (onnxruntime#4829),
-        // garbling later formulas. The fix is `CUDA_LAUNCH_BLOCKING=1`, but it
-        // only takes effect if set before the first CUDA session is created — and
-        // here the formula adapter is built after ~10 other CUDA models. Resolve
-        // `auto` first so CPU-only machines built with `--features cuda` (and
-        // UniMERNet runs) do not enable global CUDA launch blocking.
-        let uses_pp_formulanet = self.formula_recognition_model.is_some()
-            && !matches!(
-                self.formula_recognition_type,
-                Some(Ok(FormulaModelKind::UniMERNet))
-            );
-        if uses_pp_formulanet {
-            use crate::core::config::OrtExecutionProvider;
-            let uses_cuda = self
-                .formula_ort_session_config
-                .as_ref()
-                .or(self.ort_session_config.as_ref())
-                .and_then(|cfg| cfg.execution_providers.as_ref())
-                .is_some_and(|eps| {
-                    eps.iter().any(|ep| {
-                        matches!(
-                            ep,
-                            OrtExecutionProvider::CUDA { .. }
-                                | OrtExecutionProvider::TensorRT { .. }
-                        )
-                    })
-                });
-            if uses_cuda {
-                crate::core::inference::ensure_cuda_launch_blocking();
-            }
-        }
-
         // The structure pipeline keeps a dozen CUDA sessions resident, each with
         // its own memory arena sized to the largest crop it has seen; together
         // they reach ~19 GB on a multi-page PDF and OOM 16 GB cards. Returning
@@ -1229,6 +1225,8 @@ impl OARStructureBuilder {
                 if let Some(config) = &self.formula_recognition_config {
                     builder = builder.with_config(config.clone());
                 }
+                // OrtInfer checks CUDA_LAUNCH_BLOCKING once the formula model
+                // and its own resolved providers are known, including CPU overrides.
                 if let Some(session) = self.formula_ort_session_config.as_ref().or(ort) {
                     builder = builder.with_ort_config(session.clone());
                 }
@@ -1469,8 +1467,9 @@ impl OARStructure {
     ///
     /// Image-level stages are chunked according to `image_batch_size` when
     /// configured, otherwise the layout adapter's recommended batch size is used.
-    /// OCR recognition crops are aggregated across the full input set and split
-    /// according to `region_batch_size` when configured. The OCRia-nano-1 preset
+    /// ONNX recognition batches can span pages. External line recognizers
+    /// receive crops from one page per call so failures stay local to that page.
+    /// Both use `region_batch_size` when configured. The OCRia-nano-1 preset
     /// reads pages one at a time.
     ///
     /// Per-page errors are returned individually so that a failure on one page does
@@ -1878,7 +1877,7 @@ impl DetectionStructure {
     /// - For each OCR box that overlaps >= k cells (by intersection / cell_area > 0.5),
     ///   split the box vertically at cell boundaries
     /// - Re-run text recognition on each split crop
-    /// - Replace the original OCR box/text with the split boxes/texts
+    /// - Replace the original only if a split crop produced text
     fn split_ocr_bboxes_by_table_cells(
         tables: &[TableResult],
         text_regions: &mut Vec<crate::oarocr::TextRegion>,
@@ -1890,6 +1889,7 @@ impl DetectionStructure {
 
         let cells: Vec<_> = tables
             .iter()
+            .filter(|table| !table.is_e2e)
             .flat_map(|table| &table.cells)
             .map(|c| &c.bbox)
             .collect();
@@ -1899,9 +1899,8 @@ impl DetectionStructure {
 
         let mut crops = Vec::new();
         let mut destinations = Vec::new();
-        let mut new_regions = Vec::with_capacity(text_regions.len());
 
-        for region in text_regions.iter() {
+        for (index, region) in text_regions.iter().enumerate() {
             let (left, top, right, bottom) = region.bounding_box.aabb();
             // Re-recognition uses coverage of each cell. The stitcher's text-only split uses coverage of the OCR region.
             let mut spans: Vec<_> = cells
@@ -1910,7 +1909,6 @@ impl DetectionStructure {
                 .map(|cell| (cell.x_min(), cell.x_max()))
                 .collect();
             if spans.len() < 2 {
-                new_regions.push(Some(region.clone()));
                 continue;
             }
             spans.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -1942,18 +1940,32 @@ impl DetectionStructure {
                 let crop =
                     image::imageops::crop_imm(page_image, x1, y1, x2 - x1, y2 - y1).to_image();
                 let bbox = BoundingBox::from_coords(start, top, end, bottom);
-                destinations.push((new_regions.len(), bbox));
+                destinations.push((index, bbox));
                 crops.push(Arc::new(crop));
-                new_regions.push(None);
             }
+        }
+        if crops.is_empty() {
+            return Ok(());
         }
         let readings = text_recognition_adapter.recognize_independent(&crops, batch_size)?;
-        for ((i, bbox), (text, score)) in destinations.into_iter().zip(readings) {
-            if !text.is_empty() {
-                new_regions[i] = Some(Self::recognized_region(bbox, text, score));
+        // Crops are in source order. Commit replacements per line only after
+        // inference succeeds, keeping all metadata when no strip was readable.
+        let mut splits = destinations.into_iter().zip(readings).peekable();
+        let mut new_regions = Vec::with_capacity(text_regions.len());
+        for (index, region) in text_regions.drain(..).enumerate() {
+            let start = new_regions.len();
+            while let Some(((_, bbox), (text, score))) =
+                splits.next_if(|((source, _), _)| *source == index)
+            {
+                if !text.is_empty() {
+                    new_regions.push(Self::recognized_region(bbox, text, score));
+                }
+            }
+            if new_regions.len() == start {
+                new_regions.push(region);
             }
         }
-        *text_regions = new_regions.into_iter().flatten().collect();
+        *text_regions = new_regions;
         Ok(())
     }
 
@@ -2207,8 +2219,7 @@ impl DetectionStructure {
             tables.len()
         );
         // Re-recognize strips from OCR boxes spanning multiple detected cells.
-        let has_detection_backed_table_cells = tables.iter().any(|table| !table.is_e2e);
-        if has_detection_backed_table_cells
+        if !tables.is_empty()
             && !text_regions.is_empty()
             && let Some(ref text_rec_adapter) = self.pipeline.text_recognition_adapter
         {
@@ -2513,32 +2524,14 @@ impl DetectionStructure {
                     }
                 }
                 StructureTextRecognizer::External(recognizer) => {
-                    let refs: Vec<_> = crops.iter().map(AsRef::as_ref).collect();
-                    match StructureTextRecognizer::recognize_external(
+                    StructureTextRecognizer::recognize_external_pages(
                         recognizer.as_ref(),
-                        &refs,
+                        &crops,
+                        &crop_locations,
                         batch_size,
-                    ) {
-                        Ok(output) => {
-                            for (slot, (text, score)) in readings.iter_mut().zip(output) {
-                                if !text.is_empty() {
-                                    *slot = Some((text, score));
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            let mut err = Some(err);
-                            let message = err.as_ref().map(ToString::to_string).unwrap_or_default();
-                            let mut failed = std::collections::HashSet::new();
-                            for &(page, _) in &crop_locations {
-                                if failed.insert(page) && prepared_pages[page].is_ok() {
-                                    prepared_pages[page] = Err(err
-                                        .take()
-                                        .unwrap_or_else(|| OCRError::invalid_input(&message)));
-                                }
-                            }
-                        }
-                    }
+                        prepared_pages,
+                        &mut readings,
+                    );
                 }
             }
             recognition_ms = t_recognition.elapsed().as_secs_f64() * 1000.0;
@@ -2836,6 +2829,42 @@ mod tests {
                 .filter(|t| !t.is_empty())
                 .map(str::to_string)
                 .collect()
+        }
+
+        #[test]
+        fn fixed_batch_one_rereads_both_columns_in_order() -> Result<(), OCRError> {
+            // Minimal ONNX opset 11 graph: Squeeze(x, axes=[2]) maps
+            // [1, 3, 1, 4] to [1, 3, 4]. Each channel is one CTC step,
+            // with the brightest column selecting the class. ORT rejects B > 1.
+            let graph = b"\x08\x07\x3a\x5b\x0a\x1c\x0a\x01x\x12\x01y\x22\x07Squeeze\
+                \x2a\x0b\x0a\x04axes\x40\x02\xa0\x01\x07\x12\x05fixed\
+                \x5a\x1b\x0a\x01x\x12\x16\x0a\x14\x08\x01\x12\x10\
+                \x0a\x02\x08\x01\x0a\x02\x08\x03\x0a\x02\x08\x01\x0a\x02\x08\x04\
+                \x62\x17\x0a\x01y\x12\x12\x0a\x10\x08\x01\x12\x0c\
+                \x0a\x02\x08\x01\x0a\x02\x08\x03\x0a\x02\x08\x04\x42\x02\x10\x0b";
+            let predictor = TextRecognitionPredictor::builder()
+                .model_input_shape([3, 1, 4])
+                .character_dict(vec!["a".into(), "b".into()])
+                .with_ort_config(OrtSessionConfig::new().with_intra_threads(1))
+                .build(graph.as_slice())?;
+            assert_eq!(predictor.effective_batch_limit(4), 1);
+            let reader = StructureTextRecognizer::Onnx(Box::new(predictor));
+            let page = image::RgbImage::from_fn(160, 20, |x, _| {
+                let white = (20..40).contains(&x) || (120..140).contains(&x);
+                image::Rgb([if white { 255 } else { 0 }; 3])
+            });
+            let mut regions = vec![line(0., 0., 160., 20., "merged")];
+            let layout = [text_box(0., 0., 80., 20.), text_box(80., 0., 160., 20.)];
+            DetectionStructure::refine_overall_ocr_with_layout(
+                &mut regions,
+                &layout,
+                &page,
+                &reader,
+                4,
+            )?;
+            let texts: Vec<_> = regions.iter().map(|r| r.text.as_deref()).collect();
+            assert_eq!(texts, [Some("a"), Some("b")]);
+            Ok(())
         }
 
         #[test]
@@ -3253,6 +3282,144 @@ mod tests {
             Some(std::path::Path::new("det.onnx"))
         );
         assert!(custom.line_recognizer.is_some());
+    }
+
+    #[test]
+    fn external_recognition_isolates_errors_without_replaying_pages() {
+        #[derive(Default)]
+        struct Reader(std::sync::Mutex<Vec<Vec<u32>>>);
+        impl TextLineRecognizer for Reader {
+            fn recognize_lines(
+                &self,
+                crops: &[&image::RgbImage],
+                batch_size: usize,
+            ) -> Result<Vec<(String, f32)>, OCRError> {
+                assert_eq!(batch_size, 4);
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(crops.iter().map(|c| c.width()).collect());
+                if crops.iter().any(|c| c.width() == 20) {
+                    return Err(OCRError::invalid_input("page B"));
+                }
+                Ok(crops.iter().map(|c| (c.width().to_string(), 0.9)).collect())
+            }
+        }
+
+        let reader = Reader::default();
+        let image = Arc::new(image::RgbImage::new(40, 10));
+        let mut pages = std::array::from_fn::<_, 3, _>(|_| {
+            Ok(PreparedPage {
+                original_image: image.clone(),
+                current_image: image.clone(),
+                orientation_angle: None,
+                rectified_img: None,
+                rotation: None,
+                layout_elements: Vec::new(),
+                detected_region_blocks: None,
+                text_regions: Vec::new(),
+                page_deformation: None,
+            })
+        });
+        let crops = [10, 11, 20, 30].map(|w| Arc::new(image::RgbImage::new(w, 10)));
+        let locations = [0, 0, 1, 2].map(|i| (i, BoundingBox::from_coords(0., 0., 10., 10.)));
+        let mut readings = vec![None; crops.len()];
+        StructureTextRecognizer::recognize_external_pages(
+            &reader,
+            &crops,
+            &locations,
+            4,
+            &mut pages,
+            &mut readings,
+        );
+        assert_eq!(
+            reader.0.into_inner().unwrap(),
+            [vec![10, 11], vec![20], vec![30]]
+        );
+        assert!(pages[0].is_ok() && pages[2].is_ok());
+        assert!(
+            matches!(&pages[1], Err(OCRError::InvalidInput { message }) if message == "page B")
+        );
+        assert_eq!(
+            readings,
+            [
+                Some(("10".into(), 0.9)),
+                Some(("11".into(), 0.9)),
+                None,
+                Some(("30".into(), 0.9))
+            ]
+        );
+    }
+
+    mod table_split {
+        use super::*;
+        use crate::domain::structure::TableCell;
+        use crate::oarocr::TextRegion;
+
+        struct Reader(&'static [&'static str]);
+        impl TextLineRecognizer for Reader {
+            fn recognize_lines(
+                &self,
+                crops: &[&image::RgbImage],
+                _: usize,
+            ) -> Result<Vec<(String, f32)>, OCRError> {
+                assert_eq!(crops.len(), self.0.len());
+                Ok(self.0.iter().map(|s| (s.to_string(), 0.8)).collect())
+            }
+        }
+
+        fn row(y: f32, height: f32, text: &str) -> (TableResult, TextRegion) {
+            let bbox = BoundingBox::from_coords(0., y, 40., y + height);
+            let mut table = TableResult::new(bbox.clone(), TableType::Wired);
+            for x in [0., 20.] {
+                table.cells.push(TableCell::new(
+                    BoundingBox::from_coords(x, y, x + 20., y + height),
+                    0.9,
+                ));
+            }
+            (
+                table,
+                DetectionStructure::recognized_region(bbox, text.into(), 0.9),
+            )
+        }
+
+        #[test]
+        fn unrelated_non_e2e_table_does_not_split_e2e_text() {
+            let (e2e, first) = row(0., 20., "original");
+            let (other, second) = row(80., 20., "merged");
+            let mut regions = vec![first, second];
+            DetectionStructure::split_ocr_bboxes_by_table_cells(
+                &[e2e.with_e2e(true), other],
+                &mut regions,
+                &image::RgbImage::new(40, 100),
+                &StructureTextRecognizer::External(Arc::new(Reader(&["left", "right"]))),
+                4,
+            )
+            .unwrap();
+            let texts: Vec<_> = regions.iter().map(|r| r.text.as_deref()).collect();
+            assert_eq!(texts, [Some("original"), Some("left"), Some("right")]);
+            assert_eq!(regions[0].bounding_box.aabb(), (0., 0., 40., 20.));
+        }
+
+        #[test]
+        fn keeps_unreadable_and_tiny_rows_but_replaces_a_partial_success() {
+            let (empty, first) = row(0., 20., "unreadable");
+            let (tiny, second) = row(30., 1., "tiny");
+            let (partial, third) = row(40., 20., "merged");
+            let mut regions = vec![first, second, third];
+            DetectionStructure::split_ocr_bboxes_by_table_cells(
+                &[empty, tiny, partial],
+                &mut regions,
+                &image::RgbImage::new(40, 60),
+                &StructureTextRecognizer::External(Arc::new(Reader(&["", "", "", "right"]))),
+                4,
+            )
+            .unwrap();
+            let texts: Vec<_> = regions.iter().map(|r| r.text.as_deref()).collect();
+            assert_eq!(texts, [Some("unreadable"), Some("tiny"), Some("right")]);
+            assert_eq!(regions[0].confidence, Some(0.9));
+            assert_eq!(regions[2].bounding_box.aabb(), (20., 40., 40., 60.));
+        }
     }
 
     #[test]
