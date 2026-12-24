@@ -22,15 +22,18 @@ enum Q8Kv {
 #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
 impl Q8Kv {
     fn supported(device: &candle_core::Device) -> bool {
-        #[cfg(feature = "cuda")]
-        if device.is_cuda() {
-            return true;
+        #[cfg(all(feature = "cuda", feature = "metal", target_os = "macos"))]
+        {
+            device.is_cuda() || super::metal::supports_apple7(device)
         }
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        if super::metal::supports_apple7(device) {
-            return true;
+        #[cfg(all(feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
+        {
+            device.is_cuda()
         }
-        false
+        #[cfg(all(not(feature = "cuda"), feature = "metal", target_os = "macos"))]
+        {
+            super::metal::supports_apple7(device)
+        }
     }
 
     fn new(k: &Tensor, capacity: usize) -> Result<Self> {
