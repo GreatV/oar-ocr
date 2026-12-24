@@ -28,7 +28,7 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     sync::Arc,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 // Match the largest default image batch while bounding rendered page memory.
@@ -685,6 +685,56 @@ fn page_batches(
     batches
 }
 
+// A rendezvous gives the renderer permission to start the next batch only
+// after the consumer has taken ownership of the current one.
+fn run_prefetched_batches<P: Send, T: Send>(
+    batches: impl ExactSizeIterator<Item = Vec<P>> + Send,
+    mut render: impl FnMut(&P) -> Result<T> + Send,
+    mut consume: impl FnMut(Vec<T>, Vec<P>) -> Result<()>,
+) -> Result<()> {
+    if batches.len() <= 1 {
+        for pages in batches {
+            consume(pages.iter().map(&mut render).collect::<Result<_>>()?, pages)?;
+        }
+        return Ok(());
+    }
+
+    let cancelled = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let stop = &cancelled;
+        scope.spawn(move || {
+            for pages in batches {
+                let mut images = Vec::with_capacity(pages.len());
+                for page in &pages {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match render(page) {
+                        Ok(image) => images.push(image),
+                        Err(error) => {
+                            let _ = tx.send(Err(error));
+                            return;
+                        }
+                    }
+                }
+                if tx.send(Ok((images, pages))).is_err() {
+                    return;
+                }
+            }
+        });
+        for batch in &rx {
+            let (images, pages) = batch?;
+            if let Err(error) = consume(images, pages) {
+                cancelled.store(true, Ordering::Release);
+                drop(rx);
+                return Err(error);
+            }
+        }
+        Ok(())
+    })
+}
+
 fn process_inputs(
     inputs: &[Arc<Input>],
     common: &Common,
@@ -705,33 +755,35 @@ fn process_inputs(
         batch_size,
         per_input,
     );
-    for batch in batches {
-        let chunk = pages.by_ref().take(batch.len()).collect::<Vec<_>>();
-        let images = chunk
-            .iter()
-            .map(|(input, number)| {
-                input.render(*number, common.dpi).with_context(|| {
-                    format!("could not render {} page {number}", input.path.display())
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let documents = process(images, &chunk, index).with_context(|| {
-            let (input, number) = chunk[0];
-            format!(
-                "could not process batch starting at {} page {number}",
-                input.path.display()
-            )
-        })?;
-        ensure!(
-            documents.len() == chunk.len(),
-            "pipeline returned an unexpected number of pages"
-        );
-        for ((input, number), mut document) in chunk.into_iter().zip(documents) {
-            let path = destinations.as_ref().map(|paths| paths[index].clone());
-            write_document(&mut out, &mut document, input, number, path, mode, index)?;
-            index += 1;
-        }
-    }
+    run_prefetched_batches(
+        batches
+            .into_iter()
+            .map(|batch| pages.by_ref().take(batch.len()).collect()),
+        |(input, number)| {
+            input
+                .render(*number, common.dpi)
+                .with_context(|| format!("could not render {} page {number}", input.path.display()))
+        },
+        |images, chunk| {
+            let documents = process(images, &chunk, index).with_context(|| {
+                let (input, number) = chunk[0];
+                format!(
+                    "could not process batch starting at {} page {number}",
+                    input.path.display()
+                )
+            })?;
+            ensure!(
+                documents.len() == chunk.len(),
+                "pipeline returned an unexpected number of pages"
+            );
+            for ((input, number), mut document) in chunk.into_iter().zip(documents) {
+                let path = destinations.as_ref().map(|paths| paths[index].clone());
+                write_document(&mut out, &mut document, input, number, path, mode, index)?;
+                index += 1;
+            }
+            Ok(())
+        },
+    )?;
     finish_output(&mut out, destinations.is_none(), mode)?;
     Ok(())
 }
@@ -1082,6 +1134,92 @@ mod tests {
             String::from_utf8(bytes).unwrap().trim_end(),
             oar_ocr_vl::DocumentOutput::from_pages(vec![vl.clone(), vl]).to_doclang()
         );
+    }
+
+    #[test]
+    fn prefetch_overlaps_one_batch_and_preserves_page_order() -> Result<()> {
+        let batches = [vec![0, 1], vec![2], vec![3, 4], vec![5]];
+        let (rendered, rx) = std::sync::mpsc::channel();
+        let mut output = Vec::new();
+        let mut seen = Vec::new();
+        run_prefetched_batches(
+            batches.clone().into_iter(),
+            |&page| {
+                rendered.send(page)?;
+                Ok(page * 10)
+            },
+            |images, pages| {
+                assert_eq!(pages, batches[output.len()]);
+                // Wait for the next render while still consuming this batch.
+                let expected = batches.iter().take(output.len() + 2).flatten().count();
+                while seen.len() < expected {
+                    seen.push(rx.recv_timeout(std::time::Duration::from_secs(5))?);
+                }
+                assert!(rx.try_recv().is_err());
+                output.push(images);
+                Ok(())
+            },
+        )?;
+        assert_eq!(seen, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(output, [vec![0, 10], vec![20], vec![30, 40], vec![50]]);
+
+        let caller = std::thread::current().id();
+        run_prefetched_batches(
+            [vec![0]].into_iter(),
+            |_| {
+                assert_eq!(std::thread::current().id(), caller);
+                Ok(())
+            },
+            |_, _| Ok(()),
+        )
+    }
+
+    #[test]
+    fn consumer_error_wins_even_with_a_pending_render_error() {
+        for fail_render in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut rendered = Vec::new();
+            let error = run_prefetched_batches(
+                [vec![0], vec![1], vec![2]].into_iter(),
+                |&page| {
+                    rendered.push(page);
+                    if page == 1 {
+                        tx.send(())?;
+                        ensure!(!fail_render, "render 1");
+                    }
+                    Ok(page)
+                },
+                |_, _| {
+                    rx.recv_timeout(std::time::Duration::from_secs(5))?;
+                    bail!("process 0")
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), "process 0");
+            assert_eq!(rendered, [0, 1]);
+        }
+    }
+
+    #[test]
+    fn render_error_follows_completed_output_and_stops_the_batch() {
+        let mut rendered = Vec::new();
+        let mut output = Vec::new();
+        let error = run_prefetched_batches(
+            [vec![0, 1], vec![2, 3, 4], vec![5]].into_iter(),
+            |&page| {
+                rendered.push(page);
+                ensure!(page != 3, "render 3");
+                Ok(page)
+            },
+            |images, _| {
+                output.extend(images);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "render 3");
+        assert_eq!(output, [0, 1]);
+        assert_eq!(rendered, [0, 1, 2, 3]);
     }
 
     #[test]

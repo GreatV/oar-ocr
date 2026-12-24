@@ -19,10 +19,12 @@ const GRAPH: &[u8] = include_bytes!("ctc_reduce.onnx");
 // Bound the extra reversed-logits buffer beside the recognizer's allocations.
 const MAX_DEVICE_LOGITS_BYTES: usize = 1280 * 1024 * 1024;
 
-#[derive(Default)]
 pub(super) struct CtcReducer {
     session: Mutex<Option<(Session, ort::session::RunOptions)>>,
     output_shape: Option<[i64; 2]>,
+    gpu_mem_limit: Option<usize>,
+    arena_extend_strategy: ep::ArenaExtendStrategy,
+    max_device_logits_bytes: usize,
 }
 
 impl std::fmt::Debug for CtcReducer {
@@ -48,17 +50,6 @@ fn output_shape(dtype: &ValueType) -> Option<[i64; 2]> {
     (*vocab > 0).then_some([*time, *vocab])
 }
 
-fn fits_device(batch: usize, time: usize, vocab: usize) -> bool {
-    batch > 0
-        && time > 0
-        && vocab > 0
-        && batch
-            .saturating_mul(time)
-            .saturating_mul(vocab)
-            .saturating_mul(size_of::<f32>())
-            <= MAX_DEVICE_LOGITS_BYTES
-}
-
 impl CtcReducer {
     pub(super) fn new(inference: &OrtInfer) -> Self {
         let shape = inference.get_session().ok().and_then(|session| {
@@ -66,22 +57,55 @@ impl CtcReducer {
                 .then(|| output_shape(session.outputs()[0].dtype()))
                 .flatten()
         });
+        Self::with_policy(
+            shape,
+            inference.gpu_mem_limit,
+            inference.arena_extend_strategy.clone(),
+        )
+    }
+
+    fn with_policy(
+        output_shape: Option<[i64; 2]>,
+        gpu_mem_limit: Option<usize>,
+        strategy: Option<ep::ArenaExtendStrategy>,
+    ) -> Self {
+        // Leave room for both the original and the reversed logits. ORT's
+        // memory limit applies to each arena separately.
+        let max_device_logits_bytes = gpu_mem_limit.map_or(MAX_DEVICE_LOGITS_BYTES, |limit| {
+            MAX_DEVICE_LOGITS_BYTES.min(limit / 2)
+        });
         Self {
             session: Mutex::new(None),
-            output_shape: shape,
+            output_shape,
+            gpu_mem_limit,
+            arena_extend_strategy: strategy.unwrap_or(ep::ArenaExtendStrategy::SameAsRequested),
+            max_device_logits_bytes,
         }
     }
 
+    fn max_batch(&self, time: usize, vocab: usize) -> Option<usize> {
+        let bytes = time.checked_mul(vocab)?.checked_mul(size_of::<f32>())?;
+        self.max_device_logits_bytes
+            .checked_div(bytes)
+            .filter(|&n| n > 0)
+    }
+
+    pub(super) fn max_batch_for_width(&self, width: usize) -> Option<usize> {
+        let [time, vocab] = self.output_shape?;
+        // Shipped Paddle recognizers: two ceil-halvings, then floor-halving.
+        let time = if time >= 0 {
+            usize::try_from(time).ok()?
+        } else {
+            width.saturating_add(3) / 8
+        };
+        self.max_batch(time, usize::try_from(vocab).ok()?)
+    }
+
     pub(super) fn allows(&self, batch: usize, width: usize) -> bool {
-        self.output_shape.is_some_and(|[time, vocab]| {
-            // Shipped Paddle recognizers: two ceil-halvings, then floor-halving.
-            let time = if time >= 0 {
-                time as usize
-            } else {
-                width.saturating_add(3) / 8
-            };
-            fits_device(batch, time, vocab as usize)
-        })
+        batch > 0
+            && self
+                .max_batch_for_width(width)
+                .is_some_and(|max| batch <= max)
     }
 
     // None requests a fresh CPU-output forward, never a Tensor::to transfer.
@@ -96,7 +120,7 @@ impl CtcReducer {
         };
         let (batch, time, vocab) = (*batch as usize, *time as usize, *vocab as usize);
         // The width estimate is not a contract for arbitrary user models.
-        if !fits_device(batch, time, vocab) {
+        if batch == 0 || batch > self.max_batch(time, vocab).unwrap_or(0) {
             return Ok(None);
         }
         let mut guard = self
@@ -104,13 +128,16 @@ impl CtcReducer {
             .lock()
             .map_err(|_| ort::Error::new("CTC reducer lock poisoned"))?;
         if guard.is_none() {
+            let mut cuda = ep::CUDA::default()
+                .with_device_id(device)
+                .with_arena_extend_strategy(self.arena_extend_strategy.clone());
+            if let Some(limit) = self.gpu_mem_limit {
+                cuda = cuda.with_memory_limit(limit);
+            }
             let session = Session::builder(&crate::core::inference::initialize_ort_environment()?)?
                 .with_intra_threads(1)?
                 .with_inter_threads(1)?
-                .with_execution_providers([ep::CUDA::default()
-                    .with_device_id(device)
-                    .build()
-                    .error_on_failure()])?
+                .with_execution_providers([cuda.build().error_on_failure()])?
                 .with_disable_cpu_fallback()?
                 .commit_from_memory(GRAPH)?;
             // The reverse buffer can be hundreds of MB (often multi-GB with
@@ -172,21 +199,40 @@ mod tests {
         ] {
             assert!(output_shape(&invalid).is_none());
         }
-        let reducer = CtcReducer {
-            output_shape: Some([-1, 18710]),
-            ..Default::default()
-        };
+        let reducer = CtcReducer::with_policy(Some([-1, 18710]), None, None);
         assert!(reducer.allows(64, 320));
         assert!(reducer.allows(64, 2244)); // T280 fits; T281 does not.
         assert!(!reducer.allows(64, 2245));
-        assert!(!fits_device(64, 281, 18710)); // Also guards underestimated output.
-        assert!(!fits_device(usize::MAX, 40, 18710));
-        let fixed = CtcReducer {
-            output_shape: Some([40, 18710]),
-            ..Default::default()
-        };
+        assert_eq!(reducer.max_batch(281, 18710), Some(63));
+        assert!(!reducer.allows(usize::MAX, 320));
+        assert_eq!(reducer.max_batch_for_width(2500), Some(57));
+        assert_eq!(reducer.max_batch_for_width(usize::MAX), None);
+        assert_eq!(reducer.max_batch_for_width(0), None);
+        let fixed = CtcReducer::with_policy(Some([40, 18710]), None, None);
         assert!(fixed.allows(64, 4000));
-        assert!(!CtcReducer::default().allows(1, 320));
+        assert_eq!(
+            CtcReducer::with_policy(None, None, None).max_batch_for_width(320),
+            None
+        );
+    }
+
+    #[test]
+    fn transient_arena_inherits_explicit_policy_and_reserves_half_the_limit() {
+        use ep::ArenaExtendStrategy::{NextPowerOfTwo, SameAsRequested};
+        let shape = Some([-1, 18710]);
+        let row = 40 * 18710 * size_of::<f32>();
+        let limit = 6 * row;
+        let reducer = CtcReducer::with_policy(shape, Some(limit), Some(NextPowerOfTwo));
+        assert!(matches!(reducer.arena_extend_strategy, NextPowerOfTwo));
+        assert_eq!(reducer.gpu_mem_limit, Some(limit));
+        assert_eq!(reducer.max_batch_for_width(320), Some(3));
+        assert!(!reducer.allows(4, 320));
+        assert_eq!(reducer.max_batch(41, 18710), Some(2));
+        let small = CtcReducer::with_policy(shape, Some(2 * row - 1), None);
+        assert!(matches!(small.arena_extend_strategy, SameAsRequested));
+        assert_eq!(small.max_batch_for_width(320), None);
+        let large = CtcReducer::with_policy(shape, Some(usize::MAX), Some(SameAsRequested));
+        assert_eq!(large.max_device_logits_bytes, MAX_DEVICE_LOGITS_BYTES);
     }
 
     #[test]
@@ -202,7 +248,7 @@ mod tests {
             return Ok(());
         }
         let decoder = CTCLabelDecode::new(None, false);
-        let reducer = CtcReducer::default();
+        let reducer = CtcReducer::with_policy(None, None, None);
         for width in [1, 7, 8, 9, 16, 17, 32, 18708] {
             let mut rows: Vec<Vec<f32>> = (0..32)
                 .map(|seed| {

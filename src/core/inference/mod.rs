@@ -40,8 +40,12 @@ pub struct OrtInfer {
     /// Device with an actually registered CUDA allocator, not merely a requested EP.
     #[cfg(feature = "cuda")]
     pub(crate) cuda_device: Option<i32>,
+    #[cfg(feature = "cuda")]
+    pub(crate) gpu_mem_limit: Option<usize>,
+    #[cfg(feature = "cuda")]
+    pub(crate) arena_extend_strategy: Option<ort::ep::ArenaExtendStrategy>,
     shrink_device: Option<i32>,
-    /// Configured shrinkage for the main session and its CUDA logit reducer.
+    /// Configured shrinkage for the main session. The CUDA reducer always shrinks.
     run_options: Option<ort::session::RunOptions>,
 }
 
