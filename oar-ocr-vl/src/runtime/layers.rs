@@ -1,6 +1,10 @@
 //! Shared decoder projections, feed-forward blocks and convolutional layers.
 
 use crate::Quantization;
+use candle_core::quantized::{
+    GgmlType, QStorage, QTensor,
+    k_quants::{BlockQ4_0, BlockQ4K, BlockQ8_0},
+};
 use candle_core::{D, DType, Device, DeviceLocation, Result, Tensor};
 use candle_nn::{BatchNorm, Conv2d, Conv2dConfig, Linear, Module, ModuleT, VarBuilder};
 
@@ -38,6 +42,59 @@ pub(crate) fn linear_forward(layer: &Linear, x: &Tensor) -> Result<Tensor> {
         return add_channel_bias(&product, bias);
     }
     layer.forward(x)
+}
+
+// Quantize independent groups of whole GGML blocks. Only non-contiguous
+// views need materializing, and then only at the original model precision.
+fn quantize_blocks<T: GgmlType + 'static>(weight: &Tensor, target: &Device) -> Result<QTensor> {
+    use candle_core::{CpuStorage, Storage};
+    use half::slice::HalfFloatSliceExt;
+    use rayon::prelude::*;
+
+    let weight = weight.contiguous()?;
+    let (storage, layout) = weight.storage_and_layout();
+    let Storage::Cpu(data) = &*storage else {
+        candle_core::bail!("expected a CPU weight for block quantization");
+    };
+    let (start, end) = layout.contiguous_offsets().expect("contiguous weight");
+    let mut blocks = vec![T::zeros(); (end - start) / T::BLCK_SIZE];
+    // 32 KiB scratch for Q8_0/Q4_0, 64 KiB for Q4K. F32 needs none.
+    let chunk = (16384 / T::BLCK_SIZE).min(256);
+    let convert = |scratch: &mut Vec<f32>, (i, dst): (usize, &mut [T])| {
+        let offset = start + i * chunk * T::BLCK_SIZE;
+        let len = dst.len() * T::BLCK_SIZE;
+        let range = offset..offset + len;
+        if let CpuStorage::F32(v) = data {
+            return T::from_float(&v[range], dst);
+        }
+        scratch.resize(len, 0.);
+        match data {
+            CpuStorage::F16(v) => v[range].convert_to_f32_slice(scratch),
+            CpuStorage::BF16(v) => v[range].convert_to_f32_slice(scratch),
+            _ => unreachable!("checked by supports_weight"),
+        }
+        T::from_float(scratch, dst);
+    };
+    if blocks.len() <= chunk {
+        if !blocks.is_empty() {
+            convert(&mut Vec::new(), (0, &mut blocks));
+        }
+    } else {
+        blocks
+            .par_chunks_mut(chunk)
+            .enumerate()
+            .for_each_init(Vec::new, convert);
+    }
+
+    // Candle exposes the aligned Vec<T> as borrowed bytes for a single upload.
+    let packed = QTensor::new(QStorage::Cpu(Box::new(blocks)), weight.shape())?;
+    if target.is_cpu() {
+        return Ok(packed);
+    }
+    QTensor::new(
+        QStorage::from_data(packed.data()?, target, T::DTYPE)?,
+        weight.shape(),
+    )
 }
 
 /// Decoder projection. Dense layers preserve Candle's original operator selection.
@@ -108,23 +165,16 @@ impl LinearLayer {
         quant: Quantization,
         target: &Device,
     ) -> Result<Self> {
-        use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
+        use candle_core::quantized::QMatMul;
         let (out_features, in_features) = cpu_weight.dims2()?;
-        let dtype = match quant {
-            Quantization::Q8 => GgmlDType::Q8_0,
-            Quantization::Q4 if in_features.is_multiple_of(256) => GgmlDType::Q4K,
-            Quantization::Q4 => GgmlDType::Q4_0,
+        let quantized = match quant {
+            Quantization::Q8 => quantize_blocks::<BlockQ8_0>(&cpu_weight, target)?,
+            Quantization::Q4 if in_features.is_multiple_of(256) => {
+                quantize_blocks::<BlockQ4K>(&cpu_weight, target)?
+            }
+            Quantization::Q4 => quantize_blocks::<BlockQ4_0>(&cpu_weight, target)?,
             Quantization::None => unreachable!(),
         };
-        // QTensor quantizes the entire underlying storage. Materialize even a
-        // contiguous F32 prefix view, whose backing buffer can have extra rows.
-        let weight = if cpu_weight.dtype() == DType::F32 {
-            cpu_weight.force_contiguous()?
-        } else {
-            cpu_weight.to_dtype(DType::F32)?.contiguous()?
-        };
-        drop(cpu_weight);
-        let quantized = QTensor::quantize_onto(&weight, dtype, target)?;
         Ok(Self::CandleQuantized {
             matmul: QMatMul::QTensor(std::sync::Arc::new(quantized)),
             bias,
@@ -779,6 +829,10 @@ mod tests {
                         assert_eq!(w.dtype(), format);
                         assert_eq!(w.shape(), expected.shape());
                         assert_eq!(w.data()?, expected.data()?, "{dtype:?} {format:?}");
+                        // Exercise the same byte alignment checks as the CUDA upload,
+                        // including the dangling (but aligned) empty slice.
+                        let storage = QStorage::from_data(w.data()?, dev, format)?;
+                        assert_eq!(QTensor::new(storage, w.shape())?.data()?, expected.data()?);
                         if output == 0 {
                             assert_eq!(
                                 layer
@@ -788,6 +842,42 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quantize_multichunk_views_matches_candle() -> Result<()> {
+        let dev = &Device::Cpu;
+        for (width, quant, format) in [
+            (96, Quantization::Q8, GgmlDType::Q8_0),
+            (96, Quantization::Q4, GgmlDType::Q4_0),
+            (256, Quantization::Q4, GgmlDType::Q4K),
+        ] {
+            let rows = 193;
+            let values: Vec<_> = (0..(rows + 2) * width)
+                .map(|i| ((i * 13 % 1021) as f32 - 511.) / 137.)
+                .collect();
+            let full = Tensor::from_slice(&values, (rows + 2, width), dev)?;
+            for dtype in [DType::F32, DType::F16, DType::BF16] {
+                let full = full.to_dtype(dtype)?;
+                for view in [
+                    full.narrow(0, 1, rows)?,
+                    full.reshape((width, rows + 2))?.t()?.narrow(0, 0, rows)?,
+                ] {
+                    let expected = QTensor::quantize(&view.force_contiguous()?, format)?;
+                    let layer = LinearLayer::from_linear(Linear::new(view, None), quant)?;
+                    let LinearLayer::CandleQuantized {
+                        matmul: QMatMul::QTensor(w),
+                        ..
+                    } = layer
+                    else {
+                        panic!("expected quantized weight");
+                    };
+                    assert_eq!(w.shape(), expected.shape());
+                    assert!(w.data()? == expected.data()?, "{dtype:?} {format:?}");
                 }
             }
         }

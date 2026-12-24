@@ -18,12 +18,14 @@ use crate::domain::structure::{
     LayoutElement, LayoutElementType, TableCell, TableResult, TableType,
 };
 use crate::predictors::{
-    DocumentOrientationPredictor, TableCellDetectionPredictor, TableClassificationPredictor,
-    TableStructureRecognitionPredictor,
+    DocumentOrientationPredictor, TableCellDetection, TableCellDetectionPredictor,
+    TableClassificationPredictor, TableStructureRecognitionPredictor,
 };
 use crate::processors::BoundingBox;
 use crate::utils::BBoxCrop;
+use image::RgbImage;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// HTML structure tokens paired with the row-major cell ordering implied by those tokens.
 type HtmlStructureResult = (Vec<String>, Vec<(usize, crate::processors::CellGridInfo)>);
@@ -207,6 +209,100 @@ fn cell_on_page(
     bbox.translate(dx, dy)
 }
 
+type StructurePayload = ((Vec<String>, Vec<Vec<f32>>), f32);
+
+struct TableWork<'a> {
+    idx: usize,
+    bbox: &'a BoundingBox,
+    image: Arc<RgbImage>,
+    rotation: Option<super::preprocess::OrientationCorrection>,
+    kind: TableType,
+    confidence: Option<f32>,
+    structure: Option<Result<Option<StructurePayload>, OCRError>>,
+    detected: Option<Vec<TableCellDetection>>,
+}
+
+impl<'a> TableWork<'a> {
+    fn crop(idx: usize, element: &'a LayoutElement, page: &RgbImage) -> Result<Self, OCRError> {
+        let bbox = &element.bbox;
+        let image = BBoxCrop::crop_bounding_box(page, bbox).map_err(|e| {
+            tracing::warn!(target: "structure", table_index = idx, error = %e, "Failed to crop table region");
+            OCRError::adapter_execution_error("table_analyzer", format!("table {idx}: failed to crop table region"), e)
+        })?;
+        tracing::debug!(target: "structure", table_index = idx, bbox = ?bbox.aabb(),
+            crop_size = ?image.dimensions(), "Cropped table region");
+        Ok(Self {
+            idx,
+            bbox,
+            image: Arc::new(image),
+            rotation: None,
+            kind: TableType::Unknown,
+            confidence: None,
+            structure: None,
+            detected: None,
+        })
+    }
+}
+
+// Group by actual adapter identity: different table types can share the same
+// fallback. Always scatter back to the original slots, including on failure.
+fn run_stage<'a, A: 'a, I: ExactSizeIterator>(
+    tables: &mut [TableWork<'_>],
+    select: impl Fn(&TableWork<'_>) -> Option<&'a A>,
+    limit: impl Fn(&A) -> usize,
+    predict: impl Fn(&A, &[&RgbImage]) -> Result<I, OCRError>,
+    apply: impl Fn(&mut TableWork<'_>, Result<Option<I::Item>, OCRError>),
+) {
+    let single = |adapter: &A, table: &mut TableWork<'_>| {
+        let result = predict(adapter, &[&table.image]).map(|mut items| items.next());
+        apply(table, result);
+    };
+    if let [table] = tables {
+        if let Some(adapter) = select(table) {
+            single(adapter, table);
+        }
+        return;
+    }
+    let mut groups: Vec<(&A, Vec<usize>)> = Vec::new();
+    for (i, table) in tables.iter().enumerate() {
+        if let Some(adapter) = select(table) {
+            if let Some((_, indices)) = groups.iter_mut().find(|(a, _)| std::ptr::eq(*a, adapter)) {
+                indices.push(i);
+            } else {
+                groups.push((adapter, vec![i]));
+            }
+        }
+    }
+    for (adapter, indices) in groups {
+        for batch in indices.chunks(limit(adapter).max(1)) {
+            if batch.len() > 1 {
+                let images: Vec<_> = batch.iter().map(|&i| tables[i].image.as_ref()).collect();
+                match predict(adapter, &images) {
+                    Ok(items) if items.len() == batch.len() => {
+                        for (&i, item) in batch.iter().zip(items) {
+                            apply(&mut tables[i], Ok(Some(item)));
+                        }
+                        continue;
+                    }
+                    Ok(items) => {
+                        tracing::warn!(target: "structure", adapter = std::any::type_name::<A>(),
+                            expected = batch.len(), got = items.len(),
+                            "Unexpected table batch length, retrying individually")
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "structure", adapter = std::any::type_name::<A>(), error = %e,
+                        "Table batch failed, retrying individually")
+                    }
+                }
+            }
+            // Fixed-batch exports and malformed batches retain per-table diagnostics.
+            for &i in batch {
+                single(adapter, &mut tables[i]);
+            }
+        }
+    }
+}
+
 impl TableAnalyzer {
     /// Returns true if at least one table structure model or cells-to-HTML
     /// cell detector is configured.
@@ -236,135 +332,184 @@ impl TableAnalyzer {
         page_image: &image::RgbImage,
         layout_elements: &[LayoutElement],
     ) -> Result<Vec<TableResult>, OCRError> {
-        layout_elements
+        let mut elements = layout_elements
             .iter()
             .filter(|e| e.element_type == LayoutElementType::Table)
             .enumerate()
-            .map(|(idx, table)| self.analyze_single_table(idx, table, page_image))
-            .collect()
-    }
-
-    fn analyze_single_table(
-        &self,
-        idx: usize,
-        table_element: &LayoutElement,
-        page_image: &image::RgbImage,
-    ) -> Result<TableResult, OCRError> {
-        let table_bbox = &table_element.bbox;
-
-        let cropped_table = BBoxCrop::crop_bounding_box(page_image, table_bbox).map_err(|e| {
-            tracing::warn!(target: "structure", table_index = idx, error = %e, "Failed to crop table region");
-            OCRError::adapter_execution_error("table_analyzer", format!("table {idx}: failed to crop table region"), e)
-        })?;
-        tracing::debug!(target: "structure", table_index = idx, bbox = ?table_bbox.aabb(),
-            crop_size = ?cropped_table.dimensions(), "Cropped table region");
-
-        // PaddleX uses the original float table box as `crop_start_point` when mapping
-        // cell boxes back, even though crop slicing itself truncates to integer pixels.
-        let (table_x_offset, table_y_offset) = crop_origin(table_bbox);
-
-        let cropped_table_arc = std::sync::Arc::new(cropped_table);
-        let (table_for_recognition, table_rotation) =
-            if let Some(orientation_adapter) = self.table_orientation_adapter.as_ref() {
-                match crate::oarocr::preprocess::correct_image_orientation(
-                    std::sync::Arc::clone(&cropped_table_arc),
-                    orientation_adapter,
-                ) {
-                    Ok((rotated, correction)) => {
-                        if let Some(c) = correction
-                            && c.angle.abs() > 1.0
-                        {
-                            tracing::debug!(
-                                target: "structure",
-                                table_index = idx,
-                                rotation_angle = c.angle,
-                                "Rotating table to correct orientation"
-                            );
-                        }
-                        (rotated, correction)
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "structure",
-                            table_index = idx,
-                            error = %e,
-                            "Table orientation detection failed; proceeding without rotation"
-                        );
-                        (std::sync::Arc::clone(&cropped_table_arc), None)
+            .peekable();
+        let mut output = Vec::new();
+        // Bound live crops to one classifier batch even on table-heavy pages.
+        const WINDOW: usize = 32;
+        while let Some((idx, element)) = elements.next() {
+            let mut first = TableWork::crop(idx, element, page_image)?;
+            if elements.peek().is_none() {
+                self.predict_tables(std::slice::from_mut(&mut first));
+                output.push(self.finish_table(first)?);
+                break;
+            }
+            let mut tables = vec![first];
+            let mut crop_error = None;
+            for (idx, element) in elements.by_ref().take(WINDOW - 1) {
+                match TableWork::crop(idx, element, page_image) {
+                    Ok(table) => tables.push(table),
+                    Err(err) => {
+                        crop_error = Some(err);
+                        break;
                     }
                 }
-            } else {
-                (cropped_table_arc, None)
-            };
+            }
+            self.predict_tables(&mut tables);
+            for table in tables {
+                output.push(self.finish_table(table)?);
+            }
+            // An earlier recognition error takes precedence over a later crop error.
+            if let Some(err) = crop_error {
+                return Err(err);
+            }
+        }
+        Ok(output)
+    }
 
-        let table_refs = [table_for_recognition.as_ref()];
-        let (table_type, classification_confidence) = self
-            .table_classification_adapter
-            .as_ref()
-            .and_then(|adapter| {
-                adapter
-                    .predict_refs(&table_refs)
-                    .inspect_err(|err| {
-                        tracing::warn!(target: "structure", table_index = idx, error = %err,
-                            "Table classification failed, using unknown table type");
-                    })
-                    .ok()
-            })
-            .and_then(|result| {
-                result
-                    .classifications
-                    .into_iter()
-                    .next()?
-                    .into_iter()
-                    .next()
-            })
-            .map_or((TableType::Unknown, None), |top| {
-                let kind = match top.label.to_lowercase().as_str() {
-                    "wired" | "wired_table" => TableType::Wired,
-                    "wireless" | "wireless_table" => TableType::Wireless,
-                    _ => TableType::Unknown,
-                };
-                (kind, Some(top.score))
-            });
-
-        let use_e2e_mode = self.use_e2e(table_type);
-        let use_cells_trans_to_html = match table_type {
+    fn cells_to_html(&self, table_type: TableType) -> bool {
+        match table_type {
             TableType::Wired => self.use_wired_table_cells_trans_to_html,
             TableType::Wireless => self.use_wireless_table_cells_trans_to_html,
             TableType::Unknown => false,
-        };
+        }
+    }
 
+    fn structure_adapter(
+        &self,
+        table_type: TableType,
+    ) -> Option<&TableStructureRecognitionPredictor> {
         let wired = self.wired_table_structure_adapter.as_ref();
         let wireless = self.wireless_table_structure_adapter.as_ref();
         let generic = self.table_structure_recognition_adapter.as_ref();
-        let structure_adapter = match table_type {
+        match table_type {
             TableType::Wired => wired.or(generic),
             TableType::Wireless => wireless.or(generic),
             TableType::Unknown => generic.or(wireless).or(wired),
-        };
-        let cell_adapter = if !use_e2e_mode || use_cells_trans_to_html {
-            tracing::info!(target: "structure", table_index = idx, ?table_type, use_cells_trans_to_html, "Using cell detection");
-            let wired = self.wired_table_cell_adapter.as_ref();
-            let wireless = self.wireless_table_cell_adapter.as_ref();
-            let generic = self.table_cell_detection_adapter.as_ref();
-            match table_type {
-                TableType::Wired => wired.or(generic),
-                TableType::Wireless => wireless.or(generic),
-                TableType::Unknown => generic.or(wired).or(wireless),
-            }
-        } else {
-            tracing::info!(target: "structure", table_index = idx, ?table_type, "Using E2E mode: skipping cell detection");
-            None
-        };
+        }
+    }
 
-        let payload = match structure_adapter.map(|adapter| adapter.predict_refs(&table_refs)) {
-            Some(Ok(output)) => {
-                let data = output
+    fn cell_adapter(&self, table: &TableWork<'_>) -> Option<&TableCellDetectionPredictor> {
+        let table_type = table.kind;
+        let use_cells_trans_to_html = self.cells_to_html(table_type);
+        if !use_cells_trans_to_html {
+            if !matches!(table.structure, Some(Ok(_))) {
+                return None;
+            }
+            if self.use_e2e(table_type) {
+                tracing::info!(target: "structure", table_index = table.idx, ?table_type, "Using E2E mode: skipping cell detection");
+                return None;
+            }
+        }
+        tracing::info!(target: "structure", table_index = table.idx, ?table_type, use_cells_trans_to_html, "Using cell detection");
+        let wired = self.wired_table_cell_adapter.as_ref();
+        let wireless = self.wireless_table_cell_adapter.as_ref();
+        let generic = self.table_cell_detection_adapter.as_ref();
+        match table_type {
+            TableType::Wired => wired.or(generic),
+            TableType::Wireless => wireless.or(generic),
+            TableType::Unknown => generic.or(wired).or(wireless),
+        }
+    }
+
+    fn predict_tables(&self, tables: &mut [TableWork<'_>]) {
+        if let Some(adapter) = self.table_orientation_adapter.as_ref() {
+            run_stage(
+                tables,
+                |_| Some(adapter),
+                DocumentOrientationPredictor::recommended_batch_size,
+                |a, imgs| Ok(a.predict_refs(imgs)?.orientations.into_iter()),
+                |table, result| match result {
+                    Ok(classes) => {
+                        let id = classes.and_then(|v| v.first().map(|c| c.class_id));
+                        (table.image, table.rotation) =
+                            super::preprocess::apply_orientation_from_class_id(
+                                Arc::clone(&table.image),
+                                id,
+                            );
+                        if let Some(c) = table.rotation
+                            && c.angle.abs() > 1.0
+                        {
+                            tracing::debug!(target: "structure", table_index=table.idx, rotation_angle=c.angle,
+                                "Rotating table to correct orientation");
+                        }
+                    }
+                    Err(e) => tracing::warn!(target: "structure", table_index=table.idx, error=%e,
+                        "Table orientation detection failed; proceeding without rotation"),
+                },
+            );
+        }
+        if let Some(adapter) = self.table_classification_adapter.as_ref() {
+            run_stage(
+                tables,
+                |_| Some(adapter),
+                TableClassificationPredictor::recommended_batch_size,
+                |a, imgs| Ok(a.predict_refs(imgs)?.classifications.into_iter()),
+                |table, result| match result {
+                    Ok(classes) => {
+                        if let Some(top) = classes.and_then(|v| v.into_iter().next()) {
+                            table.kind = match top.label.to_lowercase().as_str() {
+                                "wired" | "wired_table" => TableType::Wired,
+                                "wireless" | "wireless_table" => TableType::Wireless,
+                                _ => TableType::Unknown,
+                            };
+                            table.confidence = Some(top.score);
+                        }
+                    }
+                    Err(e) => tracing::warn!(target: "structure", table_index=table.idx, error=%e,
+                        "Table classification failed, using unknown table type"),
+                },
+            );
+        }
+        run_stage(
+            tables,
+            |table| self.structure_adapter(table.kind),
+            TableStructureRecognitionPredictor::recommended_batch_size,
+            |a, imgs| {
+                let output = a.predict_refs(imgs)?;
+                Ok(output
                     .structures
                     .into_iter()
                     .zip(output.bboxes)
-                    .zip(output.structure_scores)
-                    .next();
+                    .zip(output.structure_scores))
+            },
+            |table, result| table.structure = Some(result),
+        );
+        run_stage(
+            tables,
+            |table| self.cell_adapter(table),
+            TableCellDetectionPredictor::recommended_batch_size,
+            |a, imgs| Ok(a.predict_refs(imgs)?.cells.into_iter()),
+            |table, result| match result {
+                Ok(cells) => table.detected = cells.filter(|cells| !cells.is_empty()),
+                Err(e) => {
+                    tracing::warn!(target: "structure", table_index=table.idx, table_type=?table.kind, error=%e,
+                    "Cell detection failed, continuing without detected cells")
+                }
+            },
+        );
+    }
+
+    fn finish_table(&self, table: TableWork<'_>) -> Result<TableResult, OCRError> {
+        let TableWork {
+            idx,
+            bbox: table_bbox,
+            rotation: table_rotation,
+            kind: table_type,
+            confidence: classification_confidence,
+            structure,
+            detected,
+            ..
+        } = table;
+        // PaddleX maps cells back using the float crop origin, not truncated pixels.
+        let (table_x_offset, table_y_offset) = crop_origin(table_bbox);
+        let use_e2e_mode = self.use_e2e(table_type);
+        let use_cells_trans_to_html = self.cells_to_html(table_type);
+        let payload = match structure {
+            Some(Ok(data)) => {
                 if data.is_none() {
                     tracing::warn!(target: "structure", table_index = idx, ?table_type,
                         "Structure recognition returned no usable structure payload");
@@ -423,18 +568,6 @@ impl TableAnalyzer {
                 Vec::new()
             };
 
-        let detected = cell_adapter
-            .and_then(|adapter| {
-                adapter
-                    .predict_refs(&table_refs)
-                    .inspect_err(|err| {
-                        tracing::warn!(target: "structure", table_index = idx, ?table_type, error = %err,
-                            "Cell detection failed, continuing without detected cells");
-                    })
-                    .ok()
-            })
-            .and_then(|output| output.cells.into_iter().next())
-            .filter(|cells| !cells.is_empty());
         let mut detected_page_bboxes = None;
         if let Some(detected) = detected {
             if use_cells_trans_to_html {
@@ -592,6 +725,105 @@ mod tests {
                 (x1 + 10.75, y1 + 20.25, x2 + 10.75, y2 + 20.25)
             );
         }
+    }
+
+    #[test]
+    fn mixed_batches_scatter_in_page_order_and_retry_only_failed_groups() {
+        let page = RgbImage::from_fn(80, 10, |x, _| image::Rgb([(x / 10) as u8; 3]));
+        let elements: Vec<_> = (0..8)
+            .map(|i| {
+                let x = (10 * i) as f32;
+                LayoutElement::new(
+                    BoundingBox::from_coords(x, 0., x + 10., 10.),
+                    LayoutElementType::Table,
+                    1.,
+                )
+            })
+            .collect();
+        let mut tables: Vec<_> = elements
+            .iter()
+            .enumerate()
+            .map(|(i, e)| TableWork::crop(i, e, &page).unwrap())
+            .collect();
+        // Equal values, distinct adapter instances. Table 7 skips this stage.
+        let adapters = [1u8, 1u8];
+        let calls = std::cell::RefCell::new(Vec::new());
+        run_stage(
+            &mut tables,
+            |t| (t.idx != 7).then_some(&adapters[t.idx % 2]),
+            |_| 2,
+            |_, imgs| {
+                let ids: Vec<_> = imgs.iter().map(|img| img[(0, 0)][0]).collect();
+                calls.borrow_mut().push(ids.clone());
+                match ids.as_slice() {
+                    [1, 3] | [3] => Err(OCRError::InvalidInput {
+                        message: "failed".into(),
+                    }),
+                    [4, 6] => Ok(vec![99].into_iter()), // partial output must be discarded
+                    _ => Ok(ids.into_iter()),
+                }
+            },
+            |t, result| t.confidence = result.ok().flatten().map(f32::from),
+        );
+        assert_eq!(
+            calls.into_inner(),
+            [
+                vec![0, 2],
+                vec![4, 6],
+                vec![4],
+                vec![6],
+                vec![1, 3],
+                vec![1],
+                vec![3],
+                vec![5]
+            ]
+        );
+        assert_eq!(
+            tables.iter().map(|t| t.confidence).collect::<Vec<_>>(),
+            [
+                Some(0.),
+                Some(1.),
+                Some(2.),
+                None,
+                Some(4.),
+                Some(5.),
+                Some(6.),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn structure_failure_uses_only_the_affected_tables_fallback_policy() {
+        let page = create_test_image(80, 60);
+        let element = LayoutElement::new(
+            BoundingBox::from_coords(10., 20., 60., 55.),
+            LayoutElementType::Table,
+            1.,
+        );
+        let analyzer = TableAnalyzer {
+            use_wired_table_cells_trans_to_html: true,
+            ..Default::default()
+        };
+        let failed = |kind| {
+            let mut table = TableWork::crop(3, &element, &page).unwrap();
+            table.kind = kind;
+            table.structure = Some(Err(OCRError::InvalidInput {
+                message: "failed".into(),
+            }));
+            table.detected = Some(vec![TableCellDetection {
+                bbox: BoundingBox::from_coords(1., 2., 45., 30.),
+                score: 0.9,
+                label: "cell".into(),
+            }]);
+            table
+        };
+        let wired = analyzer.finish_table(failed(TableType::Wired)).unwrap();
+        assert_eq!(wired.cells[0].bbox.aabb(), (11., 22., 55., 50.));
+        let err = analyzer
+            .finish_table(failed(TableType::Wireless))
+            .unwrap_err();
+        assert!(err.to_string().contains("table 3 (Wireless)"));
     }
 
     #[test]

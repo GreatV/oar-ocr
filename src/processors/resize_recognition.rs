@@ -131,7 +131,7 @@ impl OCRResize {
         })?;
 
         // Use Triangle (bilinear) to match cv2.resize INTER_LINEAR
-        let resized_image = image::imageops::resize(
+        let resized_image = super::resize_detection::exact_resize::resize_rgb8(
             img,
             img_w as u32,
             img_h as u32,
@@ -211,5 +211,29 @@ impl OCRResize {
         }
 
         Ok(resized_images)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::imageops::{FilterType, resize};
+
+    #[test]
+    fn static_resize_matches_triangle_pixels() {
+        for (w, h, out_w, out_h) in [
+            (7, 3, 32, 48),
+            (431, 97, 128, 48),
+            (17, 81, 64, 32),
+            (19, 3, 19, 3),
+            (0, 3, 16, 8),
+        ] {
+            let img = RgbImage::from_fn(w, h, |x, y| {
+                image::Rgb([(x * 17) as u8, (y * 13) as u8, (x * y) as u8])
+            });
+            let processor = OCRResize::new(None, Some([3, out_h, out_w]));
+            let expected = resize(&img, out_w as u32, out_h as u32, FilterType::Triangle);
+            assert_eq!(processor.static_resize(&img).unwrap(), expected);
+        }
     }
 }

@@ -104,7 +104,7 @@ impl<'a> DocumentPreprocessor<'a> {
 /// - 3: 270° (rotate 90° CW to correct)
 ///
 /// Returns the corrected image and correction metadata.
-fn apply_orientation_from_class_id(
+pub(super) fn apply_orientation_from_class_id(
     image: Arc<image::RgbImage>,
     class_id: Option<usize>,
 ) -> (Arc<image::RgbImage>, Option<OrientationCorrection>) {

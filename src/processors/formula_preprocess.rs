@@ -8,6 +8,7 @@ use image::imageops::{FilterType, overlay, resize};
 use image::{DynamicImage, Rgb, RgbImage};
 use ndarray::{Array2, Array3, Array4};
 use regex::Regex;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 // Static regex patterns for LaTeX normalization
@@ -47,6 +48,40 @@ pub struct FormulaPreprocessor {
     params: FormulaPreprocessParams,
 }
 
+// DynamicImage::to_luma8 uses the image's CICP primaries, unlike Pixel::to_luma.
+// Convert the RGB basis once to get image's exact coefficients, including its
+// fallback for unspecified primaries, without allocating a grayscale page.
+fn luma8(img: &RgbImage) -> impl Fn(&Rgb<u8>) -> u8 + use<> {
+    let mut basis = RgbImage::from_fn(3, 1, |x, _| {
+        let mut rgb = [0; 3];
+        rgb[x as usize] = 255;
+        Rgb(rgb)
+    });
+    basis.set_rgb_primaries(img.color_space().primaries);
+    let weights = DynamicImage::ImageRgb8(basis).to_luma32f();
+    let [r, g, b] = [
+        weights.as_raw()[0],
+        weights.as_raw()[1],
+        weights.as_raw()[2],
+    ];
+    // Match image 0.25.10's expand_rgb, multiply_accumulate and clamp_from_f32.
+    let add = |acc: f32, channel: u8, weight: f32| {
+        let value = channel as f32 * (1. / 255.);
+        if cfg!(any(
+            all(
+                any(target_arch = "x86", target_arch = "x86_64"),
+                target_feature = "fma"
+            ),
+            all(target_arch = "aarch64", target_feature = "neon")
+        )) {
+            value.mul_add(weight, acc)
+        } else {
+            acc + value * weight
+        }
+    };
+    move |p| (add(add(add(0., p[0], r), p[1], g), p[2], b) * 255.).round() as u8
+}
+
 impl FormulaPreprocessor {
     /// Creates a new preprocessor with the specified parameters.
     pub fn new(params: FormulaPreprocessParams) -> Self {
@@ -75,63 +110,44 @@ impl FormulaPreprocessor {
 
     /// Removes background margins: binarizes (grayscale, normalized, thresholded)
     /// and crops to the foreground bounding box.
-    fn crop_margin(&self, img: &RgbImage) -> RgbImage {
-        let gray = DynamicImage::ImageRgb8(img.clone()).to_luma8();
-        let (width, height) = gray.dimensions();
-
-        // Find min and max pixel values for normalization
-        let mut min_val = u8::MAX;
-        let mut max_val = u8::MIN;
-        for pixel in gray.pixels() {
-            let val = pixel[0];
-            min_val = min_val.min(val);
-            max_val = max_val.max(val);
+    fn crop_margin<'a>(&self, img: &'a RgbImage) -> Cow<'a, RgbImage> {
+        let luma = luma8(img);
+        let (mut min, mut max) = (u8::MAX, u8::MIN);
+        for pixel in img.pixels() {
+            let val = luma(pixel);
+            min = min.min(val);
+            max = max.max(val);
+        }
+        if min >= max {
+            return Cow::Borrowed(img);
         }
 
-        // If image is uniform, return as-is
-        if max_val == min_val {
-            return img.clone();
+        // Preserve the original floating-point normalization and u8 truncation.
+        let mut foreground = [false; 256];
+        for val in min..=max {
+            let normalized = ((val - min) as f32 / (max - min) as f32 * 255.) as u8;
+            foreground[val as usize] = normalized < self.params.crop_threshold;
         }
-
-        // Create binary image using threshold
-        let mut binary = image::GrayImage::new(width, height);
-        for (x, y, pixel) in gray.enumerate_pixels() {
-            let normalized = ((pixel[0] as f32 - min_val as f32)
-                / (max_val as f32 - min_val as f32)
-                * 255.0) as u8;
-            binary.put_pixel(
-                x,
-                y,
-                image::Luma([if normalized < self.params.crop_threshold {
-                    255
-                } else {
-                    0
-                }]),
-            );
-        }
-
-        // Find bounding box of foreground pixels
-        let mut min_x = width;
-        let mut min_y = height;
-        let mut max_x = 0;
-        let mut max_y = 0;
-        for (x, y, pixel) in binary.enumerate_pixels() {
-            if pixel[0] > 0 {
+        let (width, height) = img.dimensions();
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (width, height, 0, 0);
+        for (x, y, pixel) in img.enumerate_pixels() {
+            if foreground[luma(pixel) as usize] {
                 min_x = min_x.min(x);
                 min_y = min_y.min(y);
                 max_x = max_x.max(x);
                 max_y = max_y.max(y);
             }
         }
-
-        // Return original if no foreground found or invalid bounds
-        if min_x >= max_x || min_y >= max_y {
-            return img.clone();
+        if min_x >= max_x
+            || min_y >= max_y
+            || (min_x, min_y, max_x + 1, max_y + 1) == (0, 0, width, height)
+        {
+            return Cow::Borrowed(img);
         }
-
-        // Crop to bounding box
-        image::imageops::crop_imm(img, min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
-            .to_image()
+        Cow::Owned(
+            image::imageops::crop_imm(img, min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
+                .to_image(),
+        )
     }
 
     fn resize_and_pad(&self, img: &RgbImage) -> RgbImage {
@@ -410,6 +426,50 @@ mod tests {
             normalize_mean: [0.0; 3],
             normalize_std: [1.0; 3],
         })
+    }
+
+    #[test]
+    fn crop_margin_matches_grayscale_thresholds() {
+        let mut proc = preprocessor((384, 384));
+        let input = RgbImage::from_fn(29, 17, |x, y| {
+            if (3..27).contains(&x) && (2..14).contains(&y) {
+                Rgb([(x * 7) as u8, (y * 17) as u8, (x * y) as u8])
+            } else {
+                Rgb([247; 3])
+            }
+        });
+        for primaries in [
+            image::metadata::CicpColorPrimaries::SRgb,
+            image::metadata::CicpColorPrimaries::Rgb2020,
+            image::metadata::CicpColorPrimaries::Unspecified,
+        ] {
+            let mut rgb = input.clone();
+            rgb.set_rgb_primaries(primaries);
+            let actual: Vec<u8> = rgb.pixels().map(luma8(&rgb)).collect();
+            assert_eq!(actual, DynamicImage::ImageRgb8(rgb).to_luma8().into_raw());
+        }
+        let gray = DynamicImage::ImageRgb8(input.clone()).to_luma8();
+        let min = *gray.as_raw().iter().min().unwrap() as f32;
+        let max = *gray.as_raw().iter().max().unwrap() as f32;
+        for threshold in 0..=255 {
+            proc.params.crop_threshold = threshold;
+            let (l, t, r, b) = gray
+                .enumerate_pixels()
+                .filter(|(_, _, p)| (((p[0] as f32 - min) / (max - min) * 255.) as u8) < threshold)
+                .fold((29, 17, 0, 0), |(l, t, r, b), (x, y, _)| {
+                    (l.min(x), t.min(y), r.max(x), b.max(y))
+                });
+            if l < r && t < b {
+                let expected =
+                    image::imageops::crop_imm(&input, l, t, r - l + 1, b - t + 1).to_image();
+                assert_eq!(*proc.crop_margin(&input), expected);
+            } else {
+                assert!(matches!(proc.crop_margin(&input), Cow::Borrowed(_)));
+            }
+        }
+        for img in [RgbImage::new(0, 0), RgbImage::new(9, 9)] {
+            assert!(matches!(proc.crop_margin(&img), Cow::Borrowed(_)));
+        }
     }
 
     #[test]

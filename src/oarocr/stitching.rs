@@ -73,16 +73,28 @@ impl Default for StitchConfig {
 /// Stitcher for combining results from different OCR tasks.
 pub struct ResultStitcher;
 
+type Bounds = (f32, f32, f32, f32);
+
 /// Intersection bounds when both signed dimensions exceed the pixel threshold.
 pub(super) fn overlap_bounds(
     a: &BoundingBox,
     b: &BoundingBox,
     min_pixels: f32,
 ) -> Option<(f32, f32, f32, f32)> {
-    let (ax, ay, ar, ab) = a.aabb();
-    let (bx, by, br, bb) = b.aabb();
-    let (x, y, right, bottom) = (ax.max(bx), ay.max(by), ar.min(br), ab.min(bb));
-    (right - x > min_pixels && bottom - y > min_pixels).then_some((x, y, right, bottom))
+    intersect(a.aabb(), b.aabb(), min_pixels)
+}
+
+fn intersect(
+    (ax, ay, ar, ab): Bounds,
+    (bx, by, br, bb): Bounds,
+    min_pixels: f32,
+) -> Option<Bounds> {
+    let (y, bottom) = (ay.max(by), ab.min(bb));
+    if bottom - y > min_pixels {
+        let (x, right) = (ax.max(bx), ar.min(br));
+        return (right - x > min_pixels).then_some((x, y, right, bottom));
+    }
+    None
 }
 
 /// Assign to the first region with the largest positive overlap. Layout matching
@@ -128,15 +140,17 @@ impl ResultStitcher {
         // Track which regions have been used
         let mut used_region_indices = std::collections::HashSet::new();
 
-        // Get text regions (clone to avoid borrow issues, make mutable for injection)
-        let mut regions = result.text_regions.clone().unwrap_or_default();
+        // All stages refer to the same page-local OCR indices.
+        let regions = result.text_regions.as_deref().unwrap_or_default();
+        let bounds: Vec<_> = regions.iter().map(|r| r.bounding_box.aabb()).collect();
 
         tracing::debug!("Stitching: {} text regions", regions.len());
 
         // Formulas also participate in table cell matching.
         Self::stitch_tables(
             &mut result.tables,
-            &regions,
+            regions,
+            &bounds,
             &result.formulas,
             &mut used_region_indices,
             cfg,
@@ -150,11 +164,12 @@ impl ResultStitcher {
         // Fill LaTeX before injecting inline spans into the OCR stream.
         Self::fill_formula_elements(&mut result.layout_elements, &result.formulas);
 
-        Self::inject_inline_formulas(&mut result.layout_elements, &mut regions, cfg);
+        Self::inject_inline_formulas(&mut result.layout_elements);
 
         Self::stitch_layout_elements(
             &mut result.layout_elements,
-            &regions,
+            regions,
+            &bounds,
             &mut used_region_indices,
             cfg,
             !result.formulas.is_empty(),
@@ -168,8 +183,9 @@ impl ResultStitcher {
         // Seal OCR is specialized. Mark its spans as used before collecting orphans.
         for element in &result.layout_elements {
             if element.element_type == LayoutElementType::Seal {
-                for (idx, region) in regions.iter().enumerate() {
-                    if Self::is_overlapping(&element.bbox, &region.bounding_box, cfg) {
+                let seal = element.bbox.aabb();
+                for (idx, &region) in bounds.iter().enumerate() {
+                    if intersect(seal, region, cfg.overlap_min_pixels).is_some() {
                         used_region_indices.insert(idx);
                     }
                 }
@@ -299,6 +315,7 @@ impl ResultStitcher {
     fn stitch_tables(
         tables: &mut [TableResult],
         text_regions: &[TextRegion],
+        bounds: &[Bounds],
         formulas: &[FormulaResult],
         used_indices: &mut std::collections::HashSet<usize>,
         cfg: &StitchConfig,
@@ -313,57 +330,49 @@ impl ResultStitcher {
             let e2e_like_cells = table.is_e2e && !has_detected_cells;
 
             // 1. Filter relevant text regions (those overlapping the table area)
-            let table_bbox = &table.bbox;
-            let relevant_indices: Vec<usize> = text_regions
+            let table_bounds = table.bbox.aabb();
+            let relevant = bounds
                 .iter()
                 .enumerate()
-                .filter(|(idx, region)| {
-                    !used_indices.contains(idx)
-                        && Self::is_overlapping(table_bbox, &region.bounding_box, cfg)
+                .filter(|&(idx, &region)| {
+                    intersect(table_bounds, region, cfg.overlap_min_pixels).is_some()
+                        && !used_indices.contains(&idx)
                 })
-                .map(|(idx, _)| idx)
-                .collect();
+                .map(|(idx, _)| (idx, text_regions[idx].clone()));
 
-            // Work in table-local indices while splitting, then mark the original regions as used.
-            let (split, processed) = if cfg.enable_cross_cell_split && !e2e_like_cells {
-                let local: Vec<_> = relevant_indices
-                    .iter()
-                    .map(|&i| text_regions[i].clone())
-                    .collect();
-                create_expanded_ocr_for_table(&local, &table.cells, None)
+            let mut ocr_candidates: Vec<_> = if cfg.enable_cross_cell_split && !e2e_like_cells {
+                // Reuse the local copies for normalization after splitting.
+                let (indices, local): (Vec<_>, Vec<_>) = relevant.unzip();
+                let (split, processed) = create_expanded_ocr_for_table(&local, &table.cells, None);
+                used_indices.extend(processed.iter().map(|&i| indices[i]));
+                let originals = indices
+                    .into_iter()
+                    .zip(local)
+                    .enumerate()
+                    .filter(|(i, _)| !processed.contains(i))
+                    .map(|(_, (i, region))| (OcrSource::Original(i), region));
+                split
+                    .into_iter()
+                    .map(|r| (OcrSource::Split, r))
+                    .chain(originals)
+                    .collect()
             } else {
-                Default::default()
+                relevant.map(|(i, r)| (OcrSource::Original(i), r)).collect()
             };
-            used_indices.extend(processed.iter().map(|&i| relevant_indices[i]));
-            let originals = relevant_indices
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !processed.contains(i))
-                .map(|(_, &i)| (OcrSource::Original(i), text_regions[i].clone()));
-            let mut ocr_candidates: Vec<_> = split
-                .into_iter()
-                .map(|r| (OcrSource::Split, r))
-                .chain(originals)
-                .filter_map(|(source, mut region)| {
-                    Self::normalize_tiny_symbol_for_paddlex(&mut region);
-                    region
-                        .text
-                        .as_ref()
-                        .is_some_and(|t| !t.trim().is_empty())
-                        .then_some((source, region))
-                })
-                .collect();
+            ocr_candidates.retain_mut(|(_, region)| {
+                Self::normalize_tiny_symbol_for_paddlex(region);
+                region.text.as_ref().is_some_and(|t| !t.trim().is_empty())
+            });
 
             // PaddleX: inject formula results into table OCR candidate pool with $...$
             // wrapping (table_contents_for_img). This lets formulas participate in normal
             // cell matching, so formula content appears in the correct table cells.
             for formula in formulas {
-                let w = formula.bbox.x_max() - formula.bbox.x_min();
-                let h = formula.bbox.y_max() - formula.bbox.y_min();
-                if w <= 1.0 || h <= 1.0 {
+                let bbox @ (x, y, right, bottom) = formula.bbox.aabb();
+                if right - x <= 1.0 || bottom - y <= 1.0 {
                     continue;
                 }
-                if !Self::is_overlapping(table_bbox, &formula.bbox, cfg) {
+                if intersect(table_bounds, bbox, cfg.overlap_min_pixels).is_none() {
                     continue;
                 }
                 let latex = &formula.latex;
@@ -505,24 +514,30 @@ impl ResultStitcher {
             return (cell_to_ocr, matched_candidate_indices);
         }
 
+        let cell_bounds: Vec<_> = cells.iter().map(|cell| cell.bbox.aabb()).collect();
+        let mut candidate_costs = Vec::new();
         for (candidate_idx, (_, region)) in ocr_candidates.iter().enumerate() {
             let ocr_bbox = &region.bounding_box;
+            let bounds @ (x, y, right, bottom) = ocr_bbox.aabb();
 
             // Strategy 1: Center-point-in-cell with high IoA (strongest signal).
             // If the OCR box center falls inside a cell AND the box has high overlap
             // with that cell (IoA > 0.7), assign directly. The IoA check avoids
             // misassignment for boxes that straddle cell boundaries.
-            let ocr_cx = (ocr_bbox.x_min() + ocr_bbox.x_max()) / 2.0;
-            let ocr_cy = (ocr_bbox.y_min() + ocr_bbox.y_max()) / 2.0;
-            let center_cell = cells.iter().enumerate().find(|(_, cell)| {
-                ocr_cx >= cell.bbox.x_min()
-                    && ocr_cx <= cell.bbox.x_max()
-                    && ocr_cy >= cell.bbox.y_min()
-                    && ocr_cy <= cell.bbox.y_max()
-                    && ocr_bbox.ioa(&cell.bbox) > 0.7
-            });
+            let ocr_cx = (x + right) / 2.0;
+            let ocr_cy = (y + bottom) / 2.0;
+            let center_cell = cell_bounds
+                .iter()
+                .zip(cells)
+                .position(|(&(l, t, r, b), cell)| {
+                    ocr_cy >= t
+                        && ocr_cy <= b
+                        && ocr_cx >= l
+                        && ocr_cx <= r
+                        && ocr_bbox.ioa(&cell.bbox) > 0.7
+                });
 
-            if let Some((cell_idx, _)) = center_cell {
+            if let Some(cell_idx) = center_cell {
                 cell_to_ocr.entry(cell_idx).or_default().push(candidate_idx);
                 matched_candidate_indices.insert(candidate_idx);
                 continue;
@@ -531,18 +546,24 @@ impl ResultStitcher {
             // Strategy 2+3: IoU + distance fallback
             let mut best_cell_idx: Option<usize> = None;
             let mut min_cost = (f32::MAX, f32::MAX);
-            let mut candidate_costs: Vec<(usize, (f32, f32))> = Vec::new();
+            candidate_costs.clear();
 
-            for (cell_idx, cell) in cells.iter().enumerate() {
-                let iou = region.bounding_box.iou(&cell.bbox);
+            for (cell_idx, (cell, &cell_box)) in cells.iter().zip(&cell_bounds).enumerate() {
+                // E2E still ranks disjoint cells by distance at zero IoU.
+                let iou = if intersect(bounds, cell_box, 0.).is_some() {
+                    ocr_bbox.iou(&cell.bbox)
+                } else {
+                    0.
+                };
                 if require_positive_iou && iou <= 0.0 {
                     continue;
                 }
 
-                let dist =
-                    Self::match_distance(&cell.bbox, &region.bounding_box, use_paddlex_distance);
+                let dist = Self::match_distance(cell_box, bounds, use_paddlex_distance);
                 let cost = (1.0 - iou, dist);
-                candidate_costs.push((cell_idx, cost));
+                if use_paddlex_distance {
+                    candidate_costs.push((cell_idx, cost));
+                }
                 if Self::is_better_paddlex_match_cost(cost, min_cost, cell_idx, best_cell_idx) {
                     min_cost = cost;
                     best_cell_idx = Some(cell_idx);
@@ -809,8 +830,9 @@ impl ResultStitcher {
         // When cell_bboxes_override is present, cross-row OCR deduplication is
         // enabled downstream to prevent large detected cells spanning multiple
         // structure rows from duplicating content.
+        let cell_bounds: Vec<_> = cells.iter().map(|c| c.bbox.aabb()).collect();
         let (cell_sorted_indices, cell_row_flags) =
-            Self::sort_table_cells_boxes(cells, row_y_tolerance);
+            Self::sort_table_cells_boxes(&cell_bounds, row_y_tolerance);
 
         if cell_sorted_indices.is_empty() || cell_row_flags.is_empty() {
             return None;
@@ -837,8 +859,11 @@ impl ResultStitcher {
         // In non-E2E structure mode (`use_cross_row_dedup = true`), an OCR box
         // already claimed by an earlier row is not re-matched in a later row.
         // In pure E2E mode, independent per-row matching is preserved.
-        let mut globally_matched_ocr: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
+        let ocr_bounds: Vec<_> = ocr_candidates
+            .iter()
+            .map(|(_, r)| r.bounding_box.aabb())
+            .collect();
+        let mut globally_matched_ocr = vec![false; ocr_candidates.len()];
         let mut all_matched: Vec<std::collections::HashMap<usize, Vec<usize>>> = Vec::new();
 
         for k in 0..cell_aligned.len().saturating_sub(1) {
@@ -854,14 +879,17 @@ impl ResultStitcher {
                 // (cell_bboxes_override) are not used here because their cell count per
                 // row can differ from the structure td count, causing local_idx to
                 // diverge from td_index and corrupt the OCR-to-cell assignment.
-                let cell_box = &cells[cell_idx.min(cells.len() - 1)].bbox;
+                let cell_box = cell_bounds[cell_idx];
 
-                for (ocr_idx, (_, ocr_region)) in ocr_candidates.iter().enumerate() {
-                    if use_cross_row_dedup && globally_matched_ocr.contains(&ocr_idx) {
+                for (ocr_idx, &bbox) in ocr_bounds.iter().enumerate() {
+                    if globally_matched_ocr[ocr_idx] || intersect(bbox, cell_box, 0.).is_none() {
                         continue;
                     }
                     // IoA = intersection / OCR_area (PaddleX compute_inter > 0.7)
-                    let ioa = ocr_region.bounding_box.ioa(cell_box);
+                    let ioa = ocr_candidates[ocr_idx]
+                        .1
+                        .bounding_box
+                        .ioa(&cells[cell_idx].bbox);
                     if ioa > 0.7 {
                         matched.entry(local_idx).or_default().push(ocr_idx);
                     }
@@ -869,8 +897,8 @@ impl ResultStitcher {
             }
 
             if use_cross_row_dedup {
-                for indices in matched.values() {
-                    globally_matched_ocr.extend(indices.iter().copied());
+                for &idx in matched.values().flatten() {
+                    globally_matched_ocr[idx] = true;
                 }
             }
 
@@ -985,10 +1013,7 @@ impl ResultStitcher {
     /// Sort table cells row-by-row (top-to-bottom, left-to-right) and return row flags.
     ///
     /// Returns `(sorted_indices, flags)` where `flags` contains cumulative row starts.
-    fn sort_table_cells_boxes(
-        cells: &[TableCell],
-        row_y_tolerance: f32,
-    ) -> (Vec<usize>, Vec<usize>) {
+    fn sort_table_cells_boxes(cells: &[Bounds], row_y_tolerance: f32) -> (Vec<usize>, Vec<usize>) {
         if cells.is_empty() {
             return (Vec::new(), Vec::new());
         }
@@ -996,27 +1021,25 @@ impl ResultStitcher {
         let mut by_y: Vec<usize> = (0..cells.len()).collect();
         by_y.sort_by(|&a, &b| {
             cells[a]
-                .bbox
-                .y_min()
-                .partial_cmp(&cells[b].bbox.y_min())
+                .1
+                .partial_cmp(&cells[b].1)
                 .unwrap_or(Ordering::Equal)
         });
 
         let mut flags = vec![0];
         let mut start = 0;
         while start < by_y.len() {
-            let row_y = cells[by_y[start]].bbox.y_min();
+            let row_y = cells[by_y[start]].1;
             let end = start
                 + 1
                 + by_y[start + 1..]
                     .iter()
-                    .take_while(|&&idx| (cells[idx].bbox.y_min() - row_y).abs() <= row_y_tolerance)
+                    .take_while(|&&idx| (cells[idx].1 - row_y).abs() <= row_y_tolerance)
                     .count();
             by_y[start..end].sort_by(|&a, &b| {
                 cells[a]
-                    .bbox
-                    .x_min()
-                    .partial_cmp(&cells[b].bbox.x_min())
+                    .0
+                    .partial_cmp(&cells[b].0)
                     .unwrap_or(Ordering::Equal)
             });
             flags.push(end);
@@ -1119,9 +1142,7 @@ impl ResultStitcher {
         }
     }
 
-    fn match_distance(a: &BoundingBox, b: &BoundingBox, paddlex: bool) -> f32 {
-        let (x1, y1, x2, y2) = a.aabb();
-        let (x3, y3, x4, y4) = b.aabb();
+    fn match_distance((x1, y1, x2, y2): Bounds, (x3, y3, x4, y4): Bounds, paddlex: bool) -> f32 {
         let start = (x3 - x1).abs() + (y3 - y1).abs();
         let dx = (x4 - x2).abs();
         let dy = (y4 - y2).abs();
@@ -1143,11 +1164,7 @@ impl ResultStitcher {
     /// 2. Clears their text and order_index so the formula element won't be rendered
     /// 3. The corresponding TextRegion with label="formula" (already created in structure.rs)
     ///    will become an orphan and be handled with proper $...$ wrapping
-    fn inject_inline_formulas(
-        elements: &mut [LayoutElement],
-        _text_regions: &mut Vec<TextRegion>,
-        _cfg: &StitchConfig,
-    ) {
+    fn inject_inline_formulas(elements: &mut [LayoutElement]) {
         use crate::domain::structure::LayoutElementType;
 
         let mut inline_formula_indices: Vec<usize> = Vec::new();
@@ -1211,6 +1228,7 @@ impl ResultStitcher {
     fn stitch_layout_elements(
         elements: &mut [LayoutElement],
         text_regions: &[TextRegion],
+        bounds: &[Bounds],
         used_indices: &mut std::collections::HashSet<usize>,
         cfg: &StitchConfig,
         exclude_formula_from_ocr: bool,
@@ -1236,9 +1254,10 @@ impl ResultStitcher {
 
             let mut element_texts: Vec<(&TextRegion, &str)> = Vec::new();
 
-            for (idx, region) in text_regions.iter().enumerate() {
+            let element_bounds = element.bbox.aabb();
+            for (idx, (&bbox, region)) in bounds.iter().zip(text_regions).enumerate() {
                 if let Some(text) = &region.text
-                    && Self::is_overlapping(&element.bbox, &region.bounding_box, cfg)
+                    && intersect(element_bounds, bbox, cfg.overlap_min_pixels).is_some()
                 {
                     element_texts.push((region, text));
                     // Only mark as used if not already used (to allow sharing if needed,
@@ -1355,11 +1374,6 @@ impl ResultStitcher {
                 element.text = Some(formula.latex.clone());
             }
         }
-    }
-
-    /// Checks if two bounding boxes overlap significantly (intersection dimensions > 3px).
-    fn is_overlapping(bbox1: &BoundingBox, bbox2: &BoundingBox, cfg: &StitchConfig) -> bool {
-        overlap_bounds(bbox1, bbox2, cfg.overlap_min_pixels).is_some()
     }
 
     /// Checks whether two OCR spans should be grouped into the same visual line.
@@ -1595,12 +1609,12 @@ mod tests {
         let b1 = BoundingBox::from_coords(0.0, 0.0, 10.0, 10.0);
         let b2 = BoundingBox::from_coords(5.0, 5.0, 20.0, 20.0);
         let cfg = StitchConfig::default();
-        assert!(ResultStitcher::is_overlapping(&b1, &b2, &cfg));
+        assert!(overlap_bounds(&b1, &b2, cfg.overlap_min_pixels).is_some());
         let cfg2 = StitchConfig {
             overlap_min_pixels: 5.0,
             ..cfg.clone()
         };
-        assert!(!ResultStitcher::is_overlapping(&b1, &b2, &cfg2));
+        assert!(overlap_bounds(&b1, &b2, cfg2.overlap_min_pixels).is_none());
     }
 
     #[test]
@@ -1744,6 +1758,23 @@ mod tests {
         assert_eq!(cells[0].text.as_deref(), Some("B"));
         assert_eq!(cells[2].text.as_deref(), Some("C"));
         assert_eq!(cells[3].text.as_deref(), Some("D"));
+    }
+
+    #[test]
+    fn only_e2e_ranks_cells_in_disjoint_y_intervals() {
+        let cells =
+            [0., 40.].map(|y| TableCell::new(BoundingBox::from_coords(0., y, 20., y + 10.), 1.));
+        let ocr = [(
+            OcrSource::Original(0),
+            make_region(BoundingBox::from_coords(1., 55., 19., 60.), "below"),
+        )];
+        let (mapping, matched) =
+            ResultStitcher::match_table_and_ocr_by_iou_distance(&cells, &ocr, false, true);
+        assert_eq!(mapping.get(&1), Some(&vec![0]));
+        assert!(matched.contains(&0));
+        let (mapping, matched) =
+            ResultStitcher::match_table_and_ocr_by_iou_distance(&cells, &ocr, true, false);
+        assert!(mapping.is_empty() && matched.is_empty());
     }
 
     #[test]
