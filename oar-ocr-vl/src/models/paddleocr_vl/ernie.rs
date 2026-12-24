@@ -11,7 +11,7 @@ use crate::runtime::decoder_graph::decoder_cache_capacity;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
     CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, GraphMap, GraphSlot,
-    capture_decoder_graph,
+    try_capture_decoder_graph,
 };
 use crate::runtime::layers::{LinearLayer, ParallelLinear, SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::rope_native;
@@ -210,10 +210,11 @@ impl Ernie4_5Attention {
 
     #[cfg(feature = "cuda")]
     fn prepare_dynamic_cache(&self, query_len: usize, cache_len: usize) -> Result<(), Error> {
+        let (dtype, device) = self.qkv_proj.graph_context()?;
         let template = Tensor::zeros(
             (1, self.num_kv_heads, query_len, self.head_dim),
-            self.qkv_proj.graph_weight()?.dtype(),
-            self.qkv_proj.graph_weight()?.device(),
+            dtype,
+            &device,
         )
         .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "dynamic KV template", e))?;
         self.kv_cache
@@ -469,7 +470,7 @@ impl Ernie4_5Model {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
+            self.cuda_graphs = enabled;
             if !enabled {
                 self.invalidate_cuda_graph();
                 self.clear_batch_graphs();
@@ -504,7 +505,7 @@ impl Ernie4_5Model {
         let _drain_guard = CudaGraphDrainGuard::new(vb.device());
         Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: quant == crate::Quantization::None,
+            cuda_graphs: true,
             #[cfg(feature = "cuda")]
             quantization: quant,
             #[cfg(feature = "cuda")]
@@ -713,19 +714,21 @@ impl Ernie4_5Model {
             embeddings.dtype(),
             query_len,
             None,
-            lm_head.graph_linear()?.clone(),
+            lm_head.clone(),
             device,
         )?;
-        let graph = capture_decoder_graph(
+        let graph = try_capture_decoder_graph(
             device,
             "PaddleOCR-VL",
             self,
             inputs,
             Self::decode_graph_body,
             cache_len,
-        )?;
+        );
         self.clear_kv_cache();
-        self.decode_graph.replace(graph);
+        if let Some(graph) = graph {
+            self.decode_graph.replace(graph);
+        }
         Ok(())
     }
 
@@ -768,6 +771,20 @@ impl Ernie4_5Model {
         Ok(Some(captured.outputs[0].clone()))
     }
 
+    // Eager verification may outgrow the graph's fixed KV storage.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn prepare_speculative_append(&self, end: usize) -> Result<(), Error> {
+        if self
+            .decode_graph
+            .borrow()
+            .as_ref()
+            .is_some_and(|g| end > g.cache_len)
+        {
+            self.invalidate_cuda_graph();
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "cuda")]
     fn invalidate_cuda_graph(&self) {
         self.decode_graph.clear();
@@ -790,7 +807,7 @@ impl Ernie4_5Model {
         len
     }
 
-    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
     pub(crate) fn trim_kv_cache(&self, len: usize) -> Result<(), Error> {
         for layer in &self.layers {
             layer.self_attn.kv_cache.borrow_mut().trim_to(len)?;

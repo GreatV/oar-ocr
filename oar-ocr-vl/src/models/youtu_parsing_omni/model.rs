@@ -76,7 +76,7 @@ impl YoutuParsingOmni {
     pub fn with_cuda_graphs(mut self, enabled: bool) -> Self {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled && !self.text.is_quantized();
+            self.cuda_graphs = enabled;
         }
         #[cfg(not(feature = "cuda"))]
         let _ = enabled;
@@ -183,7 +183,7 @@ impl YoutuParsingOmni {
             device,
             dtype,
             #[cfg(feature = "cuda")]
-            cuda_graphs: quant == crate::Quantization::None,
+            cuda_graphs: true,
         })
     }
 

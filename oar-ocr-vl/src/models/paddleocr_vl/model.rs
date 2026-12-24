@@ -35,10 +35,19 @@ fn qkv_quantization(runtime: &crate::RuntimeConfig) -> crate::Quantization {
     }
 }
 
-fn greedy_batch_tokens(logits: &Tensor, finished: &[bool]) -> candle_core::Result<Vec<u32>> {
-    // Keep Candle's existing argmax semantics, including backend-specific
-    // ties/NaNs. Reducing the same last axis batches its unchanged row kernels.
-    let mut tokens = logits.argmax(D::Minus1)?.to_vec1::<u32>()?;
+// Use the same first-index tie break in CUDA AR, slot replay and draft verification.
+pub(super) fn greedy_ids(logits: &Tensor) -> Result<Tensor, Error> {
+    #[cfg(feature = "cuda")]
+    if logits.device().is_cuda()
+        && let Some(ids) = crate::runtime::sampling::device_greedy_rows(logits, "PaddleOCR-VL")?
+    {
+        return Ok(ids);
+    }
+    Ok(logits.argmax(D::Minus1)?)
+}
+
+fn greedy_batch_tokens(logits: &Tensor, finished: &[bool]) -> Result<Vec<u32>, Error> {
+    let mut tokens = greedy_ids(logits)?.to_vec1::<u32>()?;
     for (token, &done) in tokens.iter_mut().zip(finished) {
         if done {
             *token = 0;
@@ -92,7 +101,7 @@ pub(super) struct PreparedPrompt {
 }
 
 pub struct PaddleOcrVl {
-    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
     ngram_speculation: bool,
     device: Device,
     dtype: DType,
@@ -198,7 +207,7 @@ impl PaddleOcrVl {
         #[cfg(feature = "cuda")]
         let _drain_guard = CudaGraphDrainGuard::new(&device);
         Ok(Self {
-            #[cfg(all(feature = "metal", target_os = "macos"))]
+            #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
             ngram_speculation: crate::runtime::ngram_spec::supported(&device, dtype, quant),
             device,
             dtype,
@@ -469,14 +478,15 @@ impl PaddleOcrVl {
         if batch_size > 1
             && step_top.is_none()
             && let Some(capacity) = self.llm.batch_capacity(max_seq_len, max_new_tokens)
-        {
-            return self.llm.generate_continuous(
+            && let Some(ids) = self.llm.generate_continuous(
                 &prompts,
                 max_new_tokens,
                 capacity,
                 &self.lm_head,
                 |token| token == self.eos_token_id || Some(token) == self.sep_token_id,
-            );
+            )?
+        {
+            return Ok(ids);
         }
         #[cfg(all(feature = "metal", target_os = "macos"))]
         if batch_size > 1 && step_top.is_none() && self.llm.supports_regions() {
@@ -569,7 +579,7 @@ impl PaddleOcrVl {
         }
         let mut next_tokens =
             self.predict_tokens(&last_hidden, &finished, step_top.as_deref_mut())?;
-        #[cfg(all(feature = "metal", target_os = "macos"))]
+        #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
         let speculate = batch_size == 1 && self.ngram_speculation && step_top.is_none();
         for step in 0..max_new_tokens {
             if finished.iter().all(|&f| f) {
@@ -592,7 +602,7 @@ impl PaddleOcrVl {
                 break;
             }
 
-            #[cfg(all(feature = "metal", target_os = "macos"))]
+            #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
             if speculate && crate::runtime::ngram_spec::ready(&generated[0]) {
                 use crate::runtime::ngram_spec;
                 let (ids, _) = ngram_spec::resume(
@@ -608,6 +618,23 @@ impl PaddleOcrVl {
                             "PaddleOCR-VL",
                             &self.device,
                         )?;
+                        #[cfg(feature = "cuda")]
+                        if self.device.is_cuda() {
+                            if block.len() == 1 {
+                                let logits = self.llm.forward_decode_logits(
+                                    &embeds,
+                                    &pos,
+                                    None,
+                                    &self.lm_head,
+                                )?;
+                                return crate::runtime::sampling::select_greedy_rows(
+                                    &logits,
+                                    "ngram decode",
+                                );
+                            }
+                            self.llm
+                                .prepare_speculative_append(max_seq_len + offset + block.len())?;
+                        }
                         let hidden = self.llm.forward(&embeds, &pos, None)?;
                         ngram_spec::greedy_rows(&self.lm_head, &hidden)
                     },
@@ -701,7 +728,7 @@ impl PaddleOcrVl {
         if let Some(trace) = trace {
             trace.push(top3(&logits.i(0)?)?);
         }
-        Ok(greedy_batch_tokens(logits, finished)?)
+        greedy_batch_tokens(logits, finished)
     }
 
     pub fn decode_tokens(
@@ -873,8 +900,29 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
-    fn batched_greedy_matches_row_readbacks() -> candle_core::Result<()> {
+    fn cuda_decode_and_verification_pick_first_tied_id() -> Result<(), Error> {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
+            return Ok(());
+        };
+        let mut row = vec![0f32; 2049];
+        row[7] = 1.;
+        row[1024] = 1.;
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
+            let logits = Tensor::from_vec(row.clone(), (1, row.len()), &device)?.to_dtype(dtype)?;
+            assert_eq!(greedy_batch_tokens(&logits, &[false])?, [7]);
+            let rows = Tensor::cat(&[&logits, &logits], 0)?;
+            assert_eq!(
+                crate::runtime::sampling::select_greedy_rows(&rows, "PaddleOCR-VL")?,
+                [7, 7]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batched_greedy_matches_row_readbacks() -> Result<(), Error> {
         let width = 1033;
         let mut rows = vec![vec![-2f32; width]; 6];
         for i in [7, 32, 1024] {

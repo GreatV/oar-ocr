@@ -18,7 +18,7 @@ use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
     CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, GraphMap, GraphSlot,
-    capture_decoder_graph,
+    try_capture_decoder_graph,
 };
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{decoder_cache_capacity, slots::SlotGraph};
@@ -306,10 +306,11 @@ impl Qwen2VlAttention {
 
     #[cfg(feature = "cuda")]
     fn prepare_dynamic_cache(&self, query_len: usize, cache_len: usize) -> Result<(), Error> {
+        let (dtype, device) = self.qkv.graph_context()?;
         let template = Tensor::zeros(
             (1, self.num_kv_heads, query_len, self.head_dim),
-            self.qkv.graph_weight()?.dtype(),
-            self.qkv.graph_weight()?.device(),
+            dtype,
+            &device,
         )
         .map_err(|e| candle_to_ocr_inference(self.model_name, "dynamic KV template", e))?;
         self.kv_cache
@@ -588,7 +589,7 @@ impl Qwen2VlTextModel {
                     .layers
                     .first()
                     .is_none_or(|layer| layer.self_attn.kv_cache.borrow().allows_dense_graphs());
-            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
+            self.cuda_graphs = enabled;
             if !enabled {
                 self.invalidate_cuda_graph();
                 self.clear_batch_graphs();
@@ -625,7 +626,7 @@ impl Qwen2VlTextModel {
         let _drain_guard = CudaGraphDrainGuard::new(vb.device());
         Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: quant == crate::Quantization::None,
+            cuda_graphs: true,
             #[cfg(feature = "cuda")]
             quantization: quant,
             #[cfg(feature = "cuda")]
@@ -795,7 +796,11 @@ impl Qwen2VlTextModel {
         budget: usize,
         head: &LinearLayer,
     ) -> Result<Option<std::cell::Ref<'_, SlotGraph>>, Error> {
-        if !self.supports_batch_graph() {
+        if slots == 0
+            || !self.supports_batch_graph()
+            || !crate::runtime::decoder_graph::supports_graph_rows(self.quantization, slots)
+            || !head.supports_cuda_graph(slots)
+        {
             return Ok(None);
         }
         // Bound total graph KV while allowing a long prompt to fit at any slot count.
@@ -817,7 +822,9 @@ impl Qwen2VlTextModel {
             .is_none_or(|g| g.cache_len < capacity)
         {
             self.batch_graphs.remove(&slots);
-            let captured = SlotGraph::capture(self, slots, capacity, head.graph_linear()?)?;
+            let Some(captured) = SlotGraph::capture(self, slots, capacity, head)? else {
+                return Ok(None);
+            };
             self.batch_graphs.insert(slots, captured);
         }
         Ok(self.batch_graphs.get_ref(&slots))
@@ -909,19 +916,21 @@ impl Qwen2VlTextModel {
             embeddings.dtype(),
             query_len,
             None,
-            lm_head.graph_linear()?.clone(),
+            lm_head.clone(),
             device,
         )?;
-        let graph = capture_decoder_graph(
+        let graph = try_capture_decoder_graph(
             device,
             self.model_name,
             self,
             inputs,
             Self::decode_graph_body,
             cache_len,
-        )?;
+        );
         self.clear_kv_cache();
-        self.decode_graph.replace(graph);
+        if let Some(graph) = graph {
+            self.decode_graph.replace(graph);
+        }
         Ok(())
     }
 
@@ -966,6 +975,20 @@ impl Qwen2VlTextModel {
         // `select_next_token` and drop them before the next replay
         // overwrites this buffer.
         Ok(Some(captured.outputs[0].clone()))
+    }
+
+    // Eager verification may outgrow the graph's fixed KV storage.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn prepare_speculative_append(&self, end: usize) -> Result<(), Error> {
+        if self
+            .decode_graph
+            .borrow()
+            .as_ref()
+            .is_some_and(|g| end > g.cache_len)
+        {
+            self.invalidate_cuda_graph();
+        }
+        Ok(())
     }
 
     #[cfg(feature = "cuda")]
@@ -1338,7 +1361,7 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     #[test]
-    fn quantized_cuda_decode_bypasses_graphs_after_reenable() -> Result<(), crate::Error> {
+    fn quantized_cuda_decode_matches_eager_after_reenable() -> Result<(), crate::Error> {
         let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
             return Ok(());
         };
@@ -1359,15 +1382,37 @@ mod tests {
             )?;
             let vb = VarBuilder::from_tensors(weights, DType::BF16, &device);
             let mut model = Qwen2VlTextModel::load(&cfg, vb, quant)?;
+            model.set_cuda_graphs(false);
+            let eager = greedy_decode(&model, &head, &[1, 2, 3, 4], 2, false);
             model.set_cuda_graphs(true);
-            model.prepare_ar_cuda_graph(4, 2, &head)?;
+            assert_eq!(greedy_decode(&model, &head, &[1, 2, 3, 4], 2, true), eager);
+            // The six committed rows fit the eight-row bucket. Verify two
+            // more, reject the last, then replay into the rolled-back slot.
+            model.prepare_speculative_append(8)?;
+            let token = Tensor::new(&[[2u32, 3]], &device)?;
+            let pos =
+                crate::backbones::qwen_vl_processing::text_position_ids(6, 2, "test", &device)?;
+            model.forward(&model.embed(&token)?, &pos, None)?;
+            model.trim_kv_cache(7)?;
+            let pos =
+                crate::backbones::qwen_vl_processing::text_position_ids(7, 1, "test", &device)?;
+            model.forward_decode_logits(
+                &model.embed(&token.narrow(1, 1, 1)?)?,
+                &pos,
+                None,
+                &head,
+            )?;
+            assert!(model.decode_graph_captured());
+            assert_eq!(model.kv_cache_len(), 8);
+            model.prepare_speculative_append(10)?;
             assert!(!model.decode_graph_captured());
-            assert!(!model.supports_batch_graph());
-            assert!(model.batch_graph(2, 4, 2, &head)?.is_none());
-            assert_eq!(
-                greedy_decode(&model, &head, &[1, 2, 3, 4], 2, false).len(),
-                2
-            );
+            let pos =
+                crate::backbones::qwen_vl_processing::text_position_ids(8, 2, "test", &device)?;
+            model.forward(&model.embed(&token)?, &pos, None)?;
+            assert_eq!(model.kv_cache_len(), 10);
+            assert!(model.supports_batch_graph());
+            assert!(model.batch_graph(2, 4, 2, &head)?.is_some());
+            assert!(model.batch_graph(9, 4, 2, &head)?.is_none());
         }
         Ok(())
     }

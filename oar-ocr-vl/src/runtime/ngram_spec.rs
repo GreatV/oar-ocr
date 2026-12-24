@@ -5,6 +5,7 @@ use crate::error::Error;
 use crate::runtime::layers::LinearLayer;
 use crate::runtime::sampling::HeadOutput;
 use candle_core::{D, DType, Device, Tensor};
+#[cfg(all(feature = "metal", target_os = "macos"))]
 use objc2_metal::{MTLDevice, MTLGPUFamily};
 use std::ops::ControlFlow;
 
@@ -12,14 +13,31 @@ const WINDOW: usize = 4096;
 const MAX_DRAFT: usize = 4;
 
 pub(crate) fn supported(device: &Device, dtype: DType, quant: crate::Quantization) -> bool {
-    // On M1, even two-row Q4 verification is slower than ordinary AR.
-    // Dense and Q8 compact projections amortize their weight reads.
-    let family = match quant {
-        crate::Quantization::Q4 => MTLGPUFamily::Apple8,
-        _ => MTLGPUFamily::Apple7,
-    };
-    matches!(dtype, DType::F16 | DType::BF16)
-        && matches!(device, Device::Metal(dev) if dev.metal_device().as_ref().supportsFamily(family))
+    if !matches!(dtype, DType::F16 | DType::BF16) {
+        return false;
+    }
+    #[cfg(feature = "cuda")]
+    if device.is_cuda() {
+        const {
+            assert!(MAX_DRAFT < super::decoder_graph::QUANTIZED_GRAPH_MAX_BATCH);
+        }
+        return true;
+    }
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        // On M1, even two-row Q4 verification is slower than ordinary AR.
+        // Dense and Q8 compact projections amortize their weight reads.
+        let family = match quant {
+            crate::Quantization::Q4 => MTLGPUFamily::Apple8,
+            _ => MTLGPUFamily::Apple7,
+        };
+        matches!(device, Device::Metal(dev) if dev.metal_device().as_ref().supportsFamily(family))
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = (device, quant);
+        false
+    }
 }
 
 /// A repeated five-token suffix signals that short matches are worth verifying.
@@ -88,6 +106,11 @@ pub(crate) fn resume(
         block[0] = generated[offset];
         block[1..1 + draft.len()].copy_from_slice(draft);
         let answers = forward(&block[..1 + draft.len()], offset)?;
+        if answers.len() != 1 + draft.len() {
+            return Err(Error::config(
+                "ngram verification must return one token per row",
+            ));
+        }
         let accepted = draft
             .iter()
             .zip(&answers)
@@ -111,7 +134,12 @@ pub(crate) fn resume(
 
 pub(crate) fn greedy_rows(head: &LinearLayer, hidden: &Tensor) -> Result<Vec<u32>, Error> {
     let ids = match HeadOutput::project(head, hidden, true)? {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
         HeadOutput::Greedy(ids) => ids,
+        #[cfg(feature = "cuda")]
+        HeadOutput::Logits(logits) if logits.device().is_cuda() => {
+            return super::sampling::select_greedy_rows(&logits, "ngram verification");
+        }
         HeadOutput::Logits(logits) => logits.argmax(D::Minus1)?,
     };
     Ok(ids.flatten_all()?.to_vec1()?)
@@ -165,12 +193,71 @@ mod tests {
     }
 
     #[test]
+    fn early_stop_trims_accepted_draft_at_prompt_offset() -> Result<(), Error> {
+        let mut trims = Vec::new();
+        let initial = vec![1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5];
+        let (ids, stopped) = resume(
+            initial.clone(),
+            25,
+            100,
+            |block, offset| {
+                assert_eq!(offset, 12);
+                assert_eq!(block, [5, 6, 7, 8, 1]);
+                Ok(vec![6, 7, 8, 9, 10])
+            },
+            |len| {
+                trims.push(len);
+                Ok(())
+            },
+            |ids, t| emit_until_stop(ids, t, &[7]),
+        )?;
+        assert!(stopped);
+        assert_eq!(ids, [initial, vec![6]].concat());
+        // Reject the last proposal, then discard rows beyond the stop.
+        assert_eq!(trims, [116, 114]);
+        Ok(())
+    }
+
+    #[test]
+    fn first_tie_and_rejection_on_unexpected_row_count() -> Result<(), Error> {
+        let cpu = &Device::Cpu;
+        assert!(!supported(cpu, DType::BF16, crate::Quantization::Q8));
+        let head = LinearLayer::Dense(candle_nn::Linear::new(
+            Tensor::new(&[[1f32, 0.], [1., 0.], [0., 1.]], cpu)?,
+            None,
+        ));
+        let hidden = Tensor::new(&[[2f32, 1.], [1., 2.]], cpu)?;
+        assert_eq!(greedy_rows(&head, &hidden)?, [0, 2]);
+        assert!(
+            resume(
+                vec![1],
+                2,
+                0,
+                |_, _| Ok(vec![]),
+                |_| Ok(()),
+                |ids, t| emit_until_stop(ids, t, &[])
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn speculative_loop_matches_single_row_argmax() -> Result<(), Error> {
+        check_loop(Device::Cpu, DType::F32)
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
     fn speculative_loop_matches_single_row_metal_argmax() -> Result<(), Error> {
-        use candle_core::{DType, Device};
-        use std::cell::RefCell;
         let Ok(dev) = Device::new_metal(0) else {
             return Ok(());
         };
+        check_loop(dev, DType::F16)
+    }
+
+    fn check_loop(dev: Device, dtype: DType) -> Result<(), Error> {
+        use std::cell::RefCell;
         // Repeats, then changes phase to exercise rejection and KV rollback.
         let next = |token: u32, pos: usize| if pos % 13 == 7 { 3 } else { (token + 1) % 3 };
         let scores = |tokens: &[u32], start: usize| -> Result<Vec<u32>, Error> {
@@ -180,7 +267,7 @@ mod tests {
                 .flat_map(|(i, &t)| (0..4).map(move |v| u32::from(v == next(t, start + i))))
                 .collect();
             Ok(Tensor::from_vec(data, (tokens.len(), 4), &dev)?
-                .to_dtype(DType::F16)?
+                .to_dtype(dtype)?
                 .argmax(D::Minus1)?
                 .to_vec1()?)
         };

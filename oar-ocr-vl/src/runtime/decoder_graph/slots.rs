@@ -1,16 +1,16 @@
 //! Graph-owned KV for independent causal requests. Each prompt attends only to
 //! its own unpadded prefix. Replay writes one token per live slot.
 use super::{
-    CudaGraphPerRowU32, DecoderCudaGraph, DecoderGraphInputs, capture_decoder_graph,
-    cuda_graph_error, drop_and_drain,
+    CudaGraphPerRowU32, DecoderCudaGraph, DecoderGraphInputs, cuda_graph_error, drop_and_drain,
+    try_capture_decoder_graph,
 };
 use crate::attention::{dynamic_batch_decode_attention, dynamic_decode_attention, flash_attention};
 use crate::error::Error;
 use crate::runtime::cuda::dynamic_kv::{DynamicBatchKvAppend, DynamicKvAppend};
-use crate::runtime::layers::residual_rms_norm;
+use crate::runtime::layers::{LinearLayer, residual_rms_norm};
 use crate::runtime::tensor::RotaryTables;
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{Embedding, Linear, Module, RmsNorm};
+use candle_nn::{Embedding, Module, RmsNorm};
 
 pub(crate) trait SlotLayer {
     fn kv_shape(&self) -> (usize, usize);
@@ -48,7 +48,7 @@ pub(crate) struct SlotInputs {
     // IDs, scalar RoPE positions, append offsets, and live ends, each [slots].
     metadata: CudaGraphPerRowU32,
     pub(crate) caches: Vec<(Tensor, Tensor)>,
-    lm_head: Linear,
+    lm_head: LinearLayer,
     single_query_lengths: Tensor,
 }
 impl DecoderGraphInputs for SlotInputs {
@@ -89,8 +89,11 @@ impl SlotGraph {
         model: &M,
         slots: usize,
         capacity: usize,
-        lm_head: &Linear,
-    ) -> Result<Self, Error> {
+        lm_head: &LinearLayer,
+    ) -> Result<Option<Self>, Error> {
+        if !lm_head.supports_cuda_graph(slots) {
+            return Ok(None);
+        }
         let w = model.embedding().embeddings();
         let device = w.device();
         let mut caches = Vec::with_capacity(model.layers().len());
@@ -111,14 +114,14 @@ impl SlotGraph {
         if slots == 1 {
             inputs.metadata.update(&[0, 0, 0, 1])?;
         }
-        capture_decoder_graph(
+        Ok(try_capture_decoder_graph(
             device,
             model.name(),
             model,
             inputs,
             Self::decode_body,
             capacity,
-        )
+        ))
     }
 
     fn decode_body<M: SlotDecoder>(model: &M, inputs: &SlotInputs) -> Result<Vec<Tensor>, Error> {

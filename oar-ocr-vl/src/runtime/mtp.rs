@@ -9,7 +9,7 @@
 use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
-    CudaGraphDrainGuard, DecoderCudaGraph, GraphSlot, MtpGraphInputs, capture_decoder_graph,
+    CudaGraphDrainGuard, DecoderCudaGraph, GraphSlot, MtpGraphInputs, try_capture_decoder_graph,
 };
 use crate::runtime::errors::candle_to_ocr_inference;
 use crate::runtime::layers::LinearLayer;
@@ -76,8 +76,6 @@ pub(crate) struct MtpDraftHead<B: MtpBlock> {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
-    quantization: crate::Quantization,
-    #[cfg(feature = "cuda")]
     graph: GraphSlot<DecoderCudaGraph<MtpGraphInputs>>,
     embed_tokens: Embedding,
     enorm: RmsNorm,
@@ -110,9 +108,7 @@ impl<B: MtpBlock> MtpDraftHead<B> {
         let _ = device;
         Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: quant == crate::Quantization::None,
-            #[cfg(feature = "cuda")]
-            quantization: quant,
+            cuda_graphs: true,
             #[cfg(feature = "cuda")]
             graph: GraphSlot::default(),
             embed_tokens,
@@ -130,7 +126,7 @@ impl<B: MtpBlock> MtpDraftHead<B> {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
+            self.cuda_graphs = enabled;
             if !enabled {
                 self.invalidate_cuda_graph();
             }
@@ -358,16 +354,18 @@ impl<B: MtpBlock> MtpDraftHead<B> {
             B::POSITION_DTYPE,
             device,
         )?;
-        let graph = capture_decoder_graph(
+        let graph = try_capture_decoder_graph(
             device,
             B::MODEL_NAME,
             self,
             inputs,
             Self::graph_body,
             cache_len,
-        )?;
+        );
         self.clear_kv_cache();
-        self.graph.replace(graph);
+        if let Some(graph) = graph {
+            self.graph.replace(graph);
+        }
         Ok(())
     }
 

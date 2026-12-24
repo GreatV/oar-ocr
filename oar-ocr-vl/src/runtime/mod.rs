@@ -23,5 +23,5 @@ pub(crate) mod resampling;
 
 pub(crate) mod sampling;
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(any(test, feature = "cuda", all(feature = "metal", target_os = "macos")))]
 pub(crate) mod ngram_spec;

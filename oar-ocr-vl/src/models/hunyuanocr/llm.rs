@@ -11,7 +11,7 @@ use crate::runtime::decoder_graph::decoder_cache_capacity;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
     CudaGraphDrainGuard, CudaGraphKvLengths, DecoderCudaGraph, DecoderGraphInputs, GraphSlot,
-    capture_decoder_graph, cuda_graph_error, drop_and_drain,
+    cuda_graph_error, drop_and_drain, try_capture_decoder_graph,
 };
 use crate::runtime::layers::{LinearLayer, SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::apply_rotary_f32;
@@ -407,11 +407,11 @@ impl HunyuanAttention {
 
     #[cfg(feature = "cuda")]
     fn prepare_dynamic_cache(&self, query_len: usize, cache_len: usize) -> Result<(), Error> {
-        let device = self.qkv_proj.graph_linear()?.weight().device();
+        let (_, device) = self.qkv_proj.graph_context()?;
         let template = Tensor::zeros(
             (1, self.num_kv_heads, query_len, self.head_dim),
             candle_core::DType::F16,
-            device,
+            &device,
         )
         .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "dynamic KV template", e))?;
         self.kv_cache
@@ -681,7 +681,7 @@ impl HunyuanLlm {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
+            self.cuda_graphs = enabled;
             if !enabled {
                 self.invalidate_cuda_graph();
             }
@@ -736,7 +736,7 @@ impl HunyuanLlm {
         let _drain_guard = CudaGraphDrainGuard::new(vb.device());
         Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: quant == crate::Quantization::None,
+            cuda_graphs: true,
             #[cfg(feature = "cuda")]
             quantization: quant,
             #[cfg(feature = "cuda")]
@@ -1125,7 +1125,9 @@ impl HunyuanLlm {
         aux_layer_ids: &[usize],
     ) -> Result<(), Error> {
         #[cfg(feature = "cuda")]
-        if !self.cuda_graphs {
+        if !self.cuda_graphs
+            || !crate::runtime::decoder_graph::supports_graph_rows(self.quantization, query_len)
+        {
             #[cfg(feature = "cuda")]
             self.invalidate_cuda_graph();
             return Ok(());
@@ -1252,16 +1254,18 @@ impl HunyuanLlm {
                 .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "full graph KV lengths", e))?,
             aux_layer_ids: aux_layer_ids.to_vec(),
         };
-        let graph = capture_decoder_graph(
+        let graph = try_capture_decoder_graph(
             device,
             "HunyuanOCR",
             self,
             inputs,
             Self::graph_body,
             cache_len,
-        )?;
+        );
         self.clear_kv_cache();
-        self.decode_graph.replace(graph);
+        if let Some(graph) = graph {
+            self.decode_graph.replace(graph);
+        }
         Ok(())
     }
 
