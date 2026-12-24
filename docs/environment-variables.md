@@ -20,7 +20,7 @@ Set a positive integer before starting the process to size the default Rayon thr
 
 ## VL runtime options
 
-Use `RuntimeConfig`, `AnyPageParserLoadOptions` or `AnyPageParserPretrainedOptions` to configure the compute dtype (`with_dtype`), decoder weight storage (`with_quantization`) and decoder KV cache storage (`with_kv_cache_quantization`). The corresponding `oar parse` flags are `--dtype`, `--quantization` and `--kv-cache-quantization`. Weight and cache quantization default to `none`. Supported decoders can use Q8 or Q4 weights. Q8 KV storage requires a supported single-sequence Metal decoder.
+Use `RuntimeConfig`, `AnyPageParserLoadOptions` or `AnyPageParserPretrainedOptions` to configure the compute dtype (`with_dtype`), decoder weight storage (`with_quantization`) and decoder KV cache storage (`with_kv_cache_quantization`). The corresponding `oar parse` flags are `--dtype`, `--quantization` and `--kv-cache-quantization`. Weight and cache quantization default to `none`. Supported decoders can use Q8 or Q4 weights. Q8 KV storage supports single-sequence CUDA or Metal decoding with F16 or BF16 activations and head dimensions of 64 or 128. On supported CUDA decoders, selecting Q8 KV disables dense decoder graphs. Padded batches use dense KV storage.
 
 Both page parser loaders accept these model-specific options.
 

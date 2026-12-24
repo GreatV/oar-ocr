@@ -246,7 +246,7 @@ impl Qwen2VlAttention {
         let (b, seq_len, _) = hidden_states
             .dims3()
             .map_err(|e| candle_to_ocr_inference(self.model_name, "attn hidden_states dims3", e))?;
-        #[cfg(all(feature = "metal", target_os = "macos"))]
+        #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
         let (q, k, v) = if attention_mask.is_none()
             && self.kv_cache.borrow().uses_q8(hidden_states, self.head_dim)
         {
@@ -262,7 +262,7 @@ impl Qwen2VlAttention {
         } else {
             self.project_and_append(hidden_states, rope)?
         };
-        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        #[cfg(not(any(feature = "cuda", all(feature = "metal", target_os = "macos"))))]
         let (q, k, v) = self.project_and_append(hidden_states, rope)?;
         let is_causal = attention_mask.is_none();
         let flash = if b == 1 {
@@ -566,6 +566,10 @@ impl crate::runtime::metal::regions::RegionDecoder for Qwen2VlTextModel {
 
 impl Qwen2VlTextModel {
     pub(crate) fn configure_kv_quantization(&mut self, mode: crate::KvCacheQuantization) {
+        #[cfg(feature = "cuda")]
+        if mode == crate::KvCacheQuantization::Q8 {
+            self.set_cuda_graphs(false);
+        }
         for layer in &mut self.layers {
             layer
                 .self_attn
@@ -578,6 +582,12 @@ impl Qwen2VlTextModel {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
+            // A later builder call must not restore graphs backed by dense KV.
+            let enabled = enabled
+                && self
+                    .layers
+                    .first()
+                    .is_none_or(|layer| layer.self_attn.kv_cache.borrow().allows_dense_graphs());
             self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
             if !enabled {
                 self.invalidate_cuda_graph();
@@ -1358,6 +1368,43 @@ mod tests {
                 greedy_decode(&model, &head, &[1, 2, 3, 4], 2, false).len(),
                 2
             );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn q8_kv_disables_single_and_slot_graphs_after_reenable() -> Result<(), crate::Error> {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
+            return Ok(());
+        };
+        let cfg = Qwen2VlTextConfig {
+            hidden_size: 128,
+            intermediate_size: 256,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 64,
+            mrope_section: vec![8, 12, 12],
+            ..unit_config(MINERU_TUNING)
+        };
+        let weights = test_var_map(&cfg, true, false, DType::BF16, &device);
+        let head = LinearLayer::Dense(candle_nn::Linear::new(
+            weights["lm_head.weight"].clone(),
+            None,
+        ));
+        let vb = VarBuilder::from_tensors(weights, DType::BF16, &device);
+        let mut model = Qwen2VlTextModel::load(&cfg, vb, crate::Quantization::None)?;
+        model.configure_kv_quantization(crate::KvCacheQuantization::Q8);
+        model.set_cuda_graphs(true);
+        model.prepare_ar_cuda_graph(4, 2, &head)?;
+        assert!(!model.decode_graph_captured());
+        assert!(!model.supports_batch_graph());
+        assert!(model.batch_graph(2, 4, 2, &head)?.is_none());
+        greedy_decode(&model, &head, &[1, 2, 3, 4], 2, false);
+        for layer in &model.layers {
+            let cache = layer.self_attn.kv_cache.borrow();
+            assert_eq!(cache.current_seq_len(), 6);
+            assert!(cache.storage().is_none());
         }
         Ok(())
     }

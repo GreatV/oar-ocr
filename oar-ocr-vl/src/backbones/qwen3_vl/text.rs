@@ -288,7 +288,7 @@ impl Qwen3Attention {
         let (batch, seq_len, _) = hidden_states
             .dims3()
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "attention input", e))?;
-        #[cfg(all(feature = "metal", target_os = "macos"))]
+        #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
         let (q, k, v) = if attention_mask.is_none()
             && row_spans.is_none()
             && self.kv_cache.borrow().uses_q8(hidden_states, self.head_dim)
@@ -305,7 +305,7 @@ impl Qwen3Attention {
         } else {
             self.project_and_append(hidden_states, cos, sin)?
         };
-        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        #[cfg(not(any(feature = "cuda", all(feature = "metal", target_os = "macos"))))]
         let (q, k, v) = self.project_and_append(hidden_states, cos, sin)?;
         let output = self.attend(&q, &k, &v, attention_mask, row_spans)?;
         self.project_output(&output, batch, seq_len)
@@ -1283,6 +1283,10 @@ pub(crate) struct Qwen3VlTextModel {
 
 impl Qwen3VlTextModel {
     pub(crate) fn configure_kv_quantization(&mut self, mode: crate::KvCacheQuantization) {
+        #[cfg(feature = "cuda")]
+        if mode == crate::KvCacheQuantization::Q8 {
+            self.set_cuda_graphs(false);
+        }
         for layer in &mut self.layers {
             layer
                 .attention
@@ -1295,6 +1299,12 @@ impl Qwen3VlTextModel {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
+            // A later builder call must not restore graphs backed by dense KV.
+            let enabled = enabled
+                && self
+                    .layers
+                    .first()
+                    .is_none_or(|layer| layer.attention.kv_cache.borrow().allows_dense_graphs());
             self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
             if !enabled {
                 self.invalidate_cuda_graph();

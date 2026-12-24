@@ -55,7 +55,7 @@ For a custom OCR pair, pass `--det`, `--rec`, and `--dict` together to `ocr` or 
 | `--model`, `--model-dir`, `--source` | Select a VL repo ID, local checkpoint, or download source. ModelScope is the usual default. Use `--source huggingface` to select Hugging Face. |
 | `parse --dtype` | Select `auto` (default), `f32`, `f16` or `bf16` for the parser and its layout detector. OpenOCRv2 requires unquantized F32. |
 | `parse --quantization` | Select decoder weight storage on supported models with `none` (default), `q8` or `q4`. |
-| `parse --kv-cache-quantization` | Select `none` (default) or `q8` for supported single-sequence Metal decoders. This is independent of decoder weight storage. |
+| `parse --kv-cache-quantization` | Select `none` (default) or `q8` for supported single-sequence CUDA or Metal decoders. This is independent of decoder weight storage. |
 | `parse --region-batch-size` | Limit the number of regions decoded together. Omit for the model default. OpenOCRv2 batches up to eight crops per size bucket by default. |
 | `--layout-dir`, `--max-tokens` | Local PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, and VenusOCR also require a V2/V3/V4 layout directory. Downloads default to V4. A token limit can yield partial output with warnings. |
 | `--workers`, `--batch-size` | Indra CPU workers and pages per batch, per replica. The default batch is max(8, 4 × workers). Smaller batches can leave workers idle. Accelerators require one worker. |

@@ -165,7 +165,7 @@ impl Block {
     ) -> Result<Tensor> {
         let (q, k, v) = self.qkv(norm, cs)?;
         let past = cache.current_seq_len();
-        #[cfg(all(feature = "metal", target_os = "macos"))]
+        #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
         let (k, v) = if cache.uses_q8(&q, q.dim(3)?) {
             if let Some(out) = cache.append_q8(&q, &k, &v, self.scale)? {
                 return Ok(out);
@@ -174,7 +174,7 @@ impl Block {
         } else {
             cache.append(&k, &v)?
         };
-        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        #[cfg(not(any(feature = "cuda", all(feature = "metal", target_os = "macos"))))]
         let (k, v) = cache.append(&k, &v)?;
         let len = q.dim(2)?;
         let attn = if let Some(attn) = flash_attention(&q, &k, &v, self.scale, len > 1)? {

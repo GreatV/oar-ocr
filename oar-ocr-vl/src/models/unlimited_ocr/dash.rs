@@ -426,6 +426,17 @@ impl Router {
         } else {
             keys.clone()
         };
+        self.pool_padded(&keys, len, block_size)
+    }
+
+    fn pool_padded(
+        &self,
+        keys: &Tensor,
+        len: usize,
+        block_size: usize,
+    ) -> candle_core::Result<Tensor> {
+        let (padded, dim) = keys.dims2()?;
+        let blocks = padded / block_size;
         let keys = keys.reshape((blocks, block_size, dim))?;
         let scale = 1.0 / (dim as f64).sqrt();
         let logits = keys
@@ -464,17 +475,83 @@ impl Router {
 /// only pools the block it extends.
 struct LayerCache {
     kv: TrimmableKvCache,
-    block_keys: Option<Tensor>,
-    pending_router_keys: Option<Tensor>,
+    router: Option<RouterCache>,
 }
 
 impl Default for LayerCache {
     fn default() -> Self {
         Self {
             kv: TrimmableKvCache::new(2, 0),
-            block_keys: None,
-            pending_router_keys: None,
+            router: None,
         }
+    }
+}
+
+struct RouterCache {
+    block_keys: Tensor,
+    complete_blocks: usize,
+    pending_router_keys: Tensor,
+    pending_len: usize,
+}
+
+impl RouterCache {
+    fn prefill(keys: &Tensor, summaries: &Tensor, block_size: usize) -> candle_core::Result<Self> {
+        let (len, dim) = keys.dims2()?;
+        let complete_blocks = len / block_size;
+        let pending_len = len % block_size;
+        let buffer = |rows| Tensor::zeros((rows, dim), DType::F32, keys.device());
+        let block_keys = buffer((complete_blocks + 1).max(64))?;
+        let pending_router_keys = buffer(block_size)?;
+        if complete_blocks != 0 {
+            block_keys.slice_set(
+                &summaries.narrow(0, 0, complete_blocks)?.contiguous()?,
+                0,
+                0,
+            )?;
+        }
+        if pending_len != 0 {
+            pending_router_keys.slice_set(
+                &keys
+                    .narrow(0, len - pending_len, pending_len)?
+                    .contiguous()?,
+                0,
+                0,
+            )?;
+        }
+        Ok(Self {
+            block_keys,
+            complete_blocks,
+            pending_router_keys,
+            pending_len,
+        })
+    }
+
+    /// The returned view is live until the next decode step overwrites the partial summary.
+    fn append(&mut self, router: &Router, key: &Tensor) -> candle_core::Result<Tensor> {
+        let (block_size, dim) = self.pending_router_keys.dims2()?;
+        let capacity = self.block_keys.dim(0)?;
+        if self.complete_blocks == capacity {
+            let grown = Tensor::zeros((capacity * 2, dim), DType::F32, key.device())?;
+            grown.slice_set(&self.block_keys, 0, 0)?;
+            self.block_keys = grown;
+        }
+        self.pending_router_keys
+            .slice_set(&key.contiguous()?, 0, self.pending_len)?;
+        let len = self.pending_len + 1;
+        // Pool directly from the zero-padded block. Narrowing here would
+        // force block_keys to allocate and concatenate padding every step.
+        let summary = router.pool_padded(&self.pending_router_keys, len, block_size)?;
+        self.block_keys
+            .slice_set(&summary, 0, self.complete_blocks)?;
+        let live = self.block_keys.narrow(0, 0, self.complete_blocks + 1)?;
+        if len == block_size {
+            self.pending_router_keys.zero_set()?;
+            self.complete_blocks += 1;
+            self.pending_len = 0;
+        } else {
+            self.pending_len = len;
+        }
+        Ok(live)
     }
 }
 
@@ -636,16 +713,8 @@ impl Attention {
         let context = Tensor::cat(&outputs, 2).map_err(infer)?;
         let mut cache = LayerCache::default();
         cache.kv.append(&k, &v).map_err(infer)?;
-        let complete = len / block_size;
-        let partial = len - complete * block_size;
-        cache.block_keys = (complete > 0)
-            .then(|| block_keys.narrow(0, 0, complete))
-            .transpose()
-            .map_err(infer)?;
-        cache.pending_router_keys = (partial > 0)
-            .then(|| router_k.narrow(0, complete * block_size, partial))
-            .transpose()
-            .map_err(infer)?;
+        cache.router =
+            Some(RouterCache::prefill(&router_k, &block_keys, block_size).map_err(infer)?);
         *self.cache.borrow_mut() = cache;
         self.output(&context, len)
     }
@@ -671,28 +740,16 @@ impl Attention {
         // the logical length, and `index_select` rejects the narrowed view.
         let (keys, values) = cache.kv.storage().expect("appended above");
         let block_size = params.block_size;
-        let pending = match &cache.pending_router_keys {
-            Some(pending) => Tensor::cat(&[pending, &router_k], 0).map_err(infer)?,
-            None => router_k,
-        };
-        let pending_key = self
+        let all_block_keys = cache
             .router
-            .block_keys(&pending, block_size)
+            .as_mut()
+            .ok_or_else(|| Error::config("DASH decode requires a prefilled router"))?
+            .append(&self.router, &router_k)
             .map_err(infer)?;
-        let all_block_keys = match &cache.block_keys {
-            Some(done) => Tensor::cat(&[done, &pending_key], 0).map_err(infer)?,
-            None => pending_key,
-        };
         let scores = self
             .router
             .scores(&router_q, &all_block_keys)
             .map_err(infer)?;
-        if pending.dim(0).map_err(infer)? == block_size {
-            cache.block_keys = Some(all_block_keys);
-            cache.pending_router_keys = None;
-        } else {
-            cache.pending_router_keys = Some(pending);
-        }
         drop(cache);
 
         let len = position + 1;
@@ -914,6 +971,65 @@ impl DashDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn router_buffers_match_concatenation_across_rollover_and_growth() -> candle_core::Result<()> {
+        let dev = &Device::Cpu;
+        let dim = 8;
+        let block = 4;
+        let projection = Linear::new(Tensor::eye(dim, DType::F32, dev)?, None);
+        let ones = Tensor::ones(dim, DType::F32, dev)?;
+        let router = Router {
+            q_proj: projection.clone(),
+            k_proj: projection,
+            q_scale: ones.clone(),
+            k_scale: ones,
+            head_cls: Tensor::arange(0u32, dim as u32, dev)?.to_dtype(DType::F32)?,
+            eps: 1e-6,
+            idx_scale: 1.,
+            floor: 0.,
+        };
+        let rows = 67 * block;
+        let data = (0..rows * dim)
+            .map(|i| ((i * 37 % 97) as f32 - 48.) / 47.)
+            .collect::<Vec<_>>();
+        let keys = Tensor::from_vec(data, (rows, dim), dev)?;
+        let query = keys.narrow(0, 3, 1)?;
+        let bits = |v: Vec<Vec<f32>>| {
+            v.into_iter()
+                .flatten()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>()
+        };
+        for prefix in [2, 62 * block, 63 * block + 3] {
+            let initial = keys.narrow(0, 0, prefix)?;
+            let summaries = router.block_keys(&initial, block)?;
+            let mut cache = RouterCache::prefill(&initial, &summaries, block)?;
+            let pending_id = cache.pending_router_keys.id();
+            let mut done = summaries.narrow(0, 0, prefix / block)?;
+            let mut pending = initial.narrow(0, prefix - prefix % block, prefix % block)?;
+            for i in prefix..rows {
+                let key = keys.narrow(0, i, 1)?;
+                pending = Tensor::cat(&[&pending, &key], 0)?;
+                let expected = Tensor::cat(&[&done, &router.block_keys(&pending, block)?], 0)?;
+                let actual = cache.append(&router, &key)?;
+                assert_eq!(actual.dims(), expected.dims());
+                assert_eq!(bits(actual.to_vec2()?), bits(expected.to_vec2()?));
+                assert_eq!(
+                    bits(router.scores(&query, &actual)?),
+                    bits(router.scores(&query, &expected)?)
+                );
+                if pending.dim(0)? == block {
+                    done = expected;
+                    pending = keys.narrow(0, 0, 0)?;
+                }
+            }
+            assert_eq!(cache.pending_router_keys.id(), pending_id);
+            assert_eq!(cache.block_keys.dim(0)?, 128);
+            assert_eq!((cache.complete_blocks, cache.pending_len), (67, 0));
+        }
+        Ok(())
+    }
 
     #[test]
     fn entmax15_matches_the_closed_form_threshold() {

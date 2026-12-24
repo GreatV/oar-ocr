@@ -42,7 +42,7 @@ impl std::str::FromStr for Quantization {
     }
 }
 
-/// Storage policy for supported single-sequence Metal decoder KV caches.
+/// Storage policy for supported single-sequence CUDA or Metal decoder KV caches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KvCacheQuantization {
@@ -115,7 +115,7 @@ impl RuntimeConfig {
         self
     }
 
-    /// Select KV storage for supported single-sequence Metal decoders.
+    /// Select KV storage for supported single-sequence CUDA or Metal decoders.
     pub fn with_kv_cache_quantization(mut self, kv_quant: KvCacheQuantization) -> Self {
         self.kv_cache_quantization = kv_quant;
         self
