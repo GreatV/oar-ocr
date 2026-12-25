@@ -2,6 +2,7 @@ use candle_core::backend::BackendStorage;
 use candle_core::{CpuStorage, CustomOp1, CustomOp2, InplaceOp2, Layout, Result, Shape};
 
 pub(crate) mod dynamic_kv;
+pub(crate) mod kv_q8;
 pub(crate) mod moe;
 
 #[cfg(test)]

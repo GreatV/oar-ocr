@@ -107,6 +107,9 @@ pub(crate) type JinaOcrMtp = MtpDraftHead<JinaOcrMtpBlock>;
 
 impl JinaOcrMtp {
     pub(crate) fn with_kv_quantization(mut self, mode: crate::KvCacheQuantization) -> Self {
+        if mode == crate::KvCacheQuantization::Q8 {
+            self.set_cuda_graphs(false);
+        }
         self.block.block.configure_kv_quantization(mode);
         self
     }

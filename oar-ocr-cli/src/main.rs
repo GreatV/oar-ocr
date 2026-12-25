@@ -557,8 +557,10 @@ fn load_parser(
     let device = oar_ocr_vl::utils::parse_device(device)
         .context("could not create the requested device, try --device cpu")?;
     ensure!(
-        args.kv_cache_quantization == oar_ocr_vl::KvCacheQuantization::None || device.is_metal(),
-        "--kv-cache-quantization q8 requires Metal on macOS and a supported decoder"
+        args.kv_cache_quantization == oar_ocr_vl::KvCacheQuantization::None
+            || device.is_metal()
+            || device.is_cuda(),
+        "--kv-cache-quantization q8 requires CUDA or Metal (macOS) with a supported single-sequence decoder"
     );
     if let Some(dir) = &args.model_dir {
         let mut options = AnyPageParserLoadOptions::default()
@@ -1055,7 +1057,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("--kv-cache-quantization q8 requires Metal")
+                .contains("--kv-cache-quantization q8 requires CUDA or Metal")
         );
     }
 

@@ -56,7 +56,7 @@ CUDA builds target the oldest GPU reported by `nvidia-smi`. Set the build target
 
 Select the compute dtype with `RuntimeConfig::with_dtype`. F16 gave the best measured throughput on Apple Silicon. Eager attention computes softmax in F32. On models with CUDA graphs, `with_cuda_graphs(false)` selects eager decoding.
 
-`AnyPageParserLoadOptions` and `AnyPageParserPretrainedOptions` forward `with_dtype`, `with_quantization` and `with_kv_cache_quantization` to the model's `RuntimeConfig`. `KvCacheQuantization::Q8` stores decoder keys and values in eight bits for single-sequence Metal decoding in TeleOCR, MinerU2.5, WeVisDoc, jina-ocr-v1 and Granite Docling. Leave it at `None` on other devices and for models such as OpenOCRv2 that require an unquantized cache.
+`AnyPageParserLoadOptions` and `AnyPageParserPretrainedOptions` forward `with_dtype`, `with_quantization` and `with_kv_cache_quantization` to the model's `RuntimeConfig`. `KvCacheQuantization::Q8` stores decoder keys and values in eight bits for single-sequence CUDA or Metal decoding in TeleOCR, MinerU2.5, WeVisDoc, jina-ocr-v1 and Granite Docling. Leave it at `None` on other devices and for models such as OpenOCRv2 that require an unquantized cache.
 
 ## Quick Start
 

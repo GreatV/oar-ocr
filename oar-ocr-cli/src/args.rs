@@ -284,7 +284,7 @@ pub(crate) struct Parse {
     /// Decoder weight quantization
     #[arg(long, value_enum, default_value = "none")]
     pub(crate) quantization: Quantization,
-    /// KV cache storage for supported single-sequence Metal decoders
+    /// KV cache storage for supported single-sequence CUDA or Metal decoders
     #[arg(long, default_value = "none", value_name = "none|q8")]
     pub(crate) kv_cache_quantization: oar_ocr_vl::KvCacheQuantization,
     /// Maximum generated tokens per page or region

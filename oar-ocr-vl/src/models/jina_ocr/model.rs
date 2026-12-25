@@ -133,6 +133,8 @@ impl JinaOcr {
     pub fn with_cuda_graphs(mut self, enabled: bool) -> Self {
         self.text.set_cuda_graphs(enabled);
         if let Some(mtp) = &mut self.mtp {
+            #[cfg(feature = "cuda")]
+            let enabled = self.text.cuda_graphs_enabled();
             mtp.set_cuda_graphs(enabled);
         }
         self
@@ -1165,6 +1167,11 @@ impl GreedyEngine<'_> {
             let mtp = self.mtp.ok_or_else(|| Error::Config {
                 message: format!("{}: MTP draft head is not loaded", self.model_name),
             })?;
+            // Q8 has no dense storage to snapshot and cannot share a graph bucket.
+            if !self.text.cuda_graphs_enabled() {
+                mtp.disable_cuda_graph();
+                return Ok(());
+            }
             tracing::debug!(
                 committed,
                 prompt_len,
@@ -1951,6 +1958,62 @@ mod tests {
                 "adaptive switching output must match greedy"
             );
             assert_eq!(hit_eos, plain.hit_eos);
+        }
+
+        #[cfg(feature = "cuda")]
+        #[test]
+        fn q8_mtp_probe_preserves_live_target_without_dense_snapshots() -> Result<(), crate::Error>
+        {
+            let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
+                return Ok(());
+            };
+            let cfg = DeepSeekV2TextConfig {
+                hidden_size: 256,
+                ..tiny_config()
+            };
+            let vb = random_varbuilder_typed(&cfg, &device, true, DType::BF16);
+            let mut text =
+                DeepSeekV2TextModel::load(&cfg, vb.pp("model"), crate::Quantization::None)?;
+            let mode = crate::KvCacheQuantization::Q8;
+            text.configure_kv_quantization(mode);
+            text.set_cuda_graphs(true);
+            assert!(!text.cuda_graphs_enabled());
+            let lm_head = LinearLayer::Dense(candle_nn::Linear::new(
+                vb.get((cfg.vocab_size, cfg.hidden_size), "lm_head.weight")?,
+                None,
+            ));
+            let mtp = JinaOcrMtp::load(
+                &cfg,
+                text.token_embedding_weight(),
+                text.final_norm_weight(),
+                lm_head.clone(),
+                vb,
+                crate::Quantization::None,
+            )?
+            .with_kv_quantization(mode);
+            let model = TinyModel {
+                text,
+                lm_head,
+                mtp: Some(mtp),
+                eos: vec![3],
+            };
+            let prompt = prepared_prompt(&model, &device, &[7, 8, 9, 10]);
+            let hidden = model
+                .text
+                .forward(&prompt.inputs_embeds, &prompt.position_ids, None)?;
+            let mtp = model.mtp.as_ref().unwrap();
+            let shifted = Tensor::new(&[[8u32, 9, 10, 11]], &device)?;
+            let (history, token) =
+                mtp.sync_target_span(&shifted, &hidden, &prompt.position_ids, true)?;
+            assert_eq!(model.text.live_q8_len(), Some(4));
+            engine(&model, &device).prepare_speculation_graphs(4, 24, 0, true)?;
+            assert_eq!(model.text.live_q8_len(), Some(4));
+            assert_eq!(model.text.graphs_captured(), (false, false));
+            let pos = Tensor::new(&[[[4u32]]], &device)?;
+            mtp.predict_single(&token.reshape((1, 1))?, &history.narrow(1, 3, 1)?, &pos)?;
+            use crate::runtime::mtp::MtpBlock;
+            assert_eq!(mtp.block.kv_cache_len(), 5);
+            Ok(())
         }
 
         #[cfg(feature = "cuda")]

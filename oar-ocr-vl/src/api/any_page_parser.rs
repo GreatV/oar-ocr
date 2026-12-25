@@ -361,7 +361,7 @@ impl AnyPageParserLoadOptions {
         self
     }
 
-    /// Select KV storage for supported single-sequence Metal decoders.
+    /// Select KV storage for supported single-sequence CUDA or Metal decoders.
     pub fn with_kv_cache_quantization(mut self, kv_quant: crate::KvCacheQuantization) -> Self {
         self.kv_cache_quantization = kv_quant;
         self
