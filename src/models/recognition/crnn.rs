@@ -36,7 +36,7 @@ pub struct CRNNModel {
     /// Image resizer for preprocessing
     resizer: OCRResize,
     align_width: bool,
-    fixed_batch_one: bool,
+    fixed_batch: Option<i64>,
     /// CTC decoder for postprocessing
     decoder: CTCLabelDecode,
     #[cfg(feature = "cuda")]
@@ -95,11 +95,12 @@ impl CRNNModel {
     pub fn new(inference: OrtInfer, resizer: OCRResize, decoder: CTCLabelDecode) -> Self {
         #[cfg(feature = "cuda")]
         let cuda_reducer = super::ctc_cuda::CtcReducer::new(&inference);
-        let fixed_batch_one = inference
+        let fixed_batch = inference
             .primary_input_shape()
-            .is_some_and(|shape| shape.first() == Some(&1));
+            .and_then(|shape| shape.first().copied())
+            .filter(|&dim| dim > 0);
         Self {
-            fixed_batch_one,
+            fixed_batch,
             inference,
             resizer,
             decoder,
@@ -110,7 +111,7 @@ impl CRNNModel {
     }
 
     pub(crate) fn effective_batch_limit(&self, limit: usize) -> usize {
-        if self.fixed_batch_one {
+        if self.fixed_batch == Some(1) {
             1
         } else {
             limit.max(1)
@@ -201,8 +202,12 @@ impl CRNNModel {
     /// The resized tensor owns all data needed by inference, so retaining ownership of
     /// the source images during preprocessing is unnecessary.
     pub fn preprocess_refs(&self, images: &[&RgbImage]) -> Result<ndarray::Array4<f32>, OCRError> {
+        self.preprocess_at_widths(images, self.batch_widths(images)?)
+    }
+
+    fn batch_widths(&self, images: &[&RgbImage]) -> Result<(usize, usize), OCRError> {
         if images.is_empty() {
-            return Ok(ndarray::Array4::zeros((0, 0, 0, 0)));
+            return Ok((0, 0));
         }
 
         // Match standard behavior:
@@ -245,6 +250,18 @@ impl CRNNModel {
             });
         }
 
+        Ok((content_width, tensor_width))
+    }
+
+    fn preprocess_at_widths(
+        &self,
+        images: &[&RgbImage],
+        (content_width, tensor_width): (usize, usize),
+    ) -> Result<ndarray::Array4<f32>, OCRError> {
+        if images.is_empty() {
+            return Ok(ndarray::Array4::zeros((0, 0, 0, 0)));
+        }
+        let [_, img_h, _] = self.resizer.rec_image_shape;
         let batch_size = images.len();
         let image_len = img_h
             .checked_mul(tensor_width)
@@ -430,7 +447,51 @@ impl CRNNModel {
                 images[0].height()
             );
         }
-        let batch_tensor = self.preprocess_refs(images)?;
+        // All chunks must share the original padding for CTC scores and word boxes.
+        let widths = self.batch_widths(images)?;
+        #[cfg(feature = "cuda")]
+        if self.inference.cuda_device.is_some()
+            && let Some(limit) = self.cuda_reducer.max_batch_for_width(widths.1)
+            && self.can_split(images.len(), limit)
+        {
+            return self.forward_chunks(images, return_positions, widths, limit);
+        }
+        self.forward_chunk(images, return_positions, widths)
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    fn can_split(&self, batch: usize, limit: usize) -> bool {
+        self.fixed_batch.is_none() && (1..batch).contains(&limit)
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    fn forward_chunks(
+        &self,
+        images: &[&RgbImage],
+        return_positions: bool,
+        widths: (usize, usize),
+        limit: usize,
+    ) -> Result<CRNNModelOutput, OCRError> {
+        let (first, rest) = images.split_at(limit);
+        let mut output = self.forward_chunk(first, return_positions, widths)?;
+        for chunk in rest.chunks(limit) {
+            let part = self.forward_chunk(chunk, return_positions, widths)?;
+            output.texts.extend(part.texts);
+            output.scores.extend(part.scores);
+            output.char_positions.extend(part.char_positions);
+            output.char_col_indices.extend(part.char_col_indices);
+            output.sequence_lengths.extend(part.sequence_lengths);
+        }
+        Ok(output)
+    }
+
+    fn forward_chunk(
+        &self,
+        images: &[&RgbImage],
+        return_positions: bool,
+        widths: (usize, usize),
+    ) -> Result<CRNNModelOutput, OCRError> {
+        let batch_tensor = self.preprocess_at_widths(images, widths)?;
         tracing::debug!("CRNN preprocess output shape: {:?}", batch_tensor.shape());
 
         // Reduce straight from ONNX Runtime's output buffer. Building an owned
@@ -655,6 +716,60 @@ pub(crate) use frames::{GRAY_LINE_HEIGHT, gray_line};
 #[cfg(test)]
 mod batching_tests {
     use super::*;
+
+    #[test]
+    fn dynamic_chunks_share_padding_and_preserve_decoded_fields() -> Result<(), OCRError> {
+        // Squeeze height from [B,3,1,W] to [B,3,W]. Each RGB channel is a CTC
+        // step, and the brightest column determines its class.
+        let graph = b"\x08\x07\x3a\x5f\x0a\x1c\x0a\x01x\x12\x01y\x22\x07Squeeze\
+            \x2a\x0b\x0a\x04axes\x40\x02\xa0\x01\x07\x12\x05crops\
+            \x5a\x1d\x0a\x01x\x12\x18\x0a\x16\x08\x01\x12\x12\
+            \x0a\x03\x12\x01B\x0a\x02\x08\x03\x0a\x02\x08\x01\x0a\x03\x12\x01W\
+            \x62\x19\x0a\x01y\x12\x14\x0a\x12\x08\x01\x12\x0e\
+            \x0a\x03\x12\x01B\x0a\x02\x08\x03\x0a\x03\x12\x01W\x42\x02\x10\x0b";
+        let mut model = CRNNModelBuilder::new()
+            .model_input_shape([3, 1, 4])
+            .character_dict(["a", "b", "c"].map(String::from).to_vec())
+            .with_width_bucketing(true)
+            .build(graph.as_slice())?;
+        assert!(model.can_split(5, 2));
+        assert!(!model.can_split(5, 0));
+        assert!(!model.can_split(5, 5));
+        let crops = [(5, 1), (6, 2), (71, 3), (9, 2), (7, 1)].map(|(width, peak)| {
+            RgbImage::from_fn(width, 1, |x, _| {
+                image::Rgb([if x == peak { 255 } else { 0 }; 3])
+            })
+        });
+        let images = crops.each_ref();
+        let widths = model.batch_widths(&images)?;
+        assert_eq!(widths, (71, 128));
+        assert_eq!(model.batch_widths(&images[..2])?, (6, 64));
+        let full = model.preprocess_refs(&images)?;
+        for (i, chunk) in images.chunks(2).enumerate() {
+            let start = 2 * i;
+            assert_eq!(
+                model.preprocess_at_widths(chunk, widths)?,
+                full.slice(ndarray::s![start..start + chunk.len(), .., .., ..])
+            );
+        }
+        for positions in [false, true] {
+            let expected = model.forward_refs(&images, positions)?;
+            let actual = model.forward_chunks(&images, positions, widths, 2)?;
+            assert_eq!(actual.texts, ["a", "b", "c", "b", "a"]);
+            assert_eq!(actual.texts, expected.texts);
+            assert_eq!(actual.scores, expected.scores);
+            assert_eq!(actual.char_positions, expected.char_positions);
+            assert_eq!(actual.char_col_indices, expected.char_col_indices);
+            assert_eq!(actual.sequence_lengths, expected.sequence_lengths);
+            assert_eq!(actual.sequence_lengths.len(), if positions { 5 } else { 0 });
+        }
+        for fixed in [1, 5] {
+            model.fixed_batch = Some(fixed);
+            assert!(!model.can_split(5, 2));
+        }
+        Ok(())
+    }
+
     #[test]
     fn width_alignment_pads_without_stretching_and_respects_the_cap() -> Result<(), OCRError> {
         let session = OrtInfer::new(include_bytes!("ctc_reduce.onnx").as_slice(), None)?;
@@ -730,7 +845,7 @@ mod batching_tests {
         model.resizer.max_img_w = 3200;
 
         // Fixed batch=1 models clamp every batch limit to 1 regardless of requested batch size.
-        model.fixed_batch_one = true;
+        model.fixed_batch = Some(1);
         assert_eq!(model.effective_batch_limit(4), 1);
         let crops = [
             std::sync::Arc::new(short.clone()),

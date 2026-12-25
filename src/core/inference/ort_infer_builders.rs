@@ -27,6 +27,10 @@ impl OrtInfer {
             run_options: None,
             #[cfg(feature = "cuda")]
             cuda_device: None,
+            #[cfg(feature = "cuda")]
+            gpu_mem_limit: None,
+            #[cfg(feature = "cuda")]
+            arena_extend_strategy: None,
         })
     }
 
@@ -61,19 +65,8 @@ impl OrtInfer {
             .unwrap_or_else(|| "unknown_model".to_string());
         let run_options = Self::arena_shrinkage_run_options(common, &session)?;
         #[cfg(feature = "cuda")]
-        let cuda_device = common
-            .ort_session
-            .as_ref()
-            .and_then(|cfg| cfg.execution_providers.as_ref())
-            .and_then(|eps| {
-                eps.iter().find_map(|ep| match ep {
-                    crate::core::config::OrtExecutionProvider::CUDA { device_id, .. } => {
-                        Some(device_id.unwrap_or(0))
-                    }
-                    _ => None,
-                })
-            })
-            .filter(|&id| Self::session_has_cuda_allocator(&session, id));
+        let (cuda_device, gpu_mem_limit, arena_extend_strategy) =
+            Self::cuda_settings(common, |id| Self::session_has_cuda_allocator(&session, id));
 
         Ok(OrtInfer {
             session: Mutex::new(session),
@@ -86,7 +79,49 @@ impl OrtInfer {
             run_options,
             #[cfg(feature = "cuda")]
             cuda_device,
+            #[cfg(feature = "cuda")]
+            gpu_mem_limit,
+            #[cfg(feature = "cuda")]
+            arena_extend_strategy,
         })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_settings(
+        common: &ModelInferenceConfig,
+        registered: impl Fn(i32) -> bool,
+    ) -> (
+        Option<i32>,
+        Option<usize>,
+        Option<ort::ep::ArenaExtendStrategy>,
+    ) {
+        use crate::core::config::OrtExecutionProvider;
+        let providers = common
+            .ort_session
+            .as_ref()
+            .and_then(|cfg| cfg.execution_providers.as_deref())
+            .unwrap_or_default();
+        for provider in providers {
+            if let OrtExecutionProvider::CUDA {
+                device_id,
+                gpu_mem_limit,
+                arena_extend_strategy,
+                ..
+            } = provider
+            {
+                let id = device_id.unwrap_or(0);
+                if registered(id) {
+                    return (
+                        Some(id),
+                        *gpu_mem_limit,
+                        arena_extend_strategy
+                            .as_deref()
+                            .map(Self::cuda_arena_strategy),
+                    );
+                }
+            }
+        }
+        (None, None, None)
     }
 
     /// Builds the run options that return idle CUDA arena memory after each
@@ -214,6 +249,38 @@ pub fn ensure_cuda_launch_blocking() {
 mod tests {
     use super::*;
     use crate::core::config::{OrtExecutionProvider, OrtSessionConfig};
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_settings_follow_the_registered_allocator() {
+        use ort::ep::ArenaExtendStrategy::{NextPowerOfTwo, SameAsRequested};
+        let cuda = |device_id, gpu_mem_limit, strategy: &str| OrtExecutionProvider::CUDA {
+            device_id,
+            gpu_mem_limit: Some(gpu_mem_limit),
+            arena_extend_strategy: Some(strategy.into()),
+            cudnn_conv_algo_search: None,
+            cudnn_conv_use_max_workspace: None,
+        };
+        let config = ModelInferenceConfig::new().ort_session(
+            OrtSessionConfig::new().with_execution_providers(vec![
+                cuda(None, 100, "NextPowerOfTwo"),
+                cuda(Some(2), 500, "same_as_requested"),
+                OrtExecutionProvider::CPU,
+            ]),
+        );
+        assert!(matches!(
+            OrtInfer::cuda_settings(&config, |_| true),
+            (Some(0), Some(100), Some(NextPowerOfTwo))
+        ));
+        assert!(matches!(
+            OrtInfer::cuda_settings(&config, |id| id == 2),
+            (Some(2), Some(500), Some(SameAsRequested))
+        ));
+        assert!(matches!(
+            OrtInfer::cuda_settings(&config, |_| false),
+            (None, None, None)
+        ));
+    }
 
     #[test]
     fn formula_diagnostic_respects_the_model_and_its_session() {

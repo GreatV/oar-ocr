@@ -35,6 +35,15 @@ pub fn verify_execution_provider(provider: &OrtExecutionProvider) -> Result<(), 
 }
 
 impl OrtInfer {
+    #[cfg(feature = "cuda")]
+    pub(super) fn cuda_arena_strategy(value: &str) -> ort::ep::ArenaExtendStrategy {
+        use ort::ep::ArenaExtendStrategy;
+        match value.to_lowercase().as_str() {
+            "sameasrequested" | "same_as_requested" => ArenaExtendStrategy::SameAsRequested,
+            _ => ArenaExtendStrategy::NextPowerOfTwo,
+        }
+    }
+
     pub(crate) fn probe_execution_provider_with_coreml(
         provider: &OrtExecutionProvider,
         coreml_config: Option<&OrtCoreMLConfig>,
@@ -165,7 +174,7 @@ impl OrtInfer {
                     cudnn_conv_algo_search,
                     cudnn_conv_use_max_workspace,
                 } => {
-                    use ort::ep::{ArenaExtendStrategy, cuda::ConvAlgorithmSearch};
+                    use ort::ep::cuda::ConvAlgorithmSearch;
                     let mut cuda_provider = ort::ep::CUDA::default();
                     if let Some(id) = device_id {
                         cuda_provider = cuda_provider.with_device_id(*id);
@@ -174,13 +183,8 @@ impl OrtInfer {
                         cuda_provider = cuda_provider.with_memory_limit(*limit);
                     }
                     if let Some(strategy) = arena_extend_strategy {
-                        let strategy = match strategy.to_lowercase().as_str() {
-                            "sameasrequested" | "same_as_requested" => {
-                                ArenaExtendStrategy::SameAsRequested
-                            }
-                            _ => ArenaExtendStrategy::NextPowerOfTwo,
-                        };
-                        cuda_provider = cuda_provider.with_arena_extend_strategy(strategy);
+                        cuda_provider = cuda_provider
+                            .with_arena_extend_strategy(Self::cuda_arena_strategy(strategy));
                     }
                     // Keep Default for variable-shape OCR sessions: cuDNN 9 Heuristic
                     // re-runs plan selection on every distinct dynamic width. Fixed-shape

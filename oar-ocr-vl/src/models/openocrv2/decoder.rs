@@ -10,6 +10,29 @@ use candle_nn::{
 const CLASSES: usize = 19685;
 const LIMIT: usize = 200;
 
+// Read the packed pairs in one transfer, without a heap allocation per CTC step.
+#[cfg(feature = "cuda")]
+fn cuda_greedy(logits: &Tensor, uniforms: &Tensor) -> Result<Vec<f32>> {
+    let op = crate::runtime::cuda::SampleWithConfidence {
+        temperature: 1.,
+        greedy: true,
+    };
+    Ok(logits
+        .contiguous()?
+        .apply_op2_no_bwd(uniforms, &op)?
+        .flatten_all()?
+        .to_vec1::<f32>()?)
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn tokens(pairs: &[f32]) -> impl Iterator<Item = (u32, f32)> + '_ {
+    pairs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[id, score]| (id as u32, score))
+}
+
 struct Block {
     self_qkv: Linear,
     self_out: Linear,
@@ -58,7 +81,8 @@ impl Block {
     ) -> Result<Tensor> {
         let (q, k, v) = rotary.qkv(&x.apply(&self.first)?.apply(&self.self_qkv)?)?;
         let (k, v) = cache.append(&k, &v)?;
-        let x = (x + attention(&q, &k.contiguous()?, &v.contiguous()?)?.apply(&self.self_out)?)?;
+        // The cache keeps a fixed stride between heads even for a short prefix.
+        let x = (x + attention(&q, &k, &v)?.apply(&self.self_out)?)?;
         let q = x
             .apply(&self.second)?
             .apply(&self.cross_q)?
@@ -97,6 +121,26 @@ impl Ar {
         limit: Option<usize>,
     ) -> Result<Vec<(String, f32)>> {
         let batch = x.dim(0)?;
+        if batch == 0 {
+            return Ok(Vec::new());
+        }
+        #[cfg(feature = "cuda")]
+        let uniforms = x
+            .device()
+            .is_cuda()
+            .then(|| Tensor::zeros(batch, candle_core::DType::F32, x.device()))
+            .transpose()?;
+        let greedy = |logits: &Tensor| -> Result<(Vec<u32>, Vec<f32>)> {
+            #[cfg(feature = "cuda")]
+            if let Some(uniforms) = &uniforms {
+                return Ok(tokens(&cuda_greedy(logits, uniforms)?).unzip());
+            }
+            let probs = candle_nn::ops::softmax_last_dim(logits)?;
+            Ok((
+                probs.argmax(D::Minus1)?.to_vec1::<u32>()?,
+                probs.max(D::Minus1)?.to_vec1::<f32>()?,
+            ))
+        };
         let memory = self
             .layers
             .iter()
@@ -113,9 +157,7 @@ impl Ar {
                 hidden = layer.step(&hidden, kv, cache, &rotary)?;
             }
             let logits = hidden.squeeze(1)?.apply(&self.norm)?.apply(&self.output)?;
-            let probs = candle_nn::ops::softmax_last_dim(&logits)?;
-            let next = probs.argmax(D::Minus1)?.to_vec1::<u32>()?;
-            let scores = probs.max(D::Minus1)?.to_vec1::<f32>()?;
+            let (next, scores) = greedy(&logits)?;
             for i in 0..batch {
                 if ids[i] != 0 {
                     ids[i] = next[i];
@@ -171,6 +213,18 @@ impl Decoder {
         match self {
             Self::Ar(ar) => ar.run(x, chars, limit),
             Self::Ctc(fc) => {
+                #[cfg(feature = "cuda")]
+                if x.device().is_cuda() {
+                    let (batch, steps, _) = x.dims3()?;
+                    if batch == 0 || steps == 0 {
+                        return Ok(vec![(String::new(), 0.); batch]);
+                    }
+                    let rows = batch * steps;
+                    let uniforms = Tensor::zeros(rows, candle_core::DType::F32, x.device())?;
+                    let logits = x.apply(fc)?.reshape((rows, CLASSES))?;
+                    let pairs = cuda_greedy(&logits, &uniforms)?;
+                    return Ok(decode_ctc_pairs(&pairs, steps, chars));
+                }
                 let probs = candle_nn::ops::softmax_last_dim(&x.apply(fc)?)?;
                 let ids = probs.argmax(D::Minus1)?.to_vec2::<u32>()?;
                 let scores = probs.max(D::Minus1)?.to_vec2::<f32>()?;
@@ -182,6 +236,14 @@ impl Decoder {
             }
         }
     }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn decode_ctc_pairs(pairs: &[f32], steps: usize, chars: &[String]) -> Vec<(String, f32)> {
+    pairs
+        .chunks_exact(2 * steps)
+        .map(|row| decode(tokens(row), chars, true))
+        .collect()
 }
 
 fn decode(
@@ -230,6 +292,64 @@ fn clean(mut text: String, score: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_prefix_attention_matches_contiguous() -> Result<()> {
+        for batch in [1, 4] {
+            let mut cache = KvCache::new(2, LIMIT);
+            for step in 0..=5 {
+                let values = |seed: usize| {
+                    let data = (0..batch * 12 * 32)
+                        .map(|i| ((i * 13 + seed + step * 29) % 103) as f32 / 51. - 1.)
+                        .collect::<Vec<_>>();
+                    Tensor::from_vec(data, (batch, 12, 1, 32), &candle_core::Device::Cpu)
+                };
+                let q = values(1)?;
+                let (k, v) = cache.append(&values(7)?, &values(19)?)?;
+                assert_eq!(k.stride(), &[12 * LIMIT * 32, LIMIT * 32, 32, 1]);
+                let actual = attention(&q, &k, &v)?;
+                let expected = attention(&q, &k.contiguous()?, &v.contiguous()?)?;
+                assert_eq!(
+                    actual.flatten_all()?.to_vec1::<f32>()?,
+                    expected.flatten_all()?.to_vec1::<f32>()?
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn fused_f32_greedy_keeps_first_tied_class() -> Result<()> {
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
+            return Ok(());
+        };
+        let mut values = vec![-5f32; CLASSES * 2];
+        values[17] = 5.;
+        values[CLASSES - 1] = 5.;
+        values[CLASSES + 1] = 5.;
+        let logits = Tensor::from_vec(values, (2, CLASSES), &device)?;
+        let uniforms = Tensor::zeros(2, candle_core::DType::F32, &device)?;
+        let pairs = cuda_greedy(&logits, &uniforms)?;
+        let probs = candle_nn::ops::softmax_last_dim(&logits)?;
+        let scores = probs.max(D::Minus1)?.to_vec1::<f32>()?;
+        assert_eq!([pairs[0], pairs[2]], [17., 1.]);
+        for ((_, actual), expected) in tokens(&pairs).zip(scores) {
+            assert!((actual - expected).abs() < 1e-5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_ctc_resets_repeats_between_rows() {
+        let chars = ["".into(), "a".into(), "b".into()];
+        let pairs = [1., 1., 1., 0.25, 2., 0.5, 2., 0.5, 0., 1., 2., 0.25];
+        assert_eq!(
+            decode_ctc_pairs(&pairs, 3, &chars),
+            [("ab".into(), 0.75), ("bb".into(), 0.375)]
+        );
+    }
+
     #[test]
     fn only_ctc_merges_adjacent_repeats_and_blank_resets_it() {
         let chars = ["".into(), "学".into()];
