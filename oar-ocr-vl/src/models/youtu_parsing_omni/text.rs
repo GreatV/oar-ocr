@@ -360,8 +360,6 @@ pub(super) struct TextModel {
     cfg: TextConfig,
     inv_freq: Vec<f32>,
     rope_cache: RefCell<Option<RopeTable>>,
-    #[cfg(feature = "cuda")]
-    quantized: bool,
 }
 
 impl TextModel {
@@ -383,8 +381,6 @@ impl TextModel {
             cfg: cfg.clone(),
             inv_freq,
             rope_cache: RefCell::new(None),
-            #[cfg(feature = "cuda")]
-            quantized: quant != Quantization::None,
         })
     }
 
@@ -452,11 +448,6 @@ impl TextModel {
             (residual, normed) = residual_rms_norm(&sum, &mlp, next_norm)?;
         }
         Ok(normed)
-    }
-
-    #[cfg(feature = "cuda")]
-    pub(super) fn is_quantized(&self) -> bool {
-        self.quantized
     }
 
     #[cfg(feature = "cuda")]

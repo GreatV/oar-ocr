@@ -54,7 +54,7 @@ impl MonkeyOcrV2Task {
 pub struct MonkeyOcrV2 {
     #[cfg(feature = "cuda")]
     ar_graph: Option<std::sync::Mutex<crate::runtime::decoder_graph::slots::SyncSlotGraph>>,
-    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
     speculate: bool,
     device: Device,
     dtype: DType,
@@ -132,7 +132,7 @@ impl MonkeyOcrV2 {
             _drain_guard: crate::runtime::decoder_graph::CudaGraphDrainGuard::new(&device),
             dewarp,
             dewarp_dir: model_dir.to_path_buf(),
-            #[cfg(all(feature = "metal", target_os = "macos"))]
+            #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
             speculate: crate::runtime::ngram_spec::supported(&device, dtype, quant),
             device,
             dtype,
@@ -242,6 +242,56 @@ impl MonkeyOcrV2 {
             .collect())
     }
 
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+    fn resume_speculation(
+        &self,
+        generated: Vec<u32>,
+        budget: usize,
+        prompt_len: usize,
+        cache: SdarKvCache,
+        #[cfg(feature = "cuda")] graph: Option<&crate::runtime::decoder_graph::slots::SlotGraph>,
+    ) -> Result<Vec<u32>, Error> {
+        use crate::runtime::ngram_spec;
+        let cache = std::cell::RefCell::new(cache);
+        let (ids, _) = ngram_spec::resume(
+            generated,
+            budget,
+            prompt_len,
+            |block, offset| {
+                let start = prompt_len + offset;
+                #[cfg(feature = "cuda")]
+                if let Some(graph) = graph {
+                    if start + block.len() > graph.cache_len {
+                        return Err(Error::config(
+                            "MonkeyOCRv2 verification exceeds the reserved slot",
+                        ));
+                    }
+                    if block.len() == 1 {
+                        let p = start as u32;
+                        let logits = graph.decode(&[block[0], p, 0, p + 1])?;
+                        cache.borrow_mut().advance_slot(start + 1)?;
+                        return crate::runtime::sampling::select_greedy_rows(
+                            &logits,
+                            "MonkeyOCRv2",
+                        );
+                    }
+                }
+                let tokens = Tensor::new(block, &self.device)?.unsqueeze(0)?;
+                let positions = (start as i64..(start + block.len()) as i64).collect::<Vec<_>>();
+                let hidden = self.text.forward_causal(
+                    &self.text.embed(&tokens)?,
+                    &positions,
+                    &mut cache.borrow_mut(),
+                    true,
+                )?;
+                self.text.greedy_rows(&hidden)
+            },
+            |len| cache.borrow_mut().trim_to(len),
+            |ids, token| ngram_spec::emit_until_stop(ids, token, &self.stop_token_ids),
+        )?;
+        Ok(ids)
+    }
+
     fn generate_one(
         &self,
         image: &RgbImage,
@@ -296,6 +346,17 @@ impl MonkeyOcrV2 {
                     if generated.len() == max_new_tokens {
                         break;
                     }
+                    if self.speculate && crate::runtime::ngram_spec::ready(&generated) {
+                        // prepare_ar_cuda_graph reserves prompt + the entire decode budget.
+                        let cache = SdarKvCache::from_slot(graph, positions.len() + step)?;
+                        return self.resume_speculation(
+                            generated,
+                            max_new_tokens,
+                            positions.len(),
+                            cache,
+                            Some(graph),
+                        );
+                    }
                     let position = (positions.len() + step) as u32;
                     logits = graph.decode(&[token, position, 0, position + 1])?.get(0)?;
                 }
@@ -334,37 +395,16 @@ impl MonkeyOcrV2 {
             if step + 1 == max_new_tokens {
                 break;
             }
-            #[cfg(all(feature = "metal", target_os = "macos"))]
+            #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
             if self.speculate && crate::runtime::ngram_spec::ready(&generated) {
-                use crate::runtime::ngram_spec;
-                let cache = std::cell::RefCell::new(&mut cache);
-                let (ids, _) = ngram_spec::resume(
+                return self.resume_speculation(
                     generated,
                     max_new_tokens,
                     prompt_len,
-                    |block, offset| {
-                        let tokens = Tensor::new(block, &self.device)?.unsqueeze(0)?;
-                        let start = (prompt_len + offset) as i64;
-                        let positions = (start..start + block.len() as i64).collect::<Vec<_>>();
-                        let hidden = self.text.forward_causal(
-                            &self.text.embed(&tokens)?,
-                            &positions,
-                            &mut cache.borrow_mut(),
-                            true,
-                        )?;
-                        let ids = match self.text.greedy_ids(&hidden)? {
-                            Some(ids) => ids,
-                            None => self
-                                .text
-                                .lm_logits(&hidden)?
-                                .argmax(candle_core::D::Minus1)?,
-                        };
-                        Ok(ids.flatten_all()?.to_vec1()?)
-                    },
-                    |len| cache.borrow_mut().trim_to(len),
-                    |ids, token| ngram_spec::emit_until_stop(ids, token, &self.stop_token_ids),
-                )?;
-                return Ok(ids);
+                    cache,
+                    #[cfg(feature = "cuda")]
+                    None,
+                );
             }
             let token_ids = Tensor::new(&[[token]], &self.device)
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "create decode token", e))?;

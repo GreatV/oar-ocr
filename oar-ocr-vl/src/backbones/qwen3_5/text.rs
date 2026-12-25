@@ -1144,12 +1144,9 @@ impl FullAttention {
     /// appended history. Runs after the (eager) prefill, before capture.
     #[cfg(feature = "cuda")]
     fn prepare_dynamic_cache(&self, cache_len: usize) -> Result<(), Error> {
-        let template = Tensor::zeros(
-            (1, self.num_kv_heads, 1, self.head_dim),
-            self.qkv_proj.graph_weight()?.dtype(),
-            self.qkv_proj.graph_weight()?.device(),
-        )
-        .map_err(|e| candle_to_ocr_inference(self.model_name, "dynamic KV template", e))?;
+        let (dtype, device) = self.qkv_proj.graph_context()?;
+        let template = Tensor::zeros((1, self.num_kv_heads, 1, self.head_dim), dtype, &device)
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "dynamic KV template", e))?;
         let released = self
             .kv_cache
             .borrow_mut()
@@ -1478,8 +1475,6 @@ pub(crate) struct Qwen35TextModel {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
-    quantization: crate::Quantization,
-    #[cfg(feature = "cuda")]
     decode_graph: GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
     embed_tokens: Embedding,
     layers: Vec<DecoderLayer>,
@@ -1510,7 +1505,7 @@ impl Qwen35TextModel {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
+            self.cuda_graphs = enabled;
             if !enabled {
                 self.pending_capture_bucket.borrow_mut().take();
                 if self.decode_graph.is_some() && self.kv_cache_len() == 0 {
@@ -1569,9 +1564,7 @@ impl Qwen35TextModel {
             norm,
             rotary_emb,
             #[cfg(feature = "cuda")]
-            cuda_graphs: quant == crate::Quantization::None,
-            #[cfg(feature = "cuda")]
-            quantization: quant,
+            cuda_graphs: true,
             #[cfg(feature = "cuda")]
             decode_graph: GraphSlot::default(),
             #[cfg(feature = "cuda")]
@@ -1807,7 +1800,7 @@ impl Qwen35TextModel {
                 embeddings.dtype(),
                 prompt_len + 1,
                 kv_positions,
-                lm_head.graph_linear()?.clone(),
+                lm_head.clone(),
                 &device,
             )
         })();
@@ -1916,10 +1909,8 @@ impl Qwen35TextModel {
             return Ok(None);
         }
         // A caller can supply a different head even when the bucket fits.
-        let dense_head = lm_head.graph_linear()?;
         let head_changed_capacity = self.decode_graph.borrow().as_ref().and_then(|graph| {
-            let changed = graph.inputs.lm_head.weight().id() != dense_head.weight().id()
-                || graph.inputs.lm_head.bias().map(Tensor::id) != dense_head.bias().map(Tensor::id);
+            let changed = !graph.inputs.lm_head.same_weights(lm_head);
             changed.then_some(graph.cache_len)
         });
         if let Some(capacity) = head_changed_capacity {

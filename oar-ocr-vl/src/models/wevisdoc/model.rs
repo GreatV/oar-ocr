@@ -43,7 +43,7 @@ pub const DEFAULT_MAX_NEW_TOKENS: usize = 8_192;
 
 /// End-to-end WeVisDoc page parser backed by Qwen3-VL.
 pub struct WeVisDoc {
-    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
     ngram_speculation: bool,
     device: Device,
     dtype: DType,
@@ -152,7 +152,7 @@ impl WeVisDoc {
         #[cfg(feature = "cuda")]
         let _drain_guard = crate::runtime::decoder_graph::CudaGraphDrainGuard::new(&device);
         Ok(Self {
-            #[cfg(all(feature = "metal", target_os = "macos"))]
+            #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
             ngram_speculation: crate::runtime::ngram_spec::supported(&device, dtype, quant),
             device,
             dtype,
@@ -448,7 +448,7 @@ impl WeVisDoc {
                 break;
             }
 
-            #[cfg(all(feature = "metal", target_os = "macos"))]
+            #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
             if self.ngram_speculation && crate::runtime::ngram_spec::ready(&generated) {
                 use crate::runtime::ngram_spec;
                 return ngram_spec::resume(
@@ -464,6 +464,23 @@ impl WeVisDoc {
                             MODEL_NAME,
                             &self.device,
                         )?;
+                        #[cfg(feature = "cuda")]
+                        if self.device.is_cuda() {
+                            if block.len() == 1 {
+                                let logits = self.text.forward_decode_logits(
+                                    &embeds,
+                                    &pos,
+                                    None,
+                                    &self.lm_head,
+                                )?;
+                                return crate::runtime::sampling::select_greedy_rows(
+                                    &logits,
+                                    "ngram decode",
+                                );
+                            }
+                            self.text
+                                .prepare_speculative_append(prompt_len + offset + block.len())?;
+                        }
                         let hidden = self.text.forward(&embeds, &pos, None, None, None)?;
                         ngram_spec::greedy_rows(&self.lm_head, &hidden)
                     },

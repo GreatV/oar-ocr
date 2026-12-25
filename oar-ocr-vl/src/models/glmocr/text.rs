@@ -8,7 +8,7 @@ use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
 use crate::runtime::decoder_graph::decoder_cache_capacity;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
-    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, GraphSlot, capture_decoder_graph,
+    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, GraphSlot, try_capture_decoder_graph,
 };
 use crate::runtime::layers::{LinearLayer, ParallelLinear, SwiGluMlp, residual_rms_norm};
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
@@ -766,10 +766,11 @@ impl GlmOcrTextAttention {
 
     #[cfg(feature = "cuda")]
     fn prepare_dynamic_cache(&self, query_len: usize, cache_len: usize) -> Result<(), Error> {
+        let (dtype, device) = self.qkv.graph_context()?;
         let template = Tensor::zeros(
             (1, self.num_kv_heads, query_len, self.head_dim),
-            self.qkv.graph_weight()?.dtype(),
-            self.qkv.graph_weight()?.device(),
+            dtype,
+            &device,
         )
         .map_err(|e| candle_to_ocr_inference("GLM-OCR", "dynamic KV template", e))?;
         self.kv_cache
@@ -1042,7 +1043,7 @@ impl GlmOcrTextModel {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
+            self.cuda_graphs = enabled;
             if !enabled {
                 self.invalidate_cuda_graph();
             }
@@ -1072,7 +1073,7 @@ impl GlmOcrTextModel {
         let _drain_guard = CudaGraphDrainGuard::new(vb.device());
         Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: quant == crate::Quantization::None,
+            cuda_graphs: true,
             #[cfg(feature = "cuda")]
             quantization: quant,
             #[cfg(feature = "cuda")]
@@ -1307,7 +1308,11 @@ impl GlmOcrTextModel {
         query_len: usize,
         lm_head: &LinearLayer,
     ) -> Result<Option<usize>, Error> {
-        if query_len == 0 || !self.cuda_graphs {
+        if query_len == 0
+            || !self.cuda_graphs
+            || !crate::runtime::decoder_graph::supports_graph_rows(self.quantization, query_len)
+            || !lm_head.supports_cuda_graph(query_len)
+        {
             self.invalidate_cuda_graph();
             return Ok(None);
         }
@@ -1350,7 +1355,7 @@ impl GlmOcrTextModel {
 
         self.invalidate_cuda_graph();
         self.capture_verification_cuda_graph(cache_len, query_len, lm_head)?;
-        Ok(Some(cache_len))
+        Ok(self.verification_graph.is_some().then_some(cache_len))
     }
 
     #[cfg(feature = "cuda")]
@@ -1382,12 +1387,14 @@ impl GlmOcrTextModel {
             embeddings.dtype(),
             query_len,
             None,
-            lm_head.graph_linear()?.clone(),
+            lm_head.clone(),
             device,
         )?;
-        let graph = capture_decoder_graph(device, "GLM-OCR", self, inputs, body, cache_len)?;
+        let graph = try_capture_decoder_graph(device, "GLM-OCR", self, inputs, body, cache_len);
         self.clear_kv_cache();
-        slot.replace(graph);
+        if let Some(graph) = graph {
+            slot.replace(graph);
+        }
         Ok(())
     }
 

@@ -110,13 +110,7 @@ impl Graph {
         let device = emb.device();
         let (batch, len, _) = emb.dims3()?;
         let layers = text.layer_count();
-        if !device.is_cuda()
-            || self.disabled
-            || text.is_quantized()
-            || layers == 0
-            || batch != 1
-            || len != 1
-        {
+        if !device.is_cuda() || self.disabled || layers == 0 || batch != 1 || len != 1 {
             if self.graph.is_some() {
                 self.switch_to_eager(text, device)?;
             }

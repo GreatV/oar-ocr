@@ -86,6 +86,7 @@ impl Graph {
         let end = start + len;
         if !device.is_cuda()
             || !matches!(emb.dtype(), DType::F16 | DType::BF16)
+            || !text.head.supports_cuda_graph(len)
             || self.disabled
             || end > 8192
             || self

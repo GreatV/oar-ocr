@@ -295,6 +295,26 @@ impl SdarKvCache {
         }
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn from_slot(
+        graph: &crate::runtime::decoder_graph::slots::SlotGraph,
+        len: usize,
+    ) -> Result<Self, Error> {
+        let mut cache = Self::new(graph.inputs.caches.len());
+        for (layer, (k, v)) in cache.layers.iter_mut().zip(&graph.inputs.caches) {
+            layer.committed = TrimmableKvCache::from_slot(k, v, len)?;
+        }
+        Ok(cache)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn advance_slot(&mut self, len: usize) -> Result<(), Error> {
+        for layer in &mut self.layers {
+            layer.committed.set_current_len(len)?;
+        }
+        Ok(())
+    }
+
     /// Create a cache with stable per-layer backing storage. HPD uses this for
     /// the parent request so every child fork can keep a view of the same
     /// allocation even while the parent continues decoding.
@@ -732,8 +752,6 @@ pub struct SdarModel {
     layers: Vec<SdarLayer>,
     norm: RmsNorm,
     lm_head: LinearLayer,
-    #[cfg(feature = "cuda")]
-    quantization: crate::Quantization,
     rotary: RotaryEmbedding,
     dtype: DType,
     device: Device,
@@ -774,8 +792,6 @@ impl SdarModel {
             embed_tokens,
             layers,
             norm,
-            #[cfg(feature = "cuda")]
-            quantization: quant,
             lm_head: LinearLayer::for_lm_head(lm_head, quant)?,
             rotary,
             dtype,
@@ -795,7 +811,7 @@ impl SdarModel {
             slots::{SlotDecoder, SlotGraph},
         };
         const LIMIT: usize = 16384;
-        if self.quantization != crate::Quantization::None
+        if !self.lm_head.supports_cuda_graph(1)
             || !self.supports_slots()
             || prompt.saturating_add(budget) > LIMIT
         {
@@ -808,14 +824,9 @@ impl SdarModel {
             if let Some(old) = graph.take() {
                 old.dispose();
             }
-            *graph = Some(SlotGraph::capture(
-                self,
-                1,
-                cap,
-                self.lm_head.graph_linear()?,
-            )?);
+            *graph = SlotGraph::capture(self, 1, cap, &self.lm_head)?;
         }
-        Ok(true)
+        Ok(graph.is_some())
     }
 
     pub fn num_layers(&self) -> usize {
@@ -1008,6 +1019,11 @@ impl SdarModel {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn greedy_ids(&self, hidden: &Tensor) -> Result<Option<Tensor>, Error> {
         Ok(self.lm_head.try_metal_greedy_argmax(hidden, 1.)?)
+    }
+
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+    pub(crate) fn greedy_rows(&self, hidden: &Tensor) -> Result<Vec<u32>, Error> {
+        crate::runtime::ngram_spec::greedy_rows(&self.lm_head, hidden)
     }
 
     /// Project hidden states `(1, S, hidden)` to logits `(1, S, vocab)`.

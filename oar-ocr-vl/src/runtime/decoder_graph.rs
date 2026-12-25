@@ -5,7 +5,28 @@
 //! cache-bucket rules that must remain identical across those implementations.
 
 #[cfg(feature = "cuda")]
+pub(crate) mod mmvq;
+#[cfg(feature = "cuda")]
 pub(crate) mod slots;
+#[cfg(feature = "cuda")]
+pub(crate) use mmvq::prewarm_quantized_mmvq;
+
+#[cfg(any(feature = "cuda", test))]
+pub(crate) const QUANTIZED_GRAPH_MAX_BATCH: usize = 8;
+#[cfg(any(feature = "cuda", test))]
+pub(crate) const QUANTIZED_GRAPH_MAX_K: usize = 65_536;
+
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn supports_graph_rows(quant: crate::Quantization, rows: usize) -> bool {
+    quant == crate::Quantization::None || (1..=QUANTIZED_GRAPH_MAX_BATCH).contains(&rows)
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn quantized_graph_shape(rows: usize, k: usize) -> bool {
+    (1..=QUANTIZED_GRAPH_MAX_BATCH).contains(&rows)
+        && (1..=QUANTIZED_GRAPH_MAX_K).contains(&k)
+        && k.is_multiple_of(32)
+}
 
 /// Select a bounded power-of-two KV-cache bucket for single-token decoding.
 ///
@@ -39,7 +60,7 @@ pub(crate) struct CudaGraphInputs {
     pub(crate) kv_positions: Option<Tensor>,
     /// The LM head read inside the captured region; the graph holds this
     /// clone so the body never needs an outer borrow.
-    pub(crate) lm_head: candle_nn::Linear,
+    pub(crate) lm_head: crate::runtime::layers::LinearLayer,
 }
 
 #[cfg(feature = "cuda")]
@@ -54,7 +75,7 @@ impl CudaGraphInputs {
         dtype: DType,
         kv_len: usize,
         kv_positions: Option<Tensor>,
-        lm_head: candle_nn::Linear,
+        lm_head: crate::runtime::layers::LinearLayer,
         device: &Device,
     ) -> Result<Self, Error> {
         Ok(Self {
@@ -113,6 +134,7 @@ impl DecoderGraphInputs for CudaGraphInputs {
 #[cfg(feature = "cuda")]
 pub(crate) struct DecoderCudaGraph<I> {
     pub(crate) graph: candle_core::cuda_backend::cudarc::driver::CudaGraph,
+    mmvq_scratch: Option<candle_core::cuda_backend::cudarc::driver::CudaSlice<u8>>,
     pub(crate) inputs: I,
     pub(crate) outputs: Vec<Tensor>,
     pub(crate) device: Device,
@@ -124,6 +146,7 @@ impl<I: DecoderGraphInputs> DecoderCudaGraph<I> {
     pub(crate) fn dispose(self) {
         let Self {
             graph,
+            mmvq_scratch,
             inputs,
             outputs,
             device,
@@ -131,6 +154,7 @@ impl<I: DecoderGraphInputs> DecoderCudaGraph<I> {
         } = self;
         report_stashed_cuda_error(&device, "decoder CUDA graph disposal");
         drop_and_drain(graph, &device);
+        drop_and_drain(mmvq_scratch, &device);
         for tensor in outputs {
             drop_and_drain(tensor, &device);
         }
@@ -510,6 +534,10 @@ pub(crate) fn capture_decoder_graph<M, I: DecoderGraphInputs>(
         }};
     }
 
+    let mmvq = match mmvq::Scope::enter(device) {
+        Ok(scope) => scope,
+        Err(error) => bail_drained!(error.into()),
+    };
     let warm_outputs = match body(model, &inputs) {
         Ok(warm_outputs) => warm_outputs,
         Err(error) => bail_drained!(error),
@@ -549,6 +577,9 @@ pub(crate) fn capture_decoder_graph<M, I: DecoderGraphInputs>(
         }
     }
 
+    if let Err(error) = mmvq.prepare() {
+        bail_drained!(error.into());
+    }
     // Thread-local mode: only this thread's unsafe calls (allocations,
     // synchronization) can invalidate the capture. Global mode would let
     // another parser replica's allocation on a different thread abort it.
@@ -623,11 +654,33 @@ pub(crate) fn capture_decoder_graph<M, I: DecoderGraphInputs>(
     }
     Ok(DecoderCudaGraph {
         graph,
+        mmvq_scratch: mmvq.finish(),
         inputs,
         outputs,
         device: Device::Cuda(cuda.clone()),
         cache_len,
     })
+}
+
+/// For decoders whose dynamic warmup only writes uncommitted KV. A projection
+/// rejected during preflight (including an oversized internal MLP) must leave
+/// the eager route available. Stateful decoders handle capture errors themselves.
+#[cfg(feature = "cuda")]
+pub(crate) fn try_capture_decoder_graph<M, I: DecoderGraphInputs>(
+    device: &Device,
+    model_name: &'static str,
+    model: &M,
+    inputs: I,
+    body: fn(&M, &I) -> Result<Vec<Tensor>, Error>,
+    cache_len: usize,
+) -> Option<DecoderCudaGraph<I>> {
+    match capture_decoder_graph(device, model_name, model, inputs, body, cache_len) {
+        Ok(graph) => Some(graph),
+        Err(error) => {
+            tracing::warn!("{model_name} graph capture failed, continuing eager: {error}");
+            None
+        }
+    }
 }
 
 /// Static context labels for graph output synchronization.

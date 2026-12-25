@@ -29,7 +29,7 @@ use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
     CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, DisposableGraph, GraphSlot,
-    capture_decoder_graph, decoder_cache_capacity,
+    decoder_cache_capacity, try_capture_decoder_graph,
 };
 #[cfg(feature = "cuda")]
 use candle_core::Device;
@@ -433,12 +433,9 @@ impl DeepSeekV2Attention {
 
     #[cfg(feature = "cuda")]
     fn prepare_dynamic_cache(&self, query_len: usize, cache_len: usize) -> Result<(), Error> {
-        let template = Tensor::zeros(
-            (1, self.heads, query_len, self.head_dim),
-            self.qkv.graph_weight()?.dtype(),
-            self.qkv.graph_weight()?.device(),
-        )
-        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "dynamic KV template", e))?;
+        let (dtype, device) = self.qkv.graph_context()?;
+        let template = Tensor::zeros((1, self.heads, query_len, self.head_dim), dtype, &device)
+            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "dynamic KV template", e))?;
         self.kv_cache
             .borrow_mut()
             .initialize_storage_with_capacity(&template, cache_len)
@@ -1214,7 +1211,7 @@ impl DeepSeekV2TextModel {
                     .layers
                     .first()
                     .is_none_or(|layer| layer.attention.kv_cache.borrow().allows_dense_graphs());
-            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
+            self.cuda_graphs = enabled;
             if !enabled {
                 self.invalidate_cuda_graph();
             }
@@ -1247,7 +1244,7 @@ impl DeepSeekV2TextModel {
         let _drain_guard = CudaGraphDrainGuard::new(vb.device());
         Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: quant == crate::Quantization::None,
+            cuda_graphs: true,
             #[cfg(feature = "cuda")]
             quantization: quant,
             #[cfg(feature = "cuda")]
@@ -1480,7 +1477,11 @@ impl DeepSeekV2TextModel {
         query_len: usize,
         lm_head: &LinearLayer,
     ) -> Result<Option<usize>, Error> {
-        if query_len == 0 || !self.cuda_graphs {
+        if query_len == 0
+            || !self.cuda_graphs
+            || !crate::runtime::decoder_graph::supports_graph_rows(self.quantization, query_len)
+            || !lm_head.supports_cuda_graph(query_len)
+        {
             self.invalidate_cuda_graph();
             return Ok(None);
         }
@@ -1520,7 +1521,7 @@ impl DeepSeekV2TextModel {
 
         self.invalidate_cuda_graph();
         self.capture_verification_cuda_graph(cache_len, query_len, lm_head)?;
-        Ok(Some(cache_len))
+        Ok(self.verification_graph.is_some().then_some(cache_len))
     }
 
     /// Capture the decode graph against an existing fixed-capacity bucket
@@ -1585,12 +1586,12 @@ impl DeepSeekV2TextModel {
             embeddings.dtype(),
             query_len,
             None,
-            lm_head.graph_linear()?.clone(),
+            lm_head.clone(),
             device,
         )?;
-        let graph = capture_decoder_graph(device, MODEL_NAME, self, inputs, body, cache_len)?;
+        let graph = try_capture_decoder_graph(device, MODEL_NAME, self, inputs, body, cache_len);
         self.clear_kv_cache();
-        Ok(Some(graph))
+        Ok(graph)
     }
 
     #[cfg(feature = "cuda")]

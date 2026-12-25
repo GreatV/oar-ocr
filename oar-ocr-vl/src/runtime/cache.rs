@@ -143,6 +143,20 @@ impl TrimmableKvCache {
         }
     }
 
+    /// Borrow the backing tensors of a single CUDA slot while its owner holds the graph lock.
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn from_slot(k: &Tensor, v: &Tensor, len: usize) -> Result<Self> {
+        let (batch, _, capacity, _) = k.dims4()?;
+        if batch != 1 || k.dims() != v.dims() {
+            candle_core::bail!("invalid single-slot KV layout");
+        }
+        let mut cache = Self::new(2, capacity);
+        cache.capacity = capacity;
+        cache.storage = Some((k.clone(), v.clone()));
+        cache.set_current_len(len)?;
+        Ok(cache)
+    }
+
     pub fn new_with_quant(
         cat_dim: usize,
         max_len: usize,
@@ -730,6 +744,27 @@ impl TrimmableKvCache {
 mod tests {
     use super::*;
     use candle_core::{DType, Device};
+
+    #[test]
+    fn slot_verification_rollback_and_replay_share_storage() -> Result<()> {
+        let k = Tensor::zeros((1, 1, 6, 1), DType::F32, &Device::Cpu)?;
+        let v = k.zeros_like()?;
+        let mut cache = TrimmableKvCache::from_slot(&k, &v, 2)?;
+        let block = Tensor::ones((1, 1, 3, 1), DType::F32, &Device::Cpu)?;
+        cache.append(&block, &block)?;
+        cache.trim_to(3)?;
+        // Simulate a single graph replay overwriting the first rejected row.
+        k.slice_set(&Tensor::new(&[[[[2f32]]]], &Device::Cpu)?, 2, 3)?;
+        cache.set_current_len(4)?;
+        assert_eq!(
+            cache.k().unwrap().flatten_all()?.to_vec1::<f32>()?,
+            [0., 0., 1., 2.]
+        );
+        assert_eq!(v.flatten_all()?.to_vec1::<f32>()?, [0., 0., 1., 1., 1., 0.]);
+        assert_eq!(cache.storage().unwrap().0.id(), k.id());
+        assert!(TrimmableKvCache::from_slot(&k, &v, 7).is_err());
+        Ok(())
+    }
 
     #[test]
     fn append_trim_reset_and_latent_widths() -> Result<()> {

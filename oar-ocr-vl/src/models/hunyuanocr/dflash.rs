@@ -14,7 +14,7 @@ use crate::runtime::cuda::dynamic_kv::{DynamicPagedKvAppend, FusedRmsNormRopeBf1
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
     CudaGraphDrainGuard, CudaGraphKvLengths, DecoderCudaGraph, DecoderGraphInputs, GraphSlot,
-    capture_decoder_graph, cuda_graph_error, drop_and_drain,
+    cuda_graph_error, drop_and_drain, try_capture_decoder_graph,
 };
 use crate::runtime::layers::{LinearLayer, SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::rope_native;
@@ -856,7 +856,7 @@ impl DFlashModel {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled && self.quantized_head.is_none();
+            self.cuda_graphs = enabled;
             if !enabled {
                 self.invalidate_cuda_graph();
             }
@@ -938,7 +938,7 @@ impl DFlashModel {
             .collect();
         Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: quantized_head.is_none(),
+            cuda_graphs: true,
             #[cfg(feature = "cuda")]
             decode_graph: GraphSlot::default(),
             cfg,
@@ -968,7 +968,12 @@ impl DFlashModel {
         #[cfg(feature = "cuda")]
         {
             #[cfg(feature = "cuda")]
-            if !self.cuda_graphs {
+            if !self.cuda_graphs
+                || self
+                    .quantized_head
+                    .as_ref()
+                    .is_some_and(|head| !head.supports_cuda_graph(self.cfg.block_size))
+            {
                 self.invalidate_cuda_graph();
                 return Ok(());
             }
@@ -1224,16 +1229,18 @@ impl DFlashModel {
             kv_lengths: CudaGraphKvLengths::new(query_len, &self.device)
                 .map_err(|e| tensor_err("HunyuanOCR DFlash: full graph KV lengths", e))?,
         };
-        let graph = capture_decoder_graph(
+        let graph = try_capture_decoder_graph(
             device,
             "HunyuanOCR DFlash",
             self,
             inputs,
             Self::graph_body,
             CONTEXT_KV_INITIAL_CAPACITY,
-        )?;
+        );
         self.clear_context();
-        self.decode_graph.replace(graph);
+        if let Some(graph) = graph {
+            self.decode_graph.replace(graph);
+        }
         Ok(())
     }
 

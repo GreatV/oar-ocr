@@ -1,21 +1,21 @@
 //! Padding-free prefill and graph replay. Each graph owns its per-layer KV
 //! storage, independently of other slot counts and the eager decoder cache.
-use super::super::model::PreparedPrompt;
+use super::super::model::{PreparedPrompt, greedy_ids};
 use super::{Ernie4_5Model, PADDLE_DECODE_CACHE_LEN};
 use crate::attention::{dynamic_batch_decode_attention, flash_attention, select_rope_sections};
 use crate::error::Error;
 use crate::runtime::cuda::dynamic_kv::DynamicBatchKvAppend;
 use crate::runtime::decoder_graph::{
-    DecoderCudaGraph, DecoderGraphInputs, capture_decoder_graph, cuda_graph_error, drop_and_drain,
+    DecoderGraphInputs, cuda_graph_error, drop_and_drain, try_capture_decoder_graph,
 };
-use candle_core::{D, DType, Device, IndexOp, Tensor};
-use candle_nn::{Linear, Module};
+use candle_core::{DType, Device, IndexOp, Tensor};
+use candle_nn::Module;
 
 pub(super) struct BatchInputs {
     // [token ID, text position, append offset, live KV length] per slot.
     metadata: Tensor,
     caches: Vec<(Tensor, Tensor)>,
-    lm_head: Linear,
+    lm_head: super::LinearLayer,
 }
 
 impl DecoderGraphInputs for BatchInputs {
@@ -33,6 +33,10 @@ impl Ernie4_5Model {
     pub(in super::super) fn supports_batch_graph(&self) -> bool {
         let w = self.embed_tokens.embeddings();
         self.cuda_graphs
+            && crate::runtime::decoder_graph::supports_graph_rows(
+                self.quantization,
+                super::MAX_CONTINUOUS_SLOTS,
+            )
             && w.device().is_cuda()
             && matches!(w.dtype(), DType::BF16 | DType::F16)
             && self
@@ -76,16 +80,18 @@ impl Ernie4_5Model {
         let inputs = BatchInputs {
             metadata: Tensor::zeros((4, slots), DType::U32, device)?,
             caches,
-            lm_head: lm_head.graph_linear()?.clone(),
+            lm_head: lm_head.clone(),
         };
-        let graph = capture_decoder_graph(
+        let Some(graph) = try_capture_decoder_graph(
             device,
             "PaddleOCR-VL",
             self,
             inputs,
             Self::batch_graph_body,
             capacity,
-        )?;
+        ) else {
+            return Ok(());
+        };
         self.batch_graphs.insert(slots, graph);
         Ok(())
     }
@@ -114,7 +120,7 @@ impl Ernie4_5Model {
             hidden = layer.finish(&hidden, &delta)?;
         }
         let hidden = self.norm.forward(&hidden)?.squeeze(1)?;
-        let tokens = inputs.lm_head.forward(&hidden)?.argmax(D::Minus1)?;
+        let tokens = greedy_ids(&inputs.lm_head.forward(&hidden)?)?;
         Ok(vec![tokens])
     }
 
@@ -146,10 +152,7 @@ impl Ernie4_5Model {
         let last = self
             .norm
             .forward(&hidden.i((.., seq - 1, ..))?.contiguous()?)?;
-        Ok(inputs
-            .lm_head
-            .forward(&last)?
-            .argmax(D::Minus1)?
+        Ok(greedy_ids(&inputs.lm_head.forward(&last)?)?
             .get(0)?
             .to_scalar()?)
     }
@@ -181,10 +184,13 @@ impl Ernie4_5Model {
             let (cos, sin) =
                 self.text_angles(&Tensor::new(&[[position]], device)?, embedded.dtype())?;
             let hidden = self.forward_prepared(&embedded, &cos, &sin, None)?;
-            let token = self
-                .project_logits(&hidden, &inputs.lm_head)?
-                .argmax(0)?
-                .to_scalar()?;
+            let token = greedy_ids(
+                &self
+                    .project_logits(&hidden, &inputs.lm_head)?
+                    .unsqueeze(0)?,
+            )?
+            .get(0)?
+            .to_scalar()?;
             if is_stop(token) {
                 break;
             }
@@ -201,14 +207,16 @@ impl Ernie4_5Model {
         capacity: usize,
         lm_head: &super::LinearLayer,
         is_stop: impl Fn(u32) -> bool,
-    ) -> Result<Vec<Vec<u32>>, Error> {
+    ) -> Result<Option<Vec<Vec<u32>>>, Error> {
         let slots = prompts
             .len()
             .min(super::MAX_CONTINUOUS_SLOTS)
             .next_power_of_two();
         self.prepare_batch_graph(slots, capacity, lm_head)?;
         let graphs = self.batch_graphs.borrow();
-        let graph: &DecoderCudaGraph<_> = &graphs[&slots];
+        let Some(graph) = graphs.get(&slots) else {
+            return Ok(None);
+        };
         let mut generated = vec![Vec::new(); prompts.len()];
         let mut requests = 0..prompts.len();
         let mut owners = vec![None; slots];
@@ -282,6 +290,6 @@ impl Ernie4_5Model {
                 .map_err(|e| cuda_graph_error("PaddleOCR-VL", "batched graph replay", e))?;
             next = graph.outputs[0].to_vec1()?;
         }
-        Ok(generated)
+        Ok(Some(generated))
     }
 }

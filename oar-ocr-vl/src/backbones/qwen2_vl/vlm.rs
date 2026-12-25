@@ -89,7 +89,7 @@ pub(crate) struct Qwen2VlVlmSpec {
 }
 
 pub(crate) struct Qwen2VlVlm<V> {
-    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
     ngram_speculation: bool,
     #[cfg(all(feature = "metal", target_os = "macos"))]
     table_prompt: &'static str,
@@ -250,7 +250,7 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
         #[cfg(feature = "cuda")]
         let _drain_guard = CudaGraphDrainGuard::new(&device);
         Ok(Self {
-            #[cfg(all(feature = "metal", target_os = "macos"))]
+            #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
             ngram_speculation: crate::runtime::ngram_spec::supported(&device, dtype, quant),
             #[cfg(all(feature = "metal", target_os = "macos"))]
             table_prompt: spec.table_prompt,
@@ -733,7 +733,7 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
         let pad_lens: Vec<usize> = seq_lens.iter().map(|&len| max_seq_len - len).collect();
         let mut kv_len = max_seq_len;
 
-        #[cfg(all(feature = "metal", target_os = "macos"))]
+        #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
         let speculate = batch_size == 1
             && self.ngram_speculation
             && greedy
@@ -785,7 +785,7 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
                 break;
             }
 
-            #[cfg(all(feature = "metal", target_os = "macos"))]
+            #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
             if speculate && crate::runtime::ngram_spec::ready(&generated[0]) {
                 use crate::runtime::ngram_spec;
                 let (ids, _) = ngram_spec::resume(
@@ -801,6 +801,23 @@ impl<V: Qwen2VlVisionEncoder> Qwen2VlVlm<V> {
                             model_name,
                             &self.device,
                         )?;
+                        #[cfg(feature = "cuda")]
+                        if self.device.is_cuda() {
+                            if block.len() == 1 {
+                                let logits = self.text.forward_decode_logits(
+                                    &embeds,
+                                    &pos,
+                                    None,
+                                    &self.lm_head,
+                                )?;
+                                return crate::runtime::sampling::select_greedy_rows(
+                                    &logits,
+                                    "ngram decode",
+                                );
+                            }
+                            self.text
+                                .prepare_speculative_append(max_seq_len + offset + block.len())?;
+                        }
                         let hidden = self.text.forward(&embeds, &pos, None)?;
                         ngram_spec::greedy_rows(&self.lm_head, &hidden)
                     },
