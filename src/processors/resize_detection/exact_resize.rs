@@ -93,7 +93,7 @@ fn taps(input: u32, output: u32, filter: FilterType) -> Vec<Taps> {
         .collect()
 }
 
-pub(super) fn resize_rgb8(
+pub(in crate::processors) fn resize_rgb8(
     image: &RgbImage,
     width: u32,
     height: u32,

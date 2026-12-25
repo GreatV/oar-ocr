@@ -15,16 +15,24 @@ fn peak(row: &[f32], scratch: &mut Vec<f32>) -> (f32, f32) {
 
 // Only uncertain lines need the blank log probability and top eight classes.
 // Keep the lower class first on ties, including at the cutoff.
-fn rescore(logits: &[f32], classes: usize, lm: &super::Lm) -> (Vec<i64>, Vec<usize>) {
+fn rescore(
+    logits: &[f32],
+    classes: usize,
+    floor: f64,
+    cached: impl Iterator<Item = (usize, (f32, f32))>,
+    scratch: &mut Vec<f32>,
+) -> (Vec<f32>, Vec<f32>, Vec<i64>) {
     let k = classes.min(8);
     let len = logits.len() / classes;
     let mut blank = Vec::with_capacity(len);
     let mut topv = vec![f32::NEG_INFINITY; len * k];
     let mut topi = vec![0i64; len * k];
-    let floor = lm.weights.cand_floor.ln();
-    let mut scratch = Vec::with_capacity(classes);
+    // Greedy positions are in time order, so only gaps need a fresh softmax.
+    let mut cached = cached.peekable();
     for (t, row) in logits.chunks_exact(classes).enumerate() {
-        let (max, sum) = peak(row, &mut scratch);
+        let (max, sum) = cached
+            .next_if(|&(step, _)| step == t)
+            .map_or_else(|| peak(row, scratch), |(_, peak)| peak);
         let log = sum.ln();
         blank.push(row[0] - max - log);
         let v = &mut topv[t * k..][..k];
@@ -41,16 +49,7 @@ fn rescore(logits: &[f32], classes: usize, lm: &super::Lm) -> (Vec<i64>, Vec<usi
             ids[pos] = i as i64;
         }
     }
-    lm::beam_search(
-        &lm::Steps {
-            blank: &blank,
-            topv: &topv,
-            topi: &topi,
-            k,
-        },
-        &lm.model,
-        lm.weights,
-    )
+    (blank, topv, topi)
 }
 
 pub(super) fn read(
@@ -105,6 +104,8 @@ pub(super) fn read(
                     .filter(|&t| seq[t] != 0 && (t == 0 || seq[t] != seq[t - 1]))
                     .collect();
                 let mut scratch = Vec::new();
+                let mut peaks =
+                    (rec.logits && rec.lm.is_some()).then(|| Vec::with_capacity(keep.len()));
                 let conf = if keep.is_empty() {
                     0.
                 } else {
@@ -113,7 +114,11 @@ pub(super) fn read(
                             .iter()
                             .map(|&t| {
                                 if rec.logits {
-                                    1. / peak(&row[t * classes..][..classes], &mut scratch).1
+                                    let stats = peak(&row[t * classes..][..classes], &mut scratch);
+                                    if let Some(peaks) = &mut peaks {
+                                        peaks.push(stats);
+                                    }
+                                    1. / stats.1
                                 } else {
                                     row[t]
                                 }
@@ -136,7 +141,24 @@ pub(super) fn read(
                             lm.weights,
                         )
                     } else {
-                        rescore(row, classes, lm)
+                        let cached = keep.iter().copied().zip(peaks.unwrap_or_default());
+                        let (blank, topv, topi) = rescore(
+                            row,
+                            classes,
+                            lm.weights.cand_floor.ln(),
+                            cached,
+                            &mut scratch,
+                        );
+                        lm::beam_search(
+                            &lm::Steps {
+                                blank: &blank,
+                                topv: &topv,
+                                topi: &topi,
+                                k: classes.min(8),
+                            },
+                            &lm.model,
+                            lm.weights,
+                        )
                     }
                 } else {
                     (keep.iter().map(|&t| seq[t]).collect(), keep)
@@ -147,4 +169,30 @@ pub(super) fn read(
         Ok((steps, reads))
     };
     extract().map_err(|e| OCRError::inference_error(rec.model.model_name(), "reading CTC", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_greedy_peaks_preserve_beam_inputs_bit_for_bit() {
+        let classes = 13;
+        let logits: Vec<_> = (0..classes * 9)
+            .map(|i| ((i * 3) % 11) as f32 * 0.37)
+            .collect();
+        let mut scratch = Vec::new();
+        let cached =
+            [0, 3, 4, 7].map(|t| (t, peak(&logits[t * classes..][..classes], &mut scratch)));
+        let steps = |(blank, values, ids): (Vec<f32>, Vec<f32>, Vec<i64>)| {
+            (
+                blank.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+                values.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+                ids,
+            )
+        };
+        let expected = rescore(&logits, classes, -4., std::iter::empty(), &mut scratch);
+        let got = rescore(&logits, classes, -4., cached.into_iter(), &mut scratch);
+        assert_eq!(steps(got), steps(expected));
+    }
 }

@@ -24,7 +24,7 @@ use std::borrow::Cow;
 use tracing::{error, warn};
 
 mod cv2_resize;
-mod exact_resize;
+pub(super) mod exact_resize;
 
 // Share geometry and operation order between the owned public API and DB's
 // borrowed RGB path. Identity resizes return the source without copying it.
