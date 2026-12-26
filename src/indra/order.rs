@@ -3,6 +3,7 @@
 //! inside blocks.
 
 use super::argmax;
+use rayon::prelude::*;
 
 /// Block classes of the order model's layout head.
 pub(super) const BLOCK_CLASSES: [&str; 10] = [
@@ -525,7 +526,8 @@ pub(super) fn decode_blocks_order(
 pub(super) fn thumbnails(gray: &image::GrayImage, boxes: &[[f32; 4]], linear: bool) -> Vec<f32> {
     use super::cv::{Interp, resize};
     let mut out = vec![0.; boxes.len() * 12 * 48];
-    for (plane, b) in out.as_chunks_mut::<{ 12 * 48 }>().0.iter_mut().zip(boxes) {
+    let planes = out.as_chunks_mut::<{ 12 * 48 }>().0;
+    let render = |(plane, b): (&mut [f32; 12 * 48], &[f32; 4])| {
         let [x0, y0, x1, y1] = b.map(f64::from);
         let pad = (y1 - y0).max(2.) * 0.25;
         let x = x0 as u32;
@@ -533,7 +535,7 @@ pub(super) fn thumbnails(gray: &image::GrayImage, boxes: &[[f32; 4]], linear: bo
         let w = (x1 as u32).min(gray.width()).saturating_sub(x);
         let h = ((y1 + pad) as u32).min(gray.height()).saturating_sub(y);
         if w < 1 || h < 2 {
-            continue;
+            return;
         }
         let width = (w as f64 * 12. / h as f64).round_ties_even().clamp(1., 48.) as u32;
         let crop = image::imageops::crop_imm(gray, x, y, w, h).to_image();
@@ -553,6 +555,11 @@ pub(super) fn thumbnails(gray: &image::GrayImage, boxes: &[[f32; 4]], linear: bo
                 *dst = (255 - v) as f32 / 255.;
             }
         }
+    };
+    if boxes.len() > 1 {
+        planes.par_iter_mut().zip(boxes).for_each(render);
+    } else {
+        planes.iter_mut().zip(boxes).for_each(render);
     }
     out
 }

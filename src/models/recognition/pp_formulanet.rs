@@ -84,7 +84,7 @@ impl PPFormulaNetModel {
 
     /// Preprocesses images for formula recognition.
     pub fn preprocess(&self, images: Vec<RgbImage>) -> Result<ndarray::Array4<f32>, OCRError> {
-        self.core.preprocess(images)
+        self.core.preprocess(&images)
     }
 
     /// Runs inference on the preprocessed batch tensor.

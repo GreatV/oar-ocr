@@ -124,20 +124,17 @@ pub(crate) fn recognize(
     Ok(model
         .predict(&images)?
         .into_iter()
-        .map(|page| {
-            let json = page.to_json();
-            let text = if format == IndraFormat::Doclang {
-                page.to_doclang()
-            } else if format == IndraFormat::Text {
+        .map(|page| match format {
+            IndraFormat::Json => Document::Json(page.to_json()),
+            IndraFormat::Doclang => Document::Text(page.to_doclang()),
+            IndraFormat::Markdown => Document::Text(page.markdown),
+            IndraFormat::Text => Document::Text(
                 page.lines
                     .iter()
                     .map(|line| line.text.as_str())
                     .collect::<Vec<_>>()
-                    .join("\n")
-            } else {
-                page.markdown
-            };
-            Document { text, json }
+                    .join("\n"),
+            ),
         })
         .collect())
 }

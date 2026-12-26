@@ -447,6 +447,16 @@ impl OrtSessionConfig {
         self
     }
 
+    /// Checks the provider list after automatic selection has been resolved.
+    pub(crate) fn has_cuda_or_tensorrt(&self) -> bool {
+        self.execution_providers.iter().flatten().any(|ep| {
+            matches!(
+                ep,
+                OrtExecutionProvider::CUDA { .. } | OrtExecutionProvider::TensorRT { .. }
+            )
+        })
+    }
+
     /// Sets the execution providers, in order of preference.
     pub fn with_execution_providers(mut self, providers: Vec<OrtExecutionProvider>) -> Self {
         self.clear_auto_selection();

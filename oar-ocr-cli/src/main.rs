@@ -11,7 +11,11 @@ use args::{Cli, Command, Common, IndraFormat, OcrFormat, PageFormat, StructurePr
 use clap::Parser;
 use image::RgbImage;
 use oar_ocr::{
-    core::config::{OrtExecutionProvider, OrtSessionConfig},
+    core::{
+        OrtGlobalThreadPoolOptions,
+        config::{OrtExecutionProvider, OrtSessionConfig},
+    },
+    domain::structure::StructureResult,
     indra::IndraOcrBuilder,
     oarocr::{DetectionTiling, OAROCR, OARStructure, OARStructureBuilder},
 };
@@ -34,9 +38,17 @@ use std::{
 // Match the largest default image batch while bounding rendered page memory.
 const PAGE_BATCH_SIZE: usize = 8;
 
-struct Document {
-    text: String,
-    json: Value,
+enum Document {
+    Text(String),
+    Json(Value),
+}
+
+fn structure_document(page: &StructureResult, format: PageFormat) -> Document {
+    match format {
+        PageFormat::Markdown => Document::Text(page.to_markdown()),
+        PageFormat::Doclang => Document::Text(page.to_doclang()),
+        PageFormat::Json => Document::Json(page.to_json()),
+    }
 }
 
 fn main() -> ExitCode {
@@ -92,7 +104,6 @@ fn run(cli: Cli) -> Result<()> {
         ),
         Command::Parse(args) => (&args.images, args.format),
     };
-    let doclang = format == PageFormat::Doclang;
     let inputs = paths
         .iter()
         .map(|path| {
@@ -102,6 +113,21 @@ fn run(cli: Cli) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let destinations = output_paths(&inputs, &cli.common, format)?;
     let devices = args::split_devices(&cli.common.device);
+    // Even automatic device probing can initialize the process-wide ORT environment.
+    if !matches!(cli.command, Command::Parse(_)) {
+        let threads = match &cli.command {
+            Command::Indra(args) if args.workers > 1 => 1,
+            _ if devices.iter().all(|d| d != "cpu" && d != "auto") => 4,
+            _ => default_cpu_threads(),
+        };
+        let pool = OrtGlobalThreadPoolOptions::new()
+            .with_intra_threads(threads)
+            .with_inter_threads(1);
+        ensure!(
+            pool.commit()?,
+            "ONNX Runtime was initialized before the global thread pool"
+        );
+    }
     let multi = devices.len() > 1;
     let inputs = inputs
         .into_iter()
@@ -157,6 +183,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Ocr(args) => {
             let pipeline = ocr::select(args)?;
+            let format = args.format;
             let build = |index: usize| ocr::load(args, pipeline, &devices[index], cli.verbose);
             if multi {
                 let make_replica = replica_factory(devices.len(), build);
@@ -175,18 +202,18 @@ fn run(cli: Cli) -> Result<()> {
                         replica_count: devices.len(),
                     },
                     make_replica,
-                    |model: &mut OAROCR,
-                     images: Vec<RgbImage>,
-                     pages: &[(Arc<Input>, usize)],
-                     first_index: usize|
-                     -> Result<Vec<Document>> {
+                    move |model: &mut OAROCR,
+                          images: Vec<RgbImage>,
+                          pages: &[(Arc<Input>, usize)],
+                          first_index: usize|
+                          -> Result<Vec<Document>> {
                         model
                             .predict_owned_with_rows(images)?
                             .into_iter()
                             .zip(pages.iter().map(|(input, number)| (&**input, *number)))
                             .enumerate()
                             .map(|(offset, (prediction, (input, _)))| {
-                                ocr::document(prediction, input, first_index + offset)
+                                ocr::document(prediction, input, first_index + offset, format)
                             })
                             .collect()
                     },
@@ -208,7 +235,7 @@ fn run(cli: Cli) -> Result<()> {
                         .zip(pages)
                         .enumerate()
                         .map(|(offset, (prediction, (input, _)))| {
-                            ocr::document(prediction, input, first_index + offset)
+                            ocr::document(prediction, input, first_index + offset, format)
                         })
                         .collect()
                 },
@@ -216,6 +243,13 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Structure(args) => {
             let make_replica = structure_factory(args, &devices, cli.verbose)?;
+            let render = move |model: &OARStructure, images| -> Result<Vec<Document>> {
+                model
+                    .predict_images_owned(images)
+                    .into_iter()
+                    .map(|page| Ok(structure_document(&page?, format)))
+                    .collect()
+            };
             if multi {
                 tracing::info!(
                     "Structure models loading on {} device(s); parsing {total_pages} page(s)",
@@ -232,31 +266,7 @@ fn run(cli: Cli) -> Result<()> {
                         replica_count: devices.len(),
                     },
                     make_replica,
-                    move |model: &mut OARStructure,
-                          images: Vec<RgbImage>,
-                          pages: &[(Arc<Input>, usize)],
-                          first_index: usize|
-                          -> Result<Vec<Document>> {
-                        model
-                            .predict_images_owned(images)
-                            .into_iter()
-                            .zip(pages.iter().map(|(input, number)| (&**input, *number)))
-                            .enumerate()
-                            .map(|(offset, (page, (input, _)))| {
-                                let mut page = page?;
-                                page.input_path = input.path.to_string_lossy().into_owned().into();
-                                page.index = first_index + offset;
-                                Ok(Document {
-                                    text: if doclang {
-                                        page.to_doclang()
-                                    } else {
-                                        page.to_markdown()
-                                    },
-                                    json: page.to_json(),
-                                })
-                            })
-                            .collect()
-                    },
+                    move |model, images, _, _| render(model, images),
                 );
             }
             let model = make_replica()?;
@@ -268,27 +278,7 @@ fn run(cli: Cli) -> Result<()> {
                 mode,
                 PAGE_BATCH_SIZE,
                 false,
-                |images, pages, first_index| {
-                    model
-                        .predict_images_owned(images)
-                        .into_iter()
-                        .zip(pages)
-                        .enumerate()
-                        .map(|(offset, (page, (input, _)))| {
-                            let mut page = page?;
-                            page.input_path = input.path.to_string_lossy().into_owned().into();
-                            page.index = first_index + offset;
-                            Ok(Document {
-                                text: if doclang {
-                                    page.to_doclang()
-                                } else {
-                                    page.to_markdown()
-                                },
-                                json: page.to_json(),
-                            })
-                        })
-                        .collect()
-                },
+                |images, _, _| render(&model, images),
             )
         }
         Command::Parse(args) => {
@@ -321,7 +311,7 @@ fn run(cli: Cli) -> Result<()> {
                     },
                     make_replica,
                     move |parser, images, pages, _| {
-                        parse_documents(parser, &images, &options, &pages[0].0, doclang)
+                        parse_documents(parser, &images, &options, &pages[0].0, format)
                     },
                 );
             }
@@ -334,7 +324,7 @@ fn run(cli: Cli) -> Result<()> {
                 mode,
                 batch_size,
                 true,
-                |images, pages, _| parse_documents(&parser, &images, &options, pages[0].0, doclang),
+                |images, pages, _| parse_documents(&parser, &images, &options, pages[0].0, format),
             )
         }
     }
@@ -345,7 +335,7 @@ fn parse_documents(
     images: &[RgbImage],
     options: &AnyPageParserOptions,
     input: &Input,
-    doclang: bool,
+    format: PageFormat,
 ) -> Result<Vec<Document>> {
     let document = parser
         .parse_document(images, options)
@@ -361,10 +351,10 @@ fn parse_documents(
             for diagnostic in &page.diagnostics {
                 tracing::warn!("{}: {}", input.path.display(), diagnostic.message);
             }
-            let text = if doclang {
-                page.to_doclang()
-            } else {
-                page.markdown.clone().unwrap_or_else(|| {
+            match format {
+                PageFormat::Json => Document::Json(page.to_json()),
+                PageFormat::Doclang => Document::Text(page.to_doclang()),
+                PageFormat::Markdown => Document::Text(page.markdown.unwrap_or_else(|| {
                     let blocks = page
                         .blocks
                         .iter()
@@ -372,15 +362,11 @@ fn parse_documents(
                         .collect::<Vec<_>>()
                         .join("\n\n");
                     if blocks.is_empty() {
-                        page.raw_output.clone().unwrap_or_default()
+                        page.raw_output.unwrap_or_default()
                     } else {
                         blocks
                     }
-                })
-            };
-            Document {
-                text,
-                json: page.to_json(),
+                })),
             }
         })
         .collect())
@@ -407,7 +393,7 @@ fn structure_factory(
     if let Some(variant) = args.recognizer {
         for device in devices {
             let load = ocr::prepare_reader(variant, dir, device)?;
-            readers.push((classic_device(device, verbose)?, load));
+            readers.push((ort_device(device, verbose)?, load));
         }
     }
     Ok(replica_factory(devices.len(), move |index| {
@@ -427,7 +413,7 @@ fn structure_factory(
                 },
                 _ => bail!("custom OCR models require --det, --rec, and --dict together"),
             };
-            builder.ort_session(classic_device(&devices[index], verbose)?)
+            builder.ort_session(ort_device(&devices[index], verbose)?)
         };
         if args.tile_detection {
             builder = builder.text_detection_tiling(DetectionTiling::default());
@@ -442,18 +428,6 @@ fn default_cpu_threads() -> usize {
     std::thread::available_parallelism().map_or(4, |count| count.get().min(8))
 }
 
-fn classic_device(device: &str, verbose: bool) -> Result<OrtSessionConfig> {
-    let config = ort_device(device, verbose)?;
-    // Intra-op scaling flattens out around eight threads on CPU.
-    let threads = if config.has_accelerator_provider() {
-        4
-    } else {
-        default_cpu_threads()
-    };
-    Ok(config.with_intra_threads(threads))
-}
-
-// Shared provider selection; each pipeline retains its own thread defaults.
 fn ort_device(device: &str, verbose: bool) -> Result<OrtSessionConfig> {
     let config = match device {
         "auto" => OrtSessionConfig::auto().resolve_auto(),
@@ -778,9 +752,9 @@ fn process_inputs(
                 documents.len() == chunk.len(),
                 "pipeline returned an unexpected number of pages"
             );
-            for ((input, number), mut document) in chunk.into_iter().zip(documents) {
+            for ((input, number), document) in chunk.into_iter().zip(documents) {
                 let path = destinations.as_ref().map(|paths| paths[index].clone());
-                write_document(&mut out, &mut document, input, number, path, mode, index)?;
+                write_document(&mut out, document, input, number, path, mode, index)?;
                 index += 1;
             }
             Ok(())
@@ -801,7 +775,7 @@ struct OutputMode {
 /// Write one page's document: to its file under `--output`, or to stdout.
 fn write_document(
     out: &mut impl Write,
-    document: &mut Document,
+    mut document: Document,
     input: &Input,
     number: usize,
     path: Option<PathBuf>,
@@ -809,20 +783,20 @@ fn write_document(
     index: usize,
 ) -> Result<()> {
     let OutputMode { format, array } = mode;
-    let json = format == PageFormat::Json;
     let doclang = format == PageFormat::Doclang;
-    if let Some(page) = document.json.get_mut("page") {
-        page["index"] = (number - 1).into();
-        document.json["source"] = input.path.to_string_lossy().into_owned().into();
-    } else if input.is_pdf() {
-        document.json["page_number"] = number.into();
-        document.json["input_path"] = input.path.to_string_lossy().into_owned().into();
+    if let Document::Json(json) = &mut document {
+        if let Some(page) = json.get_mut("page") {
+            page["index"] = (number - 1).into();
+            json["source"] = input.path.to_string_lossy().into_owned().into();
+        } else if input.is_pdf() {
+            json["page_number"] = number.into();
+            json["input_path"] = input.path.to_string_lossy().into_owned().into();
+        }
     }
     if let Some(path) = path {
-        let text = if json {
-            serde_json::to_string_pretty(&document.json)?
-        } else {
-            document.text.clone()
+        let text = match document {
+            Document::Json(json) => serde_json::to_string_pretty(&json)?,
+            Document::Text(text) => text,
         };
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -835,30 +809,35 @@ fn write_document(
                 )
             })?;
         file.write_all(text.as_bytes())?;
-    } else if doclang && array {
-        write!(
-            out,
-            "{}{}",
-            if index == 0 {
-                "<doclang>"
-            } else {
-                "<page_break/>"
-            },
-            oar_ocr_vl::render::doclang::page_fragment(&document.text)
-                .context("invalid DocLang page")?
-        )?;
-    } else if json {
-        if array {
-            // The array opens with its first document, so a run that fails
-            // before writing anything leaves no unterminated `[` behind.
-            writeln!(out, "{}", if index == 0 { "[" } else { "," })?;
+        return Ok(());
+    }
+    match document {
+        Document::Text(text) if doclang && array => {
+            write!(
+                out,
+                "{}{}",
+                if index == 0 {
+                    "<doclang>"
+                } else {
+                    "<page_break/>"
+                },
+                oar_ocr_vl::render::doclang::page_fragment(&text)
+                    .context("invalid DocLang page")?
+            )?;
         }
-        serde_json::to_writer_pretty(out, &document.json)?;
-    } else {
-        if !doclang && input.is_pdf() {
-            writeln!(out, "\n<!-- {}: page {number} -->\n", input.path.display())?;
+        Document::Json(json) => {
+            if array {
+                // Open the array only after the first page succeeds.
+                writeln!(out, "{}", if index == 0 { "[" } else { "," })?;
+            }
+            serde_json::to_writer_pretty(out, &json)?;
         }
-        writeln!(out, "{}", document.text)?;
+        Document::Text(text) => {
+            if !doclang && input.is_pdf() {
+                writeln!(out, "\n<!-- {}: page {number} -->\n", input.path.display())?;
+            }
+            writeln!(out, "{text}")?;
+        }
     }
     Ok(())
 }
@@ -963,13 +942,13 @@ where
             documents.len() == batch.len(),
             "pipeline returned an unexpected number of pages"
         );
-        for ((input, number), mut document) in pages[index..index + documents.len()]
+        for ((input, number), document) in pages[index..index + documents.len()]
             .iter()
             .cloned()
             .zip(documents)
         {
             let path = destinations.as_ref().map(|paths| paths[index].clone());
-            write_document(&mut out, &mut document, &input, number, path, mode, index)?;
+            write_document(&mut out, document, &input, number, path, mode, index)?;
             index += 1;
         }
         Ok(())
@@ -1124,12 +1103,9 @@ mod tests {
             array: true,
         };
         let mut bytes = Vec::new();
-        let mut document = Document {
-            text: expected.into(),
-            json: Value::Null,
-        };
         for index in 0..2 {
-            write_document(&mut bytes, &mut document, &input, 1, None, mode, index).unwrap();
+            let document = structure_document(&classic, mode.format);
+            write_document(&mut bytes, document, &input, 1, None, mode, index).unwrap();
         }
         finish_output(&mut bytes, true, mode).unwrap();
         assert_eq!(
