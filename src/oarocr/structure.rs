@@ -9,7 +9,7 @@ use super::builder_utils::{
     apply_gpu_memory_budget, default_cpu_region_batch_size, resolve_device_batch_sizes,
     resolve_model_path, resolve_model_source,
 };
-use crate::core::config::OrtSessionConfig;
+use crate::core::config::{OrtExecutionProvider, OrtSessionConfig};
 use crate::core::{ModelSource, OCRError};
 use crate::domain::structure::{StructureResult, TableResult, TableType};
 pub use crate::predictors::PageDeformation;
@@ -350,7 +350,6 @@ fn layout_model_config_for(name: &str) -> LayoutModelConfig {
 /// Turns CUDA arena shrinkage on for a CUDA session config unless the caller
 /// already chose a value; CPU-only configs are left untouched.
 fn default_arena_shrinkage(config: &mut OrtSessionConfig) {
-    use crate::core::config::OrtExecutionProvider;
     let uses_cuda = config
         .execution_providers
         .iter()
@@ -359,6 +358,29 @@ fn default_arena_shrinkage(config: &mut OrtSessionConfig) {
     if uses_cuda && config.arena_shrinkage.is_none() {
         config.arena_shrinkage = Some(true);
     }
+}
+
+/// Both configs have already resolved automatic provider selection.
+fn formula_session(
+    kind: FormulaModelKind,
+    explicit: Option<OrtSessionConfig>,
+    inherited: Option<&OrtSessionConfig>,
+    launch_blocking: bool,
+) -> Option<OrtSessionConfig> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    let mut config = inherited?.clone();
+    if kind == FormulaModelKind::PPFormulaNet && !launch_blocking && config.has_cuda_or_tensorrt() {
+        tracing::info!(
+            "Running PP-FormulaNet on CPU to avoid CUDA Loop arena corruption when models \
+             interleave (onnxruntime#4829). Override with .formula_ort_session(...) or start \
+             the process with CUDA_LAUNCH_BLOCKING=1 to inherit the pipeline providers."
+        );
+        config.execution_providers = Some(vec![OrtExecutionProvider::CPU]);
+        config.arena_shrinkage = None;
+    }
+    Some(config)
 }
 
 // Keep each one-field setter next to its public documentation. Setters that
@@ -847,6 +869,8 @@ impl OARStructureBuilder {
         formula_recognition_config(config: FormulaRecognitionConfig) => formula_recognition_config;
 
         /// Sets an ONNX Runtime session configuration only for formula recognition.
+        /// Overrides the default CPU isolation of PP-FormulaNet when the pipeline
+        /// uses CUDA or TensorRT without CUDA_LAUNCH_BLOCKING=1.
         formula_ort_session(config: OrtSessionConfig) => formula_ort_session_config;
 
         /// Adds text detection to the OCR pipeline without selecting an ONNX
@@ -1225,10 +1249,13 @@ impl OARStructureBuilder {
                 if let Some(config) = &self.formula_recognition_config {
                     builder = builder.with_config(config.clone());
                 }
-                // OrtInfer checks CUDA_LAUNCH_BLOCKING once the formula model
-                // and its own resolved providers are known, including CPU overrides.
-                if let Some(session) = self.formula_ort_session_config.as_ref().or(ort) {
-                    builder = builder.with_ort_config(session.clone());
+                if let Some(session) = formula_session(
+                    kind,
+                    self.formula_ort_session_config.take(),
+                    ort,
+                    std::env::var("CUDA_LAUNCH_BLOCKING").as_deref() == Ok("1"),
+                ) {
+                    builder = builder.with_ort_config(session);
                 }
                 builder.build(source)
             })
@@ -2739,8 +2766,8 @@ impl DetectionStructure {
             (0..num_pages).map(|_| Vec::new()).collect();
 
         if let Some(ref formula_adapter) = self.pipeline.formula_recognition_adapter {
-            let mut all_crops: Vec<image::RgbImage> = Vec::new();
-            let mut crop_meta: Vec<(usize, crate::processors::BoundingBox)> = Vec::new();
+            let mut crops = Vec::new();
+            let mut results = Vec::new();
 
             for (page_idx, prepared) in prepared_pages.iter().enumerate() {
                 let prepared = match prepared {
@@ -2754,8 +2781,8 @@ impl DetectionStructure {
                 {
                     match BBoxCrop::crop_bounding_box(&prepared.current_image, &elem.bbox) {
                         Ok(crop) => {
-                            all_crops.push(crop);
-                            crop_meta.push((page_idx, elem.bbox.clone()));
+                            crops.push((results.len(), crop));
+                            results.push((page_idx, elem.bbox.clone(), None));
                         }
                         Err(err) => {
                             tracing::warn!("Formula region crop failed (batch): {}", err);
@@ -2764,41 +2791,41 @@ impl DetectionStructure {
                 }
             }
 
-            if !all_crops.is_empty() {
-                let batch_size = formula_adapter.recommended_batch_size().max(1);
-                for (chunk, chunk_meta) in all_crops
-                    .chunks(batch_size)
-                    .zip(crop_meta.chunks(batch_size))
-                {
-                    match formula_adapter.predict(chunk) {
-                        Ok(formula_output) => {
-                            for ((page_idx, bbox), (formula_text, score)) in
-                                chunk_meta.iter().cloned().zip(
-                                    formula_output
-                                        .formulas
-                                        .into_iter()
-                                        .zip(formula_output.scores),
-                                )
-                            {
-                                let width = bbox.x_max() - bbox.x_min();
-                                let height = bbox.y_max() - bbox.y_min();
-                                if width > 0.0 && height > 0.0 {
-                                    per_page_formulas[page_idx].push(FormulaResult {
-                                        bbox,
-                                        latex: formula_text,
-                                        confidence: score.unwrap_or(0.0),
-                                    });
-                                }
-                            }
-                        }
-                        Err(err) if !batched => {
-                            prepared_pages[0] = Err(err);
-                            break;
-                        }
-                        Err(err) => {
-                            tracing::warn!("Batch formula recognition failed: {}", err);
+            // Group similarly sized formulas so short lines need fewer padded Loop steps.
+            crops.sort_unstable_by_key(|(index, crop)| {
+                let (w, h) = crop.dimensions();
+                (u64::from(w) * u64::from(h), w, *index)
+            });
+            let batch_size = formula_adapter.recommended_batch_size().max(1);
+            for chunk in crops.chunks(batch_size) {
+                let images: Vec<_> = chunk.iter().map(|(_, crop)| crop).collect();
+                match formula_adapter.predict_refs(&images) {
+                    Ok(output) => {
+                        for ((index, _), prediction) in chunk
+                            .iter()
+                            .zip(output.formulas.into_iter().zip(output.scores))
+                        {
+                            results[*index].2 = Some(prediction);
                         }
                     }
+                    Err(err) if !batched => {
+                        prepared_pages[0] = Err(err);
+                        break;
+                    }
+                    Err(err) => tracing::warn!("Batch formula recognition failed: {}", err),
+                }
+            }
+            // Restore layout order, skipping any failed batch without shifting later results.
+            for (page_idx, bbox, prediction) in results {
+                if let Some((latex, score)) = prediction
+                    && bbox.x_max() > bbox.x_min()
+                    && bbox.y_max() > bbox.y_min()
+                {
+                    per_page_formulas[page_idx].push(FormulaResult {
+                        bbox,
+                        latex,
+                        confidence: score.unwrap_or(0.0),
+                    });
                 }
             }
         }
@@ -3229,17 +3256,49 @@ mod tests {
         }
     }
 
-    #[test]
-    fn arena_shrinkage_defaults_on_for_cuda_only() {
-        use crate::core::config::OrtExecutionProvider;
-        let cuda = || OrtExecutionProvider::CUDA {
+    fn cuda() -> OrtExecutionProvider {
+        OrtExecutionProvider::CUDA {
             device_id: None,
             gpu_mem_limit: None,
             arena_extend_strategy: None,
             cudnn_conv_algo_search: None,
             cudnn_conv_use_max_workspace: None,
-        };
+        }
+    }
 
+    #[test]
+    fn only_inherited_nonblocking_formulanet_uses_cpu() {
+        use FormulaModelKind::{PPFormulaNet, UniMERNet};
+        let inherited = OrtSessionConfig::new()
+            .with_execution_providers(vec![cuda(), OrtExecutionProvider::CPU])
+            .with_arena_shrinkage(true)
+            .with_intra_threads(3);
+        let session = |kind, explicit, blocking| {
+            formula_session(kind, explicit, Some(&inherited), blocking).unwrap()
+        };
+        let isolated = session(PPFormulaNet, None, false);
+        assert_eq!(
+            isolated.execution_providers,
+            Some(vec![OrtExecutionProvider::CPU])
+        );
+        assert_eq!(isolated.arena_shrinkage, None);
+        assert_eq!(isolated.intra_threads, Some(3));
+
+        let explicit = inherited.clone().with_arena_shrinkage(false);
+        let selected = session(PPFormulaNet, Some(explicit), false);
+        assert_eq!(selected.execution_providers, inherited.execution_providers);
+        assert_eq!(selected.arena_shrinkage, Some(false));
+        for config in [
+            session(UniMERNet, None, false),
+            session(PPFormulaNet, None, true),
+        ] {
+            assert_eq!(config.execution_providers, inherited.execution_providers);
+            assert_eq!(config.arena_shrinkage, Some(true));
+        }
+    }
+
+    #[test]
+    fn arena_shrinkage_defaults_on_for_cuda_only() {
         let mut config = OrtSessionConfig::new().with_execution_providers(vec![cuda()]);
         default_arena_shrinkage(&mut config);
         assert_eq!(config.arena_shrinkage, Some(true));

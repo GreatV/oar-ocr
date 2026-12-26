@@ -196,7 +196,6 @@ impl OrtInfer {
     }
 
     fn formulanet_requests_cuda(common: &ModelInferenceConfig) -> bool {
-        use crate::core::config::OrtExecutionProvider;
         let (Some(name), Some(config)) = (&common.model_name, &common.ort_session) else {
             return false;
         };
@@ -211,12 +210,7 @@ impl OrtInfer {
         } else {
             config
         };
-        config.execution_providers.iter().flatten().any(|ep| {
-            matches!(
-                ep,
-                OrtExecutionProvider::CUDA { .. } | OrtExecutionProvider::TensorRT { .. }
-            )
-        })
+        config.has_cuda_or_tensorrt()
     }
 }
 

@@ -6,9 +6,10 @@
 use crate::core::OCRError;
 use image::imageops::{FilterType, overlay, resize};
 use image::{DynamicImage, Rgb, RgbImage};
-use ndarray::{Array2, Array3, Array4};
+use ndarray::Array4;
+use rayon::prelude::*;
 use regex::Regex;
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::sync::LazyLock;
 
 // Static regex patterns for LaTeX normalization
@@ -96,149 +97,114 @@ impl FormulaPreprocessor {
     /// # Returns
     /// A 4D tensor of shape [batch, channels, height, width] ready for model inference
     pub fn preprocess_batch(&self, images: &[RgbImage]) -> Result<ndarray::Array4<f32>, OCRError> {
-        let mut normalized = Vec::with_capacity(images.len());
-
-        for image in images {
-            let cropped = self.crop_margin(image);
-            let resized = self.resize_and_pad(&cropped);
-            let normalized_image = self.normalize_and_to_grayscale(&resized);
-            normalized.push(normalized_image);
-        }
-
-        self.format_to_tensor(normalized)
+        self.preprocess_images(images)
     }
 
-    /// Removes background margins: binarizes (grayscale, normalized, thresholded)
-    /// and crops to the foreground bounding box.
-    fn crop_margin<'a>(&self, img: &'a RgbImage) -> Cow<'a, RgbImage> {
-        let luma = luma8(img);
-        let (mut min, mut max) = (u8::MAX, u8::MIN);
-        for pixel in img.pixels() {
-            let val = luma(pixel);
-            min = min.min(val);
-            max = max.max(val);
-        }
-        if min >= max {
-            return Cow::Borrowed(img);
-        }
-
-        // Preserve the original floating-point normalization and u8 truncation.
-        let mut foreground = [false; 256];
-        for val in min..=max {
-            let normalized = ((val - min) as f32 / (max - min) as f32 * 255.) as u8;
-            foreground[val as usize] = normalized < self.params.crop_threshold;
-        }
-        let (width, height) = img.dimensions();
-        let (mut min_x, mut min_y, mut max_x, mut max_y) = (width, height, 0, 0);
-        for (x, y, pixel) in img.enumerate_pixels() {
-            if foreground[luma(pixel) as usize] {
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x);
-                max_y = max_y.max(y);
-            }
-        }
-        if min_x >= max_x
-            || min_y >= max_y
-            || (min_x, min_y, max_x + 1, max_y + 1) == (0, 0, width, height)
-        {
-            return Cow::Borrowed(img);
-        }
-        Cow::Owned(
-            image::imageops::crop_imm(img, min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
-                .to_image(),
+    pub(crate) fn preprocess_images(
+        &self,
+        images: &[impl Borrow<RgbImage> + Sync],
+    ) -> Result<Array4<f32>, OCRError> {
+        const SCALE: f32 = 1.0 / 255.0;
+        let mean = self.params.normalize_mean;
+        let std = self.params.normalize_std.map(|v| v.max(f32::EPSILON));
+        formula_tensor(
+            images,
+            self.params.target_size,
+            self.params.padding_multiple,
+            1.0,
+            |img| Ok(self.resize_and_pad(&self.crop_margin(img))),
+            |[r, g, b]| {
+                // Normalize in OpenCV's BGR order before computing luminance.
+                let b = (b as f32 * SCALE - mean[0]) / std[0];
+                let g = (g as f32 * SCALE - mean[1]) / std[1];
+                let r = (r as f32 * SCALE - mean[2]) / std[2];
+                0.114 * b + 0.587 * g + 0.299 * r
+            },
         )
+    }
+
+    fn crop_margin<'a>(&self, img: &'a RgbImage) -> Cow<'a, RgbImage> {
+        crop_formula_margin(img, self.params.crop_threshold, 2, luma8(img))
     }
 
     fn resize_and_pad(&self, img: &RgbImage) -> RgbImage {
         resize_and_pad_formula(img, self.params.target_size, Rgb([0; 3]))
     }
+}
 
-    /// Normalizes and converts to grayscale, following UniMERNet's preprocessing:
-    /// per-channel normalize (BGR order, for OpenCV compatibility), luminance
-    /// grayscale (0.299R + 0.587G + 0.114B), then replicate to 3 channels.
-    fn normalize_and_to_grayscale(&self, img: &RgbImage) -> Array3<f32> {
-        let (width, height) = img.dimensions();
-
-        const SCALE: f32 = 1.0 / 255.0;
-        let mean = self.params.normalize_mean;
-        let std = self.params.normalize_std;
-
-        // Normalize RGB channels (BGR order for OpenCV compatibility)
-        let mut normalized = Array3::<f32>::zeros((height as usize, width as usize, 3));
-        for (x, y, pixel) in img.enumerate_pixels() {
-            let r = pixel[0] as f32;
-            let g = pixel[1] as f32;
-            let b = pixel[2] as f32;
-
-            // BGR order to match OpenCV convention
-            normalized[[y as usize, x as usize, 0]] =
-                (b * SCALE - mean[0]) / std[0].max(f32::EPSILON);
-            normalized[[y as usize, x as usize, 1]] =
-                (g * SCALE - mean[1]) / std[1].max(f32::EPSILON);
-            normalized[[y as usize, x as usize, 2]] =
-                (r * SCALE - mean[2]) / std[2].max(f32::EPSILON);
-        }
-
-        // Convert to grayscale using standard luminance formula
-        // Y = 0.299*R + 0.587*G + 0.114*B (in RGB order)
-        // In BGR order: Y = 0.114*B + 0.587*G + 0.299*R
-        let mut grayscale = Array2::<f32>::zeros((height as usize, width as usize));
-        for y in 0..height as usize {
-            for x in 0..width as usize {
-                let b = normalized[[y, x, 0]];
-                let g = normalized[[y, x, 1]];
-                let r = normalized[[y, x, 2]];
-                grayscale[[y, x]] = 0.114 * b + 0.587 * g + 0.299 * r;
-            }
-        }
-
-        // Replicate grayscale channel to 3 channels
-        let mut result = Array3::<f32>::zeros((height as usize, width as usize, 3));
-        for y in 0..height as usize {
-            for x in 0..width as usize {
-                let gray_val = grayscale[[y, x]];
-                result[[y, x, 0]] = gray_val;
-                result[[y, x, 1]] = gray_val;
-                result[[y, x, 2]] = gray_val;
-            }
-        }
-
-        result
+/// Find the foreground in two passes without storing a grayscale image or mask.
+/// PP-FormulaNet ignores one-pixel regions, while UniMERNet keeps them.
+pub(super) fn crop_formula_margin(
+    img: &RgbImage,
+    threshold: u8,
+    min_side: u32,
+    luma: impl Fn(&Rgb<u8>) -> u8,
+) -> Cow<'_, RgbImage> {
+    let (mut min, mut max) = (u8::MAX, u8::MIN);
+    for pixel in img.pixels() {
+        let val = luma(pixel);
+        min = min.min(val);
+        max = max.max(val);
+    }
+    if min >= max {
+        return Cow::Borrowed(img);
     }
 
-    /// Formats preprocessed images into a properly padded 4D tensor.
-    ///
-    /// Creates a tensor with dimensions padded to multiples of the configured value,
-    /// which is required by some models for efficient computation.
-    fn format_to_tensor(&self, images: Vec<Array3<f32>>) -> Result<ndarray::Array4<f32>, OCRError> {
-        let (target_width, target_height) = self.params.target_size;
-        let batch_size = images.len();
+    // Preserve the original floating-point normalization and u8 truncation.
+    let mut foreground = [false; 256];
+    for val in min..=max {
+        let normalized = ((val - min) as f32 / (max - min) as f32 * 255.) as u8;
+        foreground[val as usize] = normalized < threshold;
+    }
+    let (width, height) = img.dimensions();
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (width, height, 0, 0);
+    for (x, y, pixel) in img.enumerate_pixels() {
+        if foreground[luma(pixel) as usize] {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x + 1);
+            max_y = max_y.max(y + 1);
+        }
+    }
+    let w = max_x.saturating_sub(min_x);
+    let h = max_y.saturating_sub(min_y);
+    if w < min_side || h < min_side || (w, h) == (width, height) {
+        return Cow::Borrowed(img);
+    }
+    Cow::Owned(image::imageops::crop_imm(img, min_x, min_y, w, h).to_image())
+}
 
-        // Pad dimensions to multiples of padding_multiple
-        let padded_height = ((target_height as f32 / self.params.padding_multiple as f32).ceil()
-            * self.params.padding_multiple as f32) as usize;
-        let padded_width = ((target_width as f32 / self.params.padding_multiple as f32).ceil()
-            * self.params.padding_multiple as f32) as usize;
-
-        // Use 1.0 as padding value after normalization
-        let padding_value = 1.0_f32;
-
-        // Create output tensor [batch, channels=1, height, width]
-        let mut tensor =
-            Array4::<f32>::from_elem((batch_size, 1, padded_height, padded_width), padding_value);
-
-        // Copy first channel of each image to tensor
-        for (batch_idx, img) in images.iter().enumerate() {
-            for y in 0..target_height as usize {
-                for x in 0..target_width as usize {
-                    tensor[[batch_idx, 0, y, x]] = img[[y, x, 0]];
-                }
+/// Write each resized image directly into its padded single-channel batch plane.
+pub(super) fn formula_tensor(
+    images: &[impl Borrow<RgbImage> + Sync],
+    (width, height): (u32, u32),
+    multiple: usize,
+    padding: f32,
+    prepare: impl Fn(&RgbImage) -> Result<RgbImage, OCRError> + Sync,
+    normalize: impl Fn([u8; 3]) -> f32 + Sync,
+) -> Result<Array4<f32>, OCRError> {
+    let h = (height as usize).next_multiple_of(multiple);
+    let w = (width as usize).next_multiple_of(multiple);
+    let mut tensor = Array4::from_elem((images.len(), 1, h, w), padding);
+    if images.is_empty() || h == 0 || w == 0 {
+        return Ok(tensor);
+    }
+    let fill = |(i, plane): (usize, &mut [f32])| -> Result<(), OCRError> {
+        let resized = prepare(images[i].borrow())?;
+        for (dst, row) in plane.chunks_exact_mut(w).zip(resized.rows()) {
+            for (value, pixel) in dst.iter_mut().zip(row) {
+                *value = normalize(pixel.0);
             }
         }
-
-        Ok(tensor)
+        Ok(())
+    };
+    let data = tensor.as_slice_mut().expect("new array is contiguous");
+    if images.len() > 1 {
+        data.par_chunks_mut(h * w).enumerate().try_for_each(fill)?;
+    } else {
+        fill((0, data))?;
     }
+    Ok(tensor)
 }
 
 /// Compute the short-edge resize without allocating an oversized intermediate image.
@@ -470,6 +436,39 @@ mod tests {
         for img in [RgbImage::new(0, 0), RgbImage::new(9, 9)] {
             assert!(matches!(proc.crop_margin(&img), Cow::Borrowed(_)));
         }
+    }
+
+    #[test]
+    fn batch_luminance_preserves_channel_order_single_pixel_crops_and_padding() {
+        let mut dot = RgbImage::from_pixel(3, 3, Rgb([255; 3]));
+        dot.put_pixel(1, 1, Rgb([13, 69, 201]));
+        let black = RgbImage::new(3, 3);
+        let images = [&black, &dot];
+
+        let mut pp = preprocessor((3, 3));
+        pp.params.padding_multiple = 4;
+        pp.params.normalize_mean = [0.1, 0.2, 0.3];
+        let tensor = pp.preprocess_images(&images).unwrap();
+        let scale = 1.0_f32 / 255.0;
+        let luminance = |r: f32, g: f32, b: f32| {
+            0.114 * (b * scale - 0.1) + 0.587 * (g * scale - 0.2) + 0.299 * (r * scale - 0.3)
+        };
+        assert_eq!(tensor.dim(), (2, 1, 4, 4));
+        assert_eq!(tensor[[0, 0, 1, 1]], luminance(0., 0., 0.));
+        assert_eq!(tensor[[1, 0, 1, 1]], luminance(13., 69., 201.));
+        assert_eq!(tensor[[1, 0, 0, 0]], luminance(255., 255., 255.));
+        assert_eq!(tensor[[1, 0, 2, 3]], 1.0);
+
+        let uni = UniMERNetPreprocessor::new(crate::processors::UniMERNetPreprocessParams {
+            target_size: (3, 3),
+            padding_multiple: 4,
+            ..Default::default()
+        });
+        let tensor = uni.preprocess_images(&images).unwrap();
+        let gray = (0.299 * 13.0 + 0.587 * 69.0 + 0.114 * 201.0) / 255.0;
+        assert_eq!(tensor.dim(), (2, 1, 4, 4));
+        assert_eq!(tensor[[1, 0, 0, 0]], (gray - 0.7931) / 0.1738);
+        assert_eq!(tensor[[1, 0, 3, 0]], (1.0 - 0.7931) / 0.1738);
     }
 
     #[test]

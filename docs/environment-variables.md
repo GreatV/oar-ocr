@@ -42,9 +42,9 @@ CUDA_COMPUTE_CAP=89 NVCC=/usr/local/cuda/bin/nvcc \
 
 ## `CUDA_LAUNCH_BLOCKING`
 
-PP-FormulaNet can produce incorrect tokens when its CUDA inference runs interleave with other models. The classic pipeline warns when PP-FormulaNet requests CUDA or TensorRT and `CUDA_LAUNCH_BLOCKING` is unset or differs from `1`. The library leaves the process environment and your provider choices unchanged. The deprecated `ensure_cuda_launch_blocking()` now only checks the setting and logs a diagnostic.
+PP-FormulaNet can produce incorrect tokens when its CUDA inference runs interleave with other models. When the pipeline selects CUDA or TensorRT, `OARStructureBuilder` runs PP-FormulaNet on CPU by default unless `CUDA_LAUNCH_BLOCKING=1`. Other models keep their selected providers.
 
-To keep other models on the GPU, import `OrtSessionConfig` and `OrtExecutionProvider` from `oar_ocr::core::config` and configure just the formula session on `OARStructureBuilder` with `.formula_ort_session(OrtSessionConfig::new().with_execution_providers(vec![OrtExecutionProvider::CPU]))`.
+An explicit `.formula_ort_session(config)` overrides this default. Explicit and standalone PP-FormulaNet sessions warn if they request CUDA or TensorRT without `CUDA_LAUNCH_BLOCKING=1`. The library leaves the process environment unchanged. The deprecated `ensure_cuda_launch_blocking()` only checks the setting and logs a diagnostic.
 
 If formula inference must use CUDA, you can try launching a separate formula process with `CUDA_LAUNCH_BLOCKING=1` set before startup. This debugging workaround makes CUDA launches synchronous throughout that process and may reduce throughput. Setting it after device probing or CUDA initialization may be too late.
 

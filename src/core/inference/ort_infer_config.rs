@@ -79,6 +79,8 @@ impl OrtInfer {
         } else {
             cfg
         };
+        // These setters only configure local pool sizes. At commit, ort calls
+        // DisablePerSessionThreads when the environment owns a global pool.
         if let Some(intra) = cfg.intra_threads {
             builder = builder.with_intra_threads(intra)?;
         }

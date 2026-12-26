@@ -4,6 +4,7 @@
 
 use super::cv::{Interp, resize};
 use image::GrayImage;
+use rayon::prelude::*;
 
 /// Output stride of the detector.
 const OUT_STRIDE: usize = 2;
@@ -29,11 +30,13 @@ pub(super) fn page_to_input(gray: &GrayImage, long_side: usize) -> (Vec<f32>, us
     let ph = nh.div_ceil(INPUT_MULTIPLE) * INPUT_MULTIPLE;
     let pw = nw.div_ceil(INPUT_MULTIPLE) * INPUT_MULTIPLE;
     let mut out = vec![0f32; ph * pw];
-    for (y, row) in scaled.as_raw().chunks_exact(nw).enumerate() {
-        for (o, &v) in out[y * pw..y * pw + nw].iter_mut().zip(row) {
-            *o = 1.0 - v as f32 / 255.0;
-        }
-    }
+    out.par_chunks_mut(pw)
+        .zip(scaled.as_raw().par_chunks(nw))
+        .for_each(|(dst, src)| {
+            for (o, &v) in dst.iter_mut().zip(src) {
+                *o = 1.0 - v as f32 / 255.0;
+            }
+        });
     (out, ph, pw, scale)
 }
 
