@@ -72,6 +72,21 @@ impl Default for TextDetectionConfig {
 }
 
 impl TextDetectionConfig {
+    /// The detection parameters of the PaddleOCR general OCR pipeline, as [`OAROCRBuilder::pp_ocrv6`](crate::oarocr::OAROCRBuilder::pp_ocrv6) sets them (PaddleX `OCR.yaml`: `thresh` 0.3, `box_thresh` 0.6, `unclip_ratio` 1.5, `limit_side_len` 64 with `limit_type` min, `max_side_limit` 4000), with the 3000 `max_candidates` the pipeline reads from the PP-OCRv6 model configs.
+    ///
+    /// For detection on its own with [`TextDetectionPredictor`], without building the pipeline.
+    pub fn pp_ocrv6() -> Self {
+        Self {
+            score_threshold: 0.3,
+            box_threshold: 0.6,
+            unclip_ratio: 1.5,
+            max_candidates: 3000,
+            limit_side_len: Some(64),
+            limit_type: Some(LimitType::Min),
+            max_side_len: Some(4000),
+        }
+    }
+
     /// Sets the pixel probability threshold.
     pub fn with_score_threshold(mut self, score_threshold: f32) -> Self {
         self.score_threshold = score_threshold;
