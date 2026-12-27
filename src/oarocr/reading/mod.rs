@@ -22,6 +22,52 @@ use geometry::{Quad, Transform};
 use image::{RgbImage, imageops};
 use std::{collections::HashMap, sync::Arc};
 
+/// The rows of text lines in the reading order of [`ReadingOrder::TextColumns`], from the lines' boxes and the text read in each.
+///
+/// For a caller that detects the lines (for example with [`TextDetectionPredictor`](crate::predictors::TextDetectionPredictor)), reads them with its own recognizer and keeps the results in its own structures: the pipeline is not built, and the lines are read once. Each row lists indices into `boxes` and `texts`, left to right; the rows follow the columns the text separates, top to bottom in each. Every index appears once.
+///
+/// # Errors
+///
+/// When `boxes` and `texts` do not have the same length.
+///
+/// ```
+/// use oar_ocr::oarocr::text_column_rows;
+/// use oar_ocr::processors::BoundingBox;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let boxes = [
+///     BoundingBox::from_coords(120., 10., 200., 30.),
+///     BoundingBox::from_coords(10., 50., 200., 70.),
+///     BoundingBox::from_coords(10., 10., 100., 30.),
+/// ];
+/// let rows = text_column_rows(&boxes, &["world", "second line", "hello"])?;
+/// assert_eq!(rows, [vec![2, 0], vec![1]]);
+/// # Ok(())
+/// # }
+/// ```
+pub fn text_column_rows<S: AsRef<str>>(
+    boxes: &[BoundingBox],
+    texts: &[S],
+) -> Result<Vec<Vec<usize>>, OCRError> {
+    if boxes.len() != texts.len() {
+        return Err(OCRError::invalid_input(format!(
+            "text_column_rows: {} boxes but {} texts",
+            boxes.len(),
+            texts.len()
+        )));
+    }
+    let quads: Vec<Quad> = boxes.iter().map(pool::quad).collect();
+    let reads: Vec<Reading> = texts
+        .iter()
+        .map(|t| Reading {
+            text: t.as_ref().to_owned(),
+            available: true,
+            ..Default::default()
+        })
+        .collect();
+    Ok(order::rows(&quads, &reads, geometry::skew(&quads)))
+}
+
 pub(super) const IDENTITY: Transform = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
 
 /// Label of a region read from a faint short-token candidate.
@@ -520,6 +566,55 @@ mod tests {
             Some(3)
         );
         assert!(oriented(line, Some(90.)).is_none());
+    }
+    #[test]
+    fn text_column_rows_orders_as_the_pipeline_does() {
+        // Two columns of three lines, the right one lower by a third of a line; a title over both; boxes out of order.
+        let line = |x: f32, y: f32, w: f32| BoundingBox::from_coords(x, y, x + w, y + 20.);
+        let boxes = [
+            line(420., 107., 300.),
+            line(40., 100., 300.),
+            line(40., 160., 300.),
+            line(420., 137., 300.),
+            line(40., 40., 680.),
+            line(40., 130., 300.),
+            line(420., 167., 300.),
+        ];
+        let texts = [
+            "1. the right column starts here",
+            "the left column reads first and",
+            "its last line ends the column.",
+            "2. and goes on with a second",
+            "A title over the two columns",
+            "goes on over a second line;",
+            "3. and a third numbered line.",
+        ];
+        let rows = text_column_rows(&boxes, &texts).unwrap();
+        // What `ReadingOrder::TextColumns` computes in the pipeline (`pool.rs`) from the same boxes and readings.
+        let quads: Vec<Quad> = boxes.iter().map(pool::quad).collect();
+        let reads: Vec<Reading> = texts
+            .iter()
+            .map(|t| Reading {
+                text: t.to_string(),
+                available: true,
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(rows, order::rows(&quads, &reads, geometry::skew(&quads)));
+        let mut seen: Vec<usize> = rows.iter().flatten().copied().collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..boxes.len()).collect::<Vec<_>>());
+        assert_eq!(rows.first(), Some(&vec![4]));
+        // `String`s are taken as well as `&str`s; nothing to order gives no row.
+        let owned: Vec<String> = texts.iter().map(|t| t.to_string()).collect();
+        assert_eq!(text_column_rows(&boxes, &owned).unwrap(), rows);
+        assert!(text_column_rows::<&str>(&[], &[]).unwrap().is_empty());
+    }
+    #[test]
+    fn text_column_rows_refuses_boxes_and_texts_of_different_lengths() {
+        let boxes = [BoundingBox::from_coords(0., 0., 10., 5.)];
+        let err = text_column_rows(&boxes, &["a", "b"]).unwrap_err();
+        assert!(err.to_string().contains("1 boxes but 2 texts"), "{err}");
     }
     #[test]
     fn detections_without_a_recognition_result_are_kept_without_text() {

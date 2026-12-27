@@ -24,6 +24,7 @@ mod text_layout;
 
 pub use ocr::*;
 pub use processors::{EdgeProcessor, TextCroppingProcessor};
+pub use reading::text_column_rows;
 pub use result::*;
 pub use stitching::*;
 pub use structure::*;

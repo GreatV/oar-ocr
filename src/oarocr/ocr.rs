@@ -215,19 +215,6 @@ impl PpOcrV6Size {
     }
 }
 
-/// The detection parameters of the PaddleOCR general OCR pipeline (PaddleX `OCR.yaml`: `thresh` 0.3, `box_thresh` 0.6, `unclip_ratio` 1.5, `limit_side_len` 64 with `limit_type` min, `max_side_limit` 4000), with the 3000 `max_candidates` the pipeline reads from the PP-OCRv6 model configs.
-fn pp_ocrv6_detection_config() -> TextDetectionConfig {
-    TextDetectionConfig {
-        score_threshold: 0.3,
-        box_threshold: 0.6,
-        unclip_ratio: 1.5,
-        max_candidates: 3000,
-        limit_side_len: Some(64),
-        limit_type: Some(crate::processors::LimitType::Min),
-        max_side_len: Some(4000),
-    }
-}
-
 /// The `DBPostProcess` values in the PP-OCRv6 Tiny detector's own model config (`thresh` 0.2, `box_thresh` 0.4, `unclip_ratio` 1.4, `max_candidates` 3000), which the OpenThai presets build on.
 fn pp_ocrv6_tiny_model_detection_config() -> TextDetectionConfig {
     TextDetectionConfig {
@@ -362,7 +349,7 @@ impl OAROCRBuilder {
             size.recognition_model(),
             size.character_dict(),
         )
-        .with_preset_detection_config(pp_ocrv6_detection_config())
+        .with_preset_detection_config(TextDetectionConfig::pp_ocrv6())
     }
 
     /// Build the OpenThai v2.1 preset from registered detector, recognizers and dictionary names.
