@@ -5,10 +5,12 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
   workflow_dispatch:
 
 concurrency:
-  # Cancel superseded PR runs and burst pushes on the same branch; keep manual runs independent.
+  # Cancel superseded PR runs (including on close) and burst pushes on the same branch;
+  # keep manual runs independent.
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
@@ -18,6 +20,8 @@ env:
 jobs:
   changes:
     name: Classify changes
+    # Skip closed and draft PR runs after concurrency cancels any stale in-flight run.
+    if: github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)
     runs-on: ubuntu-latest
     outputs:
       docs_only: ${{ steps.diff.outputs.docs_only }}
@@ -48,6 +52,8 @@ jobs:
             exit 0
           fi
 
+          # ARM64/NEON paths are tested natively on ubuntu-24.04-arm, so macOS only
+          # triggers on Darwin, Metal, CoreML, ORT, and workspace/build changes.
           macos_all_paths=(
             .github/workflows/ .cargo/ 'rust-toolchain*'
             Cargo.toml Cargo.lock build.rs '*/Cargo.toml' '*/Cargo.lock' '*/build.rs'
@@ -62,12 +68,9 @@ jobs:
           )
           macos_classic_paths=(
             src/core/config/ src/core/inference/ 'tests/ort_*'
-            src/models/recognition/ctc_cuda.rs src/oarocr/builder_utils.rs
-            src/processors/simd.rs src/processors/formula_preprocess.rs
-            src/indra/cv.rs
             examples/ocr.rs examples/utils/device_config.rs
             oar-ocr-cli/src/{args,main,indra,ocr}.rs
-            oar-ocr-bench/src/{main,manifest,memory,pipeline,result}.rs
+            oar-ocr-bench/src/{pipeline,result}.rs
             ':(icase)*metal*' ':(exclude)oar-ocr-vl/'
           )
 
@@ -111,6 +114,9 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -149,6 +155,9 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check all feature combinations
         run: cargo check -p ${{ matrix.package }} --all-features
@@ -162,7 +171,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -172,17 +181,20 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run tests in debug mode
         run: cargo test --all
 
   test-macos:
-    name: Test (macos-15)
+    name: Test (macos-26)
     needs: [changes, preflight]
     if: needs.changes.outputs.macos_scope != 'none'
-    # Pin macos-15 to avoid macos-latest (macos-26) arm64 runner capacity timeouts;
-    # the cache key also tracks the canonical Xcode path for ort-sys (#145).
-    runs-on: macos-15
+    # Pin macos-26 and key rust-cache on the canonical Xcode path for ort-sys (#145).
+    # ARM64/NEON coverage runs on ubuntu-24.04-arm above so macOS stays focused on Darwin/Metal/CoreML.
+    runs-on: macos-26
     timeout-minutes: 30
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -200,12 +212,14 @@ jobs:
         run: |
           xcode_path=$(cd "$(xcode-select -p)" && pwd -P)
           xcode_key=$(printf '%s' "$xcode_path" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//;s/-$//')
-          echo "key=macos-15-${xcode_key}" >> "$GITHUB_OUTPUT"
+          echo "key=macos-26-${xcode_key}" >> "$GITHUB_OUTPUT"
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ steps.xcode.outputs.key }}
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run platform-specific Clippy lints
         if: needs.changes.outputs.macos_scope != 'classic'
