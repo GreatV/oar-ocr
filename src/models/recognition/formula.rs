@@ -225,11 +225,11 @@ impl FormulaModelCore {
 
     pub(crate) fn preprocess(
         &self,
-        images: Vec<RgbImage>,
+        images: &[impl std::borrow::Borrow<RgbImage> + Sync],
     ) -> Result<ndarray::Array4<f32>, OCRError> {
         match &self.preprocessor {
-            PreprocessorKind::PPFormulaNet(p) => p.preprocess_batch(&images),
-            PreprocessorKind::UniMERNet(p) => p.preprocess_batch(&images),
+            PreprocessorKind::PPFormulaNet(p) => p.preprocess_images(images),
+            PreprocessorKind::UniMERNet(p) => p.preprocess_images(images),
         }
     }
 

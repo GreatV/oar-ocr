@@ -164,10 +164,9 @@ impl FormulaRecognitionPredictor {
     pub fn predict_refs(&self, images: &[&RgbImage]) -> OcrResult<FormulaRecognitionResult> {
         super::ensure_non_empty(images, "formula recognition")?;
         let batch_len = images.len();
-        let owned: Vec<RgbImage> = images.iter().map(|&img| img.clone()).collect();
 
         let t_preprocess = Instant::now();
-        let batch_tensor = self.model.preprocess(owned).map_err(|e| {
+        let batch_tensor = self.model.preprocess(images).map_err(|e| {
             OCRError::adapter_execution_error(
                 "FormulaRecognitionPredictor",
                 format!("preprocess (batch_size={batch_len})"),

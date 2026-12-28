@@ -14,14 +14,16 @@ use rayon::prelude::*;
 /// 15-bit fixed point, truncated, with gray pixels passed through.
 pub(crate) fn rgb_to_gray(image: &RgbImage) -> GrayImage {
     let (w, h) = image.dimensions();
-    let data = image
-        .as_raw()
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|&[r, g, b]| ((r as u32 * 9797 + g as u32 * 19234 + b as u32 * 3737) >> 15) as u8)
-        .collect();
-    GrayImage::from_raw(w, h, data).expect("buffer matches dimensions")
+    let mut gray = GrayImage::new(w, h);
+    let width = (w as usize).max(1);
+    gray.par_chunks_mut(width)
+        .zip(image.as_raw().as_chunks::<3>().0.par_chunks(width))
+        .for_each(|(dst, src)| {
+            for (v, &[r, g, b]) in dst.iter_mut().zip(src) {
+                *v = ((r as u32 * 9797 + g as u32 * 19234 + b as u32 * 3737) >> 15) as u8;
+            }
+        });
+    gray
 }
 
 pub(crate) use crate::processors::raster::{Interp, resize, rotation_matrix};

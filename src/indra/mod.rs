@@ -987,8 +987,8 @@ impl Engine {
             && !vertical
             && !routes[0].1.is_empty()
         {
-            let probs =
-                recognize::classify(&hw.classifier, &crops, &(0..n).collect::<Vec<_>>(), height)?;
+            // classify scatters width-batched probabilities back to original crop indices.
+            let probs = recognize::classify(&hw.classifier, &crops, &routes[0].1, height)?;
             let (moved, printed) = routes[0]
                 .1
                 .iter()
@@ -1010,7 +1010,7 @@ impl Engine {
             let widths: Vec<usize> = sel
                 .iter()
                 .map(|&j| {
-                    if hw.is_some() {
+                    if height != self.rec_height {
                         recognize::line_width(b4(&boxes[j]), height)
                     } else {
                         crops[j].width
@@ -1019,7 +1019,8 @@ impl Engine {
                 .collect();
             for part in recognize::width_batches(&widths, REC_BATCH, 1.3, 64 * 640) {
                 let idx: Vec<usize> = part.iter().map(|&i| sel[i]).collect();
-                let tall = (window > 1 || hw.is_some()).then(|| {
+                // A taller window changes both crop bounds and resize rounding.
+                let tall = (window > 1 || height != self.rec_height).then(|| {
                     idx.par_iter()
                         .map(|&j| {
                             recognize::crop_line(gray, b4(&boxes[j]), height, window, crops[j].dark)

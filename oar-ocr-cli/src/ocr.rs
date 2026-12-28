@@ -1,8 +1,8 @@
 //! Assemble a classic OCR pipeline, loading only the selected stages.
 use crate::{
     Document, Input,
-    args::{Ocr, OcrDetector, OcrPreset, OcrRecognizer},
-    classic_device, ocria, openthai,
+    args::{Ocr, OcrDetector, OcrFormat, OcrPreset, OcrRecognizer},
+    ocria, openthai, ort_device,
 };
 use anyhow::{Context, Result, bail, ensure};
 use oar_ocr::oarocr::{DetectionTiling, OAROCR, OAROCRBuilder, OAROCRPageWithRows};
@@ -124,7 +124,7 @@ pub(crate) fn load(args: &Ocr, pipeline: Pipeline, device: &str, verbose: bool) 
         builder
     };
     builder
-        .ort_session(classic_device(device, verbose)?)
+        .ort_session(ort_device(device, verbose)?)
         .build()
         .context("could not load OCR models. Check the network or provide local weights")
 }
@@ -133,11 +133,14 @@ pub(crate) fn document(
     prediction: OAROCRPageWithRows,
     input: &Input,
     index: usize,
+    format: OcrFormat,
 ) -> Result<Document> {
     let mut page = prediction.page;
+    if format == OcrFormat::Text {
+        return Ok(Document::Text(page.text_by_rows(&prediction.row_ids)?));
+    }
     page.input_path = input.path.to_string_lossy().into_owned().into();
     page.index = index;
-    let text = page.text_by_rows(&prediction.row_ids)?;
     let mut json = serde_json::to_value(page)?;
     if let Some(regions) = json["text_regions"].as_array_mut() {
         for (region, score) in regions.iter_mut().zip(prediction.detection_scores) {
@@ -146,7 +149,7 @@ pub(crate) fn document(
             }
         }
     }
-    Ok(Document { text, json })
+    Ok(Document::Json(json))
 }
 
 #[cfg(test)]
