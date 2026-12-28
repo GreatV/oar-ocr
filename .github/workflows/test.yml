@@ -5,12 +5,14 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
   workflow_dispatch:
 
 concurrency:
-  # Give every push and manual run its own group so pending runs also survive.
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Cancel superseded PR runs (including on close) and burst pushes on the same branch;
+  # keep manual runs independent.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -18,10 +20,12 @@ env:
 jobs:
   changes:
     name: Classify changes
+    # Skip closed and draft PR runs after concurrency cancels any stale in-flight run.
+    if: github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)
     runs-on: ubuntu-latest
     outputs:
       docs_only: ${{ steps.diff.outputs.docs_only }}
-      os: ${{ steps.diff.outputs.os }}
+      macos_scope: ${{ steps.diff.outputs.macos_scope }}
     steps:
       - uses: actions/checkout@v5
         if: github.event_name == 'pull_request'
@@ -41,25 +45,57 @@ jobs:
             exit 0
           fi
 
-          macos_paths=(
-            .github/workflows/ .cargo/ 'rust-toolchain*'
-            Cargo.toml Cargo.lock build.rs '*/Cargo.toml' '*/Cargo.lock' '*/build.rs'
-            oar-ocr-vl/ ':(icase)*metal*' ':(icase)*coreml*'
-            ':(icase)*macos*' ':(icase)*darwin*' ':(icase)*apple*'
-            src/core/config/ src/core/inference/ 'tests/ort_*'
-            src/models/recognition/ctc_cuda.rs src/oarocr/builder_utils.rs
-            src/processors/simd.rs src/indra/cv.rs
-            examples/ocr.rs examples/utils/device_config.rs
-            oar-ocr-cli/src/{args,main,indra,ocr}.rs
-            oar-ocr-bench/src/{main,manifest,memory,pipeline,result}.rs
-          )
-
           # Check both sides of renames. No Rust target currently includes Markdown.
           diff=(git diff --quiet --no-renames "$BASE_SHA" HEAD -- ':(exclude)docs/' ':(exclude)*.md')
           if "${diff[@]}" .; then
             echo 'docs_only=true' >> "$GITHUB_OUTPUT"
-          elif "${diff[@]}" "${macos_paths[@]}"; then
-            echo 'os=["ubuntu-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # ARM64/NEON paths are tested natively on ubuntu-24.04-arm, so macOS only
+          # triggers on Darwin, Metal, CoreML, ORT, and workspace/build changes.
+          macos_all_paths=(
+            .github/workflows/ .cargo/ 'rust-toolchain*'
+            Cargo.toml Cargo.lock build.rs '*/Cargo.toml' '*/Cargo.lock' '*/build.rs'
+            ':(icase)*macos*' ':(icase)*darwin*' ':(icase)*apple*'
+            ':(icase)*coreml*'
+          )
+          macos_vl_paths=(
+            oar-ocr-vl/
+            ':(exclude)oar-ocr-vl/src/cuda_kernels.cu'
+            ':(exclude)oar-ocr-vl/src/runtime/cuda/'
+            ':(exclude)oar-ocr-vl/src/backbones/qwen3_5/gated_delta/cuda.rs'
+          )
+          macos_classic_paths=(
+            src/core/config/ src/core/inference/ 'tests/ort_*'
+            examples/ocr.rs examples/utils/device_config.rs
+            oar-ocr-cli/src/{args,main,indra,ocr}.rs
+            oar-ocr-bench/src/{pipeline,result}.rs
+            ':(icase)*metal*' ':(exclude)oar-ocr-vl/'
+          )
+
+          if ! "${diff[@]}" "${macos_all_paths[@]}"; then
+            echo 'macos_scope=all' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          has_vl=false
+          has_classic=false
+          if ! "${diff[@]}" "${macos_vl_paths[@]}"; then
+            has_vl=true
+          fi
+          if ! "${diff[@]}" "${macos_classic_paths[@]}"; then
+            has_classic=true
+          fi
+
+          if $has_vl && $has_classic; then
+            echo 'macos_scope=all' >> "$GITHUB_OUTPUT"
+          elif $has_vl; then
+            echo 'macos_scope=vl' >> "$GITHUB_OUTPUT"
+          elif $has_classic; then
+            echo 'macos_scope=classic' >> "$GITHUB_OUTPUT"
+          else
+            echo 'macos_scope=none' >> "$GITHUB_OUTPUT"
           fi
 
   preflight:
@@ -78,6 +114,9 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -116,19 +155,51 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check all feature combinations
         run: cargo check -p ${{ matrix.package }} --all-features
 
   test:
     name: Test (${{ matrix.os }})
-    needs: [changes, preflight]
+    needs: preflight
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      # Upstream gemm-common omits #[target_feature(enable = "fp16")] on aarch64 f16 inline asm.
+      RUSTFLAGS: ${{ matrix.os == 'ubuntu-24.04-arm' && '-C target-feature=+fp16' || '' }}
     strategy:
       fail-fast: false
       matrix:
-        # Pushes, manual runs and unclassified PRs run all platforms. Pin macOS for ort-sys (#145).
-        os: ${{ fromJSON(needs.changes.outputs.os || '["ubuntu-latest","windows-latest","macos-26"]') }}
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run tests in debug mode
+        run: cargo test --all
+
+  test-macos:
+    name: Test (macos-26)
+    needs: [changes, preflight]
+    if: needs.changes.outputs.macos_scope != 'none'
+    # Pin macos-26 and key rust-cache on the canonical Xcode path for ort-sys (#145).
+    # ARM64/NEON coverage runs on ubuntu-24.04-arm above so macOS stays focused on Darwin/Metal/CoreML.
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -136,14 +207,32 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: ${{ needs.changes.outputs.macos_scope != 'classic' && 'clippy' || '' }}
+
+      - name: Detect Xcode path for cache key
+        id: xcode
+        run: |
+          xcode_path=$(cd "$(xcode-select -p)" && pwd -P)
+          xcode_key=$(printf '%s' "$xcode_path" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//;s/-$//')
+          echo "key=macos-26-${xcode_key}" >> "$GITHUB_OUTPUT"
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ steps.xcode.outputs.key }}
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run platform-specific Clippy lints
-        if: runner.os == 'macOS'
+        if: needs.changes.outputs.macos_scope != 'classic'
         run: cargo clippy --all-targets -p oar-ocr-vl --features metal -- -D warnings
 
       - name: Run tests in debug mode
-        run: cargo test --verbose --all
+        env:
+          MACOS_SCOPE: ${{ needs.changes.outputs.macos_scope }}
+        run: |
+          case "${MACOS_SCOPE:-all}" in
+            vl) cargo test -p oar-ocr-vl ;;
+            classic) cargo test -p oar-ocr -p oar-ocr-cli -p oar-ocr-bench ;;
+            *) cargo test --all ;;
+          esac
