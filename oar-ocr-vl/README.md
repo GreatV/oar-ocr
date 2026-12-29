@@ -31,6 +31,7 @@ Each family links to its checkpoint IDs, prompts, generation options, and weight
 | [MinerU2.5 / Pro](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#mineru25) | 1.2B | Two-step layout detection and crop recognition. |
 | [MinerU-Diffusion V1](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#mineru-diffusion) | 2.5B | Block-diffusion layout and recognition, or single-pass OCR. |
 | [TeleOCR (formerly NaviDC-OCR)](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#teleocr) | 1.2B | Layout, text, OTSL tables, formulas, and code. |
+| [DT-OCR-1.0](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#dt-ocr-10) | 0.8B | Text, LaTeX formulas, OTSL tables, and PP-DocLayoutV4 page parsing. |
 | [VenusOCR 2.0](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#venusocr-20) | 1B | Layout-guided recognition with optional PTPv2. |
 | [jina-ocr-v1](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#jina-ocr-v1) | 3B (570M active) | Page Markdown with optional FastMTP. |
 | [Unlimited-OCR-2](https://github.com/GreatV/oar-ocr/blob/main/docs/vl-models.md#unlimited-ocr-2) | 3B (570M active) | Joint multi-page parsing with text and table continuation. |
@@ -85,7 +86,7 @@ println!("{}", page.to_json());
 
 ### Local checkpoints
 
-The loader takes an explicit `AnyPageParserModel` or a case-insensitive Hugging Face ID parsed into that type. Fine-tunes often share the base model's config. For native page parsers use `AnyPageParser::from_dir`. For PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, and VenusOCR, also supply a layout directory.
+The loader takes an explicit `AnyPageParserModel` or a case-insensitive Hugging Face ID parsed into that type. Fine-tunes often share the base model's config. For native page parsers use `AnyPageParser::from_dir`. For PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, DT-OCR-1.0, and VenusOCR, also supply a layout directory.
 
 ```rust
 use oar_ocr_vl::{AnyPageParser, AnyPageParserLoadOptions, AnyPageParserModel, auto_device};
@@ -150,7 +151,7 @@ cargo run --release --features cuda -p oar-ocr-vl --example <name> -- ...
 
 | Example | Task and controls |
 |---|---|
-| `doc_parser` | Pair layout with PaddleOCR-VL, GLM-OCR, TeleOCR, jina, WeVisDoc or VenusOCR using `--model-name`, `--model-dir` and `--layout-dir`. Use `--use-layout-deform` for V4 crop rectification. |
+| `doc_parser` | Pair layout with PaddleOCR-VL, GLM-OCR, TeleOCR, jina, WeVisDoc, DT-OCR-1.0 or VenusOCR using `--model-name`, `--model-dir` and `--layout-dir`. Use `--use-layout-deform` for V4 crop rectification. |
 | `paddleocr_vl` | Run a crop task such as `--task ocr` or `table`. Versions 1.5 onward also accept `spotting` and `seal`. |
 | `openocrv2` | Read pages with polygons and confidence scores. Pass `--ar` for autoregressive recognition or `--lines` for pre-cropped lines. |
 | `glmocr`, `hunyuanocr` | Pass a task instruction with `--prompt`. HunyuanOCR 1.5 accepts `--dflash-dir`. |
@@ -164,6 +165,7 @@ cargo run --release --features cuda -p oar-ocr-vl --example <name> -- ...
 | `monkeyocrv2` | Select `--task end-to-end`, `layout`, `text`, `formula` or `table`, or pass a custom `--prompt`. |
 | `hpd_parsing` | Inspect forked generation with `--verbose`. Set `--speculative-tokens`, `--max-active-branches`, `--prompt` or `--no-mtp`. |
 | `mineru`, `mineru_diffusion` | Run two-step extraction with MinerU2.5/Pro or Diffusion. Diffusion also accepts `--single-pass` for flat text. |
+| `dt_ocr` | Read crops with `--task text`, `table` or `formula`. Use `--raw` for the model response or `--layout-dir` for full pages. `--no-retry` and `--no-page-rules` disable the two correction stages independently. |
 | `teleocr`, `venusocr` | Run region tasks and inspect OTSL with `--raw`. TeleOCR accepts `--prompt`. VenusOCR supports `--ptp2` and full-page `--layout-dir`. |
 | `jina_ocr`, `unlimited_ocr` | Read pages with optional `--mtp` in jina, or pass ordered images jointly to Unlimited and inspect its block protocol with `--raw`. |
 | `nemotron_parse` | Parse pages with optional `--dflash-dir`. |

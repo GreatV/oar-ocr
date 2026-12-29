@@ -37,6 +37,38 @@ pub static TABLE_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
 pub static TAG_NEWLINES_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r">\s*\n+\s*").expect("static regex"));
 
+/// Byte ranges of Markdown fences, including an unclosed fence through end of input.
+pub(crate) fn code_fences(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    static FENCE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^ {0,3}(`{3,}|~{3,})([^\n]*)").unwrap());
+    let mut lines = FENCE.captures_iter(text);
+    std::iter::from_fn(move || {
+        let open = lines.find(|m| !m[1].starts_with('`') || !m[2].contains('`'))?;
+        let end = lines
+            .find(|m| m[1].starts_with(&open[1]) && m[2].trim().is_empty())
+            .map_or(text.len(), |m| m.get(0).unwrap().end());
+        Some(open.get(0).unwrap().start()..end)
+    })
+}
+
+/// Render the prose between Markdown fences, copying fenced examples verbatim.
+pub(crate) fn outside_code_fences(text: &str, render: impl Fn(&str) -> String) -> String {
+    if !text.contains("```") && !text.contains("~~~") {
+        return render(text);
+    }
+    let mut output = String::new();
+    let mut start = 0;
+    for fence in code_fences(text) {
+        output.push_str(&render(&text[start..fence.start]));
+        start = fence.end;
+        output.push_str(&text[fence]);
+    }
+    if start < text.len() {
+        output.push_str(&render(&text[start..]));
+    }
+    output
+}
+
 /// Markdown delimiter longer than every run of backticks in the content.
 pub(crate) fn backtick_delimiter(text: &str, minimum: usize) -> String {
     let longest = text.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);

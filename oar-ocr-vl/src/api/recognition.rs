@@ -2,6 +2,7 @@
 
 use crate::api::error::{BatchResult, Error};
 use crate::api::generation::GenerationOptions;
+use crate::pipeline::crop::CropOptions;
 use image::RgbImage;
 
 pub use super::recognition_profile::{
@@ -158,6 +159,31 @@ pub trait RecognitionBackend {
         true
     }
 
+    /// Optionally replace a plain, unrectified region crop using neighboring geometry.
+    /// Return None to use the standard crop path for the requested geometry.
+    fn crop_unrectified(
+        &self,
+        _image: &RgbImage,
+        _index: usize,
+        _elements: &[crate::LayoutElement],
+        _polygons: &[Option<crate::geometry::BoundingBox>],
+        _crop: &CropOptions,
+    ) -> Option<Result<RgbImage, Error>> {
+        None
+    }
+
+    /// Render a model-specific Markdown projection without changing the recognized blocks.
+    /// The parser supplies the effective label filters and formula number placement.
+    fn page_markdown(
+        &self,
+        _elements: &[crate::LayoutElement],
+        _size: Option<(u32, u32)>,
+        _ignored: &[String],
+        _formula_numbers: FormulaNumberComposition,
+    ) -> Option<String> {
+        None
+    }
+
     /// Supply model-native final formatting for one region. `None` uses the
     /// shared task formatter; `Some` preserves the backend's returned markup.
     fn postprocess_region_output(
@@ -277,6 +303,27 @@ impl<T: RecognitionBackend + ?Sized> RecognitionBackend for &T {
 
     fn merge_adjacent_text_regions(&self) -> bool {
         (**self).merge_adjacent_text_regions()
+    }
+
+    fn crop_unrectified(
+        &self,
+        image: &RgbImage,
+        index: usize,
+        elements: &[crate::LayoutElement],
+        polygons: &[Option<crate::geometry::BoundingBox>],
+        crop: &CropOptions,
+    ) -> Option<Result<RgbImage, Error>> {
+        (**self).crop_unrectified(image, index, elements, polygons, crop)
+    }
+
+    fn page_markdown(
+        &self,
+        elements: &[crate::LayoutElement],
+        size: Option<(u32, u32)>,
+        ignored: &[String],
+        formula_numbers: FormulaNumberComposition,
+    ) -> Option<String> {
+        (**self).page_markdown(elements, size, ignored, formula_numbers)
     }
 
     fn postprocess_region_output(

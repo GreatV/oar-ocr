@@ -248,6 +248,17 @@ cargo run --release -p oar-ocr-vl --example openocrv2 -- --model-dir OpenOCRv2 -
 - Formerly NaviDC-OCR, this Qwen2.5-VL model supports text, tables, formulas, code and layout. `TeleOcrTask` uses model-card prompts and a repetition penalty of 1.05. Direct layout tasks resize to 1036×1036. Use `convert_otsl_to_html` on raw table output and `TeleOcrTask::postprocess` for formulas.
 - The crop adapter uses newline-prefixed pipeline prompts, including seals and scientific figures, and converts chart OTSL to HTML. `AnyPageParser` uses PP-DocLayout. Upstream runs TeleOCR's own layout pass and a seven-step LaTeX repair chain. This parser uses the model-card unwrap/rewrap helper.
 
+## DT-OCR-1.0
+
+[inclusionAI/DT-OCR-1.0](https://huggingface.co/inclusionAI/DT-OCR-1.0) · [DT-OCR pipeline](https://github.com/ant-research/DT-OCR) · Apache-2.0
+
+- `DtOcr` runs a 0.8B Qwen3.5 checkpoint. Each user turn places the task instruction before the image with thinking disabled. Crops larger than 2,048 pixels on either side are scaled down with Lanczos before the fast Qwen image processor.
+- `DtOcrTask` selects `Text`, `Table` or `Formula`. `generate` returns the selected raw response. `recognize_element` renders a crop as Markdown with HTML tables and LaTeX math. OTSL cell content is preserved verbatim. Sanitize model-generated HTML before showing it in a browser.
+- Decoding is greedy with a 16,384-token budget per attempt. A malformed formula gets a stricter prompt. Otherwise a truncated or repetitive response gets a presence penalty of 1.5. Only one retry is allowed. An empty, truncated, repetitive or malformed retry leaves the original response in place.
+- `AnyPageParserModel::DtOcr` loads the four inference files from the pinned Hugging Face release. Page parsing uses PP-DocLayoutV4 by default with a 0.25 score threshold, 0.15 for text and display formulas, and 0.45 for images. Charts and images stay in the layout without OCR. Seals, margins and equation numbers use the text prompt.
+- Page correction is enabled. On unrectified pages, tables use a rectangular RGB crop with up to four additional pixels on the right and five below, capped at half the distance to neighboring recognized blocks. Formula splitting looks for separated ink rows inside the predicted quadrilateral. Curved baselines and tightly spaced rows that require suppressed detector candidates may remain grouped.
+- Markdown assembly attaches adjacent equation numbers, repairs unambiguous LaTeX, joins hyphenated words using word shape, aligns bullets and unwraps single-cell text boxes. `DtOcrParseOptions::with_page_rules(false)` skips the final pass over the assembled Markdown. See [usage](usage.md#dt-ocr-10) for the crop and page APIs.
+
 ## VenusOCR 2.0
 
 [flow3rdown/VenusOCR](https://huggingface.co/flow3rdown/VenusOCR)
@@ -291,7 +302,7 @@ cargo run --release -p oar-ocr-vl --example openocrv2 -- --model-dir OpenOCRv2 -
 
 ## DocParser
 
-Pair any `LayoutSource` with a `RecognitionBackend` for ordered crop recognition (see the [composition example](../oar-ocr-vl/README.md#document-parsing-pipeline)). PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, and VenusOCR use this path in the unified loader. jina-ocr-v1, MonkeyOCRv2, OvisOCR2/3, WeVisDoc, Xiaomi-OCR-0, HunyuanOCR, and both MinerU families also accept externally detected crops and offer native page parsers. HPD-Parsing and Youtu use their native page protocols.
+Pair any `LayoutSource` with a `RecognitionBackend` for ordered crop recognition (see the [composition example](../oar-ocr-vl/README.md#document-parsing-pipeline)). PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, DT-OCR-1.0, and VenusOCR use this path in the unified loader. jina-ocr-v1, MonkeyOCRv2, OvisOCR2/3, WeVisDoc, Xiaomi-OCR-0, HunyuanOCR, and both MinerU families also accept externally detected crops and offer native page parsers. HPD-Parsing and Youtu use their native page protocols.
 
 Settings apply in order from the backend's `DocParserProfile` through an explicit `DocParserConfig` to `DocParserOptions`. Per-call options override parser options. Use `with_options` on either parser and `LayoutPageParserOptions::with_doc_parser_options` for individual overrides. `StructureResult::to_markdown` uses the shared renderer. `DocParser::render_markdown` and the cached page Markdown use the selected profile.
 
@@ -300,9 +311,10 @@ Settings apply in order from the backend's `DocParserProfile` through an explici
 | PaddleOCR-VL | 4096 | Recognize margins and hide them in Markdown, center captions and tables, optionally attach a following formula number through `FormulaNumberComposition::FollowingStarTag` |
 | GLM-OCR | 8192 | Separate crops, SDK label map and thousandth-grid bounds, adjacent formula numbers with `\tag`, plain tables and fixed section headings |
 | MiniCPM-OCR | SDK label budgets, up to 8192 | Text/vertical-text crop merging, repaired math, italic figure captions and separate formula-number paragraphs |
+| DT-OCR-1.0 | 16384 | Separate crops, HTML tables, adjacent formula numbers with `\tag` and optional page rules |
 | OXR | 8192 | Separate crops, retained body footnotes as Markdown definitions, native code and chemistry formatting |
 | MonkeyOCRv2 | 5000 | Separate crops, per-line titles, retained region errors and its formula/table dialects |
 
-Custom backends use the default profile. Empty layouts return empty pages for PaddleOCR-VL, GLM-OCR, MiniCPM-OCR and MonkeyOCRv2. OXR retains full-page OCR fallback. `RenderStyle` carries title, caption, table, prose, footnote and image-template parameters. GLM hyphen joins use the SDK's dependency-free word-shape rule, and its resized crops use lossless RGB transport.
+Custom backends use the default profile. Empty layouts return empty pages for PaddleOCR-VL, GLM-OCR, DT-OCR-1.0, MiniCPM-OCR and MonkeyOCRv2. OXR retains full-page OCR fallback. `RenderStyle` carries title, caption, table, prose, footnote and image-template parameters. GLM hyphen joins use the SDK's dependency-free word-shape rule, and its resized crops use lossless RGB transport.
 
 `PagePreprocessor` transforms a page once before layout. Supply it with `DocParser::with_page_preprocessor` or an owned `Arc` through `LayoutPageParser::with_page_preprocessor`. Region coordinates follow the prepared canvas. Images remain structured regions, and callers supply their Markdown asset references. PaddleOCR-VL follows the official pipeline for figures inside tables. It paints `[F#]` tokens over them in the table crop and replaces the tokens in the reply with `<img src="image_{index}.png" alt="Image" />`, where `index` is the one-based region index. The figure regions stay in the structured output, and Markdown shows them only inside the table.

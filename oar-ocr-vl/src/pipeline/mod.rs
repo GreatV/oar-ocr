@@ -3,6 +3,7 @@
 pub mod crop;
 pub mod doc_parser;
 mod figure_text;
+mod formula_split;
 pub mod geometry;
 pub mod layout;
 mod layout_options;

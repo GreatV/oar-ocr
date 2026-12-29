@@ -69,6 +69,12 @@ impl ContainmentRule {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct LayoutPostprocessOptions {
+    /// Split separable display formula rows inside PP-DocLayoutV4 quadrilaterals.
+    pub split_formula: bool,
+    /// Override detector confidence thresholds by native label, before suppression.
+    pub score_thresholds: std::collections::BTreeMap<String, f32>,
+    /// Override the confidence threshold for labels without an explicit entry.
+    pub score_threshold: Option<f32>,
     /// Same-class suppression threshold; None keeps every candidate.
     pub nms_same_class: Option<f64>,
     /// Cross-class suppression threshold; None keeps every candidate.
@@ -113,6 +119,9 @@ pub struct LayoutPostprocessOptions {
 impl Default for LayoutPostprocessOptions {
     fn default() -> Self {
         Self {
+            split_formula: false,
+            score_thresholds: Default::default(),
+            score_threshold: None,
             nms_same_class: None,
             nms_cross_class: None,
             landscape_image_ratio: None,
@@ -166,6 +175,31 @@ impl LayoutPostprocessOptions {
             single_precision_overlap: false,
             ..Default::default()
         }
+    }
+
+    /// Split separated display formula rows after document overlap filtering.
+    pub fn with_split_formula(mut self, enabled: bool) -> Self {
+        self.split_formula = enabled;
+        self
+    }
+
+    /// Set a base confidence threshold and per-label overrides for PP-DocLayout.
+    pub fn with_score_thresholds(
+        mut self,
+        base: f32,
+        overrides: impl IntoIterator<Item = (String, f32)>,
+    ) -> Self {
+        self.score_threshold = Some(base);
+        self.score_thresholds = overrides.into_iter().collect();
+        self
+    }
+
+    pub(crate) fn threshold(&self, label: &str, fallback: f32) -> f32 {
+        self.score_thresholds
+            .get(label)
+            .copied()
+            .or(self.score_threshold)
+            .unwrap_or(fallback)
     }
 
     /// Set output clipping and integer coordinates.

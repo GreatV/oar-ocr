@@ -121,7 +121,13 @@ pub(crate) fn to_markdown_with_style(
     style: &RenderStyle,
 ) -> String {
     let mut markdown = String::new();
-    let elements = assembly::prepare_text(elements, style.merge_hyphenated_text, None);
+    let elements = assembly::prepare_text(
+        elements,
+        style
+            .merge_hyphenated_text
+            .then_some(assembly::HyphenTarget::NextText),
+        None,
+    );
     let mut footnote = 0;
     for (index, element) in elements.iter().enumerate() {
         let label = element.label.as_deref().unwrap_or("");

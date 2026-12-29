@@ -18,6 +18,7 @@ pub(crate) enum CellMarkup {
     EscapeText,
     EscapeAll,
     PreserveMarkup,
+    Verbatim,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -25,6 +26,8 @@ pub(crate) enum SpanSearch {
     #[default]
     Contiguous,
     NearestAnchor,
+    /// Recompute spans from final cell ownership when later origins overlap earlier spans.
+    Ownership,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -256,7 +259,7 @@ pub(crate) fn convert_otsl_to_html_with_options(input: &str, options: &OtslOptio
                 rowspan: 1,
                 colspan: 1,
             };
-            if options.span_search == SpanSearch::Contiguous {
+            if options.span_search != SpanSearch::NearestAnchor {
                 let next = row.get(c + if legacy_empty { 2 } else { 1 });
                 if next.is_some_and(|t| matches!(t.kind, Kind::Left | Kind::Cross)) {
                     cell.colspan += row[c + 1..]
@@ -287,6 +290,23 @@ pub(crate) fn convert_otsl_to_html_with_options(input: &str, options: &OtslOptio
     if cells.is_empty() && options.no_tokens == NoTokens::Empty {
         return String::new();
     }
+    if options.span_search == SpanSearch::Ownership {
+        // DT-OCR measures the largest intact rectangle, then emits empty
+        // placeholders for any orphan continuations outside it.
+        for (index, cell) in cells.iter_mut().enumerate() {
+            cell.colspan = owners[cell.row][cell.col..]
+                .iter()
+                .take_while(|&&id| id == Some(index))
+                .count();
+            cell.rowspan = owners[cell.row..]
+                .iter()
+                .take_while(|row| {
+                    row.get(cell.col..cell.col + cell.colspan)
+                        .is_some_and(|slice| slice.iter().all(|&id| id == Some(index)))
+                })
+                .count();
+        }
+    }
     let mut html = String::from("<table>");
     for (r, row) in owners.iter().enumerate() {
         html.push_str("<tr>");
@@ -299,6 +319,11 @@ pub(crate) fn convert_otsl_to_html_with_options(input: &str, options: &OtslOptio
             };
             let cell = &cells[*index];
             if cell.row != r || cell.col != c {
+                if options.span_search == SpanSearch::Ownership
+                    && (r >= cell.row + cell.rowspan || c >= cell.col + cell.colspan)
+                {
+                    html.push_str("<td></td>");
+                }
                 continue;
             }
             html.push_str("<td");
@@ -342,6 +367,9 @@ fn padded_width(rows: &[Vec<Token<'_>>], padding: RowPadding, has_newline: bool)
 }
 
 fn cell_html(text: &str, options: &OtslOptions) -> String {
+    if options.cell_markup == CellMarkup::Verbatim {
+        return text.to_owned();
+    }
     let escape = |text: &str| {
         let mut out = html_escape::encode_text(text).into_owned();
         if options.cell_markup != CellMarkup::EscapeText {

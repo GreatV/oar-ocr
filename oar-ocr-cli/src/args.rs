@@ -287,6 +287,12 @@ pub(crate) struct Parse {
     /// KV cache storage for supported single-sequence CUDA or Metal decoders
     #[arg(long, default_value = "none", value_name = "none|q8")]
     pub(crate) kv_cache_quantization: oar_ocr_vl::KvCacheQuantization,
+    /// Disable DT-OCR formula and repetition retries
+    #[arg(long)]
+    pub(crate) no_retry: bool,
+    /// Skip DT-OCR final Markdown page rules
+    #[arg(long)]
+    pub(crate) no_page_rules: bool,
     /// Maximum generated tokens per page or region
     #[arg(long, value_parser = positive)]
     pub(crate) max_tokens: Option<usize>,
@@ -294,7 +300,7 @@ pub(crate) struct Parse {
     #[arg(long, value_parser = positive)]
     pub(crate) region_batch_size: Option<usize>,
     /// Print supported model IDs without loading models
-    #[arg(long, conflicts_with_all = ["model", "recognizer", "images", "model_dir", "layout_dir", "source", "max_tokens", "region_batch_size", "quantization", "kv_cache_quantization", "dtype"])]
+    #[arg(long, conflicts_with_all = ["model", "recognizer", "images", "model_dir", "layout_dir", "source", "no_retry", "no_page_rules", "max_tokens", "region_batch_size", "quantization", "kv_cache_quantization", "dtype"])]
     pub(crate) list_models: bool,
     #[arg(long, value_enum, default_value = "markdown")]
     pub(crate) format: PageFormat,
@@ -595,6 +601,27 @@ mod tests {
         };
         assert!(args.list_models && args.images.is_empty() && args.model.is_none());
         assert_eq!(cli.common.device, "auto");
+    }
+
+    #[test]
+    fn dt_ocr_accepts_layout_and_correction_switches() {
+        let cli = Cli::try_parse_from([
+            "oar",
+            "parse",
+            "--model",
+            "inclusionAI/DT-OCR-1.0",
+            "--layout-dir",
+            "layout",
+            "--no-retry",
+            "--no-page-rules",
+            "page.png",
+        ])
+        .unwrap();
+        let Command::Parse(args) = cli.command else {
+            panic!("expected parse");
+        };
+        assert_eq!(args.model, Some(AnyPageParserModel::DtOcr));
+        assert!(args.no_retry && args.no_page_rules);
     }
 
     #[test]

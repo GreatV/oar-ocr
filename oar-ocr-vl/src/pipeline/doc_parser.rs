@@ -305,6 +305,14 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
 
     /// Render recognized regions with this parser's document settings.
     pub fn render_markdown(&self, result: &StructureResult) -> String {
+        self.render_with_size(result, None)
+    }
+
+    pub(crate) fn render_with_size(
+        &self,
+        result: &StructureResult,
+        size: Option<(u32, u32)>,
+    ) -> String {
         let mut ignored = self.config.markdown_ignore_labels.clone();
         if self.options.markdown_ignore_labels.is_none()
             && (self.options.auxiliary_labels.is_some() || self.config_override.is_none())
@@ -318,6 +326,14 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
                     _ => {}
                 }
             }
+        }
+        if let Some(markdown) = self.backend.page_markdown(
+            &result.layout_elements,
+            size,
+            &ignored,
+            self.profile.formula_numbers,
+        ) {
+            return markdown;
         }
         let mut projected = std::borrow::Cow::Borrowed(result.layout_elements.as_slice());
         if self.profile.table_figure_tokens {
@@ -461,6 +477,14 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
             &mut prediction,
             self.profile.layout.as_ref().unwrap_or(&Default::default()),
         );
+        if self
+            .profile
+            .layout
+            .as_ref()
+            .is_some_and(|options| options.split_formula)
+        {
+            super::formula_split::split_formulas(&image, &mut prediction);
+        }
         let detected = prediction.detections.elements;
         let mut polygons = Vec::with_capacity(detected.len());
         let mut crop_polygons = prediction.polygons.into_iter();
@@ -651,21 +675,35 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
                 } else {
                     bbox
                 };
-                self.crop_region(
-                    correction.as_ref(),
-                    &image,
-                    bbox,
-                    polygons[index].as_ref(),
-                    table_figures.as_ref().map(|figures| (figures, index)),
-                )
-                .inspect_err(|error| {
-                    diagnostics.push(ParseDiagnostic {
-                        block_index: Some(index),
-                        stage: "crop".into(),
-                        message: error.to_string(),
+                let custom = if correction.is_none() && self.config.crop_pad_ratio == 0. {
+                    self.backend.crop_unrectified(
+                        &image,
+                        index,
+                        &sorted_elements,
+                        &polygons,
+                        &self.profile.crop,
+                    )
+                } else {
+                    None
+                };
+                custom
+                    .unwrap_or_else(|| {
+                        self.crop_region(
+                            correction.as_ref(),
+                            &image,
+                            bbox,
+                            polygons[index].as_ref(),
+                            table_figures.as_ref().map(|figures| (figures, index)),
+                        )
                     })
-                })
-                .ok()
+                    .inspect_err(|error| {
+                        diagnostics.push(ParseDiagnostic {
+                            block_index: Some(index),
+                            stage: "crop".into(),
+                            message: error.to_string(),
+                        })
+                    })
+                    .ok()
             };
             let cropped = if let Some(group) = group_by_first.get(&idx) {
                 let mut first_crop_pos = None;
@@ -838,7 +876,10 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
             );
             let projected = crate::render::markdown::assembly::prepare_text(
                 &formulas,
-                self.profile.render_style.merge_hyphenated_text,
+                self.profile
+                    .render_style
+                    .merge_hyphenated_text
+                    .then_some(crate::render::markdown::assembly::HyphenTarget::NextText),
                 Some(crate::render::markdown::assembly::BulletAlignment {
                     page_width: page_w,
                     grid: self.profile.crop.coordinate_grid.unwrap_or(1000),
@@ -886,8 +927,8 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
         layout: &L,
         image: RgbImage,
     ) -> Result<String, Error> {
-        let result = self.parse(layout, image)?;
-        Ok(self.render_markdown(&result))
+        let result = self.parse_with_path_image(layout, "<memory>".into(), 0, Cow::Owned(image))?;
+        Ok(self.render_with_size(&result.structure, Some((result.width, result.height))))
     }
 
     fn recognize_full_image(

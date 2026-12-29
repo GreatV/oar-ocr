@@ -19,9 +19,9 @@ use crate::runtime::image::torchvision_normalization;
 use crate::runtime::layers::LinearLayer;
 #[cfg(test)]
 pub(crate) use crate::runtime::sampling::select_greedy_token;
-use crate::runtime::sampling::{greedy_from_hidden, greedy_from_logits};
+use crate::runtime::sampling::{RepetitionHistory, greedy_from_hidden, greedy_from_logits};
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::Linear;
+use candle_nn::{Linear, Module};
 use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -56,6 +56,12 @@ impl CheckpointConfig for Qwen35VlConfig {
     fn eos(&self) -> Option<u32> {
         self.eos_token_id
     }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RequestOptions {
+    pub text_first: bool,
+    pub presence_penalty: f32,
 }
 
 /// A loaded `Qwen3_5ForConditionalGeneration` checkpoint.
@@ -209,6 +215,25 @@ impl<C: CheckpointConfig> Qwen35Vlm<C> {
         system: Option<&str>,
         instruction: &str,
         max_new_tokens: usize,
+        step_top: Option<&mut Vec<[(u32, f32); 3]>>,
+    ) -> Result<Vec<u32>, Error> {
+        self.generate_with_options(
+            images,
+            system,
+            instruction,
+            max_new_tokens,
+            RequestOptions::default(),
+            step_top,
+        )
+    }
+
+    pub(crate) fn generate_with_options(
+        &self,
+        images: &[RgbImage],
+        system: Option<&str>,
+        instruction: &str,
+        max_new_tokens: usize,
+        options: RequestOptions,
         mut step_top: Option<&mut Vec<[(u32, f32); 3]>>,
     ) -> Result<Vec<u32>, Error> {
         if images.is_empty() {
@@ -244,7 +269,8 @@ impl<C: CheckpointConfig> Qwen35Vlm<C> {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let prompt = build_prompt::<C>(
+        let prompt = frame_prompt::<C>(
+            options.text_first,
             system,
             instruction,
             image_inputs.iter().map(|input| input.num_image_tokens),
@@ -310,6 +336,8 @@ impl<C: CheckpointConfig> Qwen35Vlm<C> {
         // token never pays for it. A no-op off CUDA or when ineligible.
         self.text.prepare_decode_graph(prompt_len, max_new_tokens)?;
 
+        let mut history = (options.presence_penalty != 0.)
+            .then(|| RepetitionHistory::new(self.cfg.text().vocab_size));
         for step in 0..max_new_tokens {
             if self.stop_token_ids.contains(&token) {
                 break;
@@ -329,23 +357,31 @@ impl<C: CheckpointConfig> Qwen35Vlm<C> {
             let token_embed = self.text.embed(&token_ids)?;
             let position = prompt_len as i64 + step as i64 + rope_delta;
             let position_ids = text_position_ids(position, 1, self.model_name, &self.device)?;
-            token = match self
-                .text
-                .decode_step_graph(&token_embed, &position_ids, &self.lm_head)?
-            {
-                Some(logits) => {
-                    greedy_from_logits(&logits, step_top.as_deref_mut(), self.model_name)?
-                }
-                None => {
-                    let hidden = self.text.forward(&token_embed, &position_ids)?;
-                    greedy_from_hidden(
+            let graph_logits =
+                self.text
+                    .decode_step_graph(&token_embed, &position_ids, &self.lm_head)?;
+            let logits = if let Some(logits) = graph_logits {
+                logits
+            } else {
+                let hidden = self.text.forward(&token_embed, &position_ids)?;
+                if history.is_none() {
+                    token = greedy_from_hidden(
                         &self.lm_head,
                         &hidden,
                         step_top.as_deref_mut(),
                         self.model_name,
-                    )?
+                    )?;
+                    continue;
                 }
+                self.lm_head.forward(&hidden)?.flatten_all()?
             };
+            let logits = if let Some(history) = &mut history {
+                history.insert(token);
+                penalize_presence(&logits, history, options.presence_penalty)?
+            } else {
+                logits
+            };
+            token = greedy_from_logits(&logits, step_top.as_deref_mut(), self.model_name)?;
         }
         Ok(generated)
     }
@@ -484,10 +520,34 @@ pub(crate) fn validate_generation_length(
     Ok(())
 }
 
-/// Frame a request the way the official chat template does with thinking
-/// off: the system message when there is one, an image span per page, the instruction
-/// text, and the empty think block before the assistant turn.
+// Subtract once per distinct generated token, excluding the user prompt.
+// Keep the vocabulary-sized logit row on device, including during graph replay.
+fn penalize_presence(
+    logits: &Tensor,
+    history: &RepetitionHistory,
+    penalty: f32,
+) -> candle_core::Result<Tensor> {
+    let logits = logits.flatten_all()?.to_dtype(DType::F32)?;
+    if history.is_empty() {
+        return Ok(logits);
+    }
+    let ids = Tensor::new(history.ids(), logits.device())?;
+    let offsets = Tensor::full(-penalty, history.ids().len(), logits.device())?;
+    logits.scatter_add(&ids, &offsets, 0)
+}
+
+#[cfg(test)]
 pub(crate) fn build_prompt<C: CheckpointConfig>(
+    system: Option<&str>,
+    instruction: &str,
+    image_counts: impl IntoIterator<Item = usize>,
+) -> String {
+    frame_prompt::<C>(false, system, instruction, image_counts)
+}
+
+/// Render the no-thinking template in the user turn's content order.
+fn frame_prompt<C: CheckpointConfig>(
+    text_first: bool,
     system: Option<&str>,
     instruction: &str,
     image_counts: impl IntoIterator<Item = usize>,
@@ -499,6 +559,10 @@ pub(crate) fn build_prompt<C: CheckpointConfig>(
         prompt.push_str("<|im_end|>\n");
     }
     prompt.push_str("<|im_start|>user\n");
+    let instruction = C::instruction(instruction);
+    if text_first {
+        prompt.push_str(instruction);
+    }
     for count in image_counts {
         prompt.push_str("<|vision_start|>");
         for _ in 0..count {
@@ -506,7 +570,9 @@ pub(crate) fn build_prompt<C: CheckpointConfig>(
         }
         prompt.push_str("<|vision_end|>");
     }
-    prompt.push_str(C::instruction(instruction));
+    if !text_first {
+        prompt.push_str(instruction);
+    }
     prompt.push_str("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
     prompt
 }
@@ -639,6 +705,35 @@ mod tests {
         assert_eq!(
             build_prompt::<Qwen35VlConfig>(Some("  Transcribe the page.\n"), "", [1]),
             "<|im_start|>system\nTranscribe the page.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
+    }
+
+    #[test]
+    fn text_first_matches_dt_ocr_without_a_separator() {
+        assert_eq!(
+            frame_prompt::<Qwen35VlConfig>(true, None, "Extract the text in the image.", [1]),
+            "<|im_start|>user\nExtract the text in the image.<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
+    }
+
+    #[test]
+    fn empty_presence_history_returns_flat_f32_logits() {
+        let logits = Tensor::new(&[[1f64, -2., 0.5]], &Device::Cpu).unwrap();
+        let output = penalize_presence(&logits, &RepetitionHistory::new(3), 1.5).unwrap();
+        assert_eq!(output.dtype(), DType::F32);
+        assert_eq!(output.to_vec1::<f32>().unwrap(), [1., -2., 0.5]);
+    }
+
+    #[test]
+    fn presence_is_additive_and_only_counts_each_token_once() {
+        let row = Tensor::new(&[1f32, 2., -1.], &Device::Cpu).unwrap();
+        let history = RepetitionHistory::from_tokens(3, &[1, 1, 2]);
+        assert_eq!(
+            penalize_presence(&row, &history, 1.5)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap(),
+            [1., 0.5, -2.5]
         );
     }
 

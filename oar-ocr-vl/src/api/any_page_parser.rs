@@ -7,6 +7,7 @@ use crate::api::page_parser::PageParser;
 use crate::api::recognition::{DocParserOptions, RecognitionBackend};
 use crate::chandra_ocr::{ChandraOcr2, ChandraOcr2ParseOptions};
 use crate::document::page::PageDocument;
+use crate::dt_ocr::DtOcr;
 use crate::glmocr::GlmOcr;
 use crate::hpd_parsing::{HpdGenerationConfig, HpdParsing};
 use crate::hunyuanocr::{HunyuanOcr, HunyuanOcrParseOptions};
@@ -152,6 +153,8 @@ pub enum AnyPageParserModel {
     YoutuParsingOmni,
     /// llamaindex/OCRia-1. Weights and system prompt are subject to the OCRia-1 Model and Code License.
     Ocria,
+    /// inclusionAI/DT-OCR-1.0.
+    DtOcr,
     /// flow3rdown/VenusOCR (VenusOCR 2.0).
     VenusOcr,
     /// iapp/OpenThai2.2-OCR-Markdown-20261127, with the OpenThai package's Markdown conventions.
@@ -253,6 +256,8 @@ model_specs! {
     GlmOcr => "zai-org/GLM-OCR", layout = true, mirror = Some("ZhipuAI/GLM-OCR");
     TeleOcr => "XingChen-AGI/TeleOCR", layout = true;
     YoutuParsingOmni => "tencent/Youtu-Parsing-Omni", mirror = Some("tencent-community/Youtu-Parsing-Omni");
+    DtOcr => "inclusionAI/DT-OCR-1.0", layout = true, huggingface_only = true,
+        pinned = Some(("5013ff115d34528a2b99fe664cc7c03041f9bb15", crate::api::download::QWEN35_FILES));
     VenusOcr => "flow3rdown/VenusOCR", layout = true,
         pinned = Some(("bbbb04c4ef100513f3663a9553baf5045ee3a607", crate::venusocr::INFERENCE_FILES));
     LightOnOcr3_0_8B => LightOnOcr3Variant::V0_8B.repo_id(),
@@ -330,7 +335,7 @@ impl FromStr for AnyPageParserModel {
 
 /// Directory-loading options for [`AnyPageParser::from_dir_with_options`].
 ///
-/// PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR and VenusOCR require a
+/// PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, DT-OCR-1.0 and VenusOCR require a
 /// PP-DocLayout checkpoint in `layout_dir`. The checkpoint's `model_type`
 /// selects the V2, V3 or V4 detector. Other models ignore `layout_dir`.
 #[derive(Debug, Clone, Default)]
@@ -348,6 +353,8 @@ pub struct AnyPageParserLoadOptions {
     pub glm: crate::GlmOcrLoadOptions,
     /// Jina OCR load options.
     pub jina: crate::jina_ocr::JinaOcrLoadOptions,
+    /// DT-OCR region and page settings.
+    pub dt_ocr: crate::DtOcrParseOptions,
     /// OpenOCRv2 checkpoint selection.
     pub openocrv2: crate::OpenOcrV2LoadOptions,
     /// Compute dtype policy forwarded to model loading.
@@ -378,6 +385,7 @@ impl AnyPageParserLoadOptions {
             granite_docling: _,
             glm: _,
             jina: _,
+            dt_ocr: _,
             openocrv2: _,
         } = self;
         crate::RuntimeConfig::new(device)
@@ -398,6 +406,12 @@ impl AnyPageParserLoadOptions {
     /// Set the GLM-OCR load options.
     pub fn with_glm_options(mut self, options: crate::GlmOcrLoadOptions) -> Self {
         self.glm = options;
+        self
+    }
+
+    /// Set the DT-OCR region and page defaults.
+    pub fn with_dt_ocr_options(mut self, options: crate::DtOcrParseOptions) -> Self {
+        self.dt_ocr = options;
         self
     }
 
@@ -500,6 +514,8 @@ pub enum AnyPageParser {
     TeleOcr(Box<LayoutPageParser<PpDocLayoutSource, TeleOcr>>),
     /// Youtu-Parsing-Omni model-native JSON page parsing.
     YoutuParsingOmni(Box<YoutuParsingOmni>),
+    /// DT-OCR-1.0 with external layout detection.
+    DtOcr(Box<LayoutPageParser<PpDocLayoutSource, DtOcr>>),
     VenusOcr(Box<LayoutPageParser<PpDocLayoutSource, VenusOcr>>),
     /// LightOnOCR-3 end-to-end page transcription.
     LightOnOcr3(Box<LightOnOcr3>),
@@ -575,7 +591,7 @@ parser_dispatch! {
         XiaomiOcr => xiaomi_options, YoutuParsingOmni => youtu_options, LightOnOcr3 => lighton_ocr_options,
         InfinityParser2 => infinity_parser2_options, TyphoonOcr2 => typhoon_ocr2_options,
         ChandraOcr2 => chandra_ocr2_options, GraniteDocling => granite_options;
-    layout: MiniCpmOcr, Oxr, PaddleOcrVl, GlmOcr, TeleOcr, VenusOcr
+    layout: MiniCpmOcr, Oxr, PaddleOcrVl, GlmOcr, TeleOcr, DtOcr, VenusOcr
 }
 
 impl AnyPageParser {
@@ -586,7 +602,7 @@ impl AnyPageParser {
     /// checkpoint configs match their public base models, so the directory
     /// cannot be identified reliably on its own. The parser loads through its own
     /// `from_dir` with its own defaults. Layout-composed models (PaddleOCR-VL,
-    /// GLM-OCR, TeleOCR, MiniCPM-OCR, OXR and VenusOCR) additionally need a PP-DocLayout directory, which
+    /// GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, DT-OCR-1.0 and VenusOCR) additionally need a PP-DocLayout directory, which
     /// [`from_dir_with_options`](Self::from_dir_with_options) accepts.
     pub fn from_dir(
         model: AnyPageParserModel,
@@ -710,6 +726,11 @@ impl AnyPageParser {
                 TeleOcr::from_dir_with_runtime(model_dir, runtime)?,
             )
             .into(),
+            Id::DtOcr => LayoutPageParser::new(
+                load_layout()?,
+                DtOcr::from_dir_with_runtime(model_dir, runtime)?.with_options(options.dt_ocr),
+            )
+            .into(),
             Id::VenusOcr => LayoutPageParser::new(
                 load_layout()?,
                 VenusOcr::from_dir_with_runtime(model_dir, runtime)?,
@@ -749,8 +770,8 @@ impl AnyPageParser {
     /// against the hashes the source API publishes, and the snapshot is
     /// published only once complete. The layout checkpoint uses its source's
     /// default revision.
-    /// OpenThai Markdown, Nemotron Parse, OCRia-1, OpenOCRv2, VenusOCR, LightOnOCR-3, Infinity-Parser2-Flash, Typhoon OCR V2 and Chandra OCR 2 default to pinned Hugging Face releases. Other models default to ModelScope. The
-    /// layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, VenusOCR) also download
+    /// OpenThai Markdown, Nemotron Parse, OCRia-1, OpenOCRv2, DT-OCR-1.0, VenusOCR, LightOnOCR-3, Infinity-Parser2-Flash, Typhoon OCR V2 and Chandra OCR 2 default to pinned Hugging Face releases. Other models default to ModelScope. The
+    /// layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, DT-OCR-1.0, VenusOCR) also download
     /// PP-DocLayoutV4 ([`crate::DEFAULT_LAYOUT_REPO`]) unless the options name another layout repo or point at a local layout directory. Loading then goes
     /// through [`from_dir`](Self::from_dir) with each model's own defaults.
     ///
@@ -929,6 +950,7 @@ mod tests {
             AnyPageParserModel::TeleOcr,
             AnyPageParserModel::MiniCpmOcr,
             AnyPageParserModel::Oxr,
+            AnyPageParserModel::DtOcr,
             AnyPageParserModel::VenusOcr,
         ] {
             let missing = AnyPageParser::from_dir(model, dir.path(), Device::Cpu)
@@ -953,6 +975,13 @@ mod tests {
 
     #[test]
     fn model_ids_round_trip_and_unknown_ids_list_the_valid_ones() {
+        assert_eq!(
+            "inclusionai/dt-ocr-1.0"
+                .parse::<AnyPageParserModel>()
+                .unwrap(),
+            AnyPageParserModel::DtOcr
+        );
+        assert_eq!(AnyPageParserModel::DtOcr.as_str(), "inclusionAI/DT-OCR-1.0");
         for model in MODELS {
             let id = model.as_str();
             assert_eq!(model.to_string(), id);

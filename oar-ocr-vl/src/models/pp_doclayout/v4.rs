@@ -591,10 +591,15 @@ impl PpDocLayoutV4 {
             order.truncate(num_queries);
         }
         order.sort_unstable_by(by_score);
-        let threshold = self.score_threshold;
-        order.retain(|&flat| match options.score_comparison {
-            ScoreComparison::Inclusive => scores[flat] >= threshold,
-            ScoreComparison::Strict => scores[flat] > threshold,
+        let thresholds: Vec<_> = (0..num_labels)
+            .map(|id| options.threshold(self.config.label(id), self.score_threshold))
+            .collect();
+        order.retain(|&flat| {
+            let threshold = thresholds[flat % num_labels];
+            match options.score_comparison {
+                ScoreComparison::Inclusive => scores[flat] >= threshold,
+                ScoreComparison::Strict => scores[flat] > threshold,
+            }
         });
 
         let (width, height) = (

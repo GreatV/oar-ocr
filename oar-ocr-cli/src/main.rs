@@ -518,6 +518,13 @@ fn load_parser(
         args.recognizer.is_none() || model == AnyPageParserModel::OpenOcrV2,
         "--recognizer requires --model Yesianrohn/OpenOCRv2"
     );
+    ensure!(
+        !(args.no_retry || args.no_page_rules) || model == AnyPageParserModel::DtOcr,
+        "--no-retry and --no-page-rules require --model inclusionAI/DT-OCR-1.0"
+    );
+    let dt_ocr = oar_ocr_vl::DtOcrParseOptions::default()
+        .with_generation(oar_ocr_vl::DtOcrGenerationOptions::default().with_retry(!args.no_retry))
+        .with_page_rules(!args.no_page_rules);
     let openocrv2 = oar_ocr_vl::OpenOcrV2LoadOptions::default()
         .with_recognizer(args.recognizer.unwrap_or_default());
     validate_candle_inputs(device, args.model_dir.as_deref())?;
@@ -538,6 +545,7 @@ fn load_parser(
     );
     if let Some(dir) = &args.model_dir {
         let mut options = AnyPageParserLoadOptions::default()
+            .with_dt_ocr_options(dt_ocr)
             .with_openocrv2_options(openocrv2)
             .with_dtype_policy(args.dtype.into())
             .with_quantization(args.quantization.into())
@@ -552,6 +560,7 @@ fn load_parser(
     {
         use oar_ocr_vl::{AnyPageParserPretrainedOptions, DownloadSource};
         let mut options = AnyPageParserPretrainedOptions::default()
+            .with_dt_ocr_options(dt_ocr)
             .with_openocrv2_options(openocrv2)
             .with_dtype_policy(args.dtype.into())
             .with_quantization(args.quantization.into())

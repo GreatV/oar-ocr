@@ -44,6 +44,16 @@ For a custom OCR pair, pass `--det`, `--rec`, and `--dict` together to `ocr` or 
 
 `--tile-detection` makes `ocr` (PP-OCRv6 sizes) and `structure` detect text on overlapping 960-pixel tiles of the resized page, one tile at a time, and decode the stitched probability map once. It lowers detector memory on large pages and is slower on CPU, so it is off by default. Both commands reject it with `--preset`, and `ocr` also rejects it with a custom `--det`/`--rec`/`--dict` pair, whose 960-pixel resize limit leaves nothing to tile.
 
+### DT-OCR-1.0
+
+`oar parse --model inclusionAI/DT-OCR-1.0 page.jpg` downloads the pinned recognizer from Hugging Face and uses PP-DocLayoutV4. For local weights, provide both directories.
+
+```bash
+oar parse --model inclusionAI/DT-OCR-1.0 --model-dir inclusionAI/DT-OCR-1.0 --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors --device cuda:0 page.jpg
+```
+
+The decoder allows 16,384 tokens per region per attempt. `--no-retry` disables the single correction attempt for malformed formulas, repetition or truncation. `--no-page-rules` disables final Markdown refinements and keeps region formatting. Use `--format json` to inspect the individual blocks. Both switches are specific to DT-OCR.
+
 ## Key Flags and Output Formats
 
 | Flag | Behavior |
@@ -57,7 +67,7 @@ For a custom OCR pair, pass `--det`, `--rec`, and `--dict` together to `ocr` or 
 | `parse --quantization` | Select decoder weight storage on supported models with `none` (default), `q8` or `q4`. |
 | `parse --kv-cache-quantization` | Select `none` (default) or `q8` for supported single-sequence CUDA or Metal decoders. This is independent of decoder weight storage. |
 | `parse --region-batch-size` | Limit the number of regions decoded together. Omit for the model default. OpenOCRv2 batches up to eight crops per size bucket by default. |
-| `--layout-dir`, `--max-tokens` | Local PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, and VenusOCR also require a V2/V3/V4 layout directory. Downloads default to V4. A token limit can yield partial output with warnings. |
+| `--layout-dir`, `--max-tokens` | Local PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, DT-OCR-1.0, and VenusOCR also require a V2/V3/V4 layout directory. Downloads default to V4. A token limit can yield partial output with warnings. |
 | `--workers`, `--batch-size` | Indra CPU workers and pages per batch, per replica. The default batch is max(8, 4 × workers). Smaller batches can leave workers idle. Accelerators require one worker. |
 
 ### Images and PDFs

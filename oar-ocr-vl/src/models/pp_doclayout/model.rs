@@ -721,11 +721,8 @@ impl PpDocLayout {
             .and_then(|t| t.to_vec1::<f32>())
             .infer("boxes to host")?;
 
-        let selection = self.select(
-            &logit_values,
-            logits.dim(1).infer("logits shape")?,
-            options.score_comparison,
-        )?;
+        let selection =
+            self.select(&logit_values, logits.dim(1).infer("logits shape")?, options)?;
         if selection.num_valid == 0 {
             return Ok(Vec::new());
         }
@@ -747,7 +744,7 @@ impl PpDocLayout {
         &self,
         logits: &[f32],
         num_queries: usize,
-        comparison: ScoreComparison,
+        options: &LayoutPostprocessOptions,
     ) -> Result<Selection, Error> {
         let num_labels = self.config.num_labels();
         let thresholds = match self.version {
@@ -759,13 +756,20 @@ impl PpDocLayout {
             PpDocLayoutVersion::V3 => None,
         };
 
+        // Resolve label overrides once per class, outside the query loop.
+        let thresholds: Vec<_> = (0..num_labels)
+            .map(|id| {
+                let fallback = thresholds.map_or(self.score_threshold, |t| t[id]);
+                options.threshold(self.config.label(id), fallback)
+            })
+            .collect();
         let mut best_class = Vec::with_capacity(num_queries);
         let mut kept = Vec::with_capacity(num_queries);
         for q in 0..num_queries {
             let row = &logits[q * num_labels..(q + 1) * num_labels];
             let passes = |class_id: usize, logit: f32| {
-                let threshold = thresholds.map_or(self.score_threshold, |t| t[class_id]);
-                match comparison {
+                let threshold = thresholds[class_id];
+                match options.score_comparison {
                     ScoreComparison::Inclusive => sigmoid(logit) >= threshold,
                     ScoreComparison::Strict => sigmoid(logit) > threshold,
                 }

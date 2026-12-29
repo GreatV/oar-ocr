@@ -8,6 +8,7 @@
 //!   chart, spotting, and seal recognition
 //! - `hunyuanocr` - HunyuanOCR 1.5 / 1.0 OCR expert VLM
 //! - `hpd_parsing` - HPD-Parsing hierarchical parallel document parser
+//! - `dt_ocr` - DT-OCR-1.0 region recognition and PP-DocLayout page parsing
 //! - `glmocr` - GLM-OCR OCR expert VLM
 //! - `granite_docling` - Granite Docling v2 document parser (DocLang)
 //! - `mineru` - MinerU2.5 and MinerU2.5-Pro document parsing VLMs (Qwen2-VL
@@ -92,6 +93,8 @@ pub(crate) mod runtime;
 pub mod chandra_ocr;
 pub mod crop;
 pub mod doc_parser;
+#[path = "models/dt_ocr/mod.rs"]
+pub mod dt_ocr;
 pub mod error;
 pub mod geometry;
 #[path = "models/glmocr/mod.rs"]
@@ -159,6 +162,7 @@ pub use paddleocr_vl::{
 };
 
 pub use chandra_ocr::{ChandraOcr2, ChandraOcr2ParseOptions, ChandraOcr2Task};
+pub use dt_ocr::{DtOcr, DtOcrGenerationOptions, DtOcrParseOptions, DtOcrTask};
 pub use glmocr::{GlmOcr, GlmOcrLoadOptions};
 pub use granite_docling::{
     GraniteDocling, GraniteDoclingLoadOptions, GraniteDoclingParseOptions, GraniteDoclingTask,
