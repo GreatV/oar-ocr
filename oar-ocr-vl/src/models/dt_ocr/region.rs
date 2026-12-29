@@ -3,7 +3,7 @@ use super::{formula, page_rules, table};
 use crate::api::recognition::FormulaNumberComposition;
 use crate::render::{
     markdown::assembly,
-    text::{RepeatAlgorithm, RepetitionOptions, clean_repetition},
+    text::{RepeatAlgorithm, RepetitionOptions, clean_repetition, outside_code_fences},
 };
 use crate::{LayoutElement, LayoutElementType};
 use regex::Captures;
@@ -100,11 +100,14 @@ fn clean_math(s: &str) -> String {
 }
 
 pub(super) fn clean(s: &str) -> String {
-    let s = s
-        .trim_start_matches(r"\t")
-        .trim_start()
-        .trim_end_matches(r"\t")
-        .trim_end();
+    let s = s.trim_start_matches(r"\t").trim_start();
+    outside_code_fences(s, clean_prose).trim().to_owned()
+}
+
+fn clean_prose(s: &str) -> String {
+    let s = s.trim_end_matches(r"\t");
+    // Keep the next fence on its own line even if repetition cleanup cuts the prose short.
+    let (s, newlines) = s.split_at(s.trim_end_matches('\n').len());
     let s = re!(r"\.{3,}|·{3,}|_{3,}|(?:\\_){3,}").replace_all(s, |c: &Captures<'_>| {
         match c[0].chars().next() {
             Some('.') => "...",
@@ -123,19 +126,21 @@ pub(super) fn clean(s: &str) -> String {
             ..Default::default()
         },
     );
-    clean_math(&text).trim().to_owned()
+    clean_math(&text) + newlines
 }
 
 pub(super) fn paragraphs(s: &str) -> String {
-    re!(r"\n+")
-        .replace_all(s, |c: &Captures<'_>| {
-            if c[0].len() == 1 {
-                "\n\n".to_string()
-            } else {
-                c[0].to_string()
-            }
-        })
-        .into_owned()
+    outside_code_fences(s, |prose| {
+        re!(r"\n+")
+            .replace_all(prose, |c: &Captures<'_>| {
+                if c[0].len() == 1 {
+                    "\n\n".to_string()
+                } else {
+                    c[0].to_string()
+                }
+            })
+            .into_owned()
+    })
 }
 
 fn formatted(e: &LayoutElement, has_title: bool, size: (u32, u32)) -> Option<LayoutElement> {
@@ -324,6 +329,60 @@ mod tests {
         };
         assert_eq!(render_header(false), "## Summary");
         assert_eq!(render_header(true), "report.pdf\n\n## Summary");
+    }
+
+    #[test]
+    fn fenced_code_preserves_multiline_strings_and_only_expands_prose() {
+        let code = "```python\ns = \"\"\"a\nb\"\"\"\n\nprint(s)\n```";
+        let text = format!("Before\nExample\n{code}\nAfter\nEnd");
+        let expected = format!("Before\n\nExample\n\n{code}\n\nAfter\n\nEnd");
+        assert_eq!(paragraphs(&text), expected);
+        for rules in [false, true] {
+            assert_eq!(render(&[("text", &text)], rules), expected);
+        }
+    }
+
+    #[test]
+    fn fenced_literals_skip_punctuation_repetition_and_math_cleanup() {
+        let literals = r"..... ····· ______ \_\_\_ A$ x $b \[x\]";
+        let code = format!(
+            "~~~~text\n{literals}\n~~~\n{}~~~~",
+            "0123456789\n".repeat(200)
+        );
+        let text = format!("{literals}\n{code}\n{literals}");
+        let prose = r"... ··· ____ \_\_\_\_ A $x$ b \(x\)";
+        assert_eq!(clean(&text), format!("{prose}\n{code}\n{prose}"));
+        assert_eq!(
+            render(&[("text", &text)], true),
+            format!("{prose}\n\n{code}\n\n{prose}")
+        );
+    }
+
+    #[test]
+    fn truncating_repetitive_prose_keeps_the_next_fence_on_its_own_line() {
+        let code = "```python\nx = 1\ny = 2\n```";
+        let text = format!("{}\n{code}", "abcdefghij".repeat(210));
+        assert_eq!(
+            render(&[("text", &text)], true),
+            format!("abcdefghij\n\n{code}")
+        );
+    }
+
+    #[test]
+    fn unclosed_fences_protect_the_remaining_lines() {
+        for fence in ["```python", "~~~python"] {
+            let code = format!("{fence}\nvalue = '''a\nb'''\n_____ ..... A$ x $b\\t");
+            let text = format!("Intro\nExample\n{code}");
+            assert_eq!(clean(&text), text);
+            assert_eq!(paragraphs(&text), format!("Intro\n\nExample\n\n{code}"));
+            assert_eq!(
+                render(&[("text", &text)], true),
+                format!("Intro\n\nExample\n\n{code}")
+            );
+        }
+        // The shared text formatter closes a leading backtick fence.
+        let code = "```python\ns = '''a\nb'''";
+        assert_eq!(render(&[("text", code)], true), format!("{code}\n```"));
     }
 
     #[test]
