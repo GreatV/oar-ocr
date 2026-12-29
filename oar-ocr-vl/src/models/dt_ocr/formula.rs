@@ -40,6 +40,28 @@ fn text_command(t: &str) -> bool {
     )
 }
 
+/// Outermost text arguments, with escaped braces and comments handled by the tokenizer.
+pub(super) fn text_groups(s: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut iter = tokens().find_iter(s);
+    std::iter::from_fn(move || {
+        let command = iter.find(|m| {
+            (text_command(m.as_str()) || m.as_str().starts_with(r"\text"))
+                && re!(r"^\s*\*?\s*\{").is_match(&s[m.end()..])
+        })?;
+        let mut depth = 0;
+        for token in iter.by_ref() {
+            match token.as_str() {
+                "{" => depth += 1,
+                "}" if depth == 1 => return Some(command.start()..token.end()),
+                "}" => depth -= 1,
+                _ => {}
+            }
+        }
+        // An incomplete OCR result can leave the last text argument open.
+        Some(command.start()..s.len())
+    })
+}
+
 fn body(input: &str) -> &str {
     let s = input.trim();
     if let Some(first) = tokens().find(s).filter(|m| m.start() == 0)

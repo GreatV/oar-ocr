@@ -627,6 +627,36 @@ mod tests {
     }
 
     #[test]
+    fn math_primes_skip_only_latex_text_groups() {
+        for (input, expected) in [
+            (r"$\text{for } f'(x)$", r"$\text{for } f^{\prime}(x)$"),
+            (r"$\text{f'(x)} + g'(x)$", r"$\text{f'(x)} + g^{\prime}(x)$"),
+            (
+                r"\(f'(x) + \mbox{g'(x)} + \hbox{h'(x)}\)",
+                r"\(f^{\prime}(x) + \mbox{g'(x)} + \hbox{h'(x)}\)",
+            ),
+            (
+                r"$$\operatorname* {f'(x)} + \frac{\textsf{g'(x)}}{h''(x)}$$",
+                r"$$\operatorname* {f'(x)} + \frac{\textsf{g'(x)}}{h^{\prime \prime}(x)}$$",
+            ),
+            (
+                r"$\text{例 \} {\textbf{f'(x)}} g'(x) \{} + h'(x)$",
+                r"$\text{例 \} {\textbf{f'(x)}} g'(x) \{} + h^{\prime}(x)$",
+            ),
+            (
+                "$$\\textmd{f'(x) % }\ng'(x)} + h'(x)$$",
+                "$$\\textmd{f'(x) % }\ng'(x)} + h^{\\prime}(x)$$",
+            ),
+            (
+                r"$\text{unfinished f'(x)$ and $g'(x)$",
+                r"$\text{unfinished f'(x)$ and $g^{\prime}(x)$",
+            ),
+        ] {
+            assert_eq!(apply(input.into(), &[], (1, 1)), expected);
+        }
+    }
+
+    #[test]
     fn stray_dollars_do_not_steal_display_delimiters() {
         assert_eq!(
             apply(r"$ f'(x) H₂O $$g'(x²)$$".into(), &[], (1, 1)),

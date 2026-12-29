@@ -125,22 +125,35 @@ pub(super) fn unwrap(s: &str) -> Option<String> {
 }
 
 pub(super) fn primes(s: &str, table: bool) -> String {
-    re!(r"([A-Za-z])('+)(\s*(?:\\left\s*)?\()")
-        .replace_all(s, |c: &Captures<'_>| {
-            let before = &s[..c.get(0).unwrap().start()];
-            if before.ends_with(|ch: char| ch == '\\' || ch.is_ascii_alphabetic())
-                || (!table && c[2].len() > 3)
-            {
-                return c[0].to_string();
-            }
-            format!(
-                "{}^{{{}}}{}",
-                &c[1],
-                vec![r"\prime"; c[2].len()].join(" "),
-                &c[3]
-            )
-        })
-        .into_owned()
+    // Verbatim arguments use arbitrary delimiters, so brace matching isn't safe.
+    if !s.contains('\'') || re!(r"\\verb\b").is_match(s) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut start = 0;
+    for group in super::formula::text_groups(s) {
+        out.push_str(&primes_in_math(&s[start..group.start], table));
+        start = group.end;
+        out.push_str(&s[group]);
+    }
+    out + &primes_in_math(&s[start..], table)
+}
+
+fn primes_in_math(s: &str, table: bool) -> std::borrow::Cow<'_, str> {
+    re!(r"([A-Za-z])('+)(\s*(?:\\left\s*)?\()").replace_all(s, |c: &Captures<'_>| {
+        let before = &s[..c.get(0).unwrap().start()];
+        if before.ends_with(|ch: char| ch == '\\' || ch.is_ascii_alphabetic())
+            || (!table && c[2].len() > 3)
+        {
+            return c[0].to_string();
+        }
+        format!(
+            "{}^{{{}}}{}",
+            &c[1],
+            vec![r"\prime"; c[2].len()].join(" "),
+            &c[3]
+        )
+    })
 }
 
 pub(super) fn finish(s: &str) -> String {
@@ -164,13 +177,7 @@ pub(super) fn finish(s: &str) -> String {
                 && !value.contains(r"\$")
                 && value.matches('$').count().is_multiple_of(2)
             {
-                re!(r"\$([^$\n]+)\$").replace_all(value, |c: &Captures<'_>| {
-                    if re!(r"\\(?:text\w*|operatorname|mbox|hbox|verb)\b").is_match(&c[1]) {
-                        c[0].to_string()
-                    } else {
-                        format!("${}$", primes(&c[1], true))
-                    }
-                })
+                re!(r"\$[^$\n]+\$").replace_all(value, |c: &Captures<'_>| primes(&c[0], true))
             } else {
                 return c[0].to_string();
             };
@@ -222,6 +229,15 @@ mod tests {
         );
         assert_eq!(to_html("no cells"), "");
     }
+
+    #[test]
+    fn table_primes_skip_only_latex_text_groups() {
+        assert_eq!(
+            finish(r"<td>$\operatorname{f'(x)} + g'(x)$</td>"),
+            r"<td>$\operatorname{f'(x)} + g^{\prime}(x)$</td>"
+        );
+    }
+
     #[test]
     fn table_derivatives_allow_spaces_after_left() {
         assert_eq!(
