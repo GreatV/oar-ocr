@@ -104,16 +104,22 @@ pub(crate) struct BulletAlignment {
     pub tolerance: f64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum HyphenTarget {
+    NextText,
+    NextLowercaseText,
+}
+
 pub(crate) fn prepare_text(
     elements: &[LayoutElement],
-    hyphens: bool,
+    hyphens: Option<HyphenTarget>,
     alignment: Option<BulletAlignment>,
 ) -> Cow<'_, [LayoutElement]> {
-    if !hyphens && alignment.is_none() {
+    if hyphens.is_none() && alignment.is_none() {
         return Cow::Borrowed(elements);
     }
     let mut elements = elements.to_vec();
-    if hyphens {
+    if let Some(target) = hyphens {
         let mut omitted = vec![false; elements.len()];
         for i in 0..elements.len() {
             if omitted[i] || !text_like(&elements[i]) {
@@ -123,13 +129,25 @@ pub(crate) fn prepare_text(
             let Some(before) = content.strip_suffix('-') else {
                 continue;
             };
-            let Some(j) = (i + 1..elements.len()).find(|&j| text_like(&elements[j])) else {
+            let lowercase = |j: usize| {
+                elements[j]
+                    .text
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim_start()
+                    .starts_with(char::is_lowercase)
+            };
+            let Some(j) = (i + 1..elements.len()).find(|&j| {
+                !omitted[j]
+                    && text_like(&elements[j])
+                    && (matches!(target, HyphenTarget::NextText) || lowercase(j))
+            }) else {
                 continue;
             };
-            let after = elements[j].text.as_deref().unwrap_or("").trim_start();
-            if !after.chars().next().is_some_and(char::is_lowercase) {
+            if !lowercase(j) {
                 continue;
             }
+            let after = elements[j].text.as_deref().unwrap_or("").trim_start();
             let (Some(left), Some(right)) = (
                 before.split_whitespace().last(),
                 after.split_whitespace().next(),

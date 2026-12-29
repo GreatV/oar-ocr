@@ -50,7 +50,7 @@ pub(crate) fn mul(a: &Matrix, b: &Matrix) -> Matrix {
     std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
 }
 
-fn invert(m: &Matrix) -> Option<Matrix> {
+pub(super) fn invert(m: &Matrix) -> Option<Matrix> {
     let c =
         |r0: usize, r1: usize, c0: usize, c1: usize| m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0];
     let adj = [
@@ -288,7 +288,7 @@ pub(crate) fn rectify_shape_crop(
 /// `cv2.warpPerspective(image, matrix, (width, height), INTER_LINEAR,
 /// BORDER_CONSTANT, white)` with OpenCV's 5-bit coordinate grid and 15-bit
 /// fixed-point bilinear weights, computed in parallel over output rows.
-fn warp_perspective(
+pub(super) fn warp_perspective(
     image: &RgbImage,
     matrix: &Matrix,
     width: u32,

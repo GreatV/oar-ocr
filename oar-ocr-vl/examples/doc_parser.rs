@@ -114,6 +114,9 @@ enum ModelName {
     /// WeVisDoc: document parsing VLM (Qwen3-VL backbone)
     #[value(name = "wevisdoc")]
     WeVisDoc,
+    /// DT-OCR-1.0 region recognition with native Markdown assembly
+    #[value(name = "dt-ocr", alias = "dt-ocr-1.0")]
+    DtOcr,
     /// VenusOCR 2.0: region recognizer (SigLIP NaViT + Qwen3)
     #[value(name = "venusocr")]
     VenusOcr,
@@ -123,7 +126,7 @@ enum ModelName {
 #[derive(Parser)]
 #[command(name = "doc_parser")]
 #[command(
-    about = "Unified external-layout DocParser - supports PaddleOCR-VL, PaddleOCR-VL-1.5/1.6/1.8, GLM-OCR, TeleOCR, jina-ocr-v1, WeVisDoc, and VenusOCR"
+    about = "Unified external-layout DocParser - supports PaddleOCR-VL, PaddleOCR-VL-1.5/1.6/1.8, GLM-OCR, TeleOCR, jina-ocr-v1, WeVisDoc, DT-OCR-1.0, and VenusOCR"
 )]
 struct Args {
     /// Compute dtype for inference.
@@ -307,6 +310,11 @@ fn run_model<L: LayoutSource>(
                 load_start.elapsed().as_secs_f64() * 1000.0
             );
 
+            let parser = LayoutPageParser::new(layout, model).with_options(options);
+            process_images(&parser, existing_images, args)?;
+        }
+        ModelName::DtOcr => {
+            let model = oar_ocr_vl::DtOcr::from_dir_with_runtime(&args.model_dir, runtime)?;
             let parser = LayoutPageParser::new(layout, model).with_options(options);
             process_images(&parser, existing_images, args)?;
         }

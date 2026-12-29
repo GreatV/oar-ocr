@@ -158,6 +158,27 @@ pub trait RecognitionBackend {
         true
     }
 
+    /// Optionally replace a plain, unrectified region crop using neighboring geometry.
+    fn crop_unrectified(
+        &self,
+        _image: &RgbImage,
+        _index: usize,
+        _elements: &[crate::LayoutElement],
+        _polygons: &[Option<crate::geometry::BoundingBox>],
+    ) -> Option<Result<RgbImage, Error>> {
+        None
+    }
+
+    /// Render a model-specific Markdown projection without changing the recognized blocks.
+    fn page_markdown(
+        &self,
+        _elements: &[crate::LayoutElement],
+        _size: Option<(u32, u32)>,
+        _ignored: &[String],
+    ) -> Option<String> {
+        None
+    }
+
     /// Supply model-native final formatting for one region. `None` uses the
     /// shared task formatter; `Some` preserves the backend's returned markup.
     fn postprocess_region_output(
@@ -277,6 +298,25 @@ impl<T: RecognitionBackend + ?Sized> RecognitionBackend for &T {
 
     fn merge_adjacent_text_regions(&self) -> bool {
         (**self).merge_adjacent_text_regions()
+    }
+
+    fn crop_unrectified(
+        &self,
+        image: &RgbImage,
+        index: usize,
+        elements: &[crate::LayoutElement],
+        polygons: &[Option<crate::geometry::BoundingBox>],
+    ) -> Option<Result<RgbImage, Error>> {
+        (**self).crop_unrectified(image, index, elements, polygons)
+    }
+
+    fn page_markdown(
+        &self,
+        elements: &[crate::LayoutElement],
+        size: Option<(u32, u32)>,
+        ignored: &[String],
+    ) -> Option<String> {
+        (**self).page_markdown(elements, size, ignored)
     }
 
     fn postprocess_region_output(

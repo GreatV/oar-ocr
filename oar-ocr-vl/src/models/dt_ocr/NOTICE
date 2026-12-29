@@ -1,0 +1,6 @@
+DT-OCR-1.0
+
+The task prompts, image fitting, crop padding, retry logic and Markdown postprocessing adapt DT-OCR by Ant Digital Technologies / InclusionAI (https://github.com/ant-research/DT-OCR).
+The layout processing follows PaddleX 3.8 (Copyright PaddlePaddle Authors).
+
+Licensed under the Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0).

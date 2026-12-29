@@ -185,7 +185,8 @@ impl<L: LayoutSource, B: RecognitionBackend> PageParser for LayoutPageParser<L, 
     fn parse_page(&self, image: &RgbImage, options: &Self::Options) -> Result<PageDocument, Error> {
         let parser = self.doc_parser(options);
         let parsed = parser.parse_image(&self.layout, image)?;
-        let markdown = parser.render_markdown(&parsed.structure);
+        let markdown =
+            parser.render_with_size(&parsed.structure, Some((parsed.width, parsed.height)));
         let mut page = PageDocument::from_structure_with_markdown(
             parsed.structure,
             parsed.width,

@@ -1328,6 +1328,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Pages whose short side is under 1,536 pixels are enlarged to it first, as the package does for image files, and every page is fitted to at most 3072×2048 pixels; block boxes are normalized to `[0, 1]`. See the [crate guide](vl-models.md#chandra-ocr-2) for the decoding and post-processing details.
 
+## DT-OCR-1.0
+
+[DT-OCR-1.0](https://huggingface.co/inclusionAI/DT-OCR-1.0) reads individual text, table and formula crops. Pair the same recognizer with PP-DocLayoutV4 to parse pages in reading order.
+
+```rust
+use oar_ocr_vl::utils::image::load_image;
+use oar_ocr_vl::{DtOcr, DtOcrGenerationOptions, DtOcrParseOptions, DtOcrTask, LayoutPageParser, PageParser, PpDocLayoutV4, auto_device};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let device = auto_device();
+    let generation = DtOcrGenerationOptions::default().with_retry(true);
+    let options = DtOcrParseOptions::default().with_generation(generation).with_page_rules(true);
+    let model = DtOcr::from_dir("inclusionAI/DT-OCR-1.0", device.clone())?.with_options(options);
+    let crop = load_image("table.png")?;
+    println!("{}", model.generate(&crop, DtOcrTask::Table, &generation)?);
+    println!("{}", model.recognize_element(&crop, DtOcrTask::Table)?);
+
+    let layout = PpDocLayoutV4::from_dir("PaddlePaddle/PP-DocLayoutV4_safetensors", device)?;
+    let parser = LayoutPageParser::new(layout, model);
+    let page = parser.parse_page(&load_image("page.jpg")?, &Default::default())?;
+    println!("{}", page.markdown.unwrap_or_default());
+    Ok(())
+}
+```
+
+The first two calls run recognition separately to show raw OTSL and rendered Markdown. Choose one for normal use. With `AnyPageParserModel::DtOcr`, set `with_dt_ocr_options` on local or pretrained loading options. The page Markdown uses the model's assembly rules and `page.blocks` retains the individual regions.
+
+```bash
+cargo run --release -p oar-ocr-vl --features cuda --example dt_ocr -- --task formula --raw formula.png
+cargo run --release -p oar-ocr-vl --features cuda --example dt_ocr -- --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors page.jpg
+cargo run --release -p oar-ocr-vl --features cuda --example doc_parser -- --model-name dt-ocr --model-dir inclusionAI/DT-OCR-1.0 --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors page.jpg
+```
+
 ## VenusOCR 2.0
 
 [VenusOCR 2.0](https://huggingface.co/flow3rdown/VenusOCR) is a 1B region recognizer for text, LaTeX formulas and OTSL tables. The explicit ID `flow3rdown/VenusOCR` selects it through `AnyPageParser` and `oar parse --model flow3rdown/VenusOCR`, which pair it with PP-DocLayoutV4 by default: text, formula and table regions are recognized, tables are converted to HTML, and charts and seals stay images.

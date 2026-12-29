@@ -38,9 +38,11 @@ pub struct AnyPageParserPretrainedOptions {
     pub glm: crate::GlmOcrLoadOptions,
     /// Jina OCR load options.
     pub jina: crate::jina_ocr::JinaOcrLoadOptions,
+    /// DT-OCR region and page settings.
+    pub dt_ocr: crate::DtOcrParseOptions,
     /// OpenOCRv2 checkpoint selection.
     pub openocrv2: crate::OpenOcrV2LoadOptions,
-    /// Checkpoint source. OpenThai Markdown, Nemotron Parse, OCRia-1, OpenOCRv2, VenusOCR, LightOnOCR-3, Infinity-Parser2-Flash, Typhoon OCR V2 and Chandra OCR 2 default to Hugging Face, and other models default to ModelScope.
+    /// Checkpoint source. OpenThai Markdown, Nemotron Parse, OCRia-1, OpenOCRv2, DT-OCR-1.0, VenusOCR, LightOnOCR-3, Infinity-Parser2-Flash, Typhoon OCR V2 and Chandra OCR 2 default to Hugging Face, and other models default to ModelScope.
     pub source: Option<DownloadSource>,
     /// Override the model revision. The Hugging Face defaults pin their release commits.
     pub revision: Option<String>,
@@ -78,6 +80,12 @@ impl AnyPageParserPretrainedOptions {
     /// Set the GLM-OCR load options.
     pub fn with_glm_options(mut self, options: crate::GlmOcrLoadOptions) -> Self {
         self.glm = options;
+        self
+    }
+
+    /// Set the DT-OCR region and page defaults.
+    pub fn with_dt_ocr_options(mut self, options: crate::DtOcrParseOptions) -> Self {
+        self.dt_ocr = options;
         self
     }
 
@@ -144,6 +152,7 @@ impl AnyPageParserPretrainedOptions {
             granite_docling,
             glm,
             jina,
+            dt_ocr,
             openocrv2,
             dtype,
             source: _,
@@ -157,6 +166,7 @@ impl AnyPageParserPretrainedOptions {
             .with_granite_docling_options(granite_docling.clone())
             .with_glm_options(glm.clone())
             .with_jina_options(jina.clone())
+            .with_dt_ocr_options(*dt_ocr)
             .with_openocrv2_options(*openocrv2)
             .with_dtype_policy(*dtype)
     }
@@ -235,11 +245,18 @@ mod tests {
             .with_quantization(crate::Quantization::Q4)
             .with_kv_cache_quantization(crate::KvCacheQuantization::Q8)
             .with_layout_dir("layout")
+            .with_dt_ocr_options(
+                crate::DtOcrParseOptions::default()
+                    .with_page_rules(false)
+                    .with_generation(crate::DtOcrGenerationOptions::default().with_retry(false)),
+            )
             .with_openocrv2_options(
                 crate::OpenOcrV2LoadOptions::default()
                     .with_recognizer(crate::OpenOcrV2Recognizer::Ar),
             )
             .load_options();
+        assert!(!load.dt_ocr.page_rules);
+        assert!(!load.dt_ocr.generation.retry);
         assert_eq!(load.openocrv2.recognizer, crate::OpenOcrV2Recognizer::Ar);
         assert_eq!(
             load.dtype,
@@ -280,6 +297,7 @@ mod tests {
         );
         // Repos ModelScope lacks download from Hugging Face instead.
         for repo in [
+            "inclusionAI/DT-OCR-1.0",
             "SoMarkAI/OXR-1.0",
             "tencent/HunyuanOCR",
             "tencent/WeVisDoc-2B",
