@@ -170,11 +170,13 @@ pub trait RecognitionBackend {
     }
 
     /// Render a model-specific Markdown projection without changing the recognized blocks.
+    /// The parser supplies the effective label filters and formula number placement.
     fn page_markdown(
         &self,
         _elements: &[crate::LayoutElement],
         _size: Option<(u32, u32)>,
         _ignored: &[String],
+        _formula_numbers: FormulaNumberComposition,
     ) -> Option<String> {
         None
     }
@@ -315,8 +317,9 @@ impl<T: RecognitionBackend + ?Sized> RecognitionBackend for &T {
         elements: &[crate::LayoutElement],
         size: Option<(u32, u32)>,
         ignored: &[String],
+        formula_numbers: FormulaNumberComposition,
     ) -> Option<String> {
-        (**self).page_markdown(elements, size, ignored)
+        (**self).page_markdown(elements, size, ignored, formula_numbers)
     }
 
     fn postprocess_region_output(

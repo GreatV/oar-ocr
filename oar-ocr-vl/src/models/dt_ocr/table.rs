@@ -116,8 +116,11 @@ pub(super) fn unwrap(s: &str) -> Option<String> {
     {
         return None;
     }
-    let s = re!(r"(?i)<br\s*/?>").replace_all(s, "\n");
-    let inner = super::region::clean(&re!(r"<[^>]+>").replace_all(&s, ""));
+    let cell = re!(r"(?is)<t[dh]\b[^>]*>(.*?)</t[dh]\s*>").captures(s)?;
+    let body = re!(r"(?i)<br\s*/?>").replace_all(&cell[1], "\n");
+    let inner = super::region::clean(
+        &re!(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s+[^<>]*)?/?>").replace_all(&body, ""),
+    );
     (!inner.is_empty()).then_some(inner)
 }
 
@@ -179,6 +182,30 @@ pub(super) fn finish(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_cells_preserve_literal_comparisons_and_line_breaks() {
+        for (html, expected) in [
+            ("<table><tr><td>$x<2$</td></tr></table>", "$x<2$"),
+            (
+                "<table><tr><td>$x<y$ and $y>z$</td></tr></table>",
+                "$x<y$ and $y>z$",
+            ),
+            (
+                "<table><tr><td>a < b<br/>c > d</td></tr></table>",
+                "a < b\nc > d",
+            ),
+            (
+                r#"<table><caption>Title</caption><tr><th colspan="2"><b>one</b><BR />two</th></tr></table>"#,
+                "one\ntwo",
+            ),
+        ] {
+            assert_eq!(unwrap(html).as_deref(), Some(expected));
+        }
+        assert_eq!(unwrap("<table><tr><td>a</td><td>b</td></tr></table>"), None);
+        assert_eq!(unwrap("<table><tr><td>unfinished</tr></table>"), None);
+    }
+
     #[test]
     fn otsl_uses_final_ownership_and_verbatim_content() {
         assert_eq!(

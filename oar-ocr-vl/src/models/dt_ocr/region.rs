@@ -166,6 +166,8 @@ fn formatted(e: &LayoutElement, has_title: bool, size: (u32, u32)) -> Option<Lay
             }
         }
         "table" => clean(s),
+        // Standalone equation numbers are not list markers.
+        "formula_number" => clean(s),
         "display_formula" | "inline_formula" => {
             // The shared adjacent-tag composer recognizes display formulas.
             block.label = Some("display_formula".into());
@@ -190,6 +192,7 @@ pub(super) fn markdown(
     elements: &[LayoutElement],
     size: (u32, u32),
     ignored: &[String],
+    formula_numbers: FormulaNumberComposition,
     page_rules: bool,
 ) -> String {
     let layout: Vec<_> = elements
@@ -201,8 +204,7 @@ pub(super) fn markdown(
         .iter()
         .filter_map(|e| formatted(e, has_title, size))
         .collect();
-    let tagged =
-        assembly::compose_formula_numbers(&formatted, FormulaNumberComposition::AdjacentTag);
+    let tagged = assembly::compose_formula_numbers(&formatted, formula_numbers);
     let merged = assembly::prepare_text(
         &tagged,
         Some(assembly::HyphenTarget::NextLowercaseText),
@@ -240,7 +242,13 @@ mod tests {
                 .with_text(s)
             })
             .collect();
-        markdown(&items, (1000, 1000), &[], rules)
+        markdown(
+            &items,
+            (1000, 1000),
+            &[],
+            FormulaNumberComposition::AdjacentTag,
+            rules,
+        )
     }
     #[test]
     fn assembles_regions_without_mutating_the_blocks() {
@@ -305,11 +313,17 @@ mod tests {
                 .with_text(s)
             })
             .collect();
-        assert_eq!(markdown(&layout, (1000, 1000), &[], false), "## Summary");
-        assert_eq!(
-            markdown(&layout, (1000, 1000), &[], true),
-            "report.pdf\n\n## Summary"
-        );
+        let render_header = |rules| {
+            markdown(
+                &layout,
+                (1000, 1000),
+                &[],
+                FormulaNumberComposition::AdjacentTag,
+                rules,
+            )
+        };
+        assert_eq!(render_header(false), "## Summary");
+        assert_eq!(render_header(true), "report.pdf\n\n## Summary");
     }
 
     #[test]

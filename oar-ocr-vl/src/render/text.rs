@@ -37,6 +37,40 @@ pub static TABLE_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
 pub static TAG_NEWLINES_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r">\s*\n+\s*").expect("static regex"));
 
+/// Render the prose between Markdown fences, copying fenced examples verbatim.
+pub(crate) fn outside_code_fences(text: &str, render: impl Fn(&str) -> String) -> String {
+    static FENCE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^ {0,3}(`{3,}|~{3,})([^\n]*)").unwrap());
+    if !text.contains("```") && !text.contains("~~~") {
+        return render(text);
+    }
+    let mut output = String::new();
+    let mut start = 0;
+    let mut open = None;
+    for fence in FENCE.captures_iter(text) {
+        let line = fence.get(0).unwrap();
+        let marker = fence[1].as_bytes()[0];
+        let width = fence[1].len();
+        if let Some((kind, minimum)) = open {
+            if marker == kind && width >= minimum && fence[2].trim().is_empty() {
+                output.push_str(&text[start..line.end()]);
+                start = line.end();
+                open = None;
+            }
+        } else if marker != b'`' || !fence[2].contains('`') {
+            output.push_str(&render(&text[start..line.start()]));
+            start = line.start();
+            open = Some((marker, width));
+        }
+    }
+    if open.is_some() {
+        output.push_str(&text[start..]);
+    } else {
+        output.push_str(&render(&text[start..]));
+    }
+    output
+}
+
 /// Markdown delimiter longer than every run of backticks in the content.
 pub(crate) fn backtick_delimiter(text: &str, minimum: usize) -> String {
     let longest = text.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);

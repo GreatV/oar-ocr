@@ -1,5 +1,5 @@
-use super::{DtOcr, DtOcrTask, region, table};
-use crate::api::recognition::EmptyLayoutBehavior;
+use super::{DtOcr, DtOcrParseOptions, DtOcrTask, region, table};
+use crate::api::recognition::{EmptyLayoutBehavior, FormulaNumberComposition};
 use crate::pipeline::crop::{self, CropOptions, CropRounding};
 use crate::{
     BackendCapabilities, BoundingBox, DocParserProfile, Error, LayoutDeformOptions, LayoutElement,
@@ -71,10 +71,11 @@ fn table_bounds(
     ]
 }
 
-impl RecognitionBackend for DtOcr {
-    fn doc_parser_profile(&self) -> DocParserProfile {
+impl DtOcrParseOptions {
+    fn profile(&self) -> DocParserProfile {
         DocParserProfile::default()
-            .with_max_tokens(self.options.generation.max_new_tokens)
+            .with_max_tokens(self.generation.max_new_tokens)
+            .with_formula_numbers(FormulaNumberComposition::AdjacentTag)
             .with_skip_auxiliary_regions(false)
             .with_merge_labels(vec![])
             .with_markdown_ignore_labels(vec![])
@@ -87,6 +88,12 @@ impl RecognitionBackend for DtOcr {
                     .with_shape_mode(LayoutShapeMode::Auto)
                     .with_rounding(CropRounding::Nearest),
             )
+    }
+}
+
+impl RecognitionBackend for DtOcr {
+    fn doc_parser_profile(&self) -> DocParserProfile {
+        self.options.profile()
     }
 
     fn recognition_task_for_label(
@@ -163,6 +170,7 @@ impl RecognitionBackend for DtOcr {
         elements: &[LayoutElement],
         size: Option<(u32, u32)>,
         ignored: &[String],
+        formula_numbers: FormulaNumberComposition,
     ) -> Option<String> {
         // A detached StructureResult has only region bounds.
         let size = size.unwrap_or_else(|| {
@@ -177,6 +185,7 @@ impl RecognitionBackend for DtOcr {
             elements,
             size,
             ignored,
+            formula_numbers,
             self.options.page_rules,
         ))
     }
@@ -185,6 +194,87 @@ impl RecognitionBackend for DtOcr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doc_parser_honors_formula_number_overrides_for_borrowed_backends() {
+        use crate::{DocParser, DocParserOptions, LayoutElementType, StructureResult};
+
+        // Exercise the DT-OCR profile and renderer without loading recognition weights.
+        struct RenderOnly;
+        impl RecognitionBackend for RenderOnly {
+            fn doc_parser_profile(&self) -> DocParserProfile {
+                DtOcrParseOptions::default().profile()
+            }
+
+            fn recognize(
+                &self,
+                _: RgbImage,
+                _: RecognitionTask,
+                _: usize,
+            ) -> Result<String, Error> {
+                unreachable!("rendering uses existing recognition results")
+            }
+
+            fn page_markdown(
+                &self,
+                elements: &[LayoutElement],
+                size: Option<(u32, u32)>,
+                ignored: &[String],
+                formula_numbers: FormulaNumberComposition,
+            ) -> Option<String> {
+                Some(region::markdown(
+                    elements,
+                    size.unwrap_or((100, 100)),
+                    ignored,
+                    formula_numbers,
+                    true,
+                ))
+            }
+        }
+
+        let block = |label: &str, text: &str| {
+            LayoutElement::new(
+                BoundingBox::from_coords(0., 0., 100., 10.),
+                LayoutElementType::from_label(label),
+                1.,
+            )
+            .with_label(label)
+            .with_text(text)
+        };
+        let page = StructureResult::new("<memory>", 0).with_layout_elements(vec![
+            block("display_formula", "x"),
+            block("formula_number", "(1)"),
+            block("text", "Proof"),
+            block("formula_number", "(2)"),
+        ]);
+        let backend = &RenderOnly;
+        let render = |options| {
+            DocParser::new(&backend)
+                .with_options(options)
+                .render_markdown(&page)
+        };
+        assert_eq!(
+            render(DocParserOptions::default()),
+            "$$\nx \\tag{1}\n$$\n\nProof"
+        );
+        for mode in [
+            FormulaNumberComposition::SeparateParagraph,
+            FormulaNumberComposition::None,
+        ] {
+            assert_eq!(
+                render(DocParserOptions::default().with_formula_numbers(mode)),
+                "$$\nx\n$$\n\n(1)\n\nProof\n\n(2)"
+            );
+        }
+        assert_eq!(
+            render(
+                DocParserOptions::default()
+                    .with_formula_numbers(FormulaNumberComposition::FollowingStarTag)
+            ),
+            "$$\nx\n \\tag*{(1)}$$\n\nProof\n\n(2)"
+        );
+    }
+
     #[test]
     fn asymmetric_table_padding_uses_quad_and_only_recognized_neighbors() {
         let make = |label: &str, x, y, r, b| {

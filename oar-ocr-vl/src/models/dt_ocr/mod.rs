@@ -218,6 +218,7 @@ impl DtOcr {
             &[element],
             image.dimensions(),
             &[],
+            crate::api::recognition::FormulaNumberComposition::None,
             self.options.page_rules,
         ))
     }

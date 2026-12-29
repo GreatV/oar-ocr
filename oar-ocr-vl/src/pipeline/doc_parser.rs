@@ -327,10 +327,12 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
                 }
             }
         }
-        if let Some(markdown) = self
-            .backend
-            .page_markdown(&result.layout_elements, size, &ignored)
-        {
+        if let Some(markdown) = self.backend.page_markdown(
+            &result.layout_elements,
+            size,
+            &ignored,
+            self.profile.formula_numbers,
+        ) {
             return markdown;
         }
         let mut projected = std::borrow::Cow::Borrowed(result.layout_elements.as_slice());

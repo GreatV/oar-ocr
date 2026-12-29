@@ -5,8 +5,8 @@ use super::{
     table,
 };
 use crate::LayoutElement;
+use crate::render::text::outside_code_fences;
 use regex::{Captures, Regex};
-use std::sync::LazyLock;
 
 fn tables() -> &'static Regex {
     re!(r"(?s)<table>.*?</table>")
@@ -487,21 +487,38 @@ fn scripts(s: &str) -> String {
         .into_owned()
 }
 
-fn math_spans(md: &str, protect_markup: bool) -> impl Iterator<Item = regex::Match<'_>> {
-    const MATH: &str = r"\$\$.*?\$\$|\\\(.*?\\\)|\$[^$\n]+\$";
-    static MATH_ONLY: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(&format!("(?s){MATH}")).unwrap());
-    static PROTECTED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(
-            r"(?s)\x60+[^\x60]*\x60+|<table>.*?</table>|{MATH}"
-        ))
-        .unwrap()
-    });
-    let pattern = if protect_markup {
-        &PROTECTED
+// Only an equal-length backtick run closes an inline span. Skip tables as
+// a unit for script conversion, but allow prime normalization inside them.
+fn outside_inline_code(md: &str, protect_tables: bool, render: fn(&str) -> String) -> String {
+    let ticks = re!(r"\x60+");
+    let markers = if protect_tables {
+        re!(r"(?s)<table>.*?</table>|\x60+")
     } else {
-        &MATH_ONLY
+        ticks
     };
+    let mut out = String::new();
+    let mut start = 0;
+    let mut pos = 0;
+    while let Some(open) = markers.find_at(md, pos) {
+        pos = open.end();
+        if open.as_str().starts_with('`') {
+            let Some(close) = ticks.find_iter(&md[pos..]).find(|m| m.len() == open.len()) else {
+                continue;
+            };
+            pos += close.end();
+        }
+        out.push_str(&render(&md[start..open.start()]));
+        out.push_str(&md[open.start()..pos]);
+        start = pos;
+    }
+    if start == 0 {
+        return render(md);
+    }
+    out + &render(&md[start..])
+}
+
+fn math_spans(md: &str) -> impl Iterator<Item = regex::Match<'_>> {
+    let pattern = re!(r"(?s)\$\$.*?\$\$|\\\(.*?\\\)|\$[^$\n]+\$");
     let mut pos = 0;
     std::iter::from_fn(move || {
         loop {
@@ -524,28 +541,36 @@ fn math_spans(md: &str, protect_markup: bool) -> impl Iterator<Item = regex::Mat
 }
 
 fn safe_scripts(md: &str) -> String {
-    let mut out = String::with_capacity(md.len());
-    let mut start = 0;
-    for m in math_spans(md, true) {
-        out.push_str(&scripts(&md[start..m.start()]));
-        out.push_str(m.as_str());
-        start = m.end();
-    }
-    out + &scripts(&md[start..])
+    outside_code_fences(md, |prose| {
+        outside_inline_code(prose, true, |text| {
+            let mut out = String::with_capacity(text.len());
+            let mut start = 0;
+            for m in math_spans(text) {
+                out.push_str(&scripts(&text[start..m.start()]));
+                out.push_str(m.as_str());
+                start = m.end();
+            }
+            out + &scripts(&text[start..])
+        })
+    })
 }
 
 fn math_primes(md: String) -> String {
     if !md.contains('\'') {
         return md;
     }
-    let mut out = String::with_capacity(md.len());
-    let mut start = 0;
-    for m in math_spans(&md, false) {
-        out.push_str(&md[start..m.start()]);
-        out.push_str(&table::primes(m.as_str(), false));
-        start = m.end();
-    }
-    out + &md[start..]
+    outside_code_fences(&md, |prose| {
+        outside_inline_code(prose, false, |text| {
+            let mut out = String::with_capacity(text.len());
+            let mut start = 0;
+            for m in math_spans(text) {
+                out.push_str(&text[start..m.start()]);
+                out.push_str(&table::primes(m.as_str(), false));
+                start = m.end();
+            }
+            out + &text[start..]
+        })
+    })
 }
 
 pub(super) fn apply(md: String, layout: &[&LayoutElement], size: (u32, u32)) -> String {
@@ -659,6 +684,39 @@ mod tests {
             format_table(input),
             r#"<table><tr><td title="\(x<2\)">$x<2$</td><td>1.2(3.4)</td><td title="•first•second"><ul><li>first</li><li>second</li></ul></td></tr></table>"#
         );
+    }
+
+    #[test]
+    fn inline_code_requires_matching_backtick_runs() {
+        for code in ["`$f'(x)$`", "``a ` $f'(x)$ H₂O ``", "`a `` H₂O $f'(x)$`"] {
+            let input = format!("{code} H₂O $g'(x)$");
+            assert_eq!(
+                apply(input, &[], (1, 1)),
+                format!(r"{code} H\({{}}_{{2}}\)O $g^{{\prime}}(x)$")
+            );
+        }
+        assert_eq!(
+            apply("`unclosed $g'(x)$".into(), &[], (1, 1)),
+            "`unclosed $g^{\\prime}(x)$"
+        );
+    }
+
+    #[test]
+    fn code_fences_protect_math_and_scripts_without_hiding_table_math() {
+        for code in [
+            "```\n$f'(x)$\n```",
+            "````md\n```\n$f'(x)$ H₂O\n`````",
+            "~~~tex\n` $f'(x)$ H₂O\n~~~",
+        ] {
+            let table = "<table><tr><td>$g'(x)$ H₂O</td></tr></table>";
+            let input = format!("{code}\n\n{table}\n\n$h'(x)$");
+            assert_eq!(
+                apply(input, &[], (1, 1)),
+                format!(
+                    "{code}\n\n<table><tr><td>$g^{{\\prime}}(x)$ H₂O</td></tr></table>\n\n$h^{{\\prime}}(x)$"
+                )
+            );
+        }
     }
 
     #[test]
