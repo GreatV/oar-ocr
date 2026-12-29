@@ -1,9 +1,9 @@
 //! Project raw recognition blocks to Markdown in reading order.
-use super::{formula, page_rules, table};
+use super::{code, formula, page_rules, table};
 use crate::api::recognition::FormulaNumberComposition;
 use crate::render::{
     markdown::assembly,
-    text::{RepeatAlgorithm, RepetitionOptions, clean_repetition, outside_code_fences},
+    text::{RepeatAlgorithm, RepetitionOptions, clean_repetition},
 };
 use crate::{LayoutElement, LayoutElementType};
 use regex::Captures;
@@ -101,7 +101,7 @@ fn clean_math(s: &str) -> String {
 
 pub(super) fn clean(s: &str) -> String {
     let s = s.trim_start_matches(r"\t").trim_start();
-    outside_code_fences(s, clean_prose).trim().to_owned()
+    code::outside(s, clean_prose).trim().to_owned()
 }
 
 fn clean_prose(s: &str) -> String {
@@ -130,7 +130,7 @@ fn clean_prose(s: &str) -> String {
 }
 
 pub(super) fn paragraphs(s: &str) -> String {
-    outside_code_fences(s, |prose| {
+    code::outside(s, |prose| {
         re!(r"\n+")
             .replace_all(prose, |c: &Captures<'_>| {
                 if c[0].len() == 1 {
@@ -329,6 +329,20 @@ mod tests {
         };
         assert_eq!(render_header(false), "## Summary");
         assert_eq!(render_header(true), "report.pdf\n\n## Summary");
+    }
+
+    #[test]
+    fn inline_code_preserves_literals_through_region_and_page_formatting() {
+        let code = r"`.....` `___` `$x$` ``a ` A$ x $b \[x\]`` `$$\text{若}x=1\text{则}y=2$$`";
+        let text = format!("..... {code} ___ A$ x $b");
+        for rules in [false, true] {
+            assert_eq!(
+                render(&[("text", &text)], rules),
+                format!("... {code} ____ A $x$ b")
+            );
+        }
+        let multiline = "start\n``a\nb``\nend";
+        assert_eq!(paragraphs(multiline), "start\n\n``a\nb``\n\nend");
     }
 
     #[test]

@@ -676,8 +676,13 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
                     bbox
                 };
                 let custom = if correction.is_none() && self.config.crop_pad_ratio == 0. {
-                    self.backend
-                        .crop_unrectified(&image, index, &sorted_elements, &polygons)
+                    self.backend.crop_unrectified(
+                        &image,
+                        index,
+                        &sorted_elements,
+                        &polygons,
+                        &self.profile.crop,
+                    )
                 } else {
                     None
                 };

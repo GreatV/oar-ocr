@@ -21,6 +21,7 @@ macro_rules! re {
 }
 
 mod adapter;
+mod code;
 mod formula;
 mod page_rules;
 mod region;

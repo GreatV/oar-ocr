@@ -2,6 +2,7 @@
 
 use crate::api::error::{BatchResult, Error};
 use crate::api::generation::GenerationOptions;
+use crate::pipeline::crop::CropOptions;
 use image::RgbImage;
 
 pub use super::recognition_profile::{
@@ -159,12 +160,14 @@ pub trait RecognitionBackend {
     }
 
     /// Optionally replace a plain, unrectified region crop using neighboring geometry.
+    /// Return None to use the standard crop path for the requested geometry.
     fn crop_unrectified(
         &self,
         _image: &RgbImage,
         _index: usize,
         _elements: &[crate::LayoutElement],
         _polygons: &[Option<crate::geometry::BoundingBox>],
+        _crop: &CropOptions,
     ) -> Option<Result<RgbImage, Error>> {
         None
     }
@@ -308,8 +311,9 @@ impl<T: RecognitionBackend + ?Sized> RecognitionBackend for &T {
         index: usize,
         elements: &[crate::LayoutElement],
         polygons: &[Option<crate::geometry::BoundingBox>],
+        crop: &CropOptions,
     ) -> Option<Result<RgbImage, Error>> {
-        (**self).crop_unrectified(image, index, elements, polygons)
+        (**self).crop_unrectified(image, index, elements, polygons, crop)
     }
 
     fn page_markdown(

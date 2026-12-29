@@ -1,11 +1,10 @@
 //! Page-level refinements. Operate on Markdown only, never on recognition results.
 use super::{
-    formula,
+    code, formula,
     region::{grid, label, paragraphs, raw},
     table,
 };
 use crate::LayoutElement;
-use crate::render::text::outside_code_fences;
 use regex::{Captures, Regex};
 
 fn tables() -> &'static Regex {
@@ -487,36 +486,6 @@ fn scripts(s: &str) -> String {
         .into_owned()
 }
 
-// Only an equal-length backtick run closes an inline span. Skip tables as
-// a unit for script conversion, but allow prime normalization inside them.
-fn outside_inline_code(md: &str, protect_tables: bool, render: fn(&str) -> String) -> String {
-    let ticks = re!(r"\x60+");
-    let markers = if protect_tables {
-        re!(r"(?s)<table>.*?</table>|\x60+")
-    } else {
-        ticks
-    };
-    let mut out = String::new();
-    let mut start = 0;
-    let mut pos = 0;
-    while let Some(open) = markers.find_at(md, pos) {
-        pos = open.end();
-        if open.as_str().starts_with('`') {
-            let Some(close) = ticks.find_iter(&md[pos..]).find(|m| m.len() == open.len()) else {
-                continue;
-            };
-            pos += close.end();
-        }
-        out.push_str(&render(&md[start..open.start()]));
-        out.push_str(&md[open.start()..pos]);
-        start = pos;
-    }
-    if start == 0 {
-        return render(md);
-    }
-    out + &render(&md[start..])
-}
-
 fn math_spans(md: &str) -> impl Iterator<Item = regex::Match<'_>> {
     let pattern = re!(r"(?s)\$\$.*?\$\$|\\\(.*?\\\)|\$[^$\n]+\$");
     let mut pos = 0;
@@ -541,39 +510,47 @@ fn math_spans(md: &str) -> impl Iterator<Item = regex::Match<'_>> {
 }
 
 fn safe_scripts(md: &str) -> String {
-    outside_code_fences(md, |prose| {
-        outside_inline_code(prose, true, |text| {
-            let mut out = String::with_capacity(text.len());
-            let mut start = 0;
-            for m in math_spans(text) {
-                out.push_str(&scripts(&text[start..m.start()]));
-                out.push_str(m.as_str());
-                start = m.end();
-            }
-            out + &scripts(&text[start..])
-        })
-    })
+    fn outside_math(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut start = 0;
+        for m in math_spans(text) {
+            out.push_str(&scripts(&text[start..m.start()]));
+            out.push_str(m.as_str());
+            start = m.end();
+        }
+        out + &scripts(&text[start..])
+    }
+
+    // Table cells keep their original scripts, but math primes still apply.
+    let mut out = String::new();
+    let mut start = 0;
+    for table in tables().find_iter(md) {
+        out.push_str(&outside_math(&md[start..table.start()]));
+        out.push_str(table.as_str());
+        start = table.end();
+    }
+    out + &outside_math(&md[start..])
 }
 
 fn math_primes(md: String) -> String {
     if !md.contains('\'') {
         return md;
     }
-    outside_code_fences(&md, |prose| {
-        outside_inline_code(prose, false, |text| {
-            let mut out = String::with_capacity(text.len());
-            let mut start = 0;
-            for m in math_spans(text) {
-                out.push_str(&text[start..m.start()]);
-                out.push_str(&table::primes(m.as_str(), false));
-                start = m.end();
-            }
-            out + &text[start..]
-        })
-    })
+    let mut out = String::with_capacity(md.len());
+    let mut start = 0;
+    for m in math_spans(&md) {
+        out.push_str(&md[start..m.start()]);
+        out.push_str(&table::primes(m.as_str(), false));
+        start = m.end();
+    }
+    out + &md[start..]
 }
 
 pub(super) fn apply(md: String, layout: &[&LayoutElement], size: (u32, u32)) -> String {
+    code::protect_page(md, |prose| apply_prose(prose, layout, size))
+}
+
+fn apply_prose(md: String, layout: &[&LayoutElement], size: (u32, u32)) -> String {
     let md = restore(md, layout);
     let md = display().replace_all(&md, chinese_lead);
     let md = re!(r"\$\$\s*(\d+(?:\.\d+)*\.)\s*\$([^$\n]+)\$\s*\$\$")
@@ -687,6 +664,64 @@ mod tests {
     }
 
     #[test]
+    fn code_is_literal_during_display_math_and_table_rewrites() {
+        let math = r"$$\text{若}x=1\text{则}y=2$$";
+        let html = table::to_html("<fcel>$x$<fcel>$y$<nl><fcel>$z$<fcel>$w$");
+        let literal =
+            format!("```latex\n{math}\n```\n\n~~~html\n{html}\n~~~\n\n`{math}` ```a ` {html}```");
+        let input = format!("{literal}\n\n{math}\n\n{html}");
+        assert_eq!(
+            apply(input, &[], (1, 1)),
+            format!("{literal}\n\n若 $x=1$ 则 $y=2$\n\n{}", format_table(&html))
+        );
+        let unclosed = format!("```latex\n{math}\n{html}");
+        assert_eq!(apply(unclosed.clone(), &[], (1, 1)), unclosed);
+    }
+
+    #[test]
+    fn restore_counts_only_unprotected_copies_of_formulas_and_titles() {
+        let block = |label: &str, value: &str| {
+            LayoutElement::new(
+                crate::BoundingBox::from_coords(0., 0., 100., 10.),
+                crate::LayoutElementType::from_label(label),
+                1.,
+            )
+            .with_label(label)
+            .with_text(value)
+        };
+        let title = block("paragraph_title", "A B C D E");
+        let display = block("display_formula", "z");
+        let inline = block("inline_formula", r"\(x\)");
+        let example = "## A B C D E\n\n$$\nx\n$$";
+        let literal = format!("\u{e000}\u{e001}\n```md\n{example}\n```");
+        assert_eq!(
+            apply(
+                format!("{literal}\n\n{example}"),
+                &[&title, &display, &inline],
+                (100, 100)
+            ),
+            format!("{literal}\n\n$$\nABCDE\n$$\n\n$x$")
+        );
+    }
+
+    #[test]
+    fn page_predicates_ignore_code_but_share_evidence_across_prose() {
+        let triangle = r"$$\Delta ABC$$";
+        let answers = "1. a 1 b 2\n2. a 3 b 4\n3. a 5 b 6\n4. a 7 b 8";
+        let cues = r"\triangle XYZ \textcircled{a}";
+        let hidden = format!("`{cues}`\n\n{triangle}\n\n{answers}");
+        assert_eq!(apply(hidden.clone(), &[], (1, 1)), hidden);
+        let code = format!("```\n{triangle}\n{answers}\n```");
+        let visible = format!("{cues}\n\n{code}\n\n{triangle}\n\n{answers}");
+        let result = apply(visible, &[], (1, 1));
+        assert!(result.contains(&code));
+        assert!(result.contains(r"$$\triangle ABC$$"));
+        assert_eq!(result.matches(r"\textcircled{b}").count(), 4);
+        let few = format!("{cues}\n\n{code}\n\n1. a 1 b 2");
+        assert_eq!(apply(few.clone(), &[], (1, 1)), few);
+    }
+
+    #[test]
     fn inline_code_requires_matching_backtick_runs() {
         for code in ["`$f'(x)$`", "``a ` $f'(x)$ H₂O ``", "`a `` H₂O $f'(x)$`"] {
             let input = format!("{code} H₂O $g'(x)$");
@@ -748,9 +783,14 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n\n");
         assert_eq!(apply(input.clone(), &refs[..5], (1000, 1000)), input);
-        let result = apply(input, &refs, (1000, 1000));
+        let result = apply(input.clone(), &refs, (1000, 1000));
         assert_eq!(result.matches(r"\begin{array}").count(), 3);
         assert!(result.contains(r"\begin{array}{cc} 0+1= & 3+1= \end{array}"));
+        let code = format!("```latex\n{input}\n```");
+        assert_eq!(
+            apply(format!("{code}\n\n{input}"), &refs, (1000, 1000)),
+            format!("{code}\n\n{result}")
+        );
     }
 
     #[test]
@@ -765,6 +805,15 @@ mod tests {
         let result = apply(md.clone(), &[], (1, 1));
         assert!(result.contains(r#"<tr><td colspan="4"></td></tr>"#));
         assert_eq!(result.matches("<table>").count(), 1);
+        let code = format!("```html\n{left}\n```");
+        assert_eq!(
+            apply(format!("{code}\n\n{md}"), &[], (1, 1)),
+            format!("{code}\n\n{result}")
+        );
+        let separated = format!("{left}\n\n`note`\n\n{right}");
+        assert_eq!(apply(separated.clone(), &[], (1, 1)), separated);
+        let three = format!("{left}\n\n`note`\n\n{md}");
+        assert_eq!(apply(three.clone(), &[], (1, 1)), three);
         let mismatch = md.replacen("2026E", "2027E", 1);
         assert_eq!(apply(mismatch.clone(), &[], (1, 1)), mismatch);
     }

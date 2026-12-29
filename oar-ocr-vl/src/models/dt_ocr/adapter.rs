@@ -71,6 +71,28 @@ fn table_bounds(
     ]
 }
 
+fn crop_table(
+    image: &RgbImage,
+    index: usize,
+    elements: &[LayoutElement],
+    polygons: &[Option<BoundingBox>],
+    crop: &CropOptions,
+) -> Option<Result<RgbImage, Error>> {
+    // Pixel padding would change an explicitly requested mask or coordinate grid.
+    if crop.shape_mode == LayoutShapeMode::Poly
+        || crop.coordinate_grid.is_some()
+        || region::label(elements.get(index)?) != "table"
+    {
+        return None;
+    }
+    let bounds = table_bounds(index, elements, polygons, image.dimensions());
+    Some(crop::crop_with_options(
+        image,
+        bounds.map(f64::from),
+        &crop.with_shape_mode(LayoutShapeMode::Rect),
+    ))
+}
+
 impl DtOcrParseOptions {
     fn profile(&self) -> DocParserProfile {
         DocParserProfile::default()
@@ -110,16 +132,9 @@ impl RecognitionBackend for DtOcr {
         index: usize,
         elements: &[LayoutElement],
         polygons: &[Option<BoundingBox>],
+        crop: &CropOptions,
     ) -> Option<Result<RgbImage, Error>> {
-        if region::label(elements.get(index)?) != "table" {
-            return None;
-        }
-        let bounds = table_bounds(index, elements, polygons, image.dimensions());
-        Some(crop::crop_with_options(
-            image,
-            bounds.map(f64::from),
-            &CropOptions::default(),
-        ))
+        crop_table(image, index, elements, polygons, crop)
     }
 
     fn recognize(
@@ -273,6 +288,26 @@ mod tests {
             ),
             "$$\nx\n \\tag*{(1)}$$\n\nProof\n\n(2)"
         );
+    }
+
+    #[test]
+    fn unrectified_table_rotates_after_padding_and_defers_custom_geometry() {
+        let image = RgbImage::from_fn(30, 20, |x, y| image::Rgb([x as u8, y as u8, 0]));
+        let table = LayoutElement::new(
+            BoundingBox::from_coords(2., 3., 12., 6.),
+            crate::LayoutElementType::Table,
+            1.,
+        )
+        .with_label("table");
+        let elements = [table];
+        let crop = |options| crop_table(&image, 0, &elements, &[], &options);
+        let options = CropOptions::default().with_angle(Some(90));
+        let rotated = crop(options).unwrap().unwrap();
+        assert_eq!(rotated.dimensions(), (8, 14));
+        assert_eq!(rotated.get_pixel(0, 0), image.get_pixel(15, 3));
+        assert_eq!(rotated.get_pixel(7, 13), image.get_pixel(2, 10));
+        assert!(crop(options.with_shape_mode(LayoutShapeMode::Poly)).is_none());
+        assert!(crop(options.with_coordinate_grid(Some(1000))).is_none());
     }
 
     #[test]
