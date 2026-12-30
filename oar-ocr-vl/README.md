@@ -101,11 +101,11 @@ let parser = AnyPageParser::from_dir_with_options(
 )?;
 ```
 
-The layout checkpoint's `model_type` selects V2, V3 or V4. With pretrained loading, `with_layout` overrides the layout repository and `with_layout_dir` selects local weights. Both loaders accept model options through `with_glm_options`, `with_jina_options`, `with_granite_docling_options` and `with_openocrv2_options`.
+The layout checkpoint's `model_type` selects V2, V3 or V4. With pretrained loading, `with_layout` overrides the layout repository and `with_layout_dir` selects local weights. Both loaders accept model options through `with_glm_options`, `with_jina_options`, `with_granite_docling_options`, `with_openocrv2_options`, and `with_dt_ocr_options`.
 
 ModelScope defaults to `master`. Select Hugging Face (`main`) with `with_source(DownloadSource::HuggingFace)` or pin a revision with `with_revision`. The loader resolves revisions to commits, verifies published SHA-256 hashes (LFS files on Hugging Face), and atomically publishes each snapshot under `$OAR_HOME/models/<org>/<name>/<commit>`. A cached immutable commit needs no network listing.
 
-ModelScope uses the `ZhipuAI/GLM-OCR` mirror for GLM-OCR. HunyuanOCR and WeVisDoc fall back to Hugging Face and log the choice once. The cache uses the public model ID across sources. The model reference identifies other publisher-specific sources.
+ModelScope routes aliased checkpoints such as GLM-OCR (`ZhipuAI/GLM-OCR`), Unlimited-OCR-2 (`PaddlePaddle/Unlimited-OCR-2`), and Youtu-Parsing-Omni (`tencent-community/Youtu-Parsing-Omni`) to their verified mirrors. Hugging Face-only checkpoints such as HunyuanOCR, OXR-1.0, WeVisDoc, and DT-OCR-1.0 fall back to Hugging Face and log the redirect. The cache uses the public model ID across sources. The model reference identifies other publisher-specific sources.
 
 ### Document parsing pipeline
 
@@ -152,11 +152,12 @@ cargo run --release --features cuda -p oar-ocr-vl --example <name> -- ...
 | Example | Task and controls |
 |---|---|
 | `doc_parser` | Pair layout with PaddleOCR-VL, GLM-OCR, TeleOCR, jina, WeVisDoc, DT-OCR-1.0 or VenusOCR using `--model-name`, `--model-dir` and `--layout-dir`. Use `--use-layout-deform` for V4 crop rectification. |
+| `pp_doclayout` | Detect reading-order layout regions with a local PP-DocLayoutV2, V3, or V4 checkpoint and print JSON. |
 | `paddleocr_vl` | Run a crop task such as `--task ocr` or `table`. Versions 1.5 onward also accept `spotting` and `seal`. |
 | `openocrv2` | Read pages with polygons and confidence scores. Pass `--ar` for autoregressive recognition or `--lines` for pre-cropped lines. |
 | `glmocr`, `hunyuanocr` | Pass a task instruction with `--prompt`. HunyuanOCR 1.5 accepts `--dflash-dir`. |
 | `granite_docling` | Generate native XML or select content with `--prompt '<doclang> [<table>]'`. |
-| `ovisocr2`, `xiaomi_ocr` | Transcribe one or more pages. OvisOCR2's `--keep-image-tags` retains visual references. For OvisOCR3 use `oar parse --model ATH-MaaS/OvisOCR3`. |
+| `ovisocr2`, `ovisocr3`, `xiaomi_ocr` | Transcribe one or more pages. OvisOCR2's `--keep-image-tags` retains visual references, and Xiaomi-OCR-0 also accepts `--task` and `--schema`. |
 | `lighton_ocr` | Select `--variant 0.8b`, `1b` or `4b`. Use `--mode grounding` for labels and pixel boxes or `--raw` for generated text. |
 | `infinity_parser2` | Print categories and pixel boxes, select `--task doc2md` for direct Markdown, or inspect `--raw` output. |
 | `typhoon_ocr` | Parse pages with boxes. On 2B use `--extract`, optionally with `--fields`, or `--question`. Use `--raw` for model output. |
