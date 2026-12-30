@@ -44,16 +44,6 @@ For a custom OCR pair, pass `--det`, `--rec`, and `--dict` together to `ocr` or 
 
 `--tile-detection` makes `ocr` (PP-OCRv6 sizes) and `structure` detect text on overlapping 960-pixel tiles of the resized page, one tile at a time, and decode the stitched probability map once. It lowers detector memory on large pages and is slower on CPU, so it is off by default. Both commands reject it with `--preset`, and `ocr` also rejects it with a custom `--det`/`--rec`/`--dict` pair, whose 960-pixel resize limit leaves nothing to tile.
 
-### DT-OCR-1.0
-
-`oar parse --model inclusionAI/DT-OCR-1.0 page.jpg` downloads the pinned recognizer from Hugging Face and uses PP-DocLayoutV4. For local weights, provide both directories.
-
-```bash
-oar parse --model inclusionAI/DT-OCR-1.0 --model-dir inclusionAI/DT-OCR-1.0 --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors --device cuda:0 page.jpg
-```
-
-The decoder allows 16,384 tokens per region per attempt. `--no-retry` disables the single correction attempt for malformed formulas, repetition or truncation. `--no-page-rules` disables final Markdown refinements and keeps region formatting. Use `--format json` to inspect the individual blocks. Both switches are specific to DT-OCR.
-
 ## Key Flags and Output Formats
 
 | Flag | Behavior |
@@ -100,6 +90,16 @@ For mixed `ocr` pipelines, `--size` selects the PP-OCRv6 component and `--model-
 With `structure`, choose `--recognizer ctc` or `--recognizer ar` to replace only the line reader. PP-StructureV3 keeps its layout, text detection and table models. Omit `--model-dir` to download the reader, or point it at the root containing `rec_ctc` or `rec_ar`. The other models still use the registry cache. `--recognizer` conflicts with `--preset`, `--det`, `--rec` and `--dict`. Without `--recognizer`, `--model-dir` requires `--preset`.
 
 Mixed pipelines select devices independently for ONNX Runtime and Candle with `--device auto`. On macOS, `--device metal` with a Metal build requests CoreML for ONNX and Metal for OpenOCRv2. `--device coreml` is only available for ONNX-only pipelines.
+
+### DT-OCR-1.0
+
+`oar parse --model inclusionAI/DT-OCR-1.0 page.jpg` downloads the pinned recognizer from Hugging Face and uses PP-DocLayoutV4. For local weights, provide both directories.
+
+```bash
+oar parse --model inclusionAI/DT-OCR-1.0 --model-dir inclusionAI/DT-OCR-1.0 --layout-dir PaddlePaddle/PP-DocLayoutV4_safetensors --device cuda:0 page.jpg
+```
+
+The decoder allows 16,384 tokens per region per attempt. `--no-retry` disables the single correction attempt for malformed formulas, repetition or truncation. `--no-page-rules` disables final Markdown refinements and keeps region formatting. Use `--format json` to inspect the individual blocks. Both switches are specific to DT-OCR.
 
 ### OpenThai Text and OCRia-nano-1
 
